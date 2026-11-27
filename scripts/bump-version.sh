@@ -3,14 +3,17 @@
 #
 # Usage: scripts/bump-version.sh X.Y.Z
 #
-# The version surfaces in this repo are three: the [package] version
-# in Cargo.toml, the geectl entry in Cargo.lock, and the man pages
-# under man/, which stamp the version in their `.TH` header
-# (README.md and docs/ carry no version string — verified by grepping
-# for the current version before writing this script). The script
-# rewrites the two manifest surfaces and regenerates the pages, then
-# verifies the result, so a half-applied bump fails here rather than
-# riding along in a version-bump PR.
+# The version surfaces in this repo are four: the [package] version
+# in Cargo.toml, the geectl entry in Cargo.lock, the man pages
+# under man/, which stamp the version in their `.TH` header, and the
+# OBS package `_service` under packaging/obs/, which names the release
+# tag in the tar_scm revision and the release tarball in the
+# cargo_vendor/cargo_audit srcdirs (README.md and docs/ carry no
+# version string — verified by grepping for the current version before
+# writing this script). The script rewrites the manifest surfaces, the
+# `_service` names, and regenerates the pages, then verifies the
+# result, so a half-applied bump fails here rather than riding along
+# in a version-bump PR.
 set -euo pipefail
 
 # No leading zeros: Cargo rejects them, and only after the tree is edited.
@@ -53,6 +56,7 @@ cleanup() {
     # not in the index (no Cargo.lock yet, say) restores neither.
     git checkout -- Cargo.toml 2>/dev/null || true
     git checkout -- Cargo.lock 2>/dev/null || true
+    git checkout -- packaging/obs/_service 2>/dev/null || true
     # The regenerated pages are restored the same way. The tree was
     # clean at entry (see the precondition above), so any untracked
     # file under man/ was created by this run and is removed with it.
@@ -76,17 +80,22 @@ if ! [[ "$old" =~ $semver ]]; then
 fi
 
 # Numeric X.Y.Z comparison (10# keeps leading zeros decimal); portable,
-# unlike sort -V.
-IFS=. read -r o1 o2 o3 <<<"$old"
-IFS=. read -r n1 n2 n3 <<<"$new"
-if ((10#$n1 != 10#$o1)); then
-  forward=$((10#$n1 > 10#$o1))
-elif ((10#$n2 != 10#$o2)); then
-  forward=$((10#$n2 > 10#$o2))
-else
-  forward=$((10#$n3 > 10#$o3))
-fi
-if [ "$forward" -ne 1 ]; then
+# unlike sort -V. Prints 1 when the first version is strictly newer
+# than the second, else 0.
+semver_newer() { # newer older
+  local a1 a2 a3 b1 b2 b3
+  IFS=. read -r a1 a2 a3 <<<"$1"
+  IFS=. read -r b1 b2 b3 <<<"$2"
+  if ((10#$a1 != 10#$b1)); then
+    echo $((10#$a1 > 10#$b1))
+  elif ((10#$a2 != 10#$b2)); then
+    echo $((10#$a2 > 10#$b2))
+  else
+    echo $((10#$a3 > 10#$b3))
+  fi
+}
+
+if [ "$(semver_newer "$new" "$old")" -ne 1 ]; then
   echo "refusing to move $old to $new: the version only moves forward" >&2
   exit 1
 fi
@@ -125,6 +134,37 @@ if [ "$toml_diff" != "$(printf '1\t1')" ] || [ "$lock_diff" != "$(printf '1\t1')
   exit 1
 fi
 
+# The OBS `_service` names the release tag and the release tarball,
+# so it is a version surface too — rewritten, never edited by hand:
+# the tar_scm revision and both srcdirs move to the new version.
+# Its current version is read from the file itself, not from the
+# manifest: the file is the source of truth for its own content.
+# The pin tracks the manifest's release line — a _service ahead of
+# the manifest is refused below, never silently rewound. (The
+# stale-version check below cannot see the srcdir form: the version
+# there is followed by `.tar.zst`, which the check's ERE requires to
+# be a non-dot; the verification after the man pages covers it
+# explicitly.)
+service_old=$(sed -n 's/.*<param name="revision">v\([0-9][0-9.]*\)<\/param>.*/\1/p' packaging/obs/_service)
+if ! [[ "$service_old" =~ $semver ]]; then
+  echo "no X.Y.Z tar_scm revision found in packaging/obs/_service (got '$service_old')" >&2
+  exit 1
+fi
+# Forward-only, mirroring the manifest arm above: the _service pins
+# the manifest's release line, so a _service ahead of the manifest
+# (hand-edited to a newer tag while the manifest lags) must refuse,
+# never be silently rewound to the bump target.
+if [ "$(semver_newer "$service_old" "$old")" -eq 1 ]; then
+  echo "refusing to rewind _service $service_old to $new: the _service only moves forward with the manifest (manifest is $old)" >&2
+  exit 1
+fi
+service_old_re=${service_old//./\\.}
+subst "s|<param name=\"revision\">v$service_old_re</param>|<param name=\"revision\">v$new</param>|" packaging/obs/_service
+# Anchored to the full srcdir param: a global tarball-name
+# substitution could rewrite a non-srcdir occurrence (a header
+# comment naming the tarball, say).
+subst "s|<param name=\"srcdir\">geectl-$service_old_re\\.tar\\.zst</param>|<param name=\"srcdir\">geectl-$new.tar.zst</param>|g" packaging/obs/_service
+
 # The man pages stamp the version in their `.TH` header, so they are
 # a version surface too — regenerated, never edited: the generator is
 # the single source of truth for their content (the assets-drift job
@@ -151,6 +191,45 @@ if [ "$manifest" != "$new" ] || [ "$locked" != "$new" ]; then
   echo "version mismatch after bump: Cargo.toml=$manifest Cargo.lock=$locked (expected $new)" >&2
   exit 1
 fi
+# The `_service` must name the new tag and the new tarball in both
+# srcdirs; the stale check below cannot see the srcdir form (see
+# above), so this check is the one that covers it.
+service_revision=$(sed -n 's/.*<param name="revision">\(v[^<]*\)<\/param>.*/\1/p' packaging/obs/_service)
+# Per-service anchored checks: each service block must carry exactly
+# one srcdir naming the new tarball. A file-wide count passes with
+# two vendor srcdirs and zero audit entries, false-fails a minified
+# single-line layout (grep -c counts lines, not occurrences), and the
+# dots in the version are regex wildcards unless matched fixed-string.
+# The file is split at service boundaries first — a newline before
+# each `<service ` and after each `</service>` — so a minified layout
+# splits into one service per line while every param stays whole
+# (splitting at every `>` would sever each param from its text).
+# The block is then selected with awk, not a sed range: BSD sed does
+# not end a range on its start line, so a minified service (open and
+# close on one line) would run on into the next service. Occurrences
+# are counted with index, not grep -c, so two srcdirs on one minified
+# line count as two.
+service_srcdir_count() { # service-name
+  sed -e 's|<service |\n<service |g' -e 's|</service>|</service>\n|g' packaging/obs/_service \
+    | awk -v name="$1" -v needle="<param name=\"srcdir\">geectl-$new.tar.zst</param>" '
+      function count_occurrences(str, n,   c, i) {
+        c = 0
+        while ((i = index(str, n)) > 0) { c++; str = substr(str, i + length(n)) }
+        return c
+      }
+      index($0, "<service name=\"" name "\"") > 0 { in_service = 1 }
+      in_service { total += count_occurrences($0, needle) }
+      in_service && index($0, "</service>") > 0 { in_service = 0 }
+      END { print total + 0 }
+    '
+}
+vendor_srcdirs=$(service_srcdir_count cargo_vendor)
+audit_srcdirs=$(service_srcdir_count cargo_audit)
+if [ "$service_revision" != "v$new" ] || [ "$vendor_srcdirs" != "1" ] || [ "$audit_srcdirs" != "1" ]; then
+  echo "version mismatch in packaging/obs/_service: revision=$service_revision cargo_vendor srcdirs=$vendor_srcdirs cargo_audit srcdirs=$audit_srcdirs (expected v$new and 1 each)" >&2
+  exit 1
+fi
+
 # git grep exits 1 on no match (clean) and 0 on a match (stale), but
 # 2-plus on a real error (bad pathspec, corrupt index): only exit 1
 # is tolerated, anything else fails loudly.

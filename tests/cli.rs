@@ -12541,15 +12541,32 @@ fn config_import_oscrc_existing_alias_refuses_and_force_replaces() {
     assert!(!after.contains("other.example.com"), "{after}");
 }
 
-/// The version bump regenerates the man pages: a bump must leave no
-/// stale version anywhere, including the `.TH` headers under man/.
-/// Release run 45789359871 failed `post-release-bump` because the
-/// bump never regenerated them, so 165 pages still stamped 0.2.2.
-/// Runs the real script on a scratch worktree of this repo and
-/// asserts the bump succeeds and the pages carry the new version.
+/// Occurrences of the exact srcdir param for the new tarball
+/// inside the named service block of an OBS `_service` file: the
+/// block is the text from `<service name="NAME"` to the next
+/// `</service>`, so a count in one service never sees another
+/// service's srcdir.
+fn service_srcdir_count(service: &str, name: &str, needle: &str) -> usize {
+    let start = match service.find(&format!("<service name=\"{name}\"")) {
+        Some(start) => start,
+        None => return 0,
+    };
+    let block = &service[start..];
+    let end = block.find("</service>").unwrap_or(block.len());
+    block[..end].matches(needle).count()
+}
+
+/// The version bump regenerates the man pages and moves the OBS
+/// `_service` names: a bump must leave no stale version anywhere,
+/// including the `.TH` headers under man/ and the tar_scm revision
+/// and cargo srcdirs under packaging/obs/. Release run 45789359871
+/// failed `post-release-bump` because the bump never regenerated
+/// them, so 165 pages still stamped 0.2.2. Runs the real script on a
+/// scratch worktree of this repo and asserts the bump succeeds and
+/// the pages and the `_service` carry the new version.
 #[test]
 #[cfg(unix)]
-fn bump_version_regenerates_man_pages() {
+fn bump_version_regenerates_assets() {
     let current = env!("CARGO_PKG_VERSION");
     let mut parts: Vec<u64> = current
         .split('.')
@@ -12578,6 +12595,25 @@ fn bump_version_regenerates_man_pages() {
         out.status.success(),
         "git worktree add: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The _service pins the manifest's release line on entry: the
+    // bump moves it with the manifest, never from a stale pin.
+    let service_before = fs::read_to_string(dir.0.join("packaging/obs/_service"))
+        .expect("read packaging/obs/_service");
+    assert!(
+        service_before.contains(&format!("<param name=\"revision\">v{current}</param>")),
+        "_service tar_scm revision pins {current} on entry"
+    );
+    let needle_before = format!("<param name=\"srcdir\">geectl-{current}.tar.zst</param>");
+    assert_eq!(
+        service_srcdir_count(&service_before, "cargo_vendor", &needle_before),
+        1,
+        "cargo_vendor srcdir pins {current} on entry"
+    );
+    assert_eq!(
+        service_srcdir_count(&service_before, "cargo_audit", &needle_before),
+        1,
+        "cargo_audit srcdir pins {current} on entry"
     );
     // The worktree build is fresh: a shared target dir would
     // deadlock, since the outer `cargo test` holds the target lock.
@@ -12608,12 +12644,171 @@ fn bump_version_regenerates_man_pages() {
         stale.is_empty(),
         "man pages still stamp {current}: {stale:?}"
     );
+    let service = fs::read_to_string(dir.0.join("packaging/obs/_service"))
+        .expect("read packaging/obs/_service");
+    assert!(
+        service.contains(&format!("<param name=\"revision\">v{next}</param>")),
+        "_service tar_scm revision carries {next}"
+    );
+    let needle = format!("<param name=\"srcdir\">geectl-{next}.tar.zst</param>");
+    assert_eq!(
+        service_srcdir_count(&service, "cargo_vendor", &needle),
+        1,
+        "cargo_vendor srcdir carries {next}"
+    );
+    assert_eq!(
+        service_srcdir_count(&service, "cargo_audit", &needle),
+        1,
+        "cargo_audit srcdir carries {next}"
+    );
     let out = git(&["worktree", "remove", "--force", wt]);
     assert!(
         out.status.success(),
         "git worktree remove: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The `_service` verification is per service, not file-wide: a
+/// minified single-line `_service` still verifies (one srcdir per
+/// service), a header comment naming the tarball is never rewritten
+/// by the anchored substitution, and a srcdir naming a different
+/// version in one service fails the bump. Each scenario runs the
+/// real script on its own scratch worktree of this repo.
+#[test]
+#[cfg(unix)]
+fn bump_version_service_verification_is_per_service() {
+    let current = env!("CARGO_PKG_VERSION");
+    let mut parts: Vec<u64> = current
+        .split('.')
+        .map(|p| p.parse().expect("semver part"))
+        .collect();
+    assert_eq!(parts.len(), 3, "CARGO_PKG_VERSION is X.Y.Z");
+    parts[2] += 1;
+    let next = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let git = |args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("run git")
+    };
+    // A scratch worktree at HEAD with the _service fixture applied
+    // and committed (the script refuses a dirty tree).
+    let worktree = |mutate: &dyn Fn(&PathBuf)| -> TempDir {
+        let dir = TempDir::new();
+        fs::remove_dir(&dir.0).expect("remove temp dir for worktree");
+        let wt = dir.0.to_str().expect("temp path is UTF-8");
+        let out = git(&["worktree", "add", wt, "HEAD"]);
+        assert!(
+            out.status.success(),
+            "git worktree add: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        mutate(&dir.0);
+        let git_wt = |args: &[&str]| -> std::process::Output {
+            Command::new("git")
+                .args(args)
+                .current_dir(&dir.0)
+                .output()
+                .expect("run git in worktree")
+        };
+        let out = git_wt(&["config", "--local", "user.name", "geectl"]);
+        assert!(out.status.success(), "git config user.name");
+        let out = git_wt(&["config", "--local", "user.email", "geectl@localhost"]);
+        assert!(out.status.success(), "git config user.email");
+        let out = git_wt(&["add", "packaging/obs/_service"]);
+        assert!(
+            out.status.success(),
+            "git add: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = git_wt(&["commit", "--quiet", "-m", "fixture _service"]);
+        assert!(
+            out.status.success(),
+            "git commit: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        dir
+    };
+    let remove = |dir: &TempDir| {
+        let wt = dir.0.to_str().expect("temp path is UTF-8");
+        let out = git(&["worktree", "remove", "--force", wt]);
+        assert!(
+            out.status.success(),
+            "git worktree remove: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let bump = |dir: &TempDir| -> std::process::Output {
+        Command::new("bash")
+            .args(["scripts/bump-version.sh", &next])
+            .current_dir(&dir.0)
+            .output()
+            .expect("run bump-version.sh")
+    };
+
+    // Minified single-line _service plus a bait comment naming the
+    // old tarball: the bump succeeds, the bait is untouched, and
+    // each service carries exactly one srcdir for the new tarball.
+    let minified = worktree(&|wt| {
+        let path = wt.join("packaging/obs/_service");
+        let service = fs::read_to_string(&path).expect("read _service");
+        let bait = format!("<!-- was geectl-{current}.tar.zst -->\n");
+        let minified = service.replace('\n', "");
+        fs::write(&path, format!("{bait}{minified}")).expect("write _service");
+    });
+    let out = bump(&minified);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "bump-version.sh failed: {stderr}");
+    let service =
+        fs::read_to_string(minified.0.join("packaging/obs/_service")).expect("read _service");
+    assert!(
+        service.contains(&format!("<!-- was geectl-{current}.tar.zst -->")),
+        "bait comment still names the old tarball"
+    );
+    let needle = format!("<param name=\"srcdir\">geectl-{next}.tar.zst</param>");
+    assert_eq!(
+        service_srcdir_count(&service, "cargo_vendor", &needle),
+        1,
+        "minified cargo_vendor srcdir carries {next}"
+    );
+    assert_eq!(
+        service_srcdir_count(&service, "cargo_audit", &needle),
+        1,
+        "minified cargo_audit srcdir carries {next}"
+    );
+    remove(&minified);
+
+    // The audit srcdir naming a different version: the bump fails
+    // with the per-service mismatch, and nothing is rewritten.
+    let wrong = worktree(&|wt| {
+        let path = wt.join("packaging/obs/_service");
+        let service = fs::read_to_string(&path).expect("read _service");
+        let audit = service
+            .find("<service name=\"cargo_audit\"")
+            .expect("cargo_audit service");
+        let (head, tail) = service.split_at(audit);
+        let tail = tail.replacen(
+            &format!("geectl-{current}.tar.zst"),
+            "geectl-9.9.9.tar.zst",
+            1,
+        );
+        fs::write(&path, format!("{head}{tail}")).expect("write _service");
+    });
+    let out = bump(&wrong);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "bump-version.sh succeeded with a wrong audit srcdir"
+    );
+    assert!(
+        stderr.contains("cargo_audit srcdirs=0"),
+        "bump fails on the per-service mismatch: {stderr}"
+    );
+    remove(&wrong);
 }
 
 /// A hand-built OBS-native checkout at `<dir>/checkout`: a root
