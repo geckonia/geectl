@@ -75,16 +75,17 @@ pub enum PullRequestCommand {
         reference: String,
     },
     /// Show the diff of a pull request: the unified diff, like
-    /// `request diff`. With `--xml` the OBS arm renders the
-    /// request XML with the diff injected; `--xml` is refused on
-    /// a Gitea pull request, which has no request XML. A read,
-    /// always live.
+    /// `request diff`. `--xml` is the OBS-only escape hatch: the
+    /// OBS arm renders the request XML with the diff injected,
+    /// and `--xml` is refused on a Gitea pull request, which has
+    /// no request XML. A read, always live.
     Diff {
         /// The pull-request handle: `obs:<id>` or
         /// `gitea:<owner>/<repo>#<number>`.
         reference: String,
         /// Render the OBS request XML with the diff injected,
-        /// instead of the bare diff. Refused on a Gitea ref.
+        /// instead of the bare diff — the OBS-only escape hatch.
+        /// Refused on a Gitea ref.
         #[arg(long)]
         xml: bool,
     },
@@ -4448,7 +4449,7 @@ mod tests {
             "err: {err}"
         );
         assert!(
-            err.to_string().contains("geectl request file"),
+            err.to_string().contains("pull-request submit"),
             "err: {err}"
         );
     }
