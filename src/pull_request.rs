@@ -768,7 +768,7 @@ impl PullRequestSearch {
     pub fn validate(&self) -> Result<(), GeectlError> {
         if self.repo.is_some() && self.backend != Some(PullRequestBackend::Gitea) {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::UnsupportedFlagForBackend,
                 "a repo-scoped search needs backend gitea: the OBS arm has no repo to scope to",
             ));
         }
@@ -1041,7 +1041,7 @@ impl<'a> PullRequestClient<'a> {
             } => {
                 if xml {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::UnsupportedFlagForBackend,
                         "--xml does not apply to a Gitea pull request: a Gitea pull request has no request XML",
                     ));
                 }
@@ -1066,7 +1066,10 @@ impl<'a> PullRequestClient<'a> {
     /// an open review addressed to the login on OBS). A
     /// reviewer-scoped search runs the global search even with
     /// a repo given, since the repo-scoped list has no reviewer
-    /// filter. The Gitea arm filters client-side to the exact
+    /// filter. An unscoped reviewer naming anyone but the
+    /// token owner fails fast, naming the OBS-only spelling,
+    /// before either arm runs, when a Gitea client is present.
+    /// The Gitea arm filters client-side to the exact
     /// states, creator, and repo as a backstop, since the
     /// repo-scoped list has no author filter, the search
     /// endpoint has no repo scope, and the wire states do not
@@ -1103,6 +1106,28 @@ impl<'a> PullRequestClient<'a> {
             &runnable
         };
         query.validate_states(validation_arms)?;
+        // An unscoped reviewer search runs the OBS arm first, so a
+        // reviewer naming anyone but the token owner would fail in
+        // the Gitea arm after the OBS hits were already collected,
+        // and the error would discard them — when a Gitea client is
+        // present (without one the owner is unknowable, so the search
+        // proceeds to the missing-arm error). Fail fast instead,
+        // naming the OBS-only spelling, before either arm runs.
+        if query.backend.is_none() {
+            if let Some(reviewer) = &query.reviewer {
+                if let Some(gitea) = self.gitea {
+                    let owner = gitea.current_user_login()?;
+                    if !owner.eq_ignore_ascii_case(reviewer) {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "reviewer {reviewer:?} is not the token owner ({owner}): the Gitea arm filters review requests for the authenticated user only; pass --backend obs to search OBS only"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         let mut summaries = Vec::new();
         let mut searched = Vec::new();
         let skipped: Vec<PullRequestBackend> = in_scope
@@ -1340,7 +1365,7 @@ impl<'a> PullRequestClient<'a> {
             } => {
                 if let Some(parent) = parent {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::UnsupportedFlagForBackend,
                         format!(
                             "--parent {parent} does not apply to a Gitea pull request: issue comments do not thread"
                         ),
@@ -1598,7 +1623,7 @@ impl<'a> PullRequestClient<'a> {
             PullRequestRef::Obs(id) => {
                 if let Some(method) = method {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::UnsupportedFlagForBackend,
                         format!(
                             "--method {} does not apply to an OBS submit request: OBS has no merge style",
                             method.as_str()
@@ -1616,7 +1641,7 @@ impl<'a> PullRequestClient<'a> {
             } => {
                 if force {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::UnsupportedFlagForBackend,
                         "--force does not apply to a Gitea pull request: the merge API takes no force flag",
                     ));
                 }
@@ -2387,7 +2412,7 @@ impl<'a> PullRequestClient<'a> {
             PullRequestRef::Obs(id) => {
                 if let Some(commit) = commit {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::UnsupportedFlagForBackend,
                         format!(
                             "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
                         ),
@@ -2744,7 +2769,7 @@ fn refuse_gitea_target(target: Option<&ReviewTarget>) -> Result<(), GeectlError>
     };
     if let Some(user) = &target.by_user {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             format!(
                 "--user {user} does not apply to a Gitea pull request: a Gitea review is acted on as the token owner"
             ),
@@ -2752,7 +2777,7 @@ fn refuse_gitea_target(target: Option<&ReviewTarget>) -> Result<(), GeectlError>
     }
     if let Some(group) = &target.by_group {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             format!(
                 "--group {group} does not apply to a Gitea pull request: a Gitea review is acted on as the token owner"
             ),
@@ -2760,7 +2785,7 @@ fn refuse_gitea_target(target: Option<&ReviewTarget>) -> Result<(), GeectlError>
     }
     if let Some(project) = &target.by_project {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             format!(
                 "--project {project} does not apply to a Gitea pull request: a Gitea review is acted on as the token owner"
             ),
@@ -2768,7 +2793,7 @@ fn refuse_gitea_target(target: Option<&ReviewTarget>) -> Result<(), GeectlError>
     }
     if let Some(package) = &target.by_package {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             format!(
                 "--package {package} does not apply to a Gitea pull request: a Gitea review is acted on as the token owner"
             ),
@@ -3090,37 +3115,37 @@ pub(crate) fn obs_submit_target(
 fn refuse_gitea_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
     if filing.repo.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--repo does not apply to an OBS-native checkout: an OBS submit request targets a project, not a Gitea repo",
         ));
     }
     if filing.head.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--head does not apply to an OBS-native checkout: the request files the checkout as it stands",
         ));
     }
     if filing.base.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--base does not apply to an OBS-native checkout: the target is --target-project",
         ));
     }
     if filing.title.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--title does not apply to an OBS-native checkout: the request takes --description",
         ));
     }
     if filing.body.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--body does not apply to an OBS-native checkout: the request takes --description",
         ));
     }
     if filing.draft {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--draft does not apply to an OBS-native checkout: OBS has no draft requests",
         ));
     }
@@ -3373,37 +3398,37 @@ pub(crate) fn resolve_git_submit_target(
 fn refuse_obs_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
     if filing.target_project.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--target-project does not apply to a git-backed checkout: the pull request goes to --repo",
         ));
     }
     if filing.target_package.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--target-package does not apply to a git-backed checkout: the pull request files the whole branch",
         ));
     }
     if filing.description.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--description does not apply to a git-backed checkout: the pull request takes --title and --body",
         ));
     }
     if filing.changes_entry.is_some() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--changes-entry does not apply to a git-backed checkout: OBS-only",
         ));
     }
     if !filing.cve.is_empty() {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--cve does not apply to a git-backed checkout: OBS-only",
         ));
     }
     if filing.without_cleanup {
         return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::UnsupportedFlagForBackend,
             "--without-cleanup does not apply to a git-backed checkout: OBS-only",
         ));
     }
@@ -4359,7 +4384,7 @@ mod tests {
             let err = client
                 .search(&query)
                 .expect_err("a repo-scoped search without the Gitea backend must fail");
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         }
     }
 
@@ -4442,6 +4467,31 @@ mod tests {
             .search(&query)
             .expect_err("a reviewer other than the token owner must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn search_unscoped_reviewer_other_than_token_owner_fails_fast() {
+        // An unscoped reviewer naming anyone but the token owner
+        // fails before either arm runs: the OBS search never runs
+        // (no canned OBS response), so its hits are not collected
+        // and then discarded — the error names the OBS-only
+        // spelling instead.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/user",
+            "{\"login\": \"scarabeus_iv\", \"full_name\": \"Tomáš Chvátal\", \"email\": \"tomas.chvatal@gmail.com\"}",
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(Some(&obs), Some(&gitea));
+        let query = PullRequestSearch {
+            reviewer: Some("plusky".to_string()),
+            ..Default::default()
+        };
+        let err = client
+            .search(&query)
+            .expect_err("an unscoped reviewer other than the token owner must fail fast");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--backend obs"));
     }
 
     #[test]
@@ -4715,19 +4765,19 @@ mod tests {
         let err = act_client(None, Some(&gitea))
             .approve(&gitea_ref(), Some(&target), None, None, &DryRun::new(false))
             .expect_err("a target on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--user bob"));
         let target = ReviewTarget::new(None, Some("reviewers"), None, None).unwrap();
         let err = act_client(None, Some(&gitea))
             .approve(&gitea_ref(), Some(&target), None, None, &DryRun::new(false))
             .expect_err("a group target on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--group reviewers"));
         let target = ReviewTarget::new(None, None, Some("openSUSE:Factory"), None).unwrap();
         let err = act_client(None, Some(&gitea))
             .approve(&gitea_ref(), Some(&target), None, None, &DryRun::new(false))
             .expect_err("a project target on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--project openSUSE:Factory"));
         // `ReviewTarget::new` refuses a package without its project,
         // so a package-only target is built literally: the only way
@@ -4741,7 +4791,7 @@ mod tests {
         let err = act_client(None, Some(&gitea))
             .approve(&gitea_ref(), Some(&target), None, None, &DryRun::new(false))
             .expect_err("a package target on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--package vim"));
     }
 
@@ -4807,7 +4857,7 @@ mod tests {
         let err = PullRequestClient::new(None, Some(&gitea))
             .diff(&gitea_ref(), true)
             .expect_err("--xml on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--xml"));
         assert!(http.get_calls().is_empty());
     }
@@ -4914,7 +4964,7 @@ mod tests {
         let err = act_client(Some(&obs), None)
             .approve(&obs_ref(), None, None, Some(HEAD_SHA), &DryRun::new(false))
             .expect_err("a commit on an OBS ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--commit"));
         assert!(http.post_calls().is_empty());
     }
@@ -5284,7 +5334,7 @@ mod tests {
         let err = act_client(None, Some(&gitea))
             .comment(&gitea_ref(), "A reply.", Some("7"), &DryRun::new(false))
             .expect_err("a parent on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--parent 7"));
     }
 
@@ -6048,7 +6098,7 @@ please fix this</comment></comments>"#,
                 &DryRun::new(false),
             )
             .expect_err("a merge method on an OBS ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--method squash"));
         assert!(http.post_calls().is_empty());
     }
@@ -6124,7 +6174,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .merge(&gitea_ref(), None, None, true, &DryRun::new(false))
             .expect_err("force on a Gitea ref must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--force"));
         assert!(http.post_calls().is_empty());
     }

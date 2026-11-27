@@ -1496,9 +1496,10 @@ impl<'a> GiteaClient<'a> {
         Ok(user)
     }
 
-    /// Read the token owner's login (`GET /api/v1/user`). A private
-    /// helper: the fork target owner defaults to this login.
-    fn current_user_login(&self) -> Result<String, GeectlError> {
+    /// Read the token owner's login (`GET /api/v1/user`). The fork
+    /// target owner defaults to this login, and the pull-request
+    /// search fails fast on a reviewer naming anyone else.
+    pub(crate) fn current_user_login(&self) -> Result<String, GeectlError> {
         Ok(self.whoami()?.login)
     }
 
