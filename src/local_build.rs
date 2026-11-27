@@ -780,6 +780,15 @@ pub struct PrecheckinOutcome {
 pub struct PrecommitRecord {
     pub services: ServiceRunRecord,
     pub pre_checkin: PrecheckinOutcome,
+    /// Services the caller already ran in an earlier run-mode
+    /// step, so the gate did not re-run them: the run-mode
+    /// selection covers `trylocal`/`localonly`, so the build
+    /// leaf's gate skips them instead of running the union
+    /// twice. The names come from the run step's record, never
+    /// from a fresh read of `_service`. Empty on a standalone
+    /// gate run.
+    #[serde(default)]
+    pub services_skipped: Vec<String>,
     /// True for a dry run: nothing was touched.
     pub dry_run: bool,
 }
@@ -7807,7 +7816,7 @@ impl<'a> LocalBuild<'a> {
             ));
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-        self.precommit_with_deadline(source_dir, project, timeout_secs, deadline, dry_run)
+        self.precommit_with_deadline(source_dir, project, timeout_secs, deadline, dry_run, None)
     }
 
     /// The precommit gate against a fixed deadline: the caller
@@ -7816,7 +7825,11 @@ impl<'a> LocalBuild<'a> {
     /// build, so a slow service run leaves less time for the
     /// script instead of the gate taking a fresh full timeout.
     /// `timeout_secs` is the whole-run budget the
-    /// exhausted-budget message names.
+    /// exhausted-budget message names. `run` carries the earlier
+    /// run-mode service run's record: the run-mode selection
+    /// already covers `trylocal`/`localonly`, so the gate runs no
+    /// service twice — it records the run step's services in
+    /// `services_skipped` and runs only `pre_checkin.sh`.
     pub fn precommit_with_deadline(
         &self,
         source_dir: &Path,
@@ -7824,6 +7837,7 @@ impl<'a> LocalBuild<'a> {
         timeout_secs: u64,
         deadline: std::time::Instant,
         dry_run: bool,
+        run: Option<&ServiceRunRecord>,
     ) -> Result<PrecommitRecord, GeectlError> {
         if timeout_secs == 0 {
             return Err(GeectlError::new(
@@ -7831,28 +7845,64 @@ impl<'a> LocalBuild<'a> {
                 "precommit timeout must be greater than 0 seconds",
             ));
         }
-        let req = ServiceRunRequest {
-            source_dir: source_dir.to_path_buf(),
-            mode: ServiceRunMode::Precommit,
-            service: None,
-            project: project.map(str::to_string),
-            timeout_secs,
-            dry_run,
+        let (services, services_skipped) = if let Some(run) = run {
+            // The run-mode step already ran these services, so the
+            // gate runs no service twice — and the skipped names
+            // come from the run step's own record, never from a
+            // fresh read of the mutable `_service`: a service
+            // added between run and gate is never reported skipped
+            // without having run. A dry run's record carries the
+            // plan instead of outcomes, so the names come from
+            // there. The source directory still resolves first: a
+            // vanished directory fails the gate instead of flowing
+            // an empty selection into a green record.
+            require_source_dir(source_dir)?;
+            let skipped: Vec<String> = if run.dry_run {
+                run.plan
+                    .as_ref()
+                    .map(|plan| {
+                        plan.services
+                            .iter()
+                            .map(|service| service.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                run.ran.iter().map(|outcome| outcome.name.clone()).collect()
+            };
+            let services = ServiceRunRecord {
+                mode: ServiceRunMode::Precommit.command_name().to_string(),
+                project: run.project.clone(),
+                ran: Vec::new(),
+                image_digest: None,
+                dry_run,
+                plan: if dry_run {
+                    Some(ServiceRunPlan {
+                        image: DEFAULT_IMAGE.to_string(),
+                        services: Vec::new(),
+                    })
+                } else {
+                    None
+                },
+            };
+            (services, skipped)
+        } else {
+            let req = ServiceRunRequest {
+                source_dir: source_dir.to_path_buf(),
+                mode: ServiceRunMode::Precommit,
+                service: None,
+                project: project.map(str::to_string),
+                timeout_secs,
+                dry_run,
+            };
+            (self.service_run_with_deadline(&req, deadline)?, Vec::new())
         };
-        let services = self.service_run_with_deadline(&req, deadline)?;
-        let source_dir = std::path::absolute(&req.source_dir).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot resolve source directory {}: {e}",
-                    req.source_dir.display()
-                ),
-            )
-        })?;
+        let source_dir = require_source_dir(source_dir)?;
         let pre_checkin = self.run_precheckin(&source_dir, deadline, dry_run)?;
         Ok(PrecommitRecord {
             services,
             pre_checkin,
+            services_skipped,
             dry_run,
         })
     }
@@ -7876,24 +7926,7 @@ impl<'a> LocalBuild<'a> {
                 "spec-cleaner timeout must be greater than 0 seconds",
             ));
         }
-        let source_dir = std::path::absolute(source_dir).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot resolve source directory {}: {e}",
-                    source_dir.display()
-                ),
-            )
-        })?;
-        if !source_dir.is_dir() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "source directory {} is not a directory",
-                    source_dir.display()
-                ),
-            ));
-        }
+        let source_dir = require_source_dir(source_dir)?;
         let spec_path = if spec.is_absolute() {
             spec.to_path_buf()
         } else {
@@ -8002,24 +8035,7 @@ impl<'a> LocalBuild<'a> {
                 "service run timeout must be greater than 0 seconds",
             ));
         }
-        let source_dir = std::path::absolute(&req.source_dir).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot resolve source directory {}: {e}",
-                    req.source_dir.display()
-                ),
-            )
-        })?;
-        if !source_dir.is_dir() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "source directory {} is not a directory",
-                    source_dir.display()
-                ),
-            ));
-        }
+        let source_dir = require_source_dir(&req.source_dir)?;
         // The coordinates resolve before any service work: a
         // bad project refuses before the plan is built, and a dry
         // run reports the project it would validate against.
@@ -8522,6 +8538,32 @@ struct SelectedService {
     name: String,
     effective_mode: String,
     params: Vec<ServiceParam>,
+}
+
+/// Resolve a source directory for a service or gate step: the
+/// absolute path, which must be an existing directory. A vanished
+/// or file path fails closed instead of flowing an empty service
+/// selection into a green record.
+fn require_source_dir(source_dir: &Path) -> Result<PathBuf, GeectlError> {
+    let source_dir = std::path::absolute(source_dir).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot resolve source directory {}: {e}",
+                source_dir.display()
+            ),
+        )
+    })?;
+    if !source_dir.is_dir() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "source directory {} is not a directory",
+                source_dir.display()
+            ),
+        ));
+    }
+    Ok(source_dir)
 }
 
 /// Read the `_service` file of a source directory. A missing file
@@ -14891,7 +14933,7 @@ exit 0
             let started = std::time::Instant::now();
             let err = (|| -> Result<BuildRecord, GeectlError> {
                 vertical.service_run_with_deadline(&service_req, deadline)?;
-                vertical.precommit_with_deadline(&src, None, 10, deadline, false)?;
+                vertical.precommit_with_deadline(&src, None, 10, deadline, false, None)?;
                 vertical.build_with_deadline(&build_req, deadline)
             })()
             .unwrap_err();
@@ -14933,7 +14975,7 @@ exit 0
             let started = std::time::Instant::now();
             let err = (|| -> Result<BuildRecord, GeectlError> {
                 vertical.service_run_with_deadline(&service_req, deadline)?;
-                vertical.precommit_with_deadline(&src, None, 10, deadline, false)?;
+                vertical.precommit_with_deadline(&src, None, 10, deadline, false, None)?;
                 vertical.build_with_deadline(&build_req, deadline)
             })()
             .unwrap_err();
@@ -20651,6 +20693,216 @@ exit 0
             assert!(src.join("beta.out").exists());
             assert!(!src.join("_service:alpha:alpha.out").exists());
             assert!(!src.join("gamma.out").exists());
+        }
+
+        #[test]
+        fn precommit_with_deadline_skips_services_after_a_run_mode_step() {
+            // The build leaf's gate: the run-mode step already ran
+            // alpha and beta, so the gate runs only
+            // pre_checkin.sh — the union runs once — and the
+            // record names the run step's services.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/><service name=\"beta\" mode=\"trylocal\"/><service name=\"gamma\" mode=\"manual\"/></services>",
+            )
+            .unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\necho ran > pre_checkin.marker\n",
+            );
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+            // The run-mode step runs alpha and beta (gamma is
+            // manual, so the run mode does not select it).
+            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let run = vertical
+                .service_run_with_deadline(&service_req, deadline)
+                .unwrap();
+            assert_eq!(
+                run.ran
+                    .iter()
+                    .map(|outcome| outcome.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["alpha", "beta"]
+            );
+            let record = vertical
+                .precommit_with_deadline(&src, None, 3600, deadline, false, Some(&run))
+                .unwrap();
+            assert!(record.services.ran.is_empty());
+            assert_eq!(
+                record.services_skipped,
+                vec!["alpha".to_string(), "beta".to_string()]
+            );
+            assert!(record.pre_checkin.ran);
+            assert_eq!(record.pre_checkin.exit_code, Some(0));
+            assert!(src.join("pre_checkin.marker").exists());
+            // The skipped services did not re-run: the call log
+            // carries one service exec each, from the run step
+            // alone — the gate added none.
+            let log = fs::read_to_string(&call_log).unwrap_or_default();
+            for name in ["alpha", "beta"] {
+                assert_eq!(
+                    log.lines()
+                        .filter(|line| line.contains(&format!("/usr/lib/obs/service/{name}")))
+                        .count(),
+                    1,
+                    "service {name} ran more than once: {log}"
+                );
+            }
+        }
+
+        #[test]
+        fn precommit_skip_branch_after_a_live_run_names_the_ran_services_on_a_dry_gate() {
+            // The skipped names follow the run record's shape, not
+            // the gate's flag: a live run followed by a dry gate
+            // still names the services that ran, and the dry gate
+            // runs no script.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/><service name=\"beta\" mode=\"trylocal\"/><service name=\"gamma\" mode=\"manual\"/></services>",
+            )
+            .unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\necho ran > pre_checkin.marker\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let run = vertical
+                .service_run_with_deadline(&service_req, deadline)
+                .unwrap();
+            assert!(!run.dry_run);
+            let record = vertical
+                .precommit_with_deadline(&src, None, 3600, deadline, true, Some(&run))
+                .unwrap();
+            assert!(record.dry_run);
+            assert_eq!(
+                record.services_skipped,
+                vec!["alpha".to_string(), "beta".to_string()]
+            );
+            assert!(!record.pre_checkin.ran);
+            assert!(!src.join("pre_checkin.marker").exists());
+        }
+
+        #[test]
+        fn precommit_skip_branch_refuses_a_vanished_source_dir() {
+            // The skip branch resolves the run step's record, so a
+            // source directory that vanished between run and gate
+            // must fail the gate — not flow an empty selection
+            // into a green record.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\necho ran > pre_checkin.marker\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let run = vertical
+                .service_run_with_deadline(&service_req, deadline)
+                .unwrap();
+            assert_eq!(run.ran.len(), 1);
+            fs::remove_dir_all(&src).unwrap();
+            let err = vertical
+                .precommit_with_deadline(&src, None, 3600, deadline, false, Some(&run))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("is not a directory"),
+                "got: {}",
+                err
+            );
+        }
+
+        #[test]
+        fn precommit_skip_branch_ignores_a_malformed_service_file_after_the_run() {
+            // The skipped names come from the run step's record,
+            // never from a fresh read of the mutable `_service`:
+            // a `_service` that turns malformed between run and
+            // gate changes nothing — the gate still names exactly
+            // the services that ran and runs pre_checkin.sh.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/><service name=\"beta\" mode=\"trylocal\"/><service name=\"gamma\" mode=\"manual\"/></services>",
+            )
+            .unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\necho ran > pre_checkin.marker\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let run = vertical
+                .service_run_with_deadline(&service_req, deadline)
+                .unwrap();
+            assert_eq!(run.ran.len(), 2);
+            fs::write(src.join("_service"), "<services><service name=").unwrap();
+            let record = vertical
+                .precommit_with_deadline(&src, None, 3600, deadline, false, Some(&run))
+                .unwrap();
+            assert!(record.services.ran.is_empty());
+            assert_eq!(
+                record.services_skipped,
+                vec!["alpha".to_string(), "beta".to_string()]
+            );
+            assert!(record.pre_checkin.ran);
+            assert!(src.join("pre_checkin.marker").exists());
+        }
+
+        #[test]
+        fn precommit_without_a_run_fails_on_a_malformed_service_file() {
+            // Without a run step the gate reads `_service` itself,
+            // so a malformed file fails the gate instead of flowing
+            // an empty selection into a green record.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("_service"), "<services><service name=").unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\necho ran > pre_checkin.marker\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("malformed _service"),
+                "got: {}",
+                err
+            );
         }
 
         #[test]
