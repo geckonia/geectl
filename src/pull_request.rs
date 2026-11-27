@@ -2147,22 +2147,42 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
-    /// Close a Gitea pull request, posting `comment` as an issue
-    /// comment first when one was given: the close carries no
-    /// reason of its own.
+    /// Close a Gitea pull request, recording which close it is
+    /// in the posted comment: the close carries no reason of its
+    /// own, and Gitea has no declined/withdrawn state, so the
+    /// outcome is written in parseable form — `{outcome}:
+    /// <reason>`, the outcome alone when no reason was given —
+    /// and stays recoverable from the issue comments after the
+    /// fact. The close runs first and the comment after it: a
+    /// failed close posts no comment, so no false outcome ever
+    /// lands on an open pull request and a retry posts the
+    /// comment once. A comment that fails after the close landed
+    /// is an error naming the landed close.
     fn close_gitea(
         &self,
         owner: &str,
         repo: &str,
         number: u64,
+        outcome: &str,
         comment: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<Option<GiteaIssue>, GeectlError> {
         let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        if let Some(comment) = comment.filter(|comment| !comment.is_empty()) {
-            gitea.pr_comment_add(owner, repo, number, comment, dry_run)?;
-        }
-        gitea.pr_close(owner, repo, number, dry_run)
+        let body = match comment.filter(|comment| !comment.is_empty()) {
+            Some(reason) => format!("{outcome}: {reason}"),
+            None => format!("{outcome}."),
+        };
+        let closed = gitea.pr_close(owner, repo, number, dry_run)?;
+        gitea.pr_comment_add(owner, repo, number, &body, dry_run)
+            .map_err(|err| {
+                GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "closed pull request {owner}/{repo}#{number}, but posting the outcome comment failed: {err}"
+                    ),
+                )
+            })?;
+        Ok(closed)
     }
 
     /// Act on the review asked of `target` with `state`: the OBS
@@ -5440,7 +5460,7 @@ please fix this</comment></comments>"#,
         let http = FakeHttp::new()
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
-                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined: Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
@@ -5462,7 +5482,7 @@ please fix this</comment></comments>"#,
         assert_eq!(outcome.reread_error, None);
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0].1, r#"{"body":"Not now."}"#);
+        assert_eq!(posts[0].1, r#"{"body":"Declined: Not now."}"#);
         let patches = http.patch_calls();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].1, r#"{"state":"closed"}"#);
@@ -5471,13 +5491,13 @@ please fix this</comment></comments>"#,
             http.mutation_calls(),
             vec![
                 (
+                    "PATCH".to_string(),
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122".to_string()
+                ),
+                (
                     "POST".to_string(),
                     "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments"
                         .to_string()
-                ),
-                (
-                    "PATCH".to_string(),
-                    "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122".to_string()
                 ),
             ]
         );
@@ -5494,8 +5514,39 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
-    fn decline_gitea_without_a_comment_only_closes() {
+    fn decline_gitea_close_failure_posts_no_comment() {
+        // The close runs first: with no canned PATCH response the
+        // close fails, the decline fails, and no outcome comment
+        // is posted — a failed close leaves no false outcome on
+        // the open pull request, and a retry posts it once.
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+            r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined: Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
+        );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .decline(&gitea_ref(), Some("Not now."), &DryRun::new(false))
+            .expect_err("a failed close must fail the decline");
+        assert!(err.to_string().contains("no canned PATCH response"), "{err}");
+        // No outcome comment is posted, and nothing is re-read:
+        // the close PATCH was attempted once and failed.
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.patch_calls().len(), 1);
+        assert_eq!(
+            http.patch_calls()[0].0,
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122"
+        );
+        assert_eq!(http.patch_calls()[0].1, r#"{"state":"closed"}"#);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn decline_gitea_without_a_comment_closes_then_posts_the_outcome() {
         let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
@@ -5525,7 +5576,7 @@ please fix this</comment></comments>"#,
         let http = FakeHttp::new()
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
-                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined: Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
             )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
@@ -5541,8 +5592,8 @@ please fix this</comment></comments>"#,
         assert!(http.post_calls().is_empty());
         assert!(http.patch_calls().is_empty());
         assert_eq!(dry.plan().len(), 2);
-        assert!(dry.plan()[0].contains("comment on pull request openSUSE/geectl#122"));
-        assert!(dry.plan()[1].contains("close pull request openSUSE/geectl#122"));
+        assert!(dry.plan()[0].contains("close pull request openSUSE/geectl#122"));
+        assert!(dry.plan()[1].contains("comment on pull request openSUSE/geectl#122"));
     }
 
     #[test]
@@ -5573,8 +5624,12 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
-    fn withdraw_gitea_closes_and_re_reads_closed() {
+    fn withdraw_gitea_closes_then_posts_the_outcome_and_re_reads_closed() {
         let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Withdrawn.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            )
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
                 &issue_json(122, "closed", false, "scarabeusiv"),
@@ -5673,7 +5728,11 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
-    fn decline_gitea_comment_failure_skips_the_close() {
+    fn decline_gitea_comment_failure_after_close_names_the_landed_close() {
+        // The close runs first and lands, then the outcome
+        // comment fails: the decline fails with an error naming
+        // the landed close, so the caller knows the pull request
+        // is closed and the comment is the only thing missing.
         let http = FakeHttp::new()
             .with_post_error(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
@@ -5686,17 +5745,27 @@ please fix this</comment></comments>"#,
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
             .decline(&gitea_ref(), Some("Not now."), &DryRun::new(false))
-            .expect_err("a failing decline comment must fail the decline");
+            .expect_err("a failing outcome comment after the close must fail the decline");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(http.patch_calls().is_empty());
+        assert!(
+            err.to_string().contains(
+                "closed pull request openSUSE/geectl#122, but posting the outcome comment failed"
+            ),
+            "{err}"
+        );
+        assert_eq!(http.patch_calls().len(), 1);
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
-    fn decline_gitea_close_failure_leaves_the_comment() {
+    fn decline_gitea_close_failure_posts_nothing() {
+        // The close runs first and fails, so no outcome comment
+        // is posted: a failed close leaves no false outcome on
+        // the open pull request.
         let http = FakeHttp::new()
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
-                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined: Not now.", "created_at": "2026-11-22T19:52:58Z"}"#,
             )
             .with_patch_error(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
@@ -5707,7 +5776,8 @@ please fix this</comment></comments>"#,
             .decline(&gitea_ref(), Some("Not now."), &DryRun::new(false))
             .expect_err("a failing close must fail the decline");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.patch_calls().len(), 1);
     }
 
     #[test]
@@ -6856,3 +6926,4 @@ please fix this</comment></comments>"#,
     }
 
 
+}
