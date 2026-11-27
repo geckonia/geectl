@@ -1029,6 +1029,19 @@ fn check_clean_custom_root(root: &Path) -> Result<(), GeectlError> {
 /// the spec and flavor checks need the source directory, so they
 /// stay in `build`. The CLI calls this before the pre-steps, so a
 /// bad coordinate fails before any service runs or script executes.
+/// The error `--privileged` raises on macOS, worded once:
+/// validation refuses it early, and `BuildContainer::start`
+/// refuses it as the shared gate no caller can bypass — the shell
+/// always uses the privileged shape, so without the gate
+/// `build-shell`/`chroot` would silently run the exact shape
+/// `build --privileged` refuses.
+fn privileged_on_macos_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        "--privileged is refused on macOS: the privileged shape mounts the build root from the host and macOS file sharing breaks dependency installation. A preserved root is unavailable on macOS, so chroot and build-shell cannot run there; plain builds run without --privileged",
+    )
+}
+
 pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
     if !valid_obs_name(&req.project) {
         return Err(GeectlError::new(
@@ -1095,23 +1108,28 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
             "--noinit and --preinstall-image conflict: no deps are installed without initialization",
         ));
     }
+    // The platform check runs first: a `--noinit` build on
+    // macOS must not prescribe `--privileged` and then have the
+    // platform refuse it — `--noinit` is impossible there, and
+    // the error says so instead of sending the caller in a circle.
+    if req.privileged && std::env::consts::OS == "macos" {
+        return Err(privileged_on_macos_error());
+    }
     // `--noinit` builds in the existing root: the default rootless
     // container discards its root with the container, so there is
     // no existing root to build in — pass `--privileged` to build
-    // in a preserved root.
+    // in a preserved root. On macOS that shape is refused, so
+    // `--noinit` has no remediation there.
     if req.noinit && !req.privileged {
+        if std::env::consts::OS == "macos" {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "--noinit is unavailable on macOS: it needs a preserved root, and --privileged — the preserved-root shape — is refused on macOS",
+            ));
+        }
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "--noinit needs a preserved root: the default rootless container discards its root — pass --privileged to build in a preserved root",
-        ));
-    }
-    // `--privileged` is refused on macOS: the privileged shape
-    // mounts the build root from the host, and macOS file sharing
-    // breaks dependency installation — use the rootless shape.
-    if req.privileged && std::env::consts::OS == "macos" {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--privileged is refused on macOS: the privileged shape mounts the build root from the host and macOS file sharing breaks dependency installation — use the rootless shape",
         ));
     }
     // A custom root is a user directory, not a cache dir: `--clean`
@@ -4626,6 +4644,11 @@ impl BuildContainer {
         privileged: bool,
         deadline: std::time::Instant,
     ) -> Result<Self, GeectlError> {
+        // The shared gate: `--privileged` is refused on macOS at
+        // every entry, not only in `validate_build_request`.
+        if privileged && std::env::consts::OS == "macos" {
+            return Err(privileged_on_macos_error());
+        }
         // The mounts carry the cache dir (the root, the pkg cache,
         // the sccache store) and the workdir (the source dir for a
         // build, the root itself for a shell), all at their host
@@ -7019,6 +7042,19 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// Whether this host's podman runs rootless: `podman info`
+    /// answers `true` there. Only the literal answer counts — a
+    /// probe failure or any other output reads as rootful, so a
+    /// podman that cannot answer never blocks a shell.
+    fn podman_is_rootless(&self) -> bool {
+        let mut cmd = Command::new(&self.podman);
+        cmd.args(["info", "--format", "{{.Host.Security.Rootless}}"]);
+        let Ok(output) = run_with_timeout(&mut cmd, Duration::from_secs(10)) else {
+            return false;
+        };
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+    }
+
     /// Open a shell in the build container for a built root: the
     /// engine's `--shell-cmd` path with the given commands joined by
     /// ` && `. The commands are shell fragments executed inside the
@@ -7147,8 +7183,22 @@ impl<'a> LocalBuild<'a> {
         // so the container's workdir is the root itself — and so
         // the shell always uses the privileged shape: the rootless
         // shape discards its root with the container, and there
-        // is no preserved root to enter.
+        // is no preserved root to enter. That shape is refused on
+        // macOS by the shared gate in `BuildContainer::start`, so
+        // the shell refuses there instead of silently running the
+        // shape `build --privileged` refuses.
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        // The shell always uses the privileged shape, and on a
+        // Linux host with a rootless podman the privileged mounts
+        // fail mid-life — the run lives until the engine's mounts
+        // fail. Refuse before the container starts: a rootless
+        // podman cannot open a shell in the preserved root.
+        if std::env::consts::OS == "linux" && self.podman_is_rootless() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "build-shell and chroot need the privileged shape, which needs a rootful podman; this podman is rootless, so the privileged mounts would fail — use a rootful podman to open a shell in the build root",
+            ));
+        }
         let container = BuildContainer::start(self, &root, &root, true, deadline)?;
         container.install_engine(deadline)?;
         let (outcome, stdout, stderr) = run_engine_in_container(&container, &argv, deadline)?;
@@ -10299,6 +10349,7 @@ mod tests {
         /// path (install ok, version answers, finished line).
         struct PodmanStubOpts {
             with_image: bool,
+            podman_rootless: bool,
             shell_exit: i32,
             version_fails: bool,
             install_fails: bool,
@@ -10310,6 +10361,7 @@ mod tests {
             fn new(with_image: bool) -> Self {
                 PodmanStubOpts {
                     with_image,
+                    podman_rootless: false,
                     shell_exit: 0,
                     version_fails: false,
                     install_fails: false,
@@ -10375,6 +10427,10 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
     *Digest*) {digest_line} ;;
     *Size*) echo "123456789" ;;
   esac
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  if {podman_rootless}; then echo "true"; else echo "false"; fi
   exit 0
 fi
 if [ "$1" = "pull" ]; then exit 0; fi
@@ -10463,6 +10519,7 @@ exit 0
                     argv_log = argv_log.display(),
                     digest_line = digest_line,
                     with_image = opts.with_image,
+                    podman_rootless = opts.podman_rootless,
                     install_line = install_line,
                     version_line = version_line,
                     sleep_line = sleep_line,
@@ -10867,6 +10924,7 @@ exit 0
         }
 
         #[test]
+        #[cfg(not(target_os = "macos"))]
         fn validate_build_request_rejects_rootless_noinit() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");
@@ -10875,6 +10933,26 @@ exit 0
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(err.to_string().contains("--noinit needs a preserved root"));
+        }
+
+        #[test]
+        #[cfg(target_os = "macos")]
+        fn validate_build_request_rejects_noinit_on_macos() {
+            // On macOS the remediation does not exist: `--noinit`
+            // needs `--privileged`, which the platform refuses —
+            // so the error names the dead end instead of
+            // prescribing the refused flag.
+            let dir = TempDir::new();
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.noinit = true;
+            let err = validate_build_request(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("--noinit is unavailable on macOS"),
+                "got: {}",
+                err
+            );
         }
 
         #[test]
@@ -13145,6 +13223,7 @@ exit 0
         }
 
         #[test]
+        #[cfg(not(target_os = "macos"))]
         fn shell_wipe_and_log_round_trip() {
             let dir = TempDir::new();
             let (podman, _, argv_log) = stub_podman(dir.path(), true);
@@ -13634,6 +13713,7 @@ exit 0
         }
 
         #[test]
+        #[cfg(not(target_os = "macos"))]
         fn build_shell_joins_commands_into_one_shell_fragment() {
             // Two commands reach the engine as one `--shell-cmd`
             // string joined by ` && `: a shell fragment for the
@@ -13665,6 +13745,7 @@ exit 0
         }
 
         #[test]
+        #[cfg(not(target_os = "macos"))]
         fn build_shell_debug_line_redacts_the_shell_command() {
             // The fragments are free-form stdin: a pasted secret in
             // one must never reach `--debug`, so the debug line shows
@@ -13711,6 +13792,163 @@ exit 0
         }
 
         #[test]
+        #[cfg(target_os = "macos")]
+        fn build_shell_refuses_the_privileged_shape_on_macos() {
+            // The shell always uses the privileged shape, and the
+            // shared gate in `BuildContainer::start` refuses it on
+            // macOS — the shell fails closed instead of silently
+            // running the shape `build --privileged` refuses.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            vertical.build(&req).unwrap();
+            let err = vertical
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["echo hi".to_string()],
+                    60,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("--privileged is refused on macOS"),
+                "got: {}",
+                err
+            );
+            assert!(
+                err.to_string()
+                    .contains("chroot and build-shell cannot run there"),
+                "got: {}",
+                err
+            );
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn build_shell_refuses_a_rootless_podman_on_linux() {
+            // The shell always uses the privileged shape, and on a
+            // Linux host with a rootless podman the privileged
+            // mounts fail mid-life — the shell refuses before the
+            // container starts instead of living until the mounts
+            // fail.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    podman_rootless: true,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            vertical.build(&req).unwrap();
+            let err = vertical
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["echo hi".to_string()],
+                    60,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("rootless"), "got: {}", err);
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn chroot_refuses_a_rootless_podman_on_linux() {
+            // The chroot enters the preserved root through the
+            // shell, which always uses the privileged shape — a
+            // rootless podman refuses the same way the shell does.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    podman_rootless: true,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            vertical.build(&req).unwrap();
+            let err = vertical
+                .build_chroot(
+                    &source,
+                    "testproject",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["false".to_string()],
+                    60,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("rootless"), "got: {}", err);
+        }
+
+        #[test]
+        #[cfg(target_os = "macos")]
+        fn chroot_refuses_the_privileged_shape_on_macos() {
+            // The chroot enters the preserved root through the
+            // shell, which always uses the privileged shape, and
+            // the shared gate in `BuildContainer::start` refuses
+            // it on macOS — the chroot fails closed instead of
+            // silently running the shape `build --privileged`
+            // refuses.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            vertical.build(&req).unwrap();
+            let err = vertical
+                .build_chroot(
+                    &source,
+                    "testproject",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["false".to_string()],
+                    60,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("--privileged is refused on macOS"),
+                "got: {}",
+                err
+            );
+            assert!(
+                err.to_string()
+                    .contains("chroot and build-shell cannot run there"),
+                "got: {}",
+                err
+            );
+        }
+
+        #[test]
+        #[cfg(not(target_os = "macos"))]
         fn chroot_live_round_trip_after_build() {
             // The shell runs the stdin commands in the preserved
             // root: two commands reach the engine as one
@@ -13766,6 +14004,7 @@ exit 0
         }
 
         #[test]
+        #[cfg(not(target_os = "macos"))]
         fn chroot_live_nonzero_exit_is_data_not_a_failure() {
             // A failing repro is data, not a failed command: the
             // engine exits 1, `build_chroot` still returns `Ok`,
