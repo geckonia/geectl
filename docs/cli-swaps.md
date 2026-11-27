@@ -217,7 +217,7 @@ Scope note: the sibling `git-obs` entry point carries its own `repo list` and `r
 | `osc add FILE...` | `geectl add FILE...` | Same stage |
 | `osc delete` / `rm FILE...` | `geectl rm FILE...` | Same remove |
 | `osc addremove` | `geectl addremove` | Same stage-new-and-deleted: stages new files and worktree deletions; modifications to tracked files still need `geectl add` |
-| `osc commit` / `ci` / `checkin` | `geectl commit --message MSG [--noservice]` | Same commit, plus a hard gate: the source services and `pre_checkin.sh` run before the send, unless `--noservice` is passed. The send is the staged-plus-committed state against the base; an unstaged edit to a file the service gate changed is staged whole with the gate's output |
+| `osc commit` / `ci` / `checkin` | `geectl commit --message MSG [--no-service]` | Same commit, plus a hard gate: the source services and `pre_checkin.sh` run before the send, unless `--no-service` is passed. The send is the staged-plus-committed state against the base; an unstaged edit to a file the service gate changed is staged whole with the gate's output |
 | `osc pull` | `geectl pull` | Linked packages only: pulls the link target's latest revision into the checkout; a clean working copy (all changes committed, all files tracked) and a recorded baserev are required |
 | `osc resolved` | `geectl resolve` | Stages the resolved files; when a rebase is in progress and every conflict is resolved, continues it |
 | `osc mkpac PROJECT PACKAGE` | `geectl remote create-package` then `geectl checkout PROJECT PACKAGE` | `mkpac` creates the package AND checks it out; the create and the checkout are two commands |
