@@ -320,7 +320,7 @@ pub enum RequestCommand {
         #[arg(long)]
         parent: Option<String>,
     },
-    /// File a submit request: source package to a devel project, superseding every open submit request for the package from the same user.
+    /// File a submit request: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user.
     File {
         #[command(flatten)]
         file: FileArgs,

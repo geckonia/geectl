@@ -1572,13 +1572,13 @@ const SUBMIT_REQUIRED_PATHS: &[&str] = &[
 ///
 /// The only filing path. In dry-run, [`SrFiling::file`] logs exactly
 /// what would be filed and verifies the payload, and files nothing. In
-/// live mode it POSTs the payload XML, then supersedes every open
-/// submit request for the package from the authenticated user with
-/// the new request id. [`SrFiling::refile`] extends that path: it
-/// files the new request and supersedes the named old one with it,
-/// plus every other open submit request for the package — the new
-/// request is filed first, and only then are the old ones superseded
-/// pointing at it, in that order.
+/// live mode it POSTs the payload XML, then supersedes the open submit
+/// requests for the payload's hop — the same source and target — from
+/// the authenticated user with the new request id. [`SrFiling::refile`]
+/// extends that path: it files the new request and supersedes the named
+/// old one with it, plus every other open submit request for the
+/// package — the new request is filed first, and only then are the old
+/// ones superseded pointing at it, in that order.
 pub struct SrFiling<'a> {
     obs: &'a ObsClient<'a>,
     gitea: Option<&'a GiteaClient<'a>>,
@@ -1588,9 +1588,9 @@ pub struct SrFiling<'a> {
 }
 
 /// The result of filing a submit request: the new request id, and
-/// the open submit requests it superseded — every open submit
-/// request for the package from the authenticated user, in the order
-/// they were superseded. Empty when nothing was open.
+/// the open submit requests it superseded — the open requests for
+/// the payload's hop from the authenticated user, in the order they
+/// were superseded. Empty when nothing was open.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FiledRequest {
     /// The new submit request id.
@@ -1654,21 +1654,33 @@ impl<'a> SrFiling<'a> {
     /// File `payload`. Returns the filed request in live mode, or
     /// None in dry-run (nothing was filed). The payload is validated
     /// before either path is taken. In live mode the filing
-    /// supersedes every open submit request for the package from the
+    /// supersedes the open submit requests for the payload's hop —
+    /// the same source and target in one action — from the
     /// authenticated user: the new request is filed first, and only
     /// then is each open one superseded pointing at it, so
     /// `superseded_by` always names a request that exists. A second
     /// filing at the same head files and supersedes again — the
-    /// supersede is unconditional. The payload carries
-    /// `opt_sourceupdate="cleanup"` by default, so OBS deletes the
-    /// source branch when the request is accepted; see
+    /// supersede is unconditional within the hop. An open request
+    /// for the same package from another source, or aimed at
+    /// another target, stays open: the supersede is scoped to the
+    /// hop like the forward's, never the whole package. The payload
+    /// carries `opt_sourceupdate="cleanup"` by default, so OBS
+    /// deletes the source branch when the request is accepted; see
     /// [`SrPayload::without_cleanup`] for the opt-out.
     pub fn file(&self, payload: &SrPayload) -> Result<Option<FiledRequest>, GeectlError> {
         let supersede_note = format!(
-            "would: supersede all open submit requests targeting {} with the new request",
+            "would: supersede the open submit request from {}/{} to {}/{} with the new request",
+            payload.source_project,
+            payload.source_package,
+            payload.target_project,
             payload.target_package
         );
-        self.file_with_supersede(payload, &[], &[supersede_note], None)
+        self.file_with_supersede(
+            payload,
+            &[],
+            &[supersede_note],
+            Some((&payload.source_project, &payload.source_package)),
+        )
     }
 
     /// File `payload` for a forward: like [`SrFiling::file`], but the
@@ -3064,7 +3076,7 @@ mod tests {
                 format!("[dry-run] changes entry: {}", payload.changes_entry()),
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
-                "[dry-run] would: supersede all open submit requests targeting foo with the new request"
+                "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
             ]
         );
@@ -3074,7 +3086,9 @@ mod tests {
     fn file_live_returns_id_when_no_open_sr() {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
@@ -3112,7 +3126,8 @@ mod tests {
     fn factory_search_url() -> String {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        obs.search_url("foo").unwrap()
+        obs.search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+            .unwrap()
     }
 
     #[test]
@@ -3329,7 +3344,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
-                "[dry-run] would: supersede all open submit requests targeting foo with the new request".to_string(),
+                "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
     }
@@ -3400,7 +3415,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
-                "[dry-run] would: supersede all open submit requests targeting foo with the new request".to_string(),
+                "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
     }
@@ -3455,12 +3470,22 @@ mod tests {
         // The recorded devel names a different package than the
         // target, and the source is that package: the 100% match
         // holds on the source coordinates, so the filing proceeds.
+        // The open-request search is scoped to this hop — source
+        // package bar, target package foo — not the shared factory
+        // helper's foo-to-foo hop.
+        let search_url = {
+            let probe = FakeHttp::new();
+            ObsClient::with_credentials(&probe, basic_credentials())
+                .unwrap()
+                .search_url_for_target("devel:languages:python", "bar", "openSUSE:Factory", "foo")
+                .unwrap()
+        };
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
             )
-            .with_get(&factory_search_url(), "<collection matches=\"0\"></collection>")
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -3602,7 +3627,8 @@ mod tests {
     fn gsl_search_url() -> String {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        obs.search_url("gsl").unwrap()
+        obs.search_url_for_target("science", "gsl", "devel:languages:python", "gsl")
+            .unwrap()
     }
 
     /// A branch JSON body, shaped like Gitea 1.24.7 answers.
@@ -3872,7 +3898,14 @@ mod tests {
         let search_url = {
             let probe = FakeHttp::new();
             let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
-            probe_obs.search_url("dino").unwrap()
+            probe_obs
+                .search_url_for_target(
+                    "network:messaging:xmpp",
+                    "dino",
+                    "devel:languages:python",
+                    "dino",
+                )
+                .unwrap()
         };
         let http = FakeHttp::new()
             .with_get(
@@ -3909,13 +3942,16 @@ mod tests {
 
     #[test]
     fn file_live_supersedes_open_own_sr() {
-        // Supersede-all: an open SR from the same user already
-        // targets the package, so filing files the new request and
-        // supersedes the open one with it — no refusal, no POST
-        // skipped.
+        // Hop-scoped supersede: an open SR from the same user for
+        // the same hop already exists, so filing files the new
+        // request and supersedes the open one with it — no refusal,
+        // no POST skipped. The search that found it carried source
+        // and target in one action.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(
                 &search_url,
@@ -3941,8 +3977,10 @@ mod tests {
         );
         // The open-request search ran first, then the filing POST,
         // then the supersede POST — file before supersede, so
-        // superseded_by always names a request that exists.
+        // superseded_by always names a request that exists. The
+        // search ran against the hop-scoped URL.
         assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls()[0].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
@@ -3951,6 +3989,56 @@ mod tests {
             "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001"
         );
         assert_eq!(posted[1].1, "superseded by 1400001");
+    }
+
+    #[test]
+    fn file_supersedes_only_the_same_hop_open_sr() {
+        // The plain filing scopes its supersede to the payload's
+        // hop, like the forward: an open SR from the same user for
+        // the same hop is superseded, and the search that found it
+        // carried source and target in one action — an open request
+        // for the same package from another source, and a
+        // multi-action request spreading the hop across actions,
+        // never appear in it.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &search_url,
+                "<collection matches=\"3\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:other\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec!["1398492".to_string()],
+            })
+        );
+        // The search ran against the hop-scoped URL, then the
+        // filing POST, then the one supersede POST.
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls()[0].0, search_url);
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
     }
 
     #[test]
@@ -4027,7 +4115,9 @@ mod tests {
         // open, and no supersede POST is made for it.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(
                 &search_url,
@@ -4062,7 +4152,9 @@ mod tests {
         // and the ids still open.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(
                 &search_url,
@@ -4104,7 +4196,9 @@ mod tests {
         // report a filed id.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new().with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -4114,7 +4208,7 @@ mod tests {
 
     #[test]
     fn file_live_with_bearer_token_fails_closed_before_any_write() {
-        // A token carries no username, so the supersede-all lookup
+        // A token carries no username, so the hop-scoped lookup
         // refuses before any request: no search GET, no filing POST.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(
@@ -5045,7 +5139,9 @@ mod tests {
         let (debug, lines) = Debug::captured(true, false);
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
@@ -5078,7 +5174,9 @@ mod tests {
         let (debug, lines) = Debug::captured(true, false);
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(
                 &search_url,
@@ -5119,7 +5217,9 @@ mod tests {
         let (debug, lines) = Debug::captured(false, false);
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
