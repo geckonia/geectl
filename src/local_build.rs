@@ -1128,14 +1128,14 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
             "--no-init and --preinstall-image conflict: no deps are installed without initialization",
         ));
     }
-    // The platform check runs first: a `--noinit` build on
+    // The platform check runs first: a `--no-init` build on
     // macOS must not prescribe `--privileged` and then have the
-    // platform refuse it — `--noinit` is impossible there, and
+    // platform refuse it — `--no-init` is impossible there, and
     // the error says so instead of sending the caller in a circle.
     if req.privileged && std::env::consts::OS == "macos" {
         return Err(privileged_on_macos_error());
     }
-    // `--noinit` builds in the existing root, and the rootless shape
+    // `--no-init` builds in the existing root, and the rootless shape
     // starts every build in a fresh in-container root — the preserved
     // host tree is not reused as a build input — pass `--privileged`
     // to build in a preserved root.
@@ -1143,12 +1143,12 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
         if std::env::consts::OS == "macos" {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                "--noinit is unavailable on macOS: it needs a preserved root, and --privileged — the shape that builds in the preserved root — is refused on macOS",
+                "--no-init is unavailable on macOS: it needs a preserved root, and --privileged — the shape that builds in the preserved root — is refused on macOS",
             ));
         }
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "--noinit needs a preserved root: the rootless shape starts every build in a fresh in-container root — pass --privileged to build in a preserved root",
+            "--no-init needs a preserved root: the rootless shape starts every build in a fresh in-container root — pass --privileged to build in a preserved root",
         ));
     }
     // A custom root is a user directory, not a cache dir: `--clean`
@@ -11932,7 +11932,7 @@ exit 0
         #[test]
         #[cfg(target_os = "macos")]
         fn validate_build_request_rejects_noinit_on_macos() {
-            // On macOS the remediation does not exist: `--noinit`
+            // On macOS the remediation does not exist: `--no-init`
             // needs `--privileged`, which the platform refuses —
             // so the error names the dead end instead of
             // prescribing the refused flag.
@@ -11943,7 +11943,8 @@ exit 0
             let err = validate_build_request(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(
-                err.to_string().contains("--noinit is unavailable on macOS"),
+                err.to_string()
+                    .contains("--no-init is unavailable on macOS"),
                 "got: {}",
                 err
             );

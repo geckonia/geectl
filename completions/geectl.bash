@@ -391,6 +391,9 @@ _geectl() {
             geectl__subcmd__gitea,whoami)
                 cmd="geectl__subcmd__gitea__subcmd__whoami"
                 ;;
+            geectl__subcmd__gitea,whois)
+                cmd="geectl__subcmd__gitea__subcmd__whoami"
+                ;;
             geectl__subcmd__gitea__subcmd__help,branch-get)
                 cmd="geectl__subcmd__gitea__subcmd__help__subcmd__branch__subcmd__get"
                 ;;
@@ -1384,6 +1387,9 @@ _geectl() {
             geectl__subcmd__remote,upload-file)
                 cmd="geectl__subcmd__remote__subcmd__upload__subcmd__file"
                 ;;
+            geectl__subcmd__remote,whoami)
+                cmd="geectl__subcmd__remote__subcmd__whois"
+                ;;
             geectl__subcmd__remote,whois)
                 cmd="geectl__subcmd__remote__subcmd__whois"
                 ;;
@@ -1797,7 +1803,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__branch__subcmd__package)
-            opts="-h --project --package --target-project --target-package --no-devel-project --new-package --force --revision --linkrev --comment --noaccess --add-repositories --add-repositories-block --add-repositories-rebuild --extend-package-names --maintenance --format --debug --debug-body --live --instance --help"
+            opts="-h --project --package --target-project --target-package --no-devel-project --new-package --force --revision --link-rev --comment --no-access --add-repositories --add-repositories-block --add-repositories-rebuild --extend-package-names --maintenance --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1823,7 +1829,7 @@ _geectl() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --linkrev)
+                --link-rev)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -1855,7 +1861,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__copy__subcmd__package)
-            opts="-h --source-project --source-package --target-project --target-package --revision --keep-link --expand --comment --noservice --dont-update-source --with-vrev --to-apiurl --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --revision --keep-link --expand --comment --no-service --dont-update-source --with-vrev --to-api-url --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1885,7 +1891,7 @@ _geectl() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --to-apiurl)
+                --to-api-url)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -1905,7 +1911,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__copy__subcmd__project)
-            opts="-h --source-project --target-project --with-binaries --with-history --make-older --make-origin-older --noservice --resign --comment --no-delay --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --target-project --with-binaries --with-history --make-older --make-origin-older --no-service --resign --comment --no-delay --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2487,7 +2493,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__build__subcmd__log)
-            opts="-h --start --last --lastsucceeded --tail --full --multibuild --strip-time --format --debug --debug-body --live --instance --help"
+            opts="-h --start --last --last-succeeded --tail --full --multibuild --strip-time --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3151,7 +3157,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__results)
-            opts="-h --package --repository --arch --code --multibuild --locallink --lastbuild --oldstate --all-instances --format --debug --debug-body --live --instance --help"
+            opts="-h --package --repository --arch --code --multibuild --local-link --last-build --oldstate --all-instances --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3193,7 +3199,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__wait__subcmd__for__subcmd__results)
-            opts="-h --package --repository --arch --code --multibuild --locallink --lastbuild --deadline-secs --format --debug --debug-body --live --instance --help"
+            opts="-h --package --repository --arch --code --multibuild --local-link --last-build --deadline-secs --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3747,7 +3753,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea)
-            opts="-h --format --debug --debug-body --live --instance --help repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head raw-file commit-statuses maintainers cleanup-forks build-comment help"
+            opts="-h --format --debug --debug-body --live --instance --help repo-get repo-list repo-search whoami whois repo-create repo-delete repo-fork branch-list branch-get branch-head raw-file commit-statuses maintainers cleanup-forks build-comment help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7031,7 +7037,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__local__subcmd__build__subcmd__build)
-            opts="-k -p -h --project --repo --arch --flavor --clean --release --trust-all-projects --refresh-image --alternative-project --root --noinit --preinstall-image --privileged --keep-rpms --prefer-packages --timeout-secs --format --debug --debug-body --live --instance --help"
+            opts="-k -p -h --project --repository --arch --flavor --clean --release --trust-all-projects --refresh-image --alternative-project --root --no-init --preinstall-image --privileged --keep-rpms --prefer-packages --timeout-secs --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7041,7 +7047,7 @@ _geectl() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --repo)
+                --repository)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -7101,7 +7107,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__local__subcmd__build__subcmd__chroot)
-            opts="-h --project --repo --arch --flavor --timeout-secs --format --debug --debug-body --live --instance --help"
+            opts="-h --project --repository --arch --flavor --timeout-secs --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7111,7 +7117,7 @@ _geectl() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
-                --repo)
+                --repository)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -7789,7 +7795,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__meta__subcmd__set)
-            opts="-h --project --package --repo --description --url --format --debug --debug-body --live --instance --help"
+            opts="-h --project --package --repo --description --url --clear --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7813,6 +7819,10 @@ _geectl() {
                     ;;
                 --url)
                     COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --clear)
+                    COMPREPLY=($(compgen -W "description url" -- "${cur}"))
                     return 0
                     ;;
                 --format)
@@ -8123,13 +8133,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__approve)
-            opts="-h --message --commit --user --group --project --package --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --commit --user --group --project --package --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8221,13 +8231,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__comment)
-            opts="-h --body --parent --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --parent --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --body)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8273,13 +8283,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__decline)
-            opts="-h --message --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8589,13 +8599,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__merge)
-            opts="-m -h --message --forward-message --method --force --no-forward --format --debug --debug-body --live --instance --help"
+            opts="-m -h --comment --forward-message --method --force --no-forward --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8649,13 +8659,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__request__subcmd__changes)
-            opts="-h --message --commit --user --group --project --package --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --commit --user --group --project --package --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8821,13 +8831,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__withdraw)
-            opts="-h --message --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -8847,7 +8857,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote)
-            opts="-h --format --debug --debug-body --live --instance --help cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta set-package-meta update-package-meta-from-spec search-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers whois link-target project-diff diff-packages devel-project repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers help"
+            opts="-h --format --debug --debug-body --live --instance --help cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta set-package-meta update-package-meta-from-spec search-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers whois whoami link-target project-diff diff-packages devel-project repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9137,13 +9147,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__delete__subcmd__package)
-            opts="-h --force --message --format --debug --debug-body --live --instance --help"
+            opts="-h --force --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -10183,13 +10193,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__lock)
-            opts="-h --message --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -10833,13 +10843,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__unlock)
-            opts="-h --message --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --message)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -10989,13 +10999,13 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__add__subcmd__comment)
-            opts="-h --body --parent --format --debug --debug-body --live --instance --help"
+            opts="-h --comment --parent --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
-                --body)
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
