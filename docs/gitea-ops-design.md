@@ -213,7 +213,7 @@ threading; `None` on Gitea).
 | `request_changes(ref, comment, target?)` | `change_review_state` declined, with `by_*` | `POST .../pulls/{n}/reviews` with `REQUEST_CHANGES` |
 | `comment(ref, body, parent?)` | `add_comment` | `POST .../issues/{n}/comments` |
 | `comments(ref)` | `list_comments` | `GET .../issues/{n}/comments` |
-| `merge(ref, comment, method?, force?)` | `accept_request` | `POST .../pulls/{n}/merge` with `Do` |
+| `merge(ref, comment, method?, force?, --no-forward?, --forward-message?)` | `accept_request`, then forward to the link parent | `POST .../pulls/{n}/merge` with `Do`, after preflighting the forward; then clean up the branch home |
 | `decline(ref, comment)` | `decline_request` | `PATCH .../issues/{n}` closing the pull request |
 | `withdraw(ref, comment)` | `revoke_request` | `PATCH .../issues/{n}` closing the pull request |
 | `reopen(ref)` | `change_state` to `new` | `PATCH .../issues/{n}` reopening the pull request |
@@ -233,7 +233,14 @@ token owner.
 `merge` takes `--method` (`merge`, `rebase`, `rebase-merge`, `squash`, or
 `fast-forward-only`, sent as the Gitea `Do` field; unset sends `merge`, the
 server default style) and `--force` (OBS: accept overriding open reviews,
-as on `request accept`). `--force` is an OBS-side option. `decline` and `withdraw` are separate operations
+as on `request accept`). `--force` is an OBS-side option. The merged pull
+request is forwarded to its link parent: on Gitea the forward is resolved
+and validated before the merge lands and `--no-forward` skips it (the OBS
+arm refuses `--no-forward` — an accepted request always forwards, or its
+refused forward is reported and the accepted request stands);
+`--forward-message` carries the forward's message. After the merge lands,
+the branch home the pull request came from is cleaned up like the OBS arm's.
+`decline` and `withdraw` are separate operations
 because their OBS sides differ: decline refuses the pull request, revoke
 withdraws the agent's own; both close the pull request on Gitea.
 `reopen` moves an OBS request back to `new`.
