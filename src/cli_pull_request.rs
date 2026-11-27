@@ -430,7 +430,7 @@ pub fn run_pull_request(
             if xml {
                 if let PullRequestRef::Gitea { .. } = &reference {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::UnsupportedFlagForBackend,
                         "--xml does not apply to a Gitea pull request: a Gitea pull request has no request XML",
                     ));
                 }
@@ -590,7 +590,7 @@ pub fn run_pull_request(
                 PullRequestRef::Obs(_) => {
                     if let Some(method) = method {
                         return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
+                            ErrorKind::UnsupportedFlagForBackend,
                             format!(
                                 "--method {} does not apply to an OBS submit request: OBS has no merge style",
                                 method.as_str()
@@ -599,7 +599,7 @@ pub fn run_pull_request(
                     }
                     if args.no_forward {
                         return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
+                            ErrorKind::UnsupportedFlagForBackend,
                             "--no-forward does not apply to an OBS submit request: the merge always forwards after accepting",
                         ));
                     }
@@ -607,7 +607,7 @@ pub fn run_pull_request(
                 PullRequestRef::Gitea { .. } => {
                     if args.force {
                         return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
+                            ErrorKind::UnsupportedFlagForBackend,
                             "--force does not apply to a Gitea pull request: the merge API takes no force flag",
                         ));
                     }
@@ -1117,7 +1117,7 @@ fn review_act_with(
     if let Some(commit) = args.commit.as_deref() {
         if !PullRequestClient::commit_pin_supported(&reference) {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::UnsupportedFlagForBackend,
                 format!(
                     "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
                 ),
