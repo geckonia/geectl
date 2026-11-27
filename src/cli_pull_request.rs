@@ -7,7 +7,7 @@
 //! the same values in a human-readable form.
 //!
 //! Reads are always live; the act leaves (`approve`,
-//! `request-changes`, `comment`, `edit`, `build-comment`, `cancel-review-request`,
+//! `request-changes`, `comment`, `edit`, `cancel-review-request`,
 //! `merge`, `decline`, `withdraw`, `reopen`, `submit`, `cleanup`) are
 //! dry-run by default and mutate only with the global `--live`.
 //! `submit` files from the working copy in the current directory:

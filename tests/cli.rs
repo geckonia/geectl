@@ -6772,7 +6772,7 @@ fn top_help_lists_the_service_group() {
 }
 
 #[test]
-fn gitea_help_lists_all_subcommands() {
+fn gitea_help_lists_the_subcommands() {
     let out = geectl().args(["gitea", "--help"]).output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
@@ -10104,11 +10104,11 @@ fn gitea_build_comment_refuses_an_obs_reference() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(38));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "invalid_input");
+    assert_eq!(value["error"]["code"], "unsupported_flag_for_backend");
     assert!(
         value["error"]["context"]
             .as_str()
