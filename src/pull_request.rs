@@ -747,6 +747,10 @@ impl PullRequestSearch {
     /// Check the filters before any arm runs: a repo-scoped search
     /// needs the Gitea backend — the OBS arm has no repo to scope
     /// to, so without it the repo filter would be silently ignored.
+    /// The state filter is not checked here: which states are
+    /// producible depends on the arms that actually run, so it is
+    /// checked by [`validate_states`](Self::validate_states)
+    /// against the runnable arms, inside `search`.
     pub fn validate(&self) -> Result<(), GeectlError> {
         if self.repo.is_some() && self.backend != Some(PullRequestBackend::Gitea) {
             return Err(GeectlError::new(
@@ -754,14 +758,59 @@ impl PullRequestSearch {
                 "a repo-scoped search needs backend gitea: the OBS arm has no repo to scope to",
             ));
         }
-        if self.reviewer.is_some() && self.backend != Some(PullRequestBackend::Gitea) {
+        Ok(())
+    }
+
+    /// Check the state filter against the arms that run: a state
+    /// only reads as the states it names when every arm in `arms`
+    /// can produce it — a state an in-scope arm cannot produce
+    /// would return arm-skewed results instead of the filter. OBS
+    /// has no closed state (its declined requests read as
+    /// declined), and no Gitea pull request can ever be declined,
+    /// withdrawn, superseded, or deleted. Reject the filter and
+    /// name the backend to scope to, instead of running it.
+    pub fn validate_states(&self, arms: &[PullRequestBackend]) -> Result<(), GeectlError> {
+        if self.states.contains(&PullRequestStatus::Closed)
+            && arms.contains(&PullRequestBackend::Obs)
+        {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                "a reviewer-scoped search needs backend gitea: the OBS arm has no reviewer filter",
+                "--state closed is never produced by OBS: OBS has no closed state; its declined requests read as declined — scope the search with --backend gitea",
             ));
+        }
+        for state in [
+            PullRequestStatus::Declined,
+            PullRequestStatus::Withdrawn,
+            PullRequestStatus::Superseded,
+            PullRequestStatus::Deleted,
+        ] {
+            if self.states.contains(&state) && arms.contains(&PullRequestBackend::Gitea) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "--state {} is never produced by Gitea: no Gitea pull request can ever be {} — scope the search with --backend obs",
+                        state.as_str(),
+                        state.as_str(),
+                    ),
+                ));
+            }
         }
         Ok(())
     }
+}
+
+/// The result of a pull-request search: the summaries, plus which
+/// arms ran and which were skipped for missing credentials — a
+/// partial result names the arm it did not read, so no caller
+/// re-derives the skip from the credential state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestSearchResult {
+    /// The pull requests found, OBS first then Gitea.
+    pub summaries: Vec<PullRequestSummary>,
+    /// The arms the search ran on.
+    pub searched: Vec<PullRequestBackend>,
+    /// The in-scope arms skipped for missing credentials.
+    pub skipped: Vec<PullRequestBackend>,
 }
 
 /// What to file: a submit request or a Gitea pull request. The
@@ -912,10 +961,17 @@ impl<'a> PullRequestClient<'a> {
 
     /// Search pull requests as the list shape. With no backend
     /// both arms run, OBS first then Gitea; a backend scopes the
-    /// search to that arm. Both arms filter server-side (the
-    /// state mapping and the creator); the reviewer filters
-    /// server-side on the Gitea arm only (`review_requested`,
-    /// token owner only) and needs the Gitea backend. A
+    /// search to that arm. An arm without credentials is skipped:
+    /// the search runs on the configured arm(s), and only a
+    /// search with no arm at all fails closed naming the missing
+    /// credentials. The state filter is validated against the arms
+    /// that run, so an unscoped `--state closed` runs on Gitea
+    /// alone when OBS has no credentials, instead of failing
+    /// before arm selection — and still refuses when OBS is
+    /// runnable, since OBS cannot produce closed. Both arms filter
+    /// server-side (the state mapping, the creator, and the
+    /// reviewer: `review_requested` on Gitea, token owner only;
+    /// an open review addressed to the login on OBS). A
     /// reviewer-scoped search runs the global search even with
     /// a repo given, since the repo-scoped list has no reviewer
     /// filter. The Gitea arm filters client-side to the exact
@@ -925,48 +981,103 @@ impl<'a> PullRequestClient<'a> {
     /// map one-to-one to the unified states. A repo-scoped
     /// search needs the Gitea backend; without it the search
     /// fails as invalid input instead of returning unscoped OBS
-    /// hits.
+    /// hits. The result names the arms searched and skipped, so
+    /// a partial result is never silent about the arm it did
+    /// not read.
     pub fn search(
         &self,
         query: &PullRequestSearch,
-    ) -> Result<Vec<PullRequestSummary>, GeectlError> {
+    ) -> Result<PullRequestSearchResult, GeectlError> {
         query.validate()?;
+        let in_scope: Vec<PullRequestBackend> = match query.backend {
+            Some(backend) => vec![backend],
+            None => vec![PullRequestBackend::Obs, PullRequestBackend::Gitea],
+        };
+        let runnable: Vec<PullRequestBackend> = in_scope
+            .iter()
+            .copied()
+            .filter(|backend| match backend {
+                PullRequestBackend::Obs => self.obs.is_some(),
+                PullRequestBackend::Gitea => self.gitea.is_some(),
+            })
+            .collect();
+        // Validate against the runnable arms when any run, else
+        // the in-scope arms: a search with no credentials still
+        // refuses an unproducible state as invalid input, before
+        // the missing-arm failure.
+        let validation_arms = if runnable.is_empty() {
+            &in_scope
+        } else {
+            &runnable
+        };
+        query.validate_states(validation_arms)?;
         let mut summaries = Vec::new();
+        let mut searched = Vec::new();
+        let skipped: Vec<PullRequestBackend> = in_scope
+            .iter()
+            .copied()
+            .filter(|backend| !runnable.contains(backend))
+            .collect();
         if query.backend.is_none() || query.backend == Some(PullRequestBackend::Obs) {
-            let obs = self.obs.ok_or_else(missing_obs_arm)?;
-            let mut search = RequestSearch::new();
-            if let Some(states) = obs_states_for(&query.states) {
-                search = search.states(states);
-            }
-            if let Some(creator) = &query.creator {
-                search = search.creators(vec![creator.clone()]);
-            }
-            for request in &obs.search_requests(&search)? {
-                summaries.push(PullRequestSummary::from_obs(request)?);
+            if let Some(obs) = self.obs {
+                searched.push(PullRequestBackend::Obs);
+                let mut search = RequestSearch::new();
+                if let Some(states) = obs_states_for(&query.states) {
+                    search = search.states(states);
+                }
+                if let Some(creator) = &query.creator {
+                    search = search.creators(vec![creator.clone()]);
+                }
+                if let Some(reviewer) = &query.reviewer {
+                    search = search.reviewers(vec![reviewer.clone()]);
+                }
+                for request in &obs.search_requests(&search)? {
+                    summaries.push(PullRequestSummary::from_obs(request)?);
+                }
             }
         }
         if query.backend.is_none() || query.backend == Some(PullRequestBackend::Gitea) {
-            let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-            let wire = gitea_state_for(&query.states);
-            // The repo-scoped list has no reviewer filter, so a
-            // reviewer-scoped search runs the global search even
-            // with a repo given; the retain below scopes it.
-            let mut items = match (&query.repo, &query.reviewer) {
-                (Some((owner, repo)), None) => gitea
-                    .pr_list(owner, repo, wire)?
-                    .iter()
-                    .map(|pr| PullRequestSummary::from_gitea(owner, repo, pr))
-                    .collect::<Result<Vec<_>, _>>()?,
-                _ => gitea
-                    .pr_search_scoped(wire, query.creator.as_deref(), query.reviewer.as_deref())?
-                    .iter()
-                    .map(PullRequestSummary::from_gitea_issue)
-                    .collect::<Result<Vec<_>, _>>()?,
-            };
-            items.retain(|summary| matches_query(summary, query));
-            summaries.extend(items);
+            if let Some(gitea) = self.gitea {
+                searched.push(PullRequestBackend::Gitea);
+                let wire = gitea_state_for(&query.states);
+                // The repo-scoped list has no reviewer filter, so a
+                // reviewer-scoped search runs the global search even
+                // with a repo given; the retain below scopes it.
+                let mut items = match (&query.repo, &query.reviewer) {
+                    (Some((owner, repo)), None) => gitea
+                        .pr_list(owner, repo, wire)?
+                        .iter()
+                        .map(|pr| PullRequestSummary::from_gitea(owner, repo, pr))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => gitea
+                        .pr_search_scoped(
+                            wire,
+                            query.creator.as_deref(),
+                            query.reviewer.as_deref(),
+                        )?
+                        .iter()
+                        .map(PullRequestSummary::from_gitea_issue)
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                items.retain(|summary| matches_query(summary, query));
+                summaries.extend(items);
+            }
         }
-        Ok(summaries)
+        if searched.is_empty() {
+            // No arm ran: the search had nothing to read from.
+            // The first arm in scope names the missing
+            // credentials, as a scoped search without its arm
+            // does.
+            return Err(match query.backend {
+                Some(PullRequestBackend::Gitea) => missing_gitea_arm(),
+                _ => missing_obs_arm(),
+            });
+        }
+        Ok(PullRequestSearchResult {
+            summaries,
+            searched,
+            skipped,
+        })
     }
 
     /// Whether a `--commit` pin is supported for this handle: the
@@ -2592,7 +2703,10 @@ fn resolve_cancel(
 /// `declined` (a closed PR reads as declined on OBS, which has no
 /// `closed` state of its own), the rest read as themselves.
 /// `None` is the search default — new/review/declined — so an
-/// empty filter leaves the search unset.
+/// empty filter leaves the search unset. A closed filter never
+/// reaches this mapping through search: `PullRequestSearch::validate`
+/// rejects it when the OBS arm is in scope, so the search never
+/// returns declined items for a closed query.
 fn obs_states_for(states: &[PullRequestStatus]) -> Option<Vec<RequestState>> {
     if states.is_empty() {
         return None;
@@ -3296,7 +3410,7 @@ mod tests {
             backend: Some(PullRequestBackend::Obs),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
         assert_eq!(summaries[0].status, PullRequestStatus::Open);
@@ -3317,7 +3431,7 @@ mod tests {
             states: vec![PullRequestStatus::Open],
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
     }
 
@@ -3336,30 +3450,46 @@ mod tests {
             creator: Some("scarabeusiv".to_string()),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert!(summaries.is_empty());
     }
 
     #[test]
-    fn search_closed_reads_obs_declined() {
-        // OBS has no closed state: `--state closed` reads OBS
-        // declined requests, which report as `declined` — an OBS
-        // search never returns a summary with status `closed`.
-        let collection = format!("<collection matches=\"1\">\n{DELETE_REQUEST_XML}\n</collection>");
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27declined%27%5D",
-            &collection,
-        );
+    fn search_closed_is_refused_when_obs_in_scope() {
+        // OBS has no closed state: a closed filter with the OBS arm
+        // in scope used to read OBS declined requests, which report
+        // as `declined` — the filter never round-tripped. The search
+        // fails as invalid input instead, and names the backend to
+        // scope to. No HTTP call runs: the fake has no canned
+        // responses, so any arm running would fail with a network
+        // error, not the invalid-input error asserted here.
+        let http = FakeHttp::new();
         let obs = obs_client(&http);
-        let client = PullRequestClient::new(Some(&obs), None);
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(Some(&obs), Some(&gitea));
+        for backend in [None, Some(PullRequestBackend::Obs)] {
+            let query = PullRequestSearch {
+                backend,
+                states: vec![PullRequestStatus::Closed],
+                ..Default::default()
+            };
+            let err = client
+                .search(&query)
+                .expect_err("a closed search with the OBS arm in scope must fail");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("--state closed"));
+        }
+        // Scoped to Gitea, the same filter is fine: the Gitea
+        // arm can produce closed, so the state check passes
+        // against the runnable arm.
         let query = PullRequestSearch {
-            backend: Some(PullRequestBackend::Obs),
+            backend: Some(PullRequestBackend::Gitea),
             states: vec![PullRequestStatus::Closed],
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].status, PullRequestStatus::Declined);
+        assert!(query
+            .validate_states(&[PullRequestBackend::Gitea])
+            .is_ok());
     }
 
     #[test]
@@ -3375,7 +3505,7 @@ mod tests {
             repo: Some(("openSUSE".to_string(), "geectl".to_string())),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(
             summaries[0].reference,
@@ -3407,7 +3537,7 @@ mod tests {
             states: vec![PullRequestStatus::Open, PullRequestStatus::Merged],
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         // Open and merged stay; closed-unmerged is filtered out.
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].status, PullRequestStatus::Open);
@@ -3440,7 +3570,7 @@ mod tests {
             states: vec![PullRequestStatus::Closed],
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].status, PullRequestStatus::Closed);
     }
@@ -3468,7 +3598,7 @@ mod tests {
             creator: Some("plusky".to_string()),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].author, "plusky");
         assert_eq!(
@@ -3502,7 +3632,7 @@ mod tests {
             creator: Some("plusky".to_string()),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].author, "plusky");
     }
@@ -3522,7 +3652,7 @@ mod tests {
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
         let client = PullRequestClient::new(Some(&obs), Some(&gitea));
-        let summaries = client.search(&PullRequestSearch::default()).unwrap();
+        let summaries = client.search(&PullRequestSearch::default()).unwrap().summaries;
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
         assert_eq!(
@@ -3550,7 +3680,7 @@ mod tests {
             backend: Some(PullRequestBackend::Obs),
             ..Default::default()
         };
-        assert_eq!(client.search(&query).unwrap().len(), 1);
+        assert_eq!(client.search(&query).unwrap().summaries.len(), 1);
 
         // Gitea only, no OBS arm at all.
         let http = FakeHttp::new().with_get(
@@ -3563,7 +3693,7 @@ mod tests {
             backend: Some(PullRequestBackend::Gitea),
             ..Default::default()
         };
-        assert_eq!(client.search(&query).unwrap().len(), 1);
+        assert_eq!(client.search(&query).unwrap().summaries.len(), 1);
     }
 
     #[test]
@@ -3577,9 +3707,39 @@ mod tests {
             &collection,
         );
         let obs = obs_client(&http);
-        let err = PullRequestClient::new(Some(&obs), None)
-            .search(&PullRequestSearch::default())
-            .expect_err("a both-arms search without a Gitea arm must fail");
+        let gitea = gitea_client(&http);
+        let query = PullRequestSearch::default();
+        // OBS only: the unscoped search runs the OBS arm and
+        // names Gitea as skipped in the result.
+        let result = PullRequestClient::new(Some(&obs), None)
+            .search(&query)
+            .unwrap();
+        let summaries = result.summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
+        assert_eq!(result.searched, vec![PullRequestBackend::Obs]);
+        assert_eq!(result.skipped, vec![PullRequestBackend::Gitea]);
+        // Gitea only: the mirror case.
+        let result = PullRequestClient::new(None, Some(&gitea))
+            .search(&query)
+            .unwrap();
+        let summaries = result.summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "geectl".to_string(),
+                number: 122,
+            }
+        );
+        assert_eq!(result.searched, vec![PullRequestBackend::Gitea]);
+        assert_eq!(result.skipped, vec![PullRequestBackend::Obs]);
+        // No arms at all: the search fails closed naming the
+        // OBS credentials, the first arm in scope.
+        let err = PullRequestClient::new(None, None)
+            .search(&query)
+            .expect_err("a search without arms must fail");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
 
@@ -3632,7 +3792,7 @@ mod tests {
             reviewer: Some("scarabeus_iv".to_string()),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].author, "plusky");
     }
@@ -3660,7 +3820,7 @@ mod tests {
             reviewer: Some("scarabeus_iv".to_string()),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].author, "plusky");
     }
@@ -3743,7 +3903,7 @@ mod tests {
             reviewer: Some("scarabeus_iv".to_string()),
             ..Default::default()
         };
-        let summaries = client.search(&query).unwrap();
+        let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(
             summaries[0].reference,
@@ -6097,6 +6257,11 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn commit_pin_supported_is_gitea_only() {
+        assert!(!PullRequestClient::commit_pin_supported(&obs_ref()));
+        assert!(PullRequestClient::commit_pin_supported(&gitea_ref()));
+    }
+
+@@ -5938,4 +5988,65 @@ please fix this</comment></comments>"#,
         assert!(!PullRequestClient::commit_pin_supported(&obs_ref()));
         assert!(PullRequestClient::commit_pin_supported(&gitea_ref()));
     }
