@@ -83,7 +83,10 @@ pub enum GiteaCommand {
         query: String,
     },
     /// Show the token owner: the login, full name, and email the
-    /// configured Gitea token belongs to.
+    /// configured Gitea token belongs to — token-owner-only, no
+    /// login is accepted. `whois` is an alias: the same identity
+    /// read as `remote whois` with no login.
+    #[command(visible_alias = "whois")]
     Whoami,
     /// Create a repository under the token owner's account. A
     /// mutation: dry-run is the default (only the plan is printed);
@@ -263,7 +266,7 @@ pub fn run_gitea(
         let reference: PullRequestRef = args.reference.parse()?;
         if let PullRequestRef::Obs(id) = &reference {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::UnsupportedFlagForBackend,
                 format!(
                     "build-comment posts the build link on a Gitea pull request; {id} is an OBS submit request"
                 ),
@@ -1423,6 +1426,10 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["geectl", "gitea", "whoami"]),
+            GiteaCommand::Whoami
+        ));
+        assert!(matches!(
+            parse(&["geectl", "gitea", "whois"]),
             GiteaCommand::Whoami
         ));
         let parsed = parse(&[
