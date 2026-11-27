@@ -3079,12 +3079,38 @@ pub(crate) fn obs_submit_target(
             "--target-project is required to file an OBS submit request",
         )
     })?;
-    let description = filing.description.as_deref().ok_or_else(|| {
-        GeectlError::new(
+    // The submission text has two spellings: the OBS
+    // `--description`, or the shared `--title`/`--body` pair,
+    // which composes it (the title as the headline, the body
+    // after a blank line). One spelling, not both; a body
+    // without a title is not a spelling at all.
+    if filing.description.is_some() && (filing.title.is_some() || filing.body.is_some()) {
+        return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "--description is required to file an OBS submit request",
-        )
-    })?;
+            "pass --description or --title/--body, not both: they are two spellings of the submission text",
+        ));
+    }
+    let description = match filing.description.as_deref() {
+        Some(description) => description.to_string(),
+        None => {
+            let title = filing.title.as_deref().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "--description or --title is required to file an OBS submit request",
+                )
+            })?;
+            if title.trim().is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "--title must not be blank: a whitespace-only title files a blank headline",
+                ));
+            }
+            match filing.body.as_deref() {
+                Some(body) => format!("{title}\n\n{body}"),
+                None => title.to_string(),
+            }
+        }
+    };
     let changes_entry = filing.changes_entry.as_deref().ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
@@ -3100,7 +3126,7 @@ pub(crate) fn obs_submit_target(
         &wc.package,
         target_project,
         filing.target_package.as_deref().unwrap_or(&wc.package),
-        description,
+        &description,
         changes_entry,
         &cves,
     )?;
@@ -3129,18 +3155,6 @@ fn refuse_gitea_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
         return Err(GeectlError::new(
             ErrorKind::UnsupportedFlagForBackend,
             "--base does not apply to an OBS-native checkout: the target is --target-project",
-        ));
-    }
-    if filing.title.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--title does not apply to an OBS-native checkout: the request takes --description",
-        ));
-    }
-    if filing.body.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--body does not apply to an OBS-native checkout: the request takes --description",
         ));
     }
     if filing.draft {
@@ -7388,6 +7402,63 @@ please fix this</comment></comments>"#,
         }
         let wc = crate::working_copy::open(root).unwrap();
         (dir, wc)
+    }
+
+    fn obs_submit_filing_without_description() -> SubmitFiling {
+        SubmitFiling {
+            target_project: Some("home:devel".to_string()),
+            changes_entry: Some("- Update to 1.1.".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn obs_submit_target_derives_the_description_from_title_and_body() {
+        let (_dir, wc) = obs_submit_checkout();
+        let mut filing = obs_submit_filing_without_description();
+        filing.title = Some("Update foo".to_string());
+        filing.body = Some("The body.".to_string());
+        let SubmitTarget::Obs(payload) = obs_submit_target(&wc, &filing).unwrap() else {
+            panic!("an OBS checkout files an OBS target");
+        };
+        assert_eq!(payload.description(), "Update foo\n\nThe body.");
+        // A title alone is the whole description.
+        let mut filing = obs_submit_filing_without_description();
+        filing.title = Some("Update foo".to_string());
+        let SubmitTarget::Obs(payload) = obs_submit_target(&wc, &filing).unwrap() else {
+            panic!("an OBS checkout files an OBS target");
+        };
+        assert_eq!(payload.description(), "Update foo");
+        // Two spellings at once are refused; a body without a
+        // title is not a spelling at all.
+        let mut filing = obs_submit_filing_without_description();
+        filing.description = Some("Update foo".to_string());
+        filing.title = Some("Update foo".to_string());
+        let err = obs_submit_target(&wc, &filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not both"));
+        let mut filing = obs_submit_filing_without_description();
+        filing.body = Some("The body.".to_string());
+        let err = obs_submit_target(&wc, &filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--description or --title"));
+        // A whitespace-only title with a body is refused: it would
+        // file a blank headline, which the description check alone
+        // cannot catch (the body makes the description non-blank).
+        let mut filing = obs_submit_filing_without_description();
+        filing.title = Some("   ".to_string());
+        filing.body = Some("The body.".to_string());
+        let err = obs_submit_target(&wc, &filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--title must not be blank"));
+        // The same refusal fires with no body: the check sits
+        // before composition, so a title-only whitespace title
+        // is refused too, not passed to the payload.
+        let mut filing = obs_submit_filing_without_description();
+        filing.title = Some("   ".to_string());
+        let err = obs_submit_target(&wc, &filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--title must not be blank"));
     }
 
     /// A git-backed checkout for the `submit_from_checkout`
