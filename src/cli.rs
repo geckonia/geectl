@@ -295,3 +295,20 @@ pub enum ConfigCommand {
 pub fn cli_command() -> clap::Command {
     Cli::command()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_accepts_the_old_no_service_spelling() {
+        let cli = Cli::parse_from(["geectl", "commit", "--message", "x", "--noservice"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit {
+                noservice: true,
+                ..
+            })
+        ));
+    }
+}
