@@ -16,8 +16,9 @@ use crate::gitea::{
 };
 use crate::http::HttpClient;
 use crate::obs::request::{
-    validate_request_id, AcceptCleanup, AcceptCleanupOutcome, ForwardActionResult, ForwardResult,
-    Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
+    validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
+    ForwardActionResult, ForwardResult, Request, RequestAction, RequestSearch, RequestState,
+    ReviewState, ReviewTarget,
 };
 use crate::obs::{CveId, DryRun, InstanceBuildResults, ObsClient, SrFiling, SrPayload};
 use crate::working_copy::{
@@ -1251,21 +1252,45 @@ impl<'a> PullRequestClient<'a> {
         match reference {
             PullRequestRef::Obs(id) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
-                obs.add_comment(&id.to_string(), body, parent, dry_run)?;
+                // The body and parent validate before any read: an
+                // empty body or a malformed parent fails without
+                // the baseline read, and the parsed parent is what
+                // the re-read matches on.
+                let parent_id = validate_comment_body_and_parent(body, parent)?;
                 if dry_run.enabled() {
+                    obs.add_comment(&id.to_string(), body, parent, dry_run)?;
                     return Ok(None);
                 }
-                // The POST answers only a status, no id: re-read
-                // the comments and take the newest one by the
-                // acting user with this text — the server appends
-                // in order, so the newest match is the one just
-                // posted. add_comment required credentials; with
-                // a username the acting user is known here, with
-                // an API token the match is by body alone.
+                // The POST answers only a status, no id: the posted
+                // comment is identified by re-reading the list. The
+                // list is read once before the post, and the match
+                // takes the newest comment with this text whose id
+                // is above every id in that baseline — OBS assigns
+                // comment ids in creation order, so the match is the
+                // comment this post created, not an identical body
+                // posted earlier. The baseline read fails closed
+                // before the post: without it the re-read cannot
+                // tell the new comment from an old duplicate.
+                // add_comment required credentials; with a username
+                // the acting user is known here, with an API token
+                // the match is by body alone. The one case this
+                // cannot tell apart is a same-body comment by the
+                // same author landing between the two reads; that
+                // window is the post itself.
+                let baseline = obs.list_comments(&id.to_string()).map_err(|err| {
+                    GeectlError::new(
+                        err.kind(),
+                        format!(
+                            "read of the comments on submit request {id} before commenting failed: {err}"
+                        ),
+                    )
+                })?;
+                let baseline = baseline.iter().map(|comment| comment.id).max();
+                obs.add_comment(&id.to_string(), body, parent, dry_run)?;
                 let author = obs.credentials().username();
                 let comments = obs.list_comments(&id.to_string()).map_err(|err| {
                     GeectlError::new(
-                        ErrorKind::ServerError,
+                        err.kind(),
                         format!(
                             "re-read of the comments on submit request {id} after commenting failed: {err}"
                         ),
@@ -1277,6 +1302,8 @@ impl<'a> PullRequestClient<'a> {
                     .find(|comment| {
                         comment.body == body
                             && author.is_none_or(|author| comment.who == author)
+                            && baseline.is_none_or(|baseline| comment.id > baseline)
+                            && comment.parent_id == parent_id
                     })
                     .map(|comment| ReviewComment {
                         id: comment.id,
@@ -1296,10 +1323,10 @@ impl<'a> PullRequestClient<'a> {
                             ErrorKind::ServerError,
                             match author {
                                 Some(author) => format!(
-                                    "re-read of the comments on submit request {id} after commenting found no comment by {author} with the posted text"
+                                    "re-read of the comments on submit request {id} after commenting found no new comment by {author} with the posted text"
                                 ),
                                 None => format!(
-                                    "re-read of the comments on submit request {id} after commenting found no comment with the posted text"
+                                    "re-read of the comments on submit request {id} after commenting found no new comment with the posted text"
                                 ),
                             },
                         )
@@ -4929,9 +4956,9 @@ mod tests {
                 "https://api.opensuse.org/comments/request/1398977",
                 "<status code=\"ok\" />",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
-                &comments_xml(),
+                &["<comments></comments>", &comments_xml()],
             );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
@@ -4951,9 +4978,12 @@ mod tests {
                 "https://api.opensuse.org/comments/request/1398977",
                 "<status code=\"ok\" />",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
-                r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
+                ],
             );
         let obs = obs_client(&http);
         let err = act_client(Some(&obs), None)
@@ -4962,19 +4992,25 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err
             .to_string()
-            .contains("found no comment by scarabeus_iv with the posted text"));
+            .contains("found no new comment by scarabeus_iv with the posted text"));
     }
 
     #[test]
-    fn comment_obs_re_read_with_a_duplicate_takes_the_newest() {
+    fn comment_obs_re_read_ignores_a_duplicate_older_than_the_baseline() {
+        // The baseline read already carries the older duplicate
+        // (id 7); the re-read adds the new comment (id 9). The
+        // match takes the new one, not the older duplicate.
         let http = FakeHttp::new()
             .with_post(
                 "https://api.opensuse.org/comments/request/1398977",
                 "<status code=\"ok\" />",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
-                r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                &[
+                    r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments><comment id="7" who="scarabeus_iv" when="2026-11-22T19:52:58Z">Looks good.</comment><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                ],
             );
         let obs = obs_client(&http);
         let comment = act_client(Some(&obs), None)
@@ -4996,9 +5032,12 @@ mod tests {
                 "https://api.opensuse.org/comments/request/1398977",
                 "<status code=\"ok\" />",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
-                r#"<comments><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Looks good.</comment></comments>"#,
+                ],
             );
         let obs = ObsClient::with_credentials(
             &http,
@@ -5023,9 +5062,12 @@ mod tests {
                 "https://api.opensuse.org/comments/request/1398977",
                 "<status code=\"ok\" />",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://api.opensuse.org/comments/request/1398977",
-                r#"<comments><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="7" who="someone_else" when="2026-11-22T19:52:58Z">Something else.</comment></comments>"#,
+                ],
             );
         let obs = ObsClient::with_credentials(
             &http,
@@ -5040,7 +5082,168 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err
             .to_string()
-            .contains("found no comment with the posted text"));
+            .contains("found no new comment with the posted text"));
+    }
+
+    #[test]
+    fn comment_obs_re_read_with_only_an_older_match_is_a_server_error() {
+        // The only matching comment predates the post: the baseline
+        // already carries it (id 9) and the re-read adds nothing new.
+        // The old newest-match read would have returned it; the
+        // baseline match refuses it.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/1398977",
+                &[
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                ],
+            );
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .expect_err("a re-read with only an older match must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err
+            .to_string()
+            .contains("found no new comment by scarabeus_iv with the posted text"));
+    }
+
+    #[test]
+    fn comment_obs_baseline_read_failure_fails_before_posting() {
+        // The baseline read cannot be parsed, so the post never runs:
+        // without the baseline the re-read could not tell the new
+        // comment from an old duplicate.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/comments/request/1398977",
+                "not xml",
+            );
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .expect_err("a failed baseline read must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("before commenting failed"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn comment_obs_empty_body_fails_before_any_read() {
+        // An empty body fails in validation, before the baseline
+        // read: no network read runs for a comment that says
+        // nothing.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "", None, &DryRun::new(false))
+            .expect_err("an empty comment must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn comment_obs_bad_parent_fails_before_any_read() {
+        // A malformed parent fails in validation, before the
+        // baseline read: no network read runs for a reply that
+        // names no comment.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(
+                &obs_ref(),
+                "Looks good.",
+                Some("not-a-number"),
+                &DryRun::new(false),
+            )
+            .expect_err("a malformed parent must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn comment_obs_re_read_matches_the_parent() {
+        // A reply matches only the comment threaded under its
+        // parent: the re-read carries the new reply (id 9,
+        // parent 1) and the match returns it with its parent.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977?parent_id=1",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/1398977",
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="9" parent="1" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                ],
+            );
+        let obs = obs_client(&http);
+        let comment = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "Looks good.", Some("1"), &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(comment.id, 9);
+        assert_eq!(comment.parent_id, Some(1));
+    }
+
+    #[test]
+    fn comment_obs_re_read_ignores_a_same_body_comment_with_another_parent() {
+        // A same-body top-level comment is not the reply that was
+        // posted under parent 1: the re-read finds no match.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977?parent_id=1",
+                "<status code=\"ok\" />",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/comments/request/1398977",
+                &[
+                    "<comments></comments>",
+                    r#"<comments><comment id="9" who="scarabeus_iv" when="2026-11-22T19:53:58Z">Looks good.</comment></comments>"#,
+                ],
+            );
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "Looks good.", Some("1"), &DryRun::new(false))
+            .expect_err("a re-read with no comment under the parent must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err
+            .to_string()
+            .contains("found no new comment by scarabeus_iv with the posted text"));
+    }
+
+    #[test]
+    fn comment_obs_baseline_network_failure_keeps_its_kind() {
+        // A baseline read that fails on the network keeps its kind
+        // for retry classification instead of flattening to a
+        // server error, and the post never runs.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/comments/request/1398977",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/comments/request/1398977",
+                ErrorKind::NetworkError,
+            );
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "Looks good.", None, &DryRun::new(false))
+            .expect_err("a failed baseline read must fail");
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(err.to_string().contains("before commenting failed"));
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -6849,11 +7052,6 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn commit_pin_supported_is_gitea_only() {
-        assert!(!PullRequestClient::commit_pin_supported(&obs_ref()));
-        assert!(PullRequestClient::commit_pin_supported(&gitea_ref()));
-    }
-
-@@ -5938,4 +5988,65 @@ please fix this</comment></comments>"#,
         assert!(!PullRequestClient::commit_pin_supported(&obs_ref()));
         assert!(PullRequestClient::commit_pin_supported(&gitea_ref()));
     }
