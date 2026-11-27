@@ -150,7 +150,10 @@ pub enum PullRequestCommand {
     /// directory: an OBS submit request from an OBS-native
     /// checkout, a Gitea pull request from a git-backed one. The
     /// checkout's backend decides; the other arm's flags are
-    /// refused. Dry-run by default; mutates only with `--live`.
+    /// refused, except the submission text: `--title`/`--body`
+    /// work on both arms, and on OBS they compose `--description`
+    /// (the title as the headline, the body after a blank line).
+    /// Dry-run by default; mutates only with `--live`.
     Submit(SubmitArgs),
     /// Clean the local build roots for the submit request or pull
     /// request filed from the working copy in the current
@@ -167,10 +170,15 @@ pub enum PullRequestCommand {
 }
 
 /// Arguments for `pull-request submit`: the OBS arm's flags and
-/// the Gitea arm's flags in one set, each arm taking its own.
-/// The required flags are enforced per arm, after the checkout's
-/// backend is known: `--target-project`, `--description` and
-/// `--changes-entry` on OBS; `--base` and `--title` on Gitea.
+/// the Gitea arm's flags in one set, each arm taking its own —
+/// except the submission text, which is one pair on both arms:
+/// `--title`/`--body` is the pull request title and body on
+/// Gitea, and on OBS it composes `--description` (the title as
+/// the headline, the body after a blank line). The required flags
+/// are enforced per arm, after the checkout's backend is known:
+/// `--target-project` and `--changes-entry` on OBS, plus
+/// `--description` or `--title`/`--body`; `--base` and `--title`
+/// on Gitea.
 #[derive(Debug, Args)]
 pub struct SubmitArgs {
     /// The project the request targets: the devel project, or
@@ -183,9 +191,11 @@ pub struct SubmitArgs {
     #[arg(long)]
     target_package: Option<String>,
     /// The request description: one headline, then `- ` lines for
-    /// staging, needs, and rebuilds. OBS only; required there.
-    /// Values starting with `-` are taken literally: a description
-    /// may open with a `- ` bullet.
+    /// staging, needs, and rebuilds. OBS only; required there
+    /// unless `--title` is given (the two are spellings of the
+    /// same text — pass one, not both). Values starting with `-`
+    /// are taken literally: a description may open with a `- `
+    /// bullet.
     #[arg(long, allow_hyphen_values = true)]
     description: Option<String>,
     /// The one `.changes` entry for this submission. It must name
@@ -220,12 +230,17 @@ pub struct SubmitArgs {
     /// branch does not take pull requests.
     #[arg(long)]
     base: Option<String>,
-    /// The pull request title. Gitea only; required there. Values
-    /// starting with `-` are taken literally.
+    /// The submission title. On Gitea the pull request title,
+    /// required there; on OBS the headline of the request
+    /// description, in place of `--description`. Values starting
+    /// with `-` are taken literally.
     #[arg(long, allow_hyphen_values = true)]
     title: Option<String>,
-    /// The pull request body. Gitea only. Values starting with `-`
-    /// are taken literally: the body may open with a `- ` bullet.
+    /// The submission body. On Gitea the pull request body; on
+    /// OBS the text after the headline in the request
+    /// description, in place of `--description` together with
+    /// `--title`. Values starting with `-` are taken literally:
+    /// the body may open with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     body: Option<String>,
     /// Open the pull request as a draft. Gitea only.
