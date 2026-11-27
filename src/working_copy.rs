@@ -8534,6 +8534,10 @@ mod tests {
         );
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
@@ -8597,6 +8601,10 @@ mod tests {
             </directory>"
         );
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
@@ -10133,6 +10141,10 @@ mod tests {
         );
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
@@ -10176,6 +10188,10 @@ mod tests {
             </directory>"
         );
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
