@@ -160,6 +160,9 @@ pub struct WorkingCopy {
     /// recorded at checkout (with the `#branch` fragment when the
     /// server named one). None for an OBS-native checkout, and for
     /// a git-backed checkout recorded before this field existed.
+    /// The SSH-key scoping does not read this record — it reads the
+    /// live `origin` remote, so a re-pointed remote is judged as
+    /// it stands.
     pub scmsync_url: Option<String>,
     /// The branch the scmsync URL's fragment names, when one is
     /// present and non-empty: the branch the checkout tracks, and

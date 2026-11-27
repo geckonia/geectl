@@ -28,6 +28,7 @@ use crate::working_copy::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 /// A pull request, named by a backend-neutral handle. The backend kind is
@@ -2273,9 +2274,10 @@ impl<'a> PullRequestClient<'a> {
     /// from the checkout backend: the OBS arm files a submit
     /// request, the Gitea arm opens a pull request. The caller
     /// passes the filing in backend-neutral form and the token
-    /// for the Gitea pre-filing fetch (`None` when the caller
-    /// resolved none; a live git-backed filing without one fails
-    /// closed). The OBS arm's freshness refusal and the Gitea
+    /// and SSH key for the Gitea pre-filing fetch (`None` when
+    /// the caller resolved none; a live git-backed filing
+    /// without either fails closed). The OBS arm's freshness
+    /// refusal and the Gitea
     /// arm's target verification run before anything files, as
     /// they do from the CLI. Returns what was filed — or would
     /// be filed in dry-run — and the target it resolved, for the
@@ -2285,6 +2287,7 @@ impl<'a> PullRequestClient<'a> {
         wc: &WorkingCopy,
         filing: &SubmitFiling,
         gitea_token: Option<&str>,
+        gitea_ssh_key: Option<&Path>,
         dry_run: &DryRun,
     ) -> Result<SubmitOutcome, GeectlError> {
         match wc.backend {
@@ -2321,10 +2324,14 @@ impl<'a> PullRequestClient<'a> {
                     base: options.base.as_str(),
                     repo_explicit,
                 };
-                let auth = gitea_token.map(|token| GiteaAuth {
-                    token,
-                    url: base_url,
-                });
+                let auth = match (gitea_token, gitea_ssh_key) {
+                    (None, None) => None,
+                    (token, key) => Some(GiteaAuth {
+                        token,
+                        url: base_url,
+                        ssh_key: key,
+                    }),
+                };
                 refuse_not_submittable_git(wc, auth.as_ref(), Some(&verification), dry_run)?;
                 let submitted = self.submit(&target, dry_run)?;
                 Ok(SubmitOutcome { submitted, target })
@@ -7609,7 +7616,7 @@ please fix this</comment></comments>"#,
         );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
-            .submit_from_checkout(&wc, &obs_submit_filing(), None, &DryRun::new(true))
+            .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(true))
             .unwrap();
         assert_eq!(outcome.submitted, None);
         let SubmitTarget::Obs(payload) = &outcome.target else {
@@ -7647,7 +7654,7 @@ please fix this</comment></comments>"#,
             );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
-            .submit_from_checkout(&wc, &obs_submit_filing(), None, &DryRun::new(false))
+            .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(false))
             .unwrap();
         assert_eq!(
             outcome.submitted,
@@ -7686,6 +7693,7 @@ please fix this</comment></comments>"#,
                 &wc,
                 &gitea_submit_filing(),
                 Some("test-token"),
+                None,
                 &DryRun::new(true),
             )
             .unwrap();
@@ -7724,7 +7732,7 @@ please fix this</comment></comments>"#,
             );
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
-            .submit_from_checkout(&wc, &gitea_submit_filing(), None, &DryRun::new(false))
+            .submit_from_checkout(&wc, &gitea_submit_filing(), None, None, &DryRun::new(false))
             .expect_err("a live git-backed filing without a token must fail closed");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err
@@ -7801,6 +7809,7 @@ please fix this</comment></comments>"#,
                 &wc,
                 &gitea_submit_filing(),
                 Some("test-token"),
+                None,
                 &DryRun::new(false),
             )
             .unwrap();

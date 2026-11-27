@@ -19,7 +19,7 @@
 //! coordinate header, then `dry_run:`, then the result line and the
 //! plan.
 
-use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
+use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey};
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -99,41 +99,95 @@ fn obs_client<'a>(
         .map(|client| client.with_debug(debug.clone()))
 }
 
-/// The Gitea credentials for the configured instance: the token
-/// and the instance URL it belongs to. `None` when no token is
-/// configured: a public git-backed checkout needs none, and the
-/// push is what fails closed without one. The URL scopes the token
-/// (see `working_copy::GiteaAuth`): git only sends it to that
-/// instance. With `--instance`, strictly the flagged alias's
-/// variables (see `resolve_gitea_for_instance`), like the Gitea
-/// client — the clone authenticates as the same alias the API
-/// calls use, and a missing alias token fails the call instead of
-/// borrowing the plain token or cloning anonymously.
+/// The Gitea credentials for a git-backed operation: the token
+/// (when one is configured) and the instance URL it belongs to,
+/// plus the SSH key (when one is configured) for checkouts whose
+/// origin is an SSH remote. The key applies only when the
+/// checkout's origin names this instance's host (see
+/// `working_copy::ssh_key_for_origin`); a foreign origin keeps the
+/// agent and the default keys.
+struct GiteaCredentials {
+    token: Option<String>,
+    url: String,
+    ssh_key: Option<PathBuf>,
+}
+
+/// The Gitea credentials for the configured instance. `None` when
+/// neither a token nor a key is configured: a public git-backed
+/// checkout needs neither, and the push is what fails closed
+/// without a token. The URL scopes the token (see
+/// `working_copy::GiteaAuth`): git only sends it to that
+/// instance. The URL is the effective Gitea URL, not the flagged
+/// alias's URL: the working-copy leaves are dual-backend — the
+/// alias URL names the OBS host, while the checkout's git origin
+/// lives on the Gitea host — so the alias URL as the base would
+/// scope the token to the OBS host and withhold the SSH key from
+/// the real origin. With `--instance`, strictly the flagged
+/// alias's variables (see `resolve_gitea_for_instance`), like the
+/// Gitea client — the clone authenticates as the same alias the
+/// API calls use, and a missing alias token fails the call instead
+/// of borrowing the plain token or cloning anonymously. The key
+/// follows the same instance (see `gitea_ssh_key_path`), but it is
+/// additive only: it authenticates the git transport, it does not
+/// replace the token, so an alias with a key but no token still
+/// fails on the missing token before the key is ever consulted.
 fn gitea_auth(
     endpoints: &Endpoints,
     instance: Option<&str>,
-) -> Result<Option<(String, String)>, GeectlError> {
+) -> Result<Option<GiteaCredentials>, GeectlError> {
     let url = endpoints
         .config
         .gitea_url
         .clone()
         .unwrap_or_else(|| DEFAULT_GITEA_URL.to_string());
-    let credentials = match instance {
-        Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, &endpoints.instances)?,
-        None => EnvGiteaAuth::credentials_for_url(&url, &url, &endpoints.instances)?,
+    let token = match instance {
+        Some(alias) => match EnvGiteaAuth::credentials_for_instance(alias, &endpoints.instances)? {
+            Credentials::Bearer { token } => Some(token),
+            _ => None,
+        },
+        None => match EnvGiteaAuth::credentials_for_url(&url, &url, &endpoints.instances)? {
+            Credentials::Bearer { token } => Some(token),
+            _ => None,
+        },
     };
-    match credentials {
-        Credentials::Bearer { token } => Ok(Some((token, url))),
-        _ => Ok(None),
+    let ssh_key = gitea_ssh_key_path(instance, &endpoints.instances)?;
+    if token.is_none() && ssh_key.is_none() {
+        return Ok(None);
     }
+    Ok(Some(GiteaCredentials {
+        token,
+        url,
+        ssh_key,
+    }))
+}
+
+/// The configured Gitea SSH key path for `instance`: the alias's
+/// own variable (`GEECTL_GITEA_SSH_KEY_<ALIAS>`) wins when set,
+/// else the plain variable — the key is a git-transport
+/// credential, not an API credential, so an alias without its own
+/// key keeps using the single configured git key. `None` when
+/// neither is set. A set-but-misconfigured key fails closed.
+pub(crate) fn gitea_ssh_key_path(
+    instance: Option<&str>,
+    instances: &[(String, String)],
+) -> Result<Option<PathBuf>, GeectlError> {
+    let credentials = match instance {
+        Some(alias) => GiteaSshKey::credentials_for_instance(alias, instances)?,
+        None => GiteaSshKey.credentials()?,
+    };
+    Ok(match credentials {
+        Credentials::SshKey { path } => Some(path),
+        _ => None,
+    })
 }
 
 /// The configured Gitea instance as a `working_copy::GiteaAuth`,
-/// when a token is set.
-fn gitea_auth_ref(auth: &Option<(String, String)>) -> Option<working_copy::GiteaAuth<'_>> {
-    auth.as_ref().map(|(token, url)| working_copy::GiteaAuth {
-        token: token.as_str(),
-        url: url.as_str(),
+/// when a token or a key is set.
+fn gitea_auth_ref(auth: &Option<GiteaCredentials>) -> Option<working_copy::GiteaAuth<'_>> {
+    auth.as_ref().map(|creds| working_copy::GiteaAuth {
+        token: creds.token.as_deref(),
+        url: creds.url.as_str(),
+        ssh_key: creds.ssh_key.as_deref(),
     })
 }
 

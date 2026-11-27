@@ -974,7 +974,7 @@ fn submit(
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
                     .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
-                let outcome = client.submit_from_checkout(&wc, &filing, None, &dry_run)?;
+                let outcome = client.submit_from_checkout(&wc, &filing, None, None, &dry_run)?;
                 record_submitted_request(&wc.root, &outcome.submitted);
                 Ok((
                     submit_payload(&outcome.submitted, &dry_run)?,
@@ -1015,8 +1015,24 @@ fn submit(
                 },
             )
             .map(|client| client.with_debug(debug.clone()))?;
+            // The SSH key rides along when one is configured, so
+            // a submit from an SSH-origin checkout authenticates
+            // with it; a misconfigured key fails closed here, like
+            // the token does. Live only: the fetch runs live, so a
+            // dry-run plan must not fail on a key it never uses.
+            let ssh_key = if live {
+                crate::cli_working_copy::gitea_ssh_key_path(instance, &instances)?
+            } else {
+                None
+            };
             let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
-            let outcome = client.submit_from_checkout(&wc, &filing, Some(&token), &dry_run)?;
+            let outcome = client.submit_from_checkout(
+                &wc,
+                &filing,
+                Some(&token),
+                ssh_key.as_deref(),
+                &dry_run,
+            )?;
             record_submitted_pull_request(&wc.root, &outcome.submitted);
             Ok((
                 submit_payload(&outcome.submitted, &dry_run)?,
