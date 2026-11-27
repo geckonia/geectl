@@ -16,11 +16,12 @@
 //! - A submit request targets the DEVEL project, or Factory from
 //!   the recorded devel project and package: a Factory target is
 //!   verified live at filing against the target package meta.
-//! - Filing supersedes every open submit request for the package from
-//!   the authenticated user. [`SrFiling::file`] files the new request
-//!   first, then supersedes each open one with it; the supersede is
-//!   unconditional. The open-request check is also available on its
-//!   own as [`ObsClient::has_open_sr`].
+//! - Filing supersedes the open submit requests for the payload's
+//!   hop — the same source and target — from the authenticated
+//!   user. [`SrFiling::file`] files the new request first, then
+//!   supersedes each open one for that hop with it; the supersede
+//!   is unconditional within the hop. The open-request check is
+//!   also available on its own as [`ObsClient::has_open_sr`].
 //! - The SR description follows the guide's message format: one
 //!   headline (at most 160 characters of prose), then `- ` lines for
 //!   staging, needs, and rebuilds. The library validates the

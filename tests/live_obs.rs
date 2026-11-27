@@ -871,10 +871,12 @@ fn live_refile_supersedes_and_deletes_on_server() {
     );
 }
 
-/// Filing a second submit request for the same package supersedes
-/// the first one: the supersede-all filing leaves one live request.
+/// Filing a second submit request for the same hop supersedes
+/// the first one, and a filing from another branch leaves it open:
+/// the plain filing's supersede is scoped to the payload's hop,
+/// never the whole package.
 #[test]
-fn live_file_supersedes_all_open_srs_on_server() {
+fn live_file_supersedes_only_the_same_hop_open_sr() {
     let Some(base) = live_url() else {
         return;
     };
@@ -887,10 +889,10 @@ fn live_file_supersedes_all_open_srs_on_server() {
         .expect("file the first submit request on the live instance")
         .expect("live filing returns a request id")
         .id;
-    // The second filing comes from a second branch, same target.
-    let source_b = create_source_branch(&client, &package);
+    // The second filing comes from the same branch, same target:
+    // the same hop, so it supersedes the first.
     let filed2 = filing
-        .file(&live_payload(&source_b, &package, &target_project, "2.1"))
+        .file(&live_payload(&source_a, &package, &target_project, "2.1"))
         .expect("file the second submit request on the live instance")
         .expect("live filing returns a request id");
     let id2 = filed2.id;
@@ -921,22 +923,76 @@ fn live_file_supersedes_all_open_srs_on_server() {
         RequestState::New,
         "the second request {id2} must be new"
     );
-    // The old branch deletes now that its request is closed...
-    client
-        .delete_package(&source_a, &package, &DeletePackageOptions::default(), &dry)
-        .expect("delete the superseded branch");
-    assert!(
-        !public_path_exists(&base, &format!("{source_a}/{package}")),
-        "the superseded branch {source_a}/{package} must be gone"
-    );
-    // ...but the new branch is still guarded while its request is open.
+    // The old branch is still guarded while the second request is
+    // open: deleting it names the blocking request.
     let err = client
-        .delete_package(&source_b, &package, &DeletePackageOptions::default(), &dry)
+        .delete_package(&source_a, &package, &DeletePackageOptions::default(), &dry)
         .expect_err("deleting a branch with an open request must be refused");
     assert!(
         format!("{err}").contains(&id2),
         "the refusal must name the blocking request {id2}; got {err}"
     );
+    // A third filing from a second branch, same target, is another
+    // hop: it files without superseding the open second request.
+    let source_b = create_source_branch(&client, &package);
+    let filed3 = filing
+        .file(&live_payload(&source_b, &package, &target_project, "2.2"))
+        .expect("file the third submit request on the live instance")
+        .expect("live filing returns a request id");
+    let id3 = filed3.id;
+    assert!(
+        filed3.superseded.is_empty(),
+        "a filing from another branch must not supersede the open request {id2}"
+    );
+    let still_new = client
+        .show_request(&id2)
+        .expect("read the second request back from the server");
+    assert_eq!(
+        still_new.state.name,
+        RequestState::New,
+        "the second request {id2} must still be new"
+    );
+    // Decline both open requests. A declined request still blocks
+    // the delete guard — the server's package-delete callbacks
+    // touch declined requests too — so the plain delete is still
+    // refused, and the cleanup deletes force.
+    client
+        .decline_request(&id2, "declined by the geectl live test", &dry)
+        .expect("decline the second request");
+    client
+        .decline_request(&id3, "declined by the geectl live test", &dry)
+        .expect("decline the third request");
+    let err = client
+        .delete_package(&source_a, &package, &DeletePackageOptions::default(), &dry)
+        .expect_err("deleting a branch with a declined request must still be refused");
+    assert!(
+        format!("{err}").contains(&id2),
+        "the refusal must name the declined request {id2}; got {err}"
+    );
+    client
+        .delete_package(
+            &source_a,
+            &package,
+            &DeletePackageOptions {
+                force: true,
+                ..Default::default()
+            },
+            &dry,
+        )
+        .expect("delete the first branch");
+    wait_until_gone(&base, &format!("{source_a}/{package}"));
+    client
+        .delete_package(
+            &source_b,
+            &package,
+            &DeletePackageOptions {
+                force: true,
+                ..Default::default()
+            },
+            &dry,
+        )
+        .expect("delete the second branch");
+    wait_until_gone(&base, &format!("{source_b}/{package}"));
 }
 
 /// Accept-time cleanup: a request filed with the default cleanup

@@ -10,16 +10,20 @@ use crate::auth::Credentials;
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_scmsync_url, validate_gitea_name, GiteaClient, GiteaComment, GiteaIssue,
-    GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState, GiteaReview,
-    GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
+    parse_gitea_repo, parse_scmsync_url, validate_gitea_base, validate_gitea_name, GiteaClient,
+    GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
+    GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
 };
 use crate::http::HttpClient;
 use crate::obs::request::{
     validate_request_id, AcceptCleanup, AcceptCleanupOutcome, ForwardActionResult, ForwardResult,
     Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
 };
-use crate::obs::{DryRun, InstanceBuildResults, ObsClient, SrFiling, SrPayload};
+use crate::obs::{CveId, DryRun, InstanceBuildResults, ObsClient, SrFiling, SrPayload};
+use crate::working_copy::{
+    current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
+    GitTargetVerification, GiteaAuth, WorkingCopy,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -841,8 +845,8 @@ pub enum SubmitTarget {
 }
 
 /// A filed submission: the handle, plus the handles it superseded.
-/// The OBS arm supersedes every open submit request for the
-/// package from the authenticated user when it files, so the
+/// The OBS arm supersedes the open submit requests for the filed
+/// payload's hop from the authenticated user when it files, so the
 /// caller learns which requests died; the Gitea arm creates
 /// without superseding, so its list is empty. In dry-run there is
 /// no submission at all (`submit` returns `None`).
@@ -852,6 +856,81 @@ pub struct Submitted {
     pub reference: PullRequestRef,
     /// The handles superseded with it, in supersede order.
     pub superseded: Vec<PullRequestRef>,
+    /// The submit-time provenance of a filed Gitea pull request:
+    /// the source and base it was filed from, and the instance it
+    /// was filed on. `None` on an OBS filing — the OBS cleanup
+    /// verifies against the live request's submit actions instead —
+    /// and when the create answer names no repos.
+    pub provenance: Option<SubmittedProvenance>,
+}
+
+/// The submit-time provenance of a filed Gitea pull request: the
+/// coordinates `pull-request cleanup` verifies the recorded pull
+/// request against before wiping the checkout's build roots. The
+/// source and base come from the create answer, so a checkout
+/// re-pointed after filing cannot launder another pull request
+/// into the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedProvenance {
+    /// The fork repo the pull request was filed from (`owner/repo`).
+    pub source_repo: String,
+    /// The branch the pull request was filed from.
+    pub source_branch: String,
+    /// The repo the pull request targets (`owner/repo`).
+    pub base_repo: String,
+    /// The branch the pull request targets.
+    pub base_branch: String,
+    /// The Gitea instance base URL the pull request was filed on.
+    pub instance: String,
+}
+
+/// What to file, in backend-neutral form: every field a filing
+/// can carry, each arm taking what it needs and refusing the
+/// other's. The OBS arm needs the target project, the
+/// description, and the changes entry; the Gitea arm needs the
+/// title. The checkout supplies the rest — the source for OBS,
+/// the origin and branches for Gitea.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubmitFiling {
+    /// The project the request targets. OBS only.
+    pub target_project: Option<String>,
+    /// The package in the target project. OBS only; the checkout
+    /// package when unset.
+    pub target_package: Option<String>,
+    /// The request description. OBS only.
+    pub description: Option<String>,
+    /// The one `.changes` entry for this submission. OBS only.
+    pub changes_entry: Option<String>,
+    /// A CVE this submission claims to fix. OBS only.
+    pub cve: Vec<String>,
+    /// Keep the source branch on accept instead of deleting it.
+    /// OBS only.
+    pub without_cleanup: bool,
+    /// The repo to open the pull request in (`owner/repo`).
+    /// Gitea only.
+    pub repo: Option<String>,
+    /// The branch the change comes from. Gitea only.
+    pub head: Option<String>,
+    /// The branch the pull request targets. Gitea only.
+    pub base: Option<String>,
+    /// The pull request title. Gitea only.
+    pub title: Option<String>,
+    /// The pull request body. Gitea only.
+    pub body: Option<String>,
+    /// Open the pull request as a draft. Gitea only.
+    pub draft: bool,
+}
+
+/// What `submit_from_checkout` filed — or would file in
+/// dry-run: the submission (`None` in dry-run) and the target
+/// it resolved from the checkout, for the caller to render the
+/// plan from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    /// The filed submission, `None` in dry-run.
+    pub submitted: Option<Submitted>,
+    /// The target the checkout resolved to.
+    pub target: SubmitTarget,
 }
 
 /// The uniform pull-request client: one interface over the OBS and
@@ -1306,14 +1385,9 @@ impl<'a> PullRequestClient<'a> {
                 let pr = gitea.pr_edit(owner, repo, *number, title, body, dry_run)?;
                 match pr {
                     Some(pr) => {
-                        let (reviews, reviews_error) =
-                            match gitea.pr_reviews(owner, repo, *number) {
-                                Ok(reviews) => (reviews, None),
-                                Err(err) => (Vec::new(), Some(err.to_string())),
-                            };
-                        let mut pull_request =
+                        let reviews = gitea.pr_reviews(owner, repo, *number)?;
+                        let pull_request =
                             PullRequest::from_gitea(owner, repo, &pr, &reviews)?;
-                        pull_request.reviews_error = reviews_error;
                         Ok(Some(pull_request))
                     }
                     None => Ok(None),
@@ -1571,7 +1645,8 @@ impl<'a> PullRequestClient<'a> {
                     ));
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
-                let outcome = self.merge(reference, options.comment, None, options.force, dry_run)?;
+                let outcome =
+                    self.merge(reference, options.comment, None, options.force, dry_run)?;
                 // The cleanup runs with its own dry-run mode so its
                 // plan lines stay with the cleanup outcome, like
                 // the accept-time cleanup's — never in the merge's
@@ -2065,11 +2140,11 @@ impl<'a> PullRequestClient<'a> {
 
     /// File a submission and return the filed handle plus the
     /// handles it superseded. The OBS arm files the payload —
-    /// superseding every open submit request for the package from
-    /// the authenticated user — and the Gitea arm creates the pull
-    /// request. `None` in dry-run: nothing was filed. The caller
-    /// builds the target from the checkout: the backend kind
-    /// recorded there decides the arm.
+    /// superseding the open submit requests for the payload's hop
+    /// from the authenticated user — and the Gitea arm creates the
+    /// pull request. `None` in dry-run: nothing was filed. The
+    /// caller builds the target from the checkout: the backend
+    /// kind recorded there decides the arm.
     pub fn submit(
         &self,
         target: &SubmitTarget,
@@ -2094,6 +2169,7 @@ impl<'a> PullRequestClient<'a> {
                 Ok(Some(Submitted {
                     reference: PullRequestRef::Obs(id),
                     superseded,
+                    provenance: None,
                 }))
             }
             SubmitTarget::Gitea {
@@ -2106,6 +2182,22 @@ impl<'a> PullRequestClient<'a> {
                 let Some(created) = created else {
                     return Ok(None);
                 };
+                // The create answer pins the filing's provenance:
+                // the fork and branch the pull request came from,
+                // the repo and branch it targets, and the instance
+                // it was filed on. A create answer naming no repos
+                // records no provenance, so the cleanup refuses the
+                // record instead of trusting it.
+                let provenance = match (&created.head.repo, &created.base.repo) {
+                    (Some(head_repo), Some(base_repo)) => Some(SubmittedProvenance {
+                        source_repo: head_repo.full_name.clone(),
+                        source_branch: created.head.branch.clone(),
+                        base_repo: base_repo.full_name.clone(),
+                        base_branch: created.base.branch.clone(),
+                        instance: gitea.base_url().to_string(),
+                    }),
+                    _ => None,
+                };
                 Ok(Some(Submitted {
                     reference: PullRequestRef::Gitea {
                         owner: owner.clone(),
@@ -2113,7 +2205,71 @@ impl<'a> PullRequestClient<'a> {
                         number: created.number,
                     },
                     superseded: Vec::new(),
+                    provenance,
                 }))
+            }
+        }
+    }
+
+    /// File a submission from the checkout, resolving the arm
+    /// from the checkout backend: the OBS arm files a submit
+    /// request, the Gitea arm opens a pull request. The caller
+    /// passes the filing in backend-neutral form and the token
+    /// for the Gitea pre-filing fetch (`None` when the caller
+    /// resolved none; a live git-backed filing without one fails
+    /// closed). The OBS arm's freshness refusal and the Gitea
+    /// arm's target verification run before anything files, as
+    /// they do from the CLI. Returns what was filed — or would
+    /// be filed in dry-run — and the target it resolved, for the
+    /// caller to render the plan from.
+    pub fn submit_from_checkout(
+        &self,
+        wc: &WorkingCopy,
+        filing: &SubmitFiling,
+        gitea_token: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<SubmitOutcome, GeectlError> {
+        match wc.backend {
+            Backend::Obs => {
+                let target = obs_submit_target(wc, filing)?;
+                let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                refuse_not_submittable_obs(wc, obs)?;
+                let submitted = self.submit(&target, dry_run)?;
+                Ok(SubmitOutcome { submitted, target })
+            }
+            Backend::Git => {
+                let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                let base_url = gitea.base_url();
+                validate_gitea_base(base_url)?;
+                let parts = git_submit_parts(wc, filing, base_url)?;
+                let repo_explicit = parts.repo.is_some();
+                let target = resolve_git_submit_target(parts, gitea)?;
+                let SubmitTarget::Gitea {
+                    owner,
+                    repo,
+                    options,
+                } = &target
+                else {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        "the resolved git submit target is not a Gitea target",
+                    ));
+                };
+                let verification = GitTargetVerification {
+                    client: gitea,
+                    instance_url: base_url,
+                    owner: owner.as_str(),
+                    repo: repo.as_str(),
+                    base: options.base.as_str(),
+                    repo_explicit,
+                };
+                let auth = gitea_token.map(|token| GiteaAuth {
+                    token,
+                    url: base_url,
+                });
+                refuse_not_submittable_git(wc, auth.as_ref(), Some(&verification), dry_run)?;
+                let submitted = self.submit(&target, dry_run)?;
+                Ok(SubmitOutcome { submitted, target })
             }
         }
     }
@@ -2127,11 +2283,7 @@ impl<'a> PullRequestClient<'a> {
     /// it must not abort the forward or the cleanup that follow.
     /// The failure goes on the debug channel too, so a queue
     /// reading the debug log sees it.
-    fn status_after_act(
-        &self,
-        reference: &PullRequestRef,
-        dry_run: &DryRun,
-    ) -> ActOutcome {
+    fn status_after_act(&self, reference: &PullRequestRef, dry_run: &DryRun) -> ActOutcome {
         if dry_run.enabled() {
             return ActOutcome {
                 status: None,
@@ -2857,6 +3009,381 @@ pub fn build_comment_body(
     lines.join("\n")
 }
 
+// ---------- Filing targets ----------
+// The filing-target builders behind `submit_from_checkout`:
+// the OBS target and the Gitea target in two phases, from the
+// backend-neutral filing and the checkout.
+
+/// The OBS filing target from the filing: the foreign
+/// (Gitea) flags are refused, the required flags are named, the
+/// CVEs are parsed. The source is the checkout itself.
+pub(crate) fn obs_submit_target(
+    wc: &WorkingCopy,
+    filing: &SubmitFiling,
+) -> Result<SubmitTarget, GeectlError> {
+    refuse_gitea_flags(filing)?;
+    let target_project = filing.target_project.as_deref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--target-project is required to file an OBS submit request",
+        )
+    })?;
+    let description = filing.description.as_deref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--description is required to file an OBS submit request",
+        )
+    })?;
+    let changes_entry = filing.changes_entry.as_deref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--changes-entry is required to file an OBS submit request",
+        )
+    })?;
+    let mut cves = Vec::new();
+    for value in &filing.cve {
+        cves.push(CveId::parse(value)?);
+    }
+    let mut payload = SrPayload::new(
+        &wc.project,
+        &wc.package,
+        target_project,
+        filing.target_package.as_deref().unwrap_or(&wc.package),
+        description,
+        changes_entry,
+        &cves,
+    )?;
+    if filing.without_cleanup {
+        payload = payload.without_cleanup();
+    }
+    Ok(SubmitTarget::Obs(payload))
+}
+
+/// Refuse the Gitea arm's flags on an OBS-native checkout: each
+/// names what applies instead, so the agent sees the OBS spelling.
+fn refuse_gitea_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
+    if filing.repo.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--repo does not apply to an OBS-native checkout: an OBS submit request targets a project, not a Gitea repo",
+        ));
+    }
+    if filing.head.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--head does not apply to an OBS-native checkout: the request files the checkout as it stands",
+        ));
+    }
+    if filing.base.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--base does not apply to an OBS-native checkout: the target is --target-project",
+        ));
+    }
+    if filing.title.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--title does not apply to an OBS-native checkout: the request takes --description",
+        ));
+    }
+    if filing.body.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--body does not apply to an OBS-native checkout: the request takes --description",
+        ));
+    }
+    if filing.draft {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--draft does not apply to an OBS-native checkout: OBS has no draft requests",
+        ));
+    }
+    Ok(())
+}
+
+/// The parts of a Gitea filing target the checkout already
+/// knows, before any API read: the target repo when the flags name
+/// it (else the origin, for the parent resolution), the head, the
+/// base when the flags or the checkout name it (else the target's
+/// default branch), and the fork remote when the checkout has one.
+/// Built before any credential
+/// resolution, so an invalid flag fails as InvalidInput whether or
+/// not credentials are configured.
+#[derive(Debug)]
+pub(crate) struct GitSubmitParts {
+    /// The target repo when `--repo` names it; None when it must
+    /// default to the origin's parent.
+    pub(crate) repo: Option<(String, String)>,
+    /// The origin repo, when it was read: always, for the head
+    /// qualification in phase two — a bare head names a branch on
+    /// the fork, and only the origin says which fork that is,
+    /// except when the origin is the target repo itself, where
+    /// the `fork` remote says so. None
+    /// when `--repo` was explicit and the checkout carries no
+    /// readable origin; the target verification re-reads the origin
+    /// before anything files, so an unreadable origin is refused
+    /// there, not silently filed bare.
+    pub(crate) origin: Option<(String, String)>,
+    /// The fork repo, when the checkout has a `fork` remote: the
+    /// head lives on it when the origin is the target repo itself
+    /// — a bare head names a branch on the fork, and only the fork
+    /// says which fork that is. None when the checkout carries no
+    /// `fork` remote; the target verification re-reads the fork
+    /// before anything files, so an unreadable fork is refused
+    /// there, not silently filed bare.
+    pub(crate) fork: Option<(String, String)>,
+    /// The branch the change comes from.
+    pub(crate) head: String,
+    /// The target branch when the flags or the checkout's scmsync
+    /// branch name it; None when it must default to the target
+    /// repo's default branch.
+    pub(crate) base: Option<String>,
+    /// The pull request title.
+    pub(crate) title: String,
+    /// The pull request body.
+    pub(crate) body: Option<String>,
+    /// Open the pull request as a draft.
+    pub(crate) draft: bool,
+}
+
+/// The Gitea filing target from the filing, phase one: the
+/// foreign (OBS) flags are refused, the required flags are named,
+/// and what the checkout already knows is resolved — the repo from
+/// `--repo` or the origin remote, the head from `--head` or the
+/// current branch, the base from `--base` or the checkout's
+/// scmsync branch, and the fork from the checkout's `fork` remote
+/// when it has one. The origin is read whether or not `--repo`
+/// names the target: the default path resolves the parent from
+/// it, and the explicit path qualifies the head with it (phase
+/// two). The `factory` base is refused here when it is already
+/// known; a defaulted base is refused in phase two.
+pub(crate) fn git_submit_parts(
+    wc: &WorkingCopy,
+    filing: &SubmitFiling,
+    instance_url: &str,
+) -> Result<GitSubmitParts, GeectlError> {
+    refuse_obs_flags(filing)?;
+    // The origin is read in both paths: the default path needs it
+    // to resolve the parent, and the explicit path needs it to
+    // qualify the head (phase two) — a bare head lives on the
+    // fork, and only the origin names the fork. With an explicit
+    // `--repo` the origin is best-effort: a checkout without a
+    // readable origin still reaches the named target, and the
+    // target verification re-reads the origin before anything
+    // files, so an unreadable origin is refused there.
+    let (repo, origin) = match &filing.repo {
+        Some(repo) => (
+            Some(parse_gitea_repo(repo)?),
+            origin_repo(wc, instance_url).ok(),
+        ),
+        None => {
+            let origin = origin_repo(wc, instance_url)?;
+            (None, Some(origin))
+        }
+    };
+    // The fork remote is read best-effort, like the origin under
+    // an explicit `--repo`: it only matters when the origin is the
+    // target repo itself — a pool checkout files its head from the
+    // fork — and the target verification re-reads it before
+    // anything files, so an unreadable fork is refused there.
+    let fork = crate::working_copy::fork_repo(wc, instance_url).ok();
+    let head = match &filing.head {
+        Some(head) => head.clone(),
+        None => current_branch(wc)?,
+    };
+    let base = match &filing.base {
+        Some(base) => Some(base.clone()),
+        None => wc.scmsync_branch.clone(),
+    };
+    if let Some(base) = &base {
+        refuse_factory_base(base)?;
+    }
+    let title = filing.title.as_deref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--title is required to open a Gitea pull request",
+        )
+    })?;
+    Ok(GitSubmitParts {
+        repo,
+        origin,
+        fork,
+        head,
+        base,
+        title: title.to_string(),
+        body: filing.body.clone(),
+        draft: filing.draft,
+    })
+}
+
+/// Refuse a pull request onto the `factory` branch: it does not
+/// take pull requests. The Factory leg is an OBS submit request,
+/// never a Gitea PR — the devel branch takes the PR instead. The
+/// match is case-insensitive: the rule names the Factory leg, not
+/// a case-sensitive branch spelling, so `Factory` is refused like
+/// `factory`.
+fn refuse_factory_base(base: &str) -> Result<(), GeectlError> {
+    if base.eq_ignore_ascii_case("factory") {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "the factory branch does not take pull requests: target the devel branch with --base instead, and file the Factory leg as an OBS submit request (`geectl request file`)",
+        ));
+    }
+    Ok(())
+}
+
+/// Qualify a bare head with the fork owner: Gitea resolves a bare
+/// head against the base repo, so a bare branch that also exists
+/// on the target would file from the target's branch, and one
+/// that does not fails head-not-found. A head the caller already
+/// qualified (`owner:branch`) passes through untouched.
+fn qualify_head(head: &str, owner: &str) -> String {
+    if head.contains(':') {
+        head.to_string()
+    } else {
+        format!("{owner}:{head}")
+    }
+}
+
+/// The Gitea filing target from the filing, phase two: the
+/// repo defaults to the origin's parent (resolved via `repo_get`
+/// on the origin) and the base to the target repo's default branch
+/// (via `repo_get`, only when the checkout carries no scmsync
+/// branch). The head is qualified with the origin owner
+/// (`owner:branch`) whenever the target is not the origin repo;
+/// when the origin is the target repo itself, the head qualifies
+/// with the checkout's `fork` remote owner instead (bare when
+/// there is no fork remote): Gitea resolves a bare head against
+/// the base repo, so a bare
+/// branch that also exists on the target would file from the
+/// target's branch — or fail head-not-found when it does not. A
+/// parentless origin is not a fork and names no target; a default
+/// branch of `factory` is refused like an explicit one.
+pub(crate) fn resolve_git_submit_target(
+    parts: GitSubmitParts,
+    gitea: &GiteaClient,
+) -> Result<SubmitTarget, GeectlError> {
+    // Destructured up front: the target resolution moves `repo`,
+    // `origin` and `base` out of the parts in turn, and the head
+    // qualification below still needs the origin and the head.
+    let GitSubmitParts {
+        repo,
+        origin,
+        fork,
+        head,
+        base,
+        title,
+        body,
+        draft,
+    } = parts;
+    let (owner, repo) = match repo {
+        Some(repo) => repo,
+        None => {
+            // Unreachable by construction — `git_submit_parts`
+            // sets exactly one of `repo`/`origin` — but kept as a
+            // defensive error rather than an unwrap: a parts value
+            // built any other way must not panic here.
+            let (origin_owner, origin_repo) = origin.as_ref().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    "the submit target has no repo and no origin to resolve it from",
+                )
+            })?;
+            let origin = gitea.repo_get(origin_owner, origin_repo)?;
+            let parent = origin.parent.as_ref().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the checkout's origin {origin_owner}/{origin_repo} is not a fork on this instance: pass --repo to name the repo the pull request goes to"
+                    ),
+                )
+            })?;
+            (parent.owner.login.clone(), parent.name.clone())
+        }
+    };
+    let base = match base {
+        Some(base) => base,
+        None => {
+            let target = gitea.repo_get(&owner, &repo)?;
+            refuse_factory_base(&target.default_branch)?;
+            target.default_branch
+        }
+    };
+    // The head lives on the fork: qualify it with the origin
+    // owner whenever the target is not the origin repo. When the
+    // origin is the target repo itself, the head lives on the
+    // checkout's `fork` remote instead, so it qualifies with the
+    // fork owner; without a fork remote there is no owner to
+    // qualify with and the head stays bare. Without a readable
+    // origin there is no fork owner to qualify with either. The
+    // target verification re-reads the origin and the fork before
+    // anything files, so a bare head in those cases never files
+    // unqualified.
+    let head = match &origin {
+        Some((origin_owner, origin_repo))
+            if !(origin_owner.eq_ignore_ascii_case(&owner)
+                && origin_repo.eq_ignore_ascii_case(&repo)) =>
+        {
+            qualify_head(&head, origin_owner)
+        }
+        Some(_) => match &fork {
+            Some((fork_owner, _)) => qualify_head(&head, fork_owner),
+            None => head,
+        },
+        None => head,
+    };
+    let mut options = PrCreateOptions::new(&head, &base, &title)?;
+    options.body = body;
+    options.draft = draft;
+    Ok(SubmitTarget::Gitea {
+        owner,
+        repo,
+        options,
+    })
+}
+
+/// Refuse the OBS arm's flags on a git-backed checkout: each names
+/// what applies instead, so the agent sees the Gitea spelling.
+fn refuse_obs_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
+    if filing.target_project.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--target-project does not apply to a git-backed checkout: the pull request goes to --repo",
+        ));
+    }
+    if filing.target_package.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--target-package does not apply to a git-backed checkout: the pull request files the whole branch",
+        ));
+    }
+    if filing.description.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--description does not apply to a git-backed checkout: the pull request takes --title and --body",
+        ));
+    }
+    if filing.changes_entry.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--changes-entry does not apply to a git-backed checkout: OBS-only",
+        ));
+    }
+    if !filing.cve.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--cve does not apply to a git-backed checkout: OBS-only",
+        ));
+    }
+    if filing.without_cleanup {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--without-cleanup does not apply to a git-backed checkout: OBS-only",
+        ));
+    }
+    Ok(())
+}
+
 /// The missing-OBS-arm error: the read needs OBS credentials.
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
@@ -3517,9 +4044,7 @@ mod tests {
             states: vec![PullRequestStatus::Closed],
             ..Default::default()
         };
-        assert!(query
-            .validate_states(&[PullRequestBackend::Gitea])
-            .is_ok());
+        assert!(query.validate_states(&[PullRequestBackend::Gitea]).is_ok());
     }
 
     #[test]
@@ -3682,7 +4207,10 @@ mod tests {
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
         let client = PullRequestClient::new(Some(&obs), Some(&gitea));
-        let summaries = client.search(&PullRequestSearch::default()).unwrap().summaries;
+        let summaries = client
+            .search(&PullRequestSearch::default())
+            .unwrap()
+            .summaries;
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
         assert_eq!(
@@ -4583,7 +5111,6 @@ mod tests {
         assert_eq!(pr.description, "A test PR body.");
         assert_eq!(pr.author, "scarabeusiv");
         assert!(pr.reviews.is_empty());
-        assert_eq!(pr.reviews_error, None);
         let patches = http.patch_calls();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].1, r#"{"title":"New title","body":"New body."}"#);
@@ -4612,10 +5139,10 @@ mod tests {
     }
 
     #[test]
-    fn edit_gitea_reads_the_pr_when_the_reviews_re_read_fails() {
-        // The reviews are enrichment: when their fetch fails the
-        // edit still returns the PR, with no reviews and the error
-        // recorded, instead of failing the whole edit.
+    fn edit_gitea_fails_when_the_reviews_re_read_fails() {
+        // The returned PR always carries its reviews: when their
+        // fetch fails the edit fails, instead of returning the PR
+        // with no reviews and the error recorded.
         let http = FakeHttp::new()
             .with_patch(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
@@ -4626,16 +5153,10 @@ mod tests {
                 ErrorKind::NetworkError,
             );
         let gitea = gitea_client(&http);
-        let pr = act_client(None, Some(&gitea))
+        let err = act_client(None, Some(&gitea))
             .edit(&gitea_ref(), Some("New title"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
-        assert_eq!(pr.title, "change_review_state");
-        assert!(pr.reviews.is_empty());
-        assert_eq!(
-            pr.reviews_error.as_deref(),
-            Some("network_error: a network error occurred (canned GET error for https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50)")
-        );
+            .expect_err("a failed reviews re-read must fail the edit");
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
         let patches = http.patch_calls();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].1, r#"{"title":"New title"}"#);
@@ -4661,7 +5182,6 @@ mod tests {
         assert_eq!(pr.reviews[0].reviewer, "plusky");
         assert_eq!(pr.reviews[0].state, OpinionState::Approved);
         assert_eq!(pr.reviews[0].comment, "Looks good.");
-        assert_eq!(pr.reviews_error, None);
     }
 
     #[test]
@@ -5283,7 +5803,9 @@ please fix this</comment></comments>"#,
             .merge(&gitea_ref(), None, None, false, &DryRun::new(false))
             .unwrap();
         assert!(outcome.status.is_none());
-        let err = outcome.reread_error.expect("the re-read failure is folded in");
+        let err = outcome
+            .reread_error
+            .expect("the re-read failure is folded in");
         assert!(
             err.contains("pulls/122/reviews"),
             "the folded error must name the failing reviews read; got {err}"
@@ -5546,7 +6068,10 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .decline(&gitea_ref(), Some("Not now."), &DryRun::new(false))
             .expect_err("a failed close must fail the decline");
-        assert!(err.to_string().contains("no canned PATCH response"), "{err}");
+        assert!(
+            err.to_string().contains("no canned PATCH response"),
+            "{err}"
+        );
         // No outcome comment is posted, and nothing is re-read:
         // the close PATCH was attempted once and failed.
         assert!(http.post_calls().is_empty());
@@ -5846,7 +6371,9 @@ please fix this</comment></comments>"#,
     fn submit_obs_live_returns_the_handle_and_the_superseded() {
         let http = FakeHttp::new();
         let obs = obs_client(&http);
-        let search_url = obs.search_url("foo").unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get(
                 &search_url,
@@ -6852,9 +7379,11 @@ please fix this</comment></comments>"#,
                 .output()
                 .unwrap()
         };
-        assert!(git(&["init", "--bare", "-b", "main", bare.to_str().unwrap()])
-            .status
-            .success());
+        assert!(
+            git(&["init", "--bare", "-b", "main", bare.to_str().unwrap()])
+                .status
+                .success()
+        );
         assert!(git(&["push", "--quiet", bare.to_str().unwrap(), "main"])
             .status
             .success());
@@ -6943,6 +7472,4 @@ please fix this</comment></comments>"#,
         assert!(posts[0].1.contains("\"head\":\"scarabeus_iv:main\""));
         assert!(posts[0].1.contains("\"title\":\"Update foo\""));
     }
-
-
 }
