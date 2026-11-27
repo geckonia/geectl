@@ -123,9 +123,20 @@ fn run(
         Some(Command::Add { files }) => geectl::cli_working_copy::add(&files, debug, cli.live)?,
         Some(Command::Rm { files }) => geectl::cli_working_copy::rm(&files, debug, cli.live)?,
         Some(Command::Addremove) => geectl::cli_working_copy::addremove(debug, cli.live)?,
-        Some(Command::Commit { message, noservice }) => {
-            geectl::cli_working_copy::commit(&message, noservice, debug, cli.live, instance)?
-        }
+        Some(Command::Commit {
+            message,
+            noservice,
+            no_local_services,
+            no_server_services,
+        }) => geectl::cli_working_copy::commit(
+            &message,
+            noservice,
+            no_local_services,
+            no_server_services,
+            debug,
+            cli.live,
+            instance,
+        )?,
         Some(Command::Pull) => geectl::cli_working_copy::pull(debug, cli.live, instance)?,
         Some(Command::Resolve) => geectl::cli_working_copy::resolve(debug, cli.live)?,
         Some(Command::Prjconf { command }) => {
@@ -895,6 +906,25 @@ fn real_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_no_service_flag_and_legacy_alias_parse() {
+        // `--no-service` is the canonical spelling; `--noservice`
+        // stays as a hidden alias.
+        for flag in ["--no-service", "--noservice"] {
+            let cli = Cli::parse_from(["geectl", "commit", "--message", "test", flag]);
+            assert!(
+                matches!(
+                    cli.command,
+                    Some(Command::Commit {
+                        noservice: true,
+                        ..
+                    })
+                ),
+                "{flag} should set noservice"
+            );
+        }
+    }
 
     #[test]
     fn version_payload_is_json_with_name_and_version() {

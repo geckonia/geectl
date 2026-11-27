@@ -368,7 +368,7 @@ the directory name); without a package it writes one working copy
 per package in the project, multibuild flavors collapsing onto the
 base package. The rest open the checkout found there. `commit`
 runs the source services and `pre_checkin.sh` before sending, with
-`--noservice` skipping that gate. The base record lives in the checkout's git
+`--no-service` skipping that gate. The base record lives in the checkout's git
 config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 `geectl.backend`, `geectl.base-rev`, `geectl.base-srcmd5`).
 
@@ -379,7 +379,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl add <FILES>...` — Stage files for commit.
 - `geectl rm <FILES>...` — Remove files from the working copy.
 - `geectl addremove` — Stage new files and worktree deletions.
-- `geectl commit --message <MESSAGE>` — Commit the staged changes; key flags: --noservice
+- `geectl commit --message <MESSAGE>` — Commit the staged changes; key flags: --no-service
 - `geectl pull` — Pull a linked package to the link target's latest revision.
 - `geectl resolve` — Stage the resolved files and continue a stopped rebase.
 
