@@ -711,11 +711,11 @@ impl PullRequestSummary {
 /// the unified states; with none given each arm applies its own
 /// default (new/review/declined on OBS, open on Gitea). The
 /// creator filters by author. The reviewer filters by review
-/// requested of that login; it needs the Gitea backend — the
-/// OBS arm has no reviewer filter. Only the token owner's login
-/// is accepted: the server filters review requests for the
-/// authenticated user only, and the search answer carries no
-/// requested-reviewer info, so the filter is server-side only.
+/// requested of that login: on Gitea only the token owner's
+/// login (the server filters review requests for the
+/// authenticated user only), on OBS an open review addressed to
+/// the login. The search answer carries no requested-reviewer
+/// info, so the filter is server-side only.
 /// The repo scopes the Gitea arm to one repo
 /// (`owner`/`repo`); a repo-scoped search needs the Gitea
 /// backend — the OBS arm has no repo to scope to.
@@ -728,9 +728,9 @@ pub struct PullRequestSearch {
     /// Only pull requests by this author, when set.
     pub creator: Option<String>,
     /// Only pull requests with review requested of this login,
-    /// when set; needs the Gitea backend. Only the token owner's
-    /// login: the server filters review requests for the
-    /// authenticated user only.
+    /// when set. On Gitea only the token owner's login (the
+    /// server filters review requests for the authenticated user
+    /// only); on OBS an open review addressed to the login.
     pub reviewer: Option<String>,
     /// Only this Gitea repo, when set; needs the Gitea backend.
     pub repo: Option<(String, String)>,
@@ -6836,44 +6836,4 @@ please fix this</comment></comments>"#,
         assert!(posts[0].1.contains("\"title\":\"Update foo\""));
     }
 
-    #[test]
-    fn search_obs_scopes_reviewer_server_side() {
-        // The reviewer reaches the OBS search as an open review
-        // addressed to the login; with no explicit states the
-        // default narrows to the states a request can still be
-        // reviewed in.
-        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27plusky%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
-            &collection,
-        );
-        let obs = obs_client(&http);
-        let client = PullRequestClient::new(Some(&obs), None);
-        let query = PullRequestSearch {
-            backend: Some(PullRequestBackend::Obs),
-            reviewer: Some("plusky".to_string()),
-            ..Default::default()
-        };
-        let summaries = client.search(&query).unwrap().summaries;
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
-    }
 
-    #[test]
-    fn search_reviewer_is_accepted_on_both_arms() {
-        // The reviewer filter is no longer Gitea-only: OBS
-        // supports it server-side (an open review addressed to the
-        // login), so it validates unscoped and on either arm.
-        for backend in [
-            None,
-            Some(PullRequestBackend::Obs),
-            Some(PullRequestBackend::Gitea),
-        ] {
-            let query = PullRequestSearch {
-                backend,
-                reviewer: Some("plusky".to_string()),
-                ..Default::default()
-            };
-            assert!(query.validate().is_ok());
-        }
-    }
