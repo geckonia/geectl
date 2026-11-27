@@ -4647,6 +4647,9 @@ mod tests {
                 "--full",
             ])
             .is_err());
+    }
+
+    #[test]
     fn clap_old_flag_spellings_still_parse() {
         match parse_build(&["build-log", "p", "k", "r", "a", "--lastsucceeded"]) {
             BuildCommand::BuildLog { lastsucceeded, .. } => assert!(lastsucceeded),
