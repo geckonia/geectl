@@ -2409,11 +2409,11 @@ fn live_pull_request_merge_round_trip() {
     let (id, _) = file_live_request(&client, "2.0");
     let dry = DryRun::new(false);
     let reference = PullRequestRef::Obs(id.parse().expect("a filed request id is numeric"));
-    let status = PullRequestClient::new(Some(&client), None)
+    let outcome = PullRequestClient::new(Some(&client), None)
         .merge(&reference, Some("Merging."), None, false, &dry)
-        .expect("typed merge merges the request")
-        .expect("a live merge returns the status");
-    assert_eq!(status, PullRequestStatus::Merged);
+        .expect("typed merge merges the request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+    assert_eq!(outcome.reread_error, None);
     let request = client
         .show_request(&id)
         .expect("read the merged request back from the server");
@@ -2431,11 +2431,11 @@ fn live_pull_request_decline_round_trip() {
     let (id, _) = file_live_request(&client, "2.0");
     let dry = DryRun::new(false);
     let reference = PullRequestRef::Obs(id.parse().expect("a filed request id is numeric"));
-    let status = PullRequestClient::new(Some(&client), None)
+    let outcome = PullRequestClient::new(Some(&client), None)
         .decline(&reference, Some("Not now."), &dry)
-        .expect("typed decline declines the request")
-        .expect("a live decline returns the status");
-    assert_eq!(status, PullRequestStatus::Declined);
+        .expect("typed decline declines the request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Declined));
+    assert_eq!(outcome.reread_error, None);
     let request = client
         .show_request(&id)
         .expect("read the declined request back from the server");
@@ -2453,11 +2453,11 @@ fn live_pull_request_withdraw_round_trip() {
     let (id, _) = file_live_request(&client, "2.0");
     let dry = DryRun::new(false);
     let reference = PullRequestRef::Obs(id.parse().expect("a filed request id is numeric"));
-    let status = PullRequestClient::new(Some(&client), None)
+    let outcome = PullRequestClient::new(Some(&client), None)
         .withdraw(&reference, Some("Withdrawing."), &dry)
-        .expect("typed withdraw withdraws the request")
-        .expect("a live withdraw returns the status");
-    assert_eq!(status, PullRequestStatus::Withdrawn);
+        .expect("typed withdraw withdraws the request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Withdrawn));
+    assert_eq!(outcome.reread_error, None);
     let request = client
         .show_request(&id)
         .expect("read the withdrawn request back from the server");
@@ -2479,14 +2479,14 @@ fn live_pull_request_reopen_round_trip() {
     let pr = PullRequestClient::new(Some(&client), None);
     let declined = pr
         .decline(&reference, Some("Not now."), &dry)
-        .expect("typed decline declines the request")
-        .expect("a live decline returns the status");
-    assert_eq!(declined, PullRequestStatus::Declined);
-    let status = pr
+        .expect("typed decline declines the request");
+    assert_eq!(declined.status, Some(PullRequestStatus::Declined));
+    assert_eq!(declined.reread_error, None);
+    let outcome = pr
         .reopen(&reference, &dry)
-        .expect("typed reopen reopens the request")
-        .expect("a live reopen returns the status");
-    assert_eq!(status, PullRequestStatus::Open);
+        .expect("typed reopen reopens the request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Open));
+    assert_eq!(outcome.reread_error, None);
     let request = client
         .show_request(&id)
         .expect("read the reopened request back from the server");

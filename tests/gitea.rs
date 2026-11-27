@@ -2430,7 +2430,7 @@ fn gitea_pull_request_merge_round_trip() {
         repo: repo.clone(),
         number,
     };
-    let status = PullRequestClient::new(None, Some(&client))
+    let outcome = PullRequestClient::new(None, Some(&client))
         .merge(
             &reference,
             Some("Merging."),
@@ -2438,9 +2438,9 @@ fn gitea_pull_request_merge_round_trip() {
             false,
             &DryRun::new(false),
         )
-        .expect("typed merge merges the pull request")
-        .expect("a live merge returns the status");
-    assert_eq!(status, PullRequestStatus::Merged);
+        .expect("typed merge merges the pull request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+    assert_eq!(outcome.reread_error, None);
     let pr = client
         .pr_get(&user, &repo, number)
         .expect("typed pr_get reads the merged PR");
@@ -2469,11 +2469,11 @@ fn gitea_pull_request_decline_round_trip() {
         repo: repo.clone(),
         number,
     };
-    let status = PullRequestClient::new(None, Some(&closer_client))
+    let outcome = PullRequestClient::new(None, Some(&closer_client))
         .decline(&reference, Some("Not now."), &DryRun::new(false))
-        .expect("typed decline declines the pull request")
-        .expect("a live decline returns the status");
-    assert_eq!(status, PullRequestStatus::Closed);
+        .expect("typed decline declines the pull request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+    assert_eq!(outcome.reread_error, None);
     let comments = PullRequestClient::new(None, Some(&client))
         .comments(&reference)
         .expect("typed comments lists the comments");
@@ -2507,11 +2507,16 @@ fn gitea_pull_request_withdraw_round_trip() {
         repo: repo.clone(),
         number,
     };
-    let status = PullRequestClient::new(None, Some(&closer_client))
+    let outcome = PullRequestClient::new(None, Some(&closer_client))
         .withdraw(&reference, None, &DryRun::new(false))
-        .expect("typed withdraw withdraws the pull request")
-        .expect("a live withdraw returns the status");
-    assert_eq!(status, PullRequestStatus::Closed);
+        .expect("typed withdraw withdraws the pull request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+    assert_eq!(outcome.reread_error, None);
+    let comments = PullRequestClient::new(None, Some(&client))
+        .comments(&reference)
+        .expect("typed comments lists the comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "Withdrawn.");
     let pr = client
         .pr_get(&user, &repo, number)
         .expect("typed pr_get reads the withdrawn PR");
@@ -2542,14 +2547,14 @@ fn gitea_pull_request_reopen_round_trip() {
     let pr = PullRequestClient::new(None, Some(&closer_client));
     let declined = pr
         .decline(&reference, None, &DryRun::new(false))
-        .expect("typed decline declines the pull request")
-        .expect("a live decline returns the status");
-    assert_eq!(declined, PullRequestStatus::Closed);
-    let status = pr
+        .expect("typed decline declines the pull request");
+    assert_eq!(declined.status, Some(PullRequestStatus::Closed));
+    assert_eq!(declined.reread_error, None);
+    let outcome = pr
         .reopen(&reference, &DryRun::new(false))
-        .expect("typed reopen reopens the pull request")
-        .expect("a live reopen returns the status");
-    assert_eq!(status, PullRequestStatus::Open);
+        .expect("typed reopen reopens the pull request");
+    assert_eq!(outcome.status, Some(PullRequestStatus::Open));
+    assert_eq!(outcome.reread_error, None);
     let pr = client
         .pr_get(&user, &repo, number)
         .expect("typed pr_get reads the reopened PR");

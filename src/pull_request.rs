@@ -6,16 +6,18 @@
 //! backends, with a unified status ([`PullRequestStatus`]). This module
 //! carries the handle, the shapes, and the status mappings.
 
+use crate::auth::Credentials;
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    validate_gitea_name, GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest,
-    GiteaPullRequestRef, GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions,
+    parse_scmsync_url, validate_gitea_name, GiteaClient, GiteaComment, GiteaIssue,
+    GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState, GiteaReview,
+    GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
 };
 use crate::http::HttpClient;
 use crate::obs::request::{
-    validate_request_id, Request, RequestAction, RequestSearch, RequestState, ReviewState,
-    ReviewTarget,
+    validate_request_id, AcceptCleanup, AcceptCleanupOutcome, ForwardActionResult, ForwardResult,
+    Request, RequestAction, RequestSearch, RequestState, ReviewState, ReviewTarget,
 };
 use crate::obs::{DryRun, InstanceBuildResults, ObsClient, SrFiling, SrPayload};
 use serde::{Deserialize, Serialize};
@@ -1340,7 +1342,14 @@ impl<'a> PullRequestClient<'a> {
     /// and is refused on an OBS ref: OBS has no merge style.
     /// `force` accepts past open reviews on OBS and is refused on
     /// a Gitea ref: the merge API takes no force flag. Returns the
-    /// unified status after the merge, or `None` in dry-run.
+    /// act outcome: the unified status after the merge, or the
+    /// re-read failure folded in — the merge already landed, so a
+    /// failed re-read never fails the merge.
+    ///
+    /// This is the bare accept/merge: it forwards nothing and
+    /// cleans up nothing. [`merge_with_forward`](Self::merge_with_forward)
+    /// is the full verb — the forward and the branch-home cleanup
+    /// with it.
     pub fn merge(
         &self,
         reference: &PullRequestRef,
@@ -1348,7 +1357,7 @@ impl<'a> PullRequestClient<'a> {
         method: Option<GiteaMergeMethod>,
         force: bool,
         dry_run: &DryRun,
-    ) -> Result<Option<PullRequestStatus>, GeectlError> {
+    ) -> Result<ActOutcome, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
                 if let Some(method) = method {
@@ -1362,7 +1371,7 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 obs.accept_request(&id.to_string(), comment.unwrap_or_default(), force, dry_run)?;
-                self.status_after_act(reference, dry_run)
+                Ok(self.status_after_act(reference, dry_run))
             }
             PullRequestRef::Gitea {
                 owner,
@@ -1377,36 +1386,481 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 gitea.pr_merge(owner, repo, *number, method, comment, dry_run)?;
-                self.status_after_act(reference, dry_run)
+                Ok(self.status_after_act(reference, dry_run))
             }
         }
     }
 
-    /// Decline a pull request. On OBS this changes the request
-    /// state to declined; on Gitea it closes the pull request —
-    /// Gitea has no declined state, so the close is the whole act
-    /// and the reason is posted as an issue comment first, when
-    /// one was given, so it stays visible. Returns the unified
-    /// status after the decline, or `None` in dry-run.
-    pub fn decline(
+    /// Merge a pull request with the forward and the branch-home
+    /// cleanup: the full verb the CLI performs, for library
+    /// consumers that must not silently drop either. On OBS the
+    /// merge accepts, then cleans up the branch homes it merged
+    /// and forwards the accepted request to its link parent; on
+    /// Gitea the forward is resolved and validated before the
+    /// merge lands (a missing OBS credential, an ambiguous or
+    /// unforwardable package, or a refused hop fails with the pull
+    /// request still open), then the merge lands, the branch home
+    /// is cleaned up, and the merged pull request is forwarded to
+    /// its link parent. `options.forward` is the `--no-forward`
+    /// switch (Gitea only; the OBS arm refuses it off and always
+    /// forwards): with it off there is no preflight and no
+    /// forward. A forward that
+    /// fails after the merge landed is an error naming the landed
+    /// merge: the merge stands, nothing is declined, and the
+    /// forward stays retryable by a direct submit from the devel
+    /// project. A cleanup that cannot run is never an error: it is
+    /// reported in the outcome. In dry-run nothing merges, so
+    /// nothing is forwarded either — the outcome records the
+    /// forward as planned.
+    pub fn merge_with_forward(
         &self,
         reference: &PullRequestRef,
-        comment: Option<&str>,
+        options: &MergeOptions<'_>,
         dry_run: &DryRun,
-    ) -> Result<Option<PullRequestStatus>, GeectlError> {
+    ) -> Result<MergeOutcome, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
+                if let Some(method) = options.method {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "--method {} does not apply to an OBS submit request: OBS has no merge style",
+                            method.as_str()
+                        ),
+                    ));
+                }
+                if !options.forward {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "--no-forward does not apply to an OBS submit request: the merge always forwards after accepting",
+                    ));
+                }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
-                obs.decline_request(&id.to_string(), comment.unwrap_or_default(), dry_run)?;
-                self.status_after_act(reference, dry_run)
+                let outcome = self.merge(reference, options.comment, None, options.force, dry_run)?;
+                // The cleanup runs with its own dry-run mode so its
+                // plan lines stay with the cleanup outcome, like
+                // the accept-time cleanup's — never in the merge's
+                // own plan.
+                let cleanup_dry_run = DryRun::new(dry_run.enabled()).with_debug(self.debug.clone());
+                let cleanup = match obs.cleanup_accepted_request(&id.to_string(), &cleanup_dry_run)
+                {
+                    Ok(cleanup) => MergeCleanupOutcome::Obs(cleanup),
+                    Err(err) => MergeCleanupOutcome::NotRun {
+                        error: err.to_string(),
+                    },
+                };
+                let cleanup_plan = cleanup_dry_run.plan();
+                // The forward is unconditional on this arm:
+                // `forward=false` is refused above, so the only
+                // question left is dry-run or live.
+                let forward = if dry_run.enabled() {
+                    MergeForwardOutcome::Planned {
+                        preflight_skipped: false,
+                    }
+                } else {
+                    obs.forward_request(&id.to_string(), options.forward_message, dry_run)
+                        .map(MergeForwardOutcome::Obs)
+                        .map_err(|err| {
+                            GeectlError::new(
+                                err.kind(),
+                                format!("merged request {id}, but the forward failed: {err}"),
+                            )
+                        })?
+                };
+                Ok(MergeOutcome {
+                    status: outcome.status,
+                    reread_error: outcome.reread_error,
+                    forward,
+                    cleanup,
+                    cleanup_plan,
+                })
             }
             PullRequestRef::Gitea {
                 owner,
                 repo,
                 number,
             } => {
-                self.close_gitea(owner, repo, *number, comment, dry_run)?;
-                self.status_after_act(reference, dry_run)
+                // The force refusal runs before the preflight, like
+                // the CLI's: a refused merge does no forward reads.
+                if options.force {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "--force does not apply to a Gitea pull request: the merge API takes no force flag",
+                    ));
+                }
+                // OBS credentials first: without them there is
+                // nothing to verify the forward against, and the
+                // Gitea reads must not run either — a
+                // credential-less dry-run plans the forward
+                // unverified. Live, the resolution fails fast on
+                // missing credentials, so a live merge never
+                // reaches the skip below.
+                let mut preflight_skipped = false;
+                if options.forward {
+                    match self.obs {
+                        Some(obs) if obs_ready(obs) => {
+                            self.preflight_gitea_forward(
+                                owner,
+                                repo,
+                                *number,
+                                options.forward_message,
+                            )?;
+                        }
+                        _ => {
+                            if dry_run.enabled() {
+                                self.debug.emit("decision: skipping the forward preflight: no OBS credentials in dry-run, so the forward is planned unverified");
+                                preflight_skipped = true;
+                            } else {
+                                return Err(GeectlError::new(
+                                    ErrorKind::ConfigError,
+                                    "cannot merge a Gitea pull request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]): the forward cannot be validated before the merge",
+                                ));
+                            }
+                        }
+                    }
+                }
+                let outcome =
+                    self.merge(reference, options.comment, options.method, false, dry_run)?;
+                let cleanup_dry_run = DryRun::new(dry_run.enabled()).with_debug(self.debug.clone());
+                let cleanup = self.merge_gitea_cleanup(reference, &cleanup_dry_run);
+                let cleanup_plan = cleanup_dry_run.plan();
+                let forward = if !options.forward {
+                    MergeForwardOutcome::NotRequested
+                } else if dry_run.enabled() {
+                    MergeForwardOutcome::Planned { preflight_skipped }
+                } else {
+                    self.forward_gitea(owner, repo, *number, options.forward_message)
+                        .map(MergeForwardOutcome::Gitea)
+                        .map_err(|err| {
+                            GeectlError::new(
+                                err.kind(),
+                                format!("merged {reference}, but the forward failed: {err}"),
+                            )
+                        })?
+                };
+                Ok(MergeOutcome {
+                    status: outcome.status,
+                    reread_error: outcome.reread_error,
+                    forward,
+                    cleanup,
+                    cleanup_plan,
+                })
+            }
+        }
+    }
+
+    /// Resolve and validate both arms of the Gitea forward before
+    /// the merge lands: the pull request and its repo on Gitea,
+    /// then the OBS package synced from the base repo and branch
+    /// and its hop to the link parent. The hop is verified by
+    /// running the forward itself in dry-run: it resolves and
+    /// validates everything the live forward would, and files
+    /// nothing. A failure here — a missing credential, an
+    /// ambiguous package, a refused hop — aborts before the merge,
+    /// with the pull request still open.
+    fn preflight_gitea_forward(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        forward_message: Option<&str>,
+    ) -> Result<(), GeectlError> {
+        let obs = self.obs.ok_or_else(missing_obs_arm)?;
+        let inputs = self.gitea_forward_inputs(owner, repo, number, forward_message)?;
+        let dry_run = DryRun::new(true).with_debug(self.debug.clone());
+        let package = resolve_forward_package(
+            obs,
+            &inputs.repo_url,
+            &inputs.base_owner,
+            &inputs.base_repo,
+            &inputs.base_branch,
+            &inputs.default_branch,
+        )?;
+        if let Some((project, package)) = package {
+            obs.forward_package(
+                &project,
+                &package,
+                &inputs.description,
+                &inputs.changes_entry,
+                &dry_run,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Forward a merged Gitea pull request: resolve the OBS package
+    /// synced from the base repo and branch, and forward that
+    /// package to its link parent. The pull request and repo come
+    /// from [`gitea_forward_inputs`](Self::gitea_forward_inputs),
+    /// shared with the preflight, so the forward cannot disagree
+    /// with what was validated before the merge.
+    fn forward_gitea(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        forward_message: Option<&str>,
+    ) -> Result<ForwardActionResult, GeectlError> {
+        let obs = self.obs.ok_or_else(missing_obs_arm)?;
+        let inputs = self.gitea_forward_inputs(owner, repo, number, forward_message)?;
+        let dry_run = DryRun::new(false).with_debug(self.debug.clone());
+        let package = resolve_forward_package(
+            obs,
+            &inputs.repo_url,
+            &inputs.base_owner,
+            &inputs.base_repo,
+            &inputs.base_branch,
+            &inputs.default_branch,
+        )?;
+        match package {
+            Some((project, package)) => obs.forward_package(
+                &project,
+                &package,
+                &inputs.description,
+                &inputs.changes_entry,
+                &dry_run,
+            ),
+            None => Ok(ForwardActionResult::Skipped {
+                source: format!(
+                    "{}/{}#{}",
+                    inputs.base_owner, inputs.base_repo, inputs.base_branch
+                ),
+                reason: format!(
+                    "no OBS package is synced from {}#{}",
+                    inputs.repo_url, inputs.base_branch
+                ),
+            }),
+        }
+    }
+
+    /// Run the merge-time branch cleanup for the Gitea arm: resolve
+    /// the OBS package synced from the merged pull request's head
+    /// (the fork), then clean up that branch home through the
+    /// shared per-source helper. The merge stands regardless: a
+    /// cleanup that cannot run at all (no OBS credentials, the
+    /// fork deleted, the head repo unreadable, an ambiguous sync)
+    /// is reported as not run, never an error from this call —
+    /// like the OBS arm's cleanup. A pull request whose head syncs
+    /// no OBS package (not a geectl branch) has nothing to clean
+    /// up: empty outcomes, the payload records the empty result.
+    fn merge_gitea_cleanup(
+        &self,
+        reference: &PullRequestRef,
+        dry_run: &DryRun,
+    ) -> MergeCleanupOutcome {
+        let not_run = |err: GeectlError| MergeCleanupOutcome::NotRun {
+            error: err.to_string(),
+        };
+        // OBS credentials first: without them there is nothing to
+        // resolve against, and the Gitea reads must not run either
+        // — a credential-less dry-run plans without a server.
+        // Live, the merge already landed, so missing credentials
+        // report instead of failing: the merge stands either way.
+        let obs = match self.obs {
+            Some(obs) => obs,
+            None => return not_run(missing_obs_arm()),
+        };
+        if !obs_ready(obs) {
+            self.debug.emit("decision: skipping the merge-time branch cleanup: no OBS credentials in dry-run, so the home package cannot be resolved");
+            return not_run(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot clean up the branch home without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let (owner, repo, number) = match reference {
+            PullRequestRef::Gitea {
+                owner,
+                repo,
+                number,
+            } => (owner, repo, *number),
+            PullRequestRef::Obs(_) => {
+                return not_run(GeectlError::new(
+                    ErrorKind::InternalError,
+                    "merge_gitea_cleanup called on an OBS reference",
+                ));
+            }
+        };
+        let head = match self.gitea_merge_head_inputs(owner, repo, number) {
+            Ok(Some(head)) => head,
+            Ok(None) => {
+                self.debug.emit("decision: skipping the merge-time branch cleanup: the merged pull request's head repo is gone, so no branch home can be resolved");
+                return MergeCleanupOutcome::Gitea {
+                    reference: reference.to_string(),
+                    outcomes: Vec::new(),
+                };
+            }
+            Err(err) => return not_run(err),
+        };
+        let outcome = match resolve_forward_package(
+            obs,
+            &head.repo_url,
+            &head.owner,
+            &head.repo,
+            &head.branch,
+            &head.default_branch,
+        ) {
+            Ok(Some((project, package))) => {
+                Some(obs.cleanup_branch_source(&project, &package, dry_run))
+            }
+            Ok(None) => {
+                self.debug.emit(&format!(
+                    "decision: skipping the merge-time branch cleanup: no OBS package is synced from {}#{}",
+                    head.repo_url, head.branch
+                ));
+                None
+            }
+            Err(err) => return not_run(err),
+        };
+        MergeCleanupOutcome::Gitea {
+            reference: reference.to_string(),
+            outcomes: outcome.into_iter().collect(),
+        }
+    }
+
+    /// The Gitea side of the forward, resolved once and shared by
+    /// the preflight and the forward itself, so the two cannot
+    /// disagree on what the merge targeted: the merged pull
+    /// request's base repo and branch, the repo's clone URL and
+    /// default branch, and the forward description and `.changes`
+    /// entry carried from the pull request's text — or the `-m` /
+    /// `--forward-message` override for the `.changes` entry.
+    fn gitea_forward_inputs(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        forward_message: Option<&str>,
+    ) -> Result<GiteaForwardInputs, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        let reference = PullRequestRef::Gitea {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number,
+        };
+        let pr = gitea.pr_get(owner, repo, number)?;
+        let repo = gitea.repo_get(owner, repo)?;
+        let base_repo = pr.base.repo.as_ref().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("the merged pull request {reference} names no base repository"),
+            )
+        })?;
+        let (base_owner, base_repo_name) =
+            parse_gitea_full_name(&base_repo.full_name, &reference.to_string())?;
+        let base_branch = pr.base.branch.clone();
+        let repo_url = repo
+            .clone_url
+            .strip_suffix(".git")
+            .unwrap_or(&repo.clone_url);
+        // The forward description and `.changes` entry carry the
+        // pull request's text: the body when it has one, else the
+        // title, else the forward line alone. An explicit `-m`
+        // override replaces the `.changes` entry only: the
+        // description still carries the pull request's text.
+        let forward_line = format!(
+            "Forwarded Gitea pull request {base_owner}/{base_repo_name}#{number} from {}",
+            pr.user.login
+        );
+        let body = pr.body.as_deref().unwrap_or("").trim();
+        let title = pr.title.trim();
+        let description = if !body.is_empty() {
+            format!("{forward_line}\n\n{body}")
+        } else if !title.is_empty() {
+            format!("{forward_line}\n\n{title}")
+        } else {
+            forward_line.clone()
+        };
+        let changes_entry = match forward_message {
+            Some(entry) => entry.to_string(),
+            None if !body.is_empty() => body.to_string(),
+            None if !title.is_empty() => title.to_string(),
+            None => forward_line,
+        };
+        Ok(GiteaForwardInputs {
+            base_owner,
+            base_repo: base_repo_name,
+            base_branch,
+            default_branch: repo.default_branch,
+            repo_url: repo_url.to_string(),
+            description,
+            changes_entry,
+        })
+    }
+
+    /// The head side of a merged Gitea pull request: the fork repo
+    /// and branch, and the repo's clone URL and default branch —
+    /// the coordinates the merge-time cleanup resolves the branch
+    /// home from, through the same scmsync lookup the forward uses
+    /// for the base side. `None` when the fork the branch lived in
+    /// is deleted — the pull request keeps its head label, but
+    /// there is no repo to resolve a branch home from, so the
+    /// cleanup has nothing to clean up.
+    fn gitea_merge_head_inputs(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Option<GiteaMergeHeadInputs>, GeectlError> {
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        let reference = PullRequestRef::Gitea {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            number,
+        };
+        let pr = gitea.pr_get(owner, repo, number)?;
+        let head = match pr.head.repo.as_ref() {
+            Some(head) => {
+                let (head_owner, head_name) =
+                    parse_gitea_full_name(&head.full_name, &reference.to_string())?;
+                let repo = gitea.repo_get(&head_owner, &head_name)?;
+                Some((head_owner, head_name, repo))
+            }
+            None => None,
+        };
+        let Some((head_owner, head_name, head_repo)) = head else {
+            return Ok(None);
+        };
+        let repo_url = head_repo
+            .clone_url
+            .strip_suffix(".git")
+            .unwrap_or(&head_repo.clone_url);
+        Ok(Some(GiteaMergeHeadInputs {
+            owner: head_owner,
+            repo: head_name,
+            branch: pr.head.branch.clone(),
+            default_branch: head_repo.default_branch,
+            repo_url: repo_url.to_string(),
+        }))
+    }
+
+    /// Decline a pull request. On OBS this changes the request
+    /// state to declined; on Gitea it closes the pull request —
+    /// Gitea has no declined state, so the close is the whole act,
+    /// and the outcome is recorded in the posted comment
+    /// (`Declined: <reason>`, or `Declined.` when no reason was
+    /// given), so it stays recoverable after the fact. Returns the
+    /// act outcome: the unified status after the decline, or the
+    /// re-read failure folded in — the decline already landed, so
+    /// a failed re-read never fails the decline.
+    pub fn decline(
+        &self,
+        reference: &PullRequestRef,
+        comment: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<ActOutcome, GeectlError> {
+        match reference {
+            PullRequestRef::Obs(id) => {
+                let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                obs.decline_request(&id.to_string(), comment.unwrap_or_default(), dry_run)?;
+                Ok(self.status_after_act(reference, dry_run))
+            }
+            PullRequestRef::Gitea {
+                owner,
+                repo,
+                number,
+            } => {
+                self.close_gitea(owner, repo, *number, "Declined", comment, dry_run)?;
+                Ok(self.status_after_act(reference, dry_run))
             }
         }
     }
@@ -1414,28 +1868,32 @@ impl<'a> PullRequestClient<'a> {
     /// Withdraw a pull request. On OBS this revokes the request —
     /// the creator's withdrawal; on Gitea it closes the pull
     /// request, like `decline`: Gitea has no withdrawn state, so
-    /// the close is the whole act and the reason is posted as an
-    /// issue comment first, when one was given. Returns the
-    /// unified status after the withdrawal, or `None` in dry-run.
+    /// the close is the whole act, and the outcome is recorded in
+    /// the posted comment (`Withdrawn: <reason>`, or `Withdrawn.`
+    /// when no reason was given), so it stays recoverable after
+    /// the fact. Returns the act outcome: the unified status
+    /// after the withdrawal, or the re-read failure folded in —
+    /// the withdrawal already landed, so a failed re-read never
+    /// fails the withdrawal.
     pub fn withdraw(
         &self,
         reference: &PullRequestRef,
         comment: Option<&str>,
         dry_run: &DryRun,
-    ) -> Result<Option<PullRequestStatus>, GeectlError> {
+    ) -> Result<ActOutcome, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 obs.revoke_request(&id.to_string(), comment.unwrap_or_default(), dry_run)?;
-                self.status_after_act(reference, dry_run)
+                Ok(self.status_after_act(reference, dry_run))
             }
             PullRequestRef::Gitea {
                 owner,
                 repo,
                 number,
             } => {
-                self.close_gitea(owner, repo, *number, comment, dry_run)?;
-                self.status_after_act(reference, dry_run)
+                self.close_gitea(owner, repo, *number, "Withdrawn", comment, dry_run)?;
+                Ok(self.status_after_act(reference, dry_run))
             }
         }
     }
@@ -1443,18 +1901,20 @@ impl<'a> PullRequestClient<'a> {
     /// Reopen a pull request. On OBS this changes a declined
     /// request back to `new`; on Gitea it reopens the closed pull
     /// request. The live test pins the creator path: the creator
-    /// declines, then reopens. Returns the unified status after
-    /// the reopen, or `None` in dry-run.
+    /// declines, then reopens. Returns the act outcome: the
+    /// unified status after the reopen, or the re-read failure
+    /// folded in — the reopen already landed, so a failed re-read
+    /// never fails the reopen.
     pub fn reopen(
         &self,
         reference: &PullRequestRef,
         dry_run: &DryRun,
-    ) -> Result<Option<PullRequestStatus>, GeectlError> {
+    ) -> Result<ActOutcome, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 obs.change_state(&id.to_string(), RequestState::New, "", false, dry_run)?;
-                self.status_after_act(reference, dry_run)
+                Ok(self.status_after_act(reference, dry_run))
             }
             PullRequestRef::Gitea {
                 owner,
@@ -1463,7 +1923,7 @@ impl<'a> PullRequestClient<'a> {
             } => {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 gitea.pr_reopen(owner, repo, *number, dry_run)?;
-                self.status_after_act(reference, dry_run)
+                Ok(self.status_after_act(reference, dry_run))
             }
         }
     }
@@ -1526,17 +1986,38 @@ impl<'a> PullRequestClient<'a> {
     /// The unified status after an act: the act answers only a
     /// status (OBS) or an empty body (Gitea merge), so the record
     /// is re-read, like `comment` re-reads the posted comment.
-    /// `None` in dry-run: nothing changed, so there is nothing
-    /// to re-read.
+    /// A failed re-read is folded into the outcome, never
+    /// propagated: the act already landed, so the re-read failure
+    /// must not report the act as failed, and on the merge path
+    /// it must not abort the forward or the cleanup that follow.
+    /// The failure goes on the debug channel too, so a queue
+    /// reading the debug log sees it.
     fn status_after_act(
         &self,
         reference: &PullRequestRef,
         dry_run: &DryRun,
-    ) -> Result<Option<PullRequestStatus>, GeectlError> {
+    ) -> ActOutcome {
         if dry_run.enabled() {
-            return Ok(None);
+            return ActOutcome {
+                status: None,
+                reread_error: None,
+            };
         }
-        Ok(Some(self.show(reference)?.status))
+        match self.show(reference) {
+            Ok(pr) => ActOutcome {
+                status: Some(pr.status),
+                reread_error: None,
+            },
+            Err(err) => {
+                self.debug.emit(&format!(
+                    "status re-read after act on {reference} failed: {err}"
+                ));
+                ActOutcome {
+                    status: None,
+                    reread_error: Some(err.to_string()),
+                }
+            }
+        }
     }
 
     /// Close a Gitea pull request, posting `comment` as an issue
@@ -1662,6 +2143,241 @@ impl<'a> PullRequestClient<'a> {
                 "cannot approve or request changes on a submit request without a review target or an OBS username — an API token carries no username (pass a target, or unset the OBS API key first and set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
             )),
         }
+    }
+}
+
+/// The options for the full merge ([`PullRequestClient::merge_with_forward`]):
+/// the bare accept/merge plus the forward and the branch-home cleanup.
+#[derive(Debug, Clone, Copy)]
+pub struct MergeOptions<'a> {
+    /// The message left with the accept on OBS and the merge commit
+    /// message on Gitea.
+    pub comment: Option<&'a str>,
+    /// The Gitea merge style; refused on an OBS ref.
+    pub method: Option<GiteaMergeMethod>,
+    /// Accept past open reviews on OBS; refused on a Gitea ref.
+    pub force: bool,
+    /// Forward after the merge lands. The OBS arm always forwards;
+    /// on Gitea this is the `--no-forward` switch, off when the
+    /// caller passes it.
+    pub forward: bool,
+    /// The `.changes` entry for the forwarded request, overriding
+    /// the default; `-m` / `--forward-message` on the CLI.
+    pub forward_message: Option<&'a str>,
+}
+
+/// The outcome of a pull-request act (merge, decline, withdraw,
+/// reopen): the unified status after the act, plus a re-read
+/// failure folded in instead of reported as the act failing. The
+/// act already landed when the re-read runs, so a failed re-read
+/// never fails the act: the caller learns the act landed and the
+/// status could not be re-read. `None` status with no error is
+/// the dry-run outcome: nothing changed, so there is nothing to
+/// re-read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActOutcome {
+    /// The unified status after the act, or `None` in dry-run
+    /// and when the re-read failed.
+    pub status: Option<PullRequestStatus>,
+    /// The re-read failure, when the act landed but the status
+    /// could not be re-read.
+    pub reread_error: Option<String>,
+}
+
+/// The outcome of the full merge: the status after the merge, what
+/// the forward did, and what the branch-home cleanup did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// The unified status after the merge, or `None` in dry-run.
+    pub status: Option<PullRequestStatus>,
+    /// The re-read failure, when the merge landed but the status
+    /// could not be re-read: folded in, never the merge failing.
+    pub reread_error: Option<String>,
+    /// What the forward did.
+    pub forward: MergeForwardOutcome,
+    /// What the branch-home cleanup did.
+    pub cleanup: MergeCleanupOutcome,
+    /// The dry-run plan lines the cleanup recorded, in order. The
+    /// cleanup runs with its own dry-run mode so its lines stay
+    /// with the cleanup payload, like the accept-time cleanup's;
+    /// empty live, and empty in dry-run when nothing was planned.
+    pub cleanup_plan: Vec<String>,
+}
+
+/// What the merge-time forward did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeForwardOutcome {
+    /// No forward was requested (`--no-forward` on Gitea).
+    NotRequested,
+    /// The forward was planned but not run (dry-run): nothing was
+    /// filed. `preflight_skipped` is set on the Gitea arm when no
+    /// OBS credentials were available to verify the forward
+    /// against — the forward is planned unverified.
+    Planned { preflight_skipped: bool },
+    /// The OBS forward result: one outcome per submit action.
+    Obs(ForwardResult),
+    /// The Gitea forward result: the single forward action.
+    Gitea(ForwardActionResult),
+}
+
+/// What the merge-time branch-home cleanup did. A cleanup that
+/// cannot run at all is reported, never an error: the merge stands
+/// regardless.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCleanupOutcome {
+    /// The cleanup did not run; the error says why.
+    NotRun { error: String },
+    /// The OBS cleanup: one outcome per distinct submit source.
+    Obs(AcceptCleanup),
+    /// The Gitea cleanup: the outcomes for the package synced from
+    /// the merged pull request's head — empty when the head syncs
+    /// no OBS package.
+    Gitea {
+        /// The merged pull request, by its handle.
+        reference: String,
+        /// One outcome for the resolved branch home, when one was.
+        outcomes: Vec<AcceptCleanupOutcome>,
+    },
+}
+
+/// The Gitea side of the forward: the merged pull request's base
+/// repo and branch, the repo's clone URL and default branch, and
+/// the forward description and `.changes` entry.
+struct GiteaForwardInputs {
+    base_owner: String,
+    base_repo: String,
+    base_branch: String,
+    default_branch: String,
+    repo_url: String,
+    description: String,
+    changes_entry: String,
+}
+
+/// The head side of a merged Gitea pull request: the fork repo and
+/// branch, and the repo's clone URL and default branch.
+struct GiteaMergeHeadInputs {
+    owner: String,
+    repo: String,
+    branch: String,
+    default_branch: String,
+    repo_url: String,
+}
+
+/// Whether the OBS arm carries credentials that can act: a Basic
+/// pair or a Bearer token. `Credentials::None` reads public data
+/// only and cannot file, forward, or clean up.
+fn obs_ready(obs: &ObsClient) -> bool {
+    matches!(
+        obs.credentials(),
+        Credentials::Basic { .. } | Credentials::Bearer { .. }
+    )
+}
+
+/// Resolve the OBS package synced from a Gitea repo and branch:
+/// search OBS packages by the scmsync repo URL, then verify each
+/// hit against its own `_meta` scmsync — the search is a prefix
+/// match, so a repo name that prefixes another matches both, and
+/// only a hit whose parsed scmsync names this repo and branch is
+/// the package. A hit with no branch named tracks the repo's
+/// default branch; a hit whose fragment pins a commit still
+/// tracks the branch its `trackingbranch` names. No hit is `None`
+/// (nothing to forward); more than one distinct package is an
+/// error — the forward must not guess which one the merge
+/// targeted. A hit whose scmsync does not parse is skipped, not
+/// an error: it cannot be verified as this repo, and the search
+/// prefix alone does not prove it is.
+fn resolve_forward_package(
+    obs: &ObsClient,
+    repo_url: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    default_branch: &str,
+) -> Result<Option<(String, String)>, GeectlError> {
+    let candidates = obs.search_packages_by_scmsync(repo_url)?;
+    let mut matched: Vec<(String, String)> = Vec::new();
+    for candidate in &candidates {
+        let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
+        let Some(scmsync) = &meta.scmsync else {
+            continue;
+        };
+        let Ok(parsed) = parse_scmsync_url(scmsync) else {
+            continue;
+        };
+        if parsed.owner != owner || parsed.repo != repo {
+            continue;
+        }
+        if !scmsync_branch_matches(&parsed, branch, default_branch) {
+            continue;
+        }
+        let found = (candidate.project.clone(), candidate.name.clone());
+        if !matched.contains(&found) {
+            matched.push(found);
+        }
+    }
+    match matched.len() {
+        0 => Ok(None),
+        1 => Ok(matched.into_iter().next()),
+        _ => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "more than one OBS package is synced from {repo_url}#{branch}: {}; refusing to guess which one the merge targeted",
+                matched
+                    .iter()
+                    .map(|(project, package)| format!("{project}/{package}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+/// Whether `value` pins a commit rather than naming a branch: a
+/// full SHA-1 (40 hex) or SHA-256 (64 hex) — the shapes the server
+/// writes into a scmsync fragment when it pins a revision. A branch
+/// literally named 40 or 64 hex digits would read as a pin; no
+/// such branch exists in practice, and the server's own fixtures
+/// pin full SHAs.
+fn is_commit_pin(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether a parsed scmsync URL tracks `branch`: the fragment
+/// wins — when it names a branch, only that branch matches, and
+/// the tracking branch does not. When the fragment pins a commit
+/// instead, it names no branch at all: only the tracking branch
+/// matches. With neither a fragment nor a tracking branch, the
+/// package tracks the repo's default branch.
+fn scmsync_branch_matches(parsed: &ScmsyncUrl, branch: &str, default_branch: &str) -> bool {
+    match &parsed.branch {
+        Some(fragment) if is_commit_pin(fragment) => {
+            parsed.tracking_branch.as_deref() == Some(branch)
+        }
+        Some(fragment) => fragment.as_str() == branch,
+        None => branch == default_branch,
+    }
+}
+
+/// Split a Gitea `full_name` into its owner and repo: exactly one
+/// non-empty owner/repo pair. Anything else is malformed server
+/// data — a merged pull request always names its base repo this
+/// way — so it maps to `ServerError`, never `InvalidInput`: the
+/// caller did not supply the name.
+fn parse_gitea_full_name(
+    full_name: &str,
+    reference: &str,
+) -> Result<(String, String), GeectlError> {
+    let mut parts = full_name.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(owner), Some(repo), None) if !owner.is_empty() && !repo.is_empty() => {
+            Ok((owner.to_string(), repo.to_string()))
+        }
+        _ => Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "the merged pull request {reference} names a malformed base repository {full_name:?}: expected one owner/repo pair"
+            ),
+        )),
     }
 }
 
@@ -2004,6 +2720,7 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::http::{HttpClient, Timeout, UreqClient};
+    use crate::obs::request::CleanupStep;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::{BuildResult, BuildResults, PackageBuildStatus};
 
@@ -4333,7 +5050,7 @@ please fix this</comment></comments>"#,
                 &request_xml_with_state("accepted"),
             );
         let obs = obs_client(&http);
-        let status = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .merge(
                 &obs_ref(),
                 Some("Merging."),
@@ -4341,9 +5058,9 @@ please fix this</comment></comments>"#,
                 false,
                 &DryRun::new(false),
             )
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Merged);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+        assert_eq!(outcome.reread_error, None);
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, "Merging.");
@@ -4358,6 +5075,36 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
+    fn merge_gitea_reread_reviews_failure_is_folded_into_the_outcome() {
+        // The merge landed, the pull request re-reads, but the
+        // reviews read fails — no canned reviews response: the
+        // merge still succeeds, with the re-read failure folded
+        // into the outcome instead of reported as the merge
+        // failing. The post-merge reviews failure the Gitea
+        // merge used to surface as a failed merge.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", true),
+            );
+        let gitea = gitea_client(&http);
+        let outcome = act_client(None, Some(&gitea))
+            .merge(&gitea_ref(), None, None, false, &DryRun::new(false))
+            .unwrap();
+        assert!(outcome.status.is_none());
+        let err = outcome.reread_error.expect("the re-read failure is folded in");
+        assert!(
+            err.contains("pulls/122/reviews"),
+            "the folded error must name the failing reviews read; got {err}"
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
     fn merge_obs_with_force_posts_force() {
         let http = FakeHttp::new()
             .with_post(
@@ -4369,11 +5116,11 @@ please fix this</comment></comments>"#,
                 &request_xml_with_state("accepted"),
             );
         let obs = obs_client(&http);
-        let status = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .merge(&obs_ref(), None, None, true, &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Merged);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+        assert_eq!(outcome.reread_error, None);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4403,10 +5150,11 @@ please fix this</comment></comments>"#,
         );
         let obs = obs_client(&http);
         let dry = DryRun::new(true);
-        let status = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .merge(&obs_ref(), Some("Merging."), None, false, &dry)
             .unwrap();
-        assert!(status.is_none());
+        assert!(outcome.status.is_none());
+        assert!(outcome.reread_error.is_none());
         assert!(http.post_calls().is_empty());
         assert_eq!(dry.plan().len(), 1);
         assert!(dry.plan()[0].contains("to accepted"));
@@ -4428,7 +5176,7 @@ please fix this</comment></comments>"#,
                 REVIEWS_JSON,
             );
         let gitea = gitea_client(&http);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .merge(
                 &gitea_ref(),
                 Some("Merging."),
@@ -4436,9 +5184,9 @@ please fix this</comment></comments>"#,
                 false,
                 &DryRun::new(false),
             )
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Merged);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+        assert_eq!(outcome.reread_error, None);
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(
@@ -4478,10 +5226,11 @@ please fix this</comment></comments>"#,
         );
         let gitea = gitea_client(&http);
         let dry = DryRun::new(true);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .merge(&gitea_ref(), None, None, false, &dry)
             .unwrap();
-        assert!(status.is_none());
+        assert!(outcome.status.is_none());
+        assert!(outcome.reread_error.is_none());
         assert!(http.post_calls().is_empty());
         assert_eq!(dry.plan().len(), 1);
         assert!(dry.plan()[0].contains("merge pull request openSUSE/geectl#122"));
@@ -4499,11 +5248,11 @@ please fix this</comment></comments>"#,
                 &request_xml_with_state("declined"),
             );
         let obs = obs_client(&http);
-        let status = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .decline(&obs_ref(), Some("Not now."), &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Declined);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Declined));
+        assert_eq!(outcome.reread_error, None);
         assert_eq!(http.post_calls()[0].1, "Not now.");
         assert_eq!(
             http.get_calls()
@@ -4515,7 +5264,31 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
-    fn decline_gitea_comments_then_closes_and_re_reads_closed() {
+    fn decline_obs_reread_failure_is_folded_into_the_outcome() {
+        // The decline landed, but the re-read GET fails: the
+        // decline still succeeds, with the re-read failure
+        // folded into the outcome instead of reported as the
+        // decline failing.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=changestate&newstate=declined",
+                "<status code=\"ok\" />",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                ErrorKind::NetworkError,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .decline(&obs_ref(), Some("Not now."), &DryRun::new(false))
+            .unwrap();
+        assert!(outcome.status.is_none());
+        assert!(outcome.reread_error.is_some());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn decline_gitea_closes_then_comments_and_re_reads_closed() {
         let http = FakeHttp::new()
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
@@ -4534,11 +5307,11 @@ please fix this</comment></comments>"#,
                 REVIEWS_JSON,
             );
         let gitea = gitea_client(&http);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .decline(&gitea_ref(), Some("Not now."), &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Closed);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+        assert_eq!(outcome.reread_error, None);
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, r#"{"body":"Not now."}"#);
@@ -4588,12 +5361,14 @@ please fix this</comment></comments>"#,
                 REVIEWS_JSON,
             );
         let gitea = gitea_client(&http);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .decline(&gitea_ref(), None, &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Closed);
-        assert!(http.post_calls().is_empty());
+        assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+        assert_eq!(outcome.reread_error, None);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].1, r#"{"body":"Declined."}"#);
         assert_eq!(http.patch_calls().len(), 1);
     }
 
@@ -4610,10 +5385,11 @@ please fix this</comment></comments>"#,
             );
         let gitea = gitea_client(&http);
         let dry = DryRun::new(true);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .decline(&gitea_ref(), Some("Not now."), &dry)
             .unwrap();
-        assert!(status.is_none());
+        assert!(outcome.status.is_none());
+        assert!(outcome.reread_error.is_none());
         assert!(http.post_calls().is_empty());
         assert!(http.patch_calls().is_empty());
         assert_eq!(dry.plan().len(), 2);
@@ -4633,11 +5409,11 @@ please fix this</comment></comments>"#,
                 &request_xml_with_state("revoked"),
             );
         let obs = obs_client(&http);
-        let status = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .withdraw(&obs_ref(), Some("Withdrawing."), &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Withdrawn);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Withdrawn));
+        assert_eq!(outcome.reread_error, None);
         assert_eq!(http.post_calls()[0].1, "Withdrawing.");
         assert_eq!(
             http.get_calls()
@@ -4664,12 +5440,14 @@ please fix this</comment></comments>"#,
                 REVIEWS_JSON,
             );
         let gitea = gitea_client(&http);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .withdraw(&gitea_ref(), None, &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Closed);
-        assert!(http.post_calls().is_empty());
+        assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+        assert_eq!(outcome.reread_error, None);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].1, r#"{"body":"Withdrawn."}"#);
         assert_eq!(http.patch_calls().len(), 1);
         assert_eq!(
             http.get_calls()
@@ -4695,11 +5473,11 @@ please fix this</comment></comments>"#,
                 &request_xml_with_state("new"),
             );
         let obs = obs_client(&http);
-        let status = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .reopen(&obs_ref(), &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Open);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Open));
+        assert_eq!(outcome.reread_error, None);
         assert_eq!(http.post_calls()[0].1, "");
         assert_eq!(
             http.get_calls()
@@ -4726,11 +5504,11 @@ please fix this</comment></comments>"#,
                 REVIEWS_JSON,
             );
         let gitea = gitea_client(&http);
-        let status = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .reopen(&gitea_ref(), &DryRun::new(false))
-            .unwrap()
             .unwrap();
-        assert_eq!(status, PullRequestStatus::Open);
+        assert_eq!(outcome.status, Some(PullRequestStatus::Open));
+        assert_eq!(outcome.reread_error, None);
         let patches = http.patch_calls();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].1, r#"{"state":"open"}"#);
@@ -4928,5 +5706,999 @@ please fix this</comment></comments>"#,
             .submit(&SubmitTarget::Obs(sr_payload()), &DryRun::new(false))
             .expect_err("an OBS submit without an OBS arm must fail");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn scmsync_branch_matches_fragment_pin_and_tracking_branch() {
+        // A fragment that pins a commit still tracks the branch the
+        // `trackingbranch` names; a fragment naming a branch
+        // matches it — and only it; no branch at all tracks the
+        // default branch only.
+        let pinned = parse_scmsync_url(
+            "http://127.0.0.1:9/pool/systemd?trackingbranch=factory#deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )
+        .expect("fixture scmsync parses");
+        assert!(scmsync_branch_matches(&pinned, "factory", "factory"));
+        assert!(!scmsync_branch_matches(&pinned, "main", "factory"));
+        let fragment_names_a_branch =
+            parse_scmsync_url("http://127.0.0.1:9/pool/systemd?trackingbranch=factory#main")
+                .expect("fixture scmsync parses");
+        assert!(scmsync_branch_matches(
+            &fragment_names_a_branch,
+            "main",
+            "factory"
+        ));
+        // The fragment wins: the tracking branch does not match
+        // when the fragment names another branch.
+        assert!(!scmsync_branch_matches(
+            &fragment_names_a_branch,
+            "factory",
+            "factory"
+        ));
+        let branched = parse_scmsync_url("http://127.0.0.1:9/pool/systemd#factory")
+            .expect("fixture scmsync parses");
+        assert!(scmsync_branch_matches(&branched, "factory", "factory"));
+        assert!(!scmsync_branch_matches(&branched, "main", "factory"));
+        let bare =
+            parse_scmsync_url("http://127.0.0.1:9/pool/systemd").expect("fixture scmsync parses");
+        assert!(scmsync_branch_matches(&bare, "factory", "factory"));
+        assert!(!scmsync_branch_matches(&bare, "main", "factory"));
+    }
+
+    #[test]
+    fn parse_gitea_full_name_requires_one_non_empty_pair() {
+        assert_eq!(
+            parse_gitea_full_name("pool/systemd", "gitea:pool/systemd#7").unwrap(),
+            ("pool".to_string(), "systemd".to_string())
+        );
+        for malformed in [
+            "pool",
+            "pool/systemd/extra",
+            "pool/",
+            "/systemd",
+            "",
+            "pool//systemd",
+        ] {
+            let err = parse_gitea_full_name(malformed, "gitea:pool/systemd#7").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError, "{malformed}: {err}");
+        }
+    }
+
+    /// The request XML with the state and the id replaced: the
+    /// re-read after a level act answers the state the act moved
+    /// the request to, and the id matches the handle.
+    fn request_xml_accepted() -> String {
+        REQUEST_XML
+            .replace("name=\"review\"", "name=\"accepted\"")
+            .replace("id=\"123\"", "id=\"1398977\"")
+    }
+
+    /// A project meta with no branch marker: the cleanup skips the
+    /// source, planning nothing.
+    const PROJECT_META_XML: &str =
+        r#"<project name="xyz"><title>t</title><description>plain</description></project>"#;
+
+    /// A repo JSON, shaped like Gitea 1.24.7 answers.
+    const REPO_JSON: &str = r#"{"owner": {"login": "openSUSE"}, "name": "geectl", "full_name": "openSUSE/geectl", "parent": null, "default_branch": "main", "private": false, "clone_url": "https://src.opensuse.org/openSUSE/geectl.git", "ssh_url": "gitea@src.opensuse.org:openSUSE/geectl.git", "permissions": {"admin": true, "push": true, "pull": true}}"#;
+
+    fn merge_options() -> MergeOptions<'static> {
+        MergeOptions {
+            comment: Some("Merging."),
+            method: None,
+            force: false,
+            forward: true,
+            forward_message: None,
+        }
+    }
+
+    #[test]
+    fn merge_with_forward_obs_dry_run_plans_forward_and_cleanup() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                REQUEST_XML,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/xyz/_meta",
+                PROJECT_META_XML,
+            );
+        let obs = obs_client(&http);
+        let dry = DryRun::new(true);
+        let outcome = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &merge_options(), &dry)
+            .unwrap();
+        assert!(outcome.status.is_none());
+        assert_eq!(
+            outcome.forward,
+            MergeForwardOutcome::Planned {
+                preflight_skipped: false
+            }
+        );
+        assert!(outcome.cleanup_plan.is_empty());
+        match &outcome.cleanup {
+            MergeCleanupOutcome::Obs(cleanup) => {
+                assert_eq!(cleanup.id, 123);
+                assert_eq!(cleanup.outcomes.len(), 1);
+                assert_eq!(cleanup.outcomes[0].source_project, "xyz");
+                assert_eq!(cleanup.outcomes[0].source_package, "abc");
+                assert!(matches!(
+                    &cleanup.outcomes[0].package,
+                    CleanupStep::Skipped { reason }
+                        if reason == crate::obs::request::NO_BRANCH_MARKER_REASON
+                ));
+            }
+            other => panic!("expected the OBS cleanup, got {other:?}"),
+        }
+        assert!(http.post_calls().is_empty());
+        assert_eq!(dry.plan().len(), 1);
+        assert!(dry.plan()[0].contains("to accepted"));
+    }
+
+    #[test]
+    fn merge_with_forward_obs_live_forwards_nothing_and_cleans_up() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_accepted(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/xyz/_meta",
+                PROJECT_META_XML,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &merge_options(), &DryRun::new(false))
+            .unwrap();
+        assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+        assert!(outcome.cleanup_plan.is_empty());
+        match &outcome.forward {
+            MergeForwardOutcome::Obs(forward) => {
+                assert_eq!(forward.id, 1398977);
+                assert_eq!(forward.actions.len(), 1);
+                assert!(matches!(
+                    &forward.actions[0],
+                    ForwardActionResult::Skipped { source, reason }
+                        if source == "xyz/abc" && reason == "the action names no target project"
+                ));
+            }
+            other => panic!("expected the OBS forward, got {other:?}"),
+        }
+        match &outcome.cleanup {
+            MergeCleanupOutcome::Obs(cleanup) => {
+                assert_eq!(cleanup.id, 1398977);
+                assert_eq!(cleanup.outcomes.len(), 1);
+                assert!(matches!(
+                    &cleanup.outcomes[0].package,
+                    CleanupStep::Skipped { reason }
+                        if reason == crate::obs::request::NO_BRANCH_MARKER_REASON
+                ));
+            }
+            other => panic!("expected the OBS cleanup, got {other:?}"),
+        }
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn merge_with_forward_obs_reread_failure_still_forwards_and_cleans_up() {
+        // The accept landed, but the status re-read fails: the
+        // first GET of the request errors, and the cleanup's later
+        // GET answers the canned accepted body. The merge still
+        // succeeds — the re-read failure is folded into the
+        // outcome, never the merge failing — and the forward and
+        // the cleanup still run after it.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_accepted(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &[ErrorKind::NetworkError],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/xyz/_meta",
+                PROJECT_META_XML,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &merge_options(), &DryRun::new(false))
+            .unwrap();
+        assert!(outcome.status.is_none());
+        assert!(outcome.reread_error.is_some());
+        assert!(outcome.cleanup_plan.is_empty());
+        match &outcome.forward {
+            MergeForwardOutcome::Obs(forward) => {
+                assert_eq!(forward.id, 1398977);
+                assert_eq!(forward.actions.len(), 1);
+            }
+            other => panic!("expected the OBS forward, got {other:?}"),
+        }
+        match &outcome.cleanup {
+            MergeCleanupOutcome::Obs(cleanup) => {
+                assert_eq!(cleanup.id, 1398977);
+                assert_eq!(cleanup.outcomes.len(), 1);
+            }
+            other => panic!("expected the OBS cleanup, got {other:?}"),
+        }
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn merge_with_forward_obs_method_is_refused_before_any_call() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let options = MergeOptions {
+            method: Some(GiteaMergeMethod::Squash),
+            ..merge_options()
+        };
+        let err = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &options, &DryRun::new(false))
+            .expect_err("a merge method on an OBS ref must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--method squash"));
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn merge_with_forward_obs_no_forward_is_refused_before_any_call() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let options = MergeOptions {
+            forward: false,
+            ..merge_options()
+        };
+        let err = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &options, &DryRun::new(false))
+            .expect_err("a --no-forward on an OBS ref must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--no-forward"));
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn merge_with_forward_gitea_no_forward_skips_obs() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let options = MergeOptions {
+            comment: None,
+            forward: false,
+            ..merge_options()
+        };
+        let outcome = act_client(None, Some(&gitea))
+            .merge_with_forward(&gitea_ref(), &options, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
+        assert_eq!(outcome.forward, MergeForwardOutcome::NotRequested);
+        assert!(matches!(
+            &outcome.cleanup,
+            MergeCleanupOutcome::NotRun { error } if error.contains("OBS credentials")
+        ));
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn merge_with_forward_gitea_forward_without_obs_fails_before_merge() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .merge_with_forward(&gitea_ref(), &merge_options(), &DryRun::new(false))
+            .expect_err("a Gitea merge with a forward and no OBS arm must fail");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err
+            .to_string()
+            .contains("cannot merge a Gitea pull request without OBS credentials"));
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn merge_with_forward_gitea_dry_run_without_obs_credentials_plans_unverified() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let gitea = gitea_client(&http);
+        let dry = DryRun::new(true);
+        let outcome = act_client(Some(&obs), Some(&gitea))
+            .merge_with_forward(&gitea_ref(), &merge_options(), &dry)
+            .unwrap();
+        assert!(outcome.status.is_none());
+        assert_eq!(
+            outcome.forward,
+            MergeForwardOutcome::Planned {
+                preflight_skipped: true
+            }
+        );
+        assert!(matches!(
+            &outcome.cleanup,
+            MergeCleanupOutcome::NotRun { error } if error.contains("without OBS credentials")
+        ));
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+        assert_eq!(dry.plan().len(), 1);
+        assert!(dry.plan()[0].contains("merge pull request openSUSE/geectl#122"));
+    }
+
+    #[test]
+    fn merge_with_forward_gitea_preflight_refuses_ambiguous_package() {
+        // Two OBS packages sync the base repo and branch: the
+        // preflight refuses before the merge lands, so the pull
+        // request stays open and nothing is posted.
+        use crate::obs::common::build_url;
+        let match_expr = "starts-with(scmsync,'https://src.opensuse.org/openSUSE/geectl')";
+        let search_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr)],
+        );
+        let search_xml = "<collection matches=\"2\"><package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description></package><package name=\"geectl\" project=\"home:bar\"><title>t</title><description>d</description></package></collection>";
+        let meta_xml = "<package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description><scmsync>https://src.opensuse.org/openSUSE/geectl#main</scmsync></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+                REPO_JSON,
+            )
+            .with_get(&search_url, search_xml)
+            .with_get(
+                "https://api.opensuse.org/source/home:foo/geectl/_meta",
+                meta_xml,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:bar/geectl/_meta",
+                meta_xml,
+            );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .merge_with_forward(&gitea_ref(), &merge_options(), &DryRun::new(false))
+            .expect_err("an ambiguous forward package must fail the preflight");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(
+            "more than one OBS package is synced from https://src.opensuse.org/openSUSE/geectl#main"
+        ));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn commit_pin_supported_is_gitea_only() {
+        assert!(!PullRequestClient::commit_pin_supported(&obs_ref()));
+        assert!(PullRequestClient::commit_pin_supported(&gitea_ref()));
+    }
+
+    #[test]
+    fn search_states_a_gitea_arm_cannot_produce_are_refused() {
+        // No Gitea pull request can ever be declined, withdrawn,
+        // superseded, or deleted: a filter naming one with the
+        // Gitea arm in scope fails as invalid input instead of
+        // silently returning nothing from that arm.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(Some(&obs), Some(&gitea));
+        for state in [
+            PullRequestStatus::Declined,
+            PullRequestStatus::Withdrawn,
+            PullRequestStatus::Superseded,
+            PullRequestStatus::Deleted,
+        ] {
+            for backend in [None, Some(PullRequestBackend::Gitea)] {
+                let query = PullRequestSearch {
+                    backend,
+                    states: vec![state],
+                    ..Default::default()
+                };
+                let err = client
+                    .search(&query)
+                    .expect_err("a state the Gitea arm cannot produce must fail with it in scope");
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                assert!(err.to_string().contains(state.as_str()));
+            }
+            // Scoped to OBS, the same state is fine: the OBS arm
+            // can produce it, so the state check passes against
+            // the runnable arm.
+            let query = PullRequestSearch {
+                backend: Some(PullRequestBackend::Obs),
+                states: vec![state],
+                ..Default::default()
+            };
+            assert!(query.validate_states(&[PullRequestBackend::Obs]).is_ok());
+        }
+    }
+
+    #[test]
+    fn search_states_both_arms_can_produce_are_accepted() {
+        for states in [
+            vec![],
+            vec![PullRequestStatus::Open],
+            vec![PullRequestStatus::Merged],
+            vec![PullRequestStatus::Open, PullRequestStatus::Merged],
+        ] {
+            for backend in [
+                None,
+                Some(PullRequestBackend::Obs),
+                Some(PullRequestBackend::Gitea),
+            ] {
+                let query = PullRequestSearch {
+                    backend,
+                    states: states.clone(),
+                    ..Default::default()
+                };
+                assert!(query.validate().is_ok());
+                assert!(query
+                    .validate_states(&[PullRequestBackend::Obs, PullRequestBackend::Gitea])
+                    .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn search_unscoped_state_runs_the_arm_that_can_produce_it() {
+        // The state filter is validated against the arms that
+        // run, not the arms in scope: an unscoped `--state
+        // closed` with only the Gitea arm configured runs the
+        // Gitea arm and names OBS as skipped, instead of failing
+        // before arm selection — and the mirror case runs OBS
+        // alone for a state Gitea cannot produce.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=closed&page=1&limit=50",
+            &format!("[{}]", issue_json(122, "closed", false, "scarabeusiv")),
+        );
+        let gitea = gitea_client(&http);
+        let query = PullRequestSearch {
+            states: vec![PullRequestStatus::Closed],
+            ..Default::default()
+        };
+        let result = PullRequestClient::new(None, Some(&gitea))
+            .search(&query)
+            .unwrap();
+        assert_eq!(result.summaries.len(), 1);
+        assert_eq!(result.summaries[0].status, PullRequestStatus::Closed);
+        assert_eq!(result.searched, vec![PullRequestBackend::Gitea]);
+        assert_eq!(result.skipped, vec![PullRequestBackend::Obs]);
+
+        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27declined%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let query = PullRequestSearch {
+            states: vec![PullRequestStatus::Declined],
+            ..Default::default()
+        };
+        let result = PullRequestClient::new(Some(&obs), None)
+            .search(&query)
+            .unwrap();
+        assert_eq!(result.summaries.len(), 1);
+        assert_eq!(result.searched, vec![PullRequestBackend::Obs]);
+        assert_eq!(result.skipped, vec![PullRequestBackend::Gitea]);
+    }
+
+    #[test]
+    fn search_obs_scopes_reviewer_server_side() {
+        // The reviewer reaches the OBS search as an open review
+        // addressed to the login; with no explicit states the
+        // default narrows to the states a request can still be
+        // reviewed in.
+        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27plusky%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            reviewer: Some("plusky".to_string()),
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
+    }
+
+    #[test]
+    fn search_reviewer_is_accepted_on_both_arms() {
+        // The reviewer filter is no longer Gitea-only: OBS
+        // supports it server-side (an open review addressed to the
+        // login), so it validates unscoped and on either arm.
+        for backend in [
+            None,
+            Some(PullRequestBackend::Obs),
+            Some(PullRequestBackend::Gitea),
+        ] {
+            let query = PullRequestSearch {
+                backend,
+                reviewer: Some("plusky".to_string()),
+                ..Default::default()
+            };
+            assert!(query.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn multi_action_obs_request_carries_its_action_count() {
+        // The unified endpoints are the first action's only: the
+        // count says how many actions the request carries, so a
+        // multi-action request no longer reads as a single-action
+        // one. REQUEST_XML carries a submit and an add_role.
+        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/123?withhistory=1",
+                REQUEST_XML,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D",
+                &collection,
+            );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(123)).unwrap();
+        assert_eq!(pr.action_count, 2);
+        assert_eq!(pr.source.repository, "xyz/abc");
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].action_count, 2);
+    }
+
+    #[test]
+    fn gitea_pull_request_carries_one_action() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let pr = client.show(&gitea_ref()).unwrap();
+        assert_eq!(pr.action_count, 1);
+    }
+
+    #[test]
+    fn withdraw_gitea_with_a_comment_posts_the_outcome() {
+        // The outcome is recorded in the posted comment in
+        // parseable form, so a closed pull request still says
+        // whether it was withdrawn.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Withdrawn: Going another way.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, "closed", false, "scarabeusiv"),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", false),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let outcome = act_client(None, Some(&gitea))
+            .withdraw(
+                &gitea_ref(),
+                Some("Going another way."),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+        assert_eq!(outcome.reread_error, None);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].1, r#"{"body":"Withdrawn: Going another way."}"#);
+        assert_eq!(http.patch_calls().len(), 1);
+    }
+
+    /// An OBS-native checkout for the `submit_from_checkout`
+    /// tests: `home:alice/foo` at rev 1, mirroring the CLI
+    /// submit fixture. `git` shells out to the `git` binary.
+    fn obs_submit_checkout() -> (tempfile::TempDir, WorkingCopy) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "--quiet"]).status.success());
+        assert!(git(&["config", "--local", "user.name", "geectl"])
+            .status
+            .success());
+        assert!(
+            git(&["config", "--local", "user.email", "geectl@localhost"])
+                .status
+                .success()
+        );
+        std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
+        assert!(git(&["add", "-A"]).status.success());
+        assert!(git(&[
+            "commit",
+            "--quiet",
+            "-m",
+            "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ])
+        .status
+        .success());
+        for (key, value) in [
+            ("geectl.apiurl", "https://api.opensuse.org"),
+            ("geectl.project", "home:alice"),
+            ("geectl.package", "foo"),
+            ("geectl.backend", "obs"),
+            ("geectl.base-rev", "1"),
+            ("geectl.base-srcmd5", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ] {
+            assert!(git(&["config", "--local", key, value]).status.success());
+        }
+        let wc = crate::working_copy::open(root).unwrap();
+        (dir, wc)
+    }
+
+    /// A git-backed checkout for the `submit_from_checkout`
+    /// tests: `home:alice/foo` tracking the fork
+    /// `scarabeus_iv/foo`, on `main`, mirroring the CLI submit
+    /// fixture.
+    fn git_submit_checkout() -> (tempfile::TempDir, WorkingCopy) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "--quiet", "-b", "main"]).status.success());
+        assert!(git(&["config", "--local", "user.name", "geectl"])
+            .status
+            .success());
+        assert!(
+            git(&["config", "--local", "user.email", "geectl@localhost"])
+                .status
+                .success()
+        );
+        std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
+        assert!(git(&["add", "-A"]).status.success());
+        assert!(git(&["commit", "--quiet", "-m", "initial"])
+            .status
+            .success());
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+        let head = head.trim().to_string();
+        assert!(git(&[
+            "config",
+            "--local",
+            "remote.origin.url",
+            "https://src.opensuse.org/scarabeus_iv/foo",
+        ])
+        .status
+        .success());
+        for (key, value) in [
+            ("geectl.apiurl", "https://api.opensuse.org"),
+            ("geectl.project", "home:alice"),
+            ("geectl.package", "foo"),
+            ("geectl.backend", "git"),
+            ("geectl.base-rev", head.as_str()),
+            ("geectl.base-srcmd5", ""),
+        ] {
+            assert!(git(&["config", "--local", key, value]).status.success());
+        }
+        let wc = crate::working_copy::open(root).unwrap();
+        (dir, wc)
+    }
+
+    fn obs_submit_filing() -> SubmitFiling {
+        SubmitFiling {
+            target_project: Some("home:devel".to_string()),
+            description: Some("Update foo".to_string()),
+            changes_entry: Some("- Update to 1.1.".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn gitea_submit_filing() -> SubmitFiling {
+        SubmitFiling {
+            repo: Some("openSUSE/geectl".to_string()),
+            base: Some("main".to_string()),
+            title: Some("Update foo".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The OBS directory listing at the checkout's base: rev 1,
+    /// the base srcmd5.
+    const OBS_LISTING_REV1: &str = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\"><entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" /></directory>";
+
+    /// The fork the git checkout syncs from, with its parent: the
+    /// target the filing resolves and verifies against.
+    fn fork_repo_json() -> String {
+        r#"{"id": 7, "owner": {"login": "scarabeus_iv"}, "name": "foo", "full_name": "scarabeus_iv/foo", "description": "", "empty": true, "private": false, "fork": true, "parent": {"owner": {"login": "openSUSE"}, "name": "geectl", "full_name": "openSUSE/geectl"}, "html_url": "https://src.opensuse.org/scarabeus_iv/foo", "ssh_url": "gitea@src.opensuse.org:scarabeus_iv/foo.git", "clone_url": "https://src.opensuse.org/scarabeus_iv/foo.git", "default_branch": "main", "created_at": "2026-11-21T00:00:00Z"}"#.to_string()
+    }
+
+    /// A branch JSON body, shaped like Gitea 1.24.7 answers.
+    fn branch_json(name: &str, sha: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "commit": {{"id": "{sha}", "message": "OBS bridge sync"}}, "protected": false}}"#
+        )
+    }
+
+    #[test]
+    fn submit_from_checkout_obs_dry_run_plans_without_filing() {
+        let (_dir, wc) = obs_submit_checkout();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            OBS_LISTING_REV1,
+        );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .submit_from_checkout(&wc, &obs_submit_filing(), None, &DryRun::new(true))
+            .unwrap();
+        assert_eq!(outcome.submitted, None);
+        let SubmitTarget::Obs(payload) = &outcome.target else {
+            panic!("an OBS checkout must resolve an OBS target");
+        };
+        assert_eq!(payload.source_project(), "home:alice");
+        assert_eq!(payload.source_package(), "foo");
+        assert_eq!(payload.target_project(), "home:devel");
+        assert_eq!(payload.target_package(), "foo");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn submit_from_checkout_obs_live_files() {
+        let (_dir, wc) = obs_submit_checkout();
+        // The open-request search URL comes from the client, like
+        // the payload filing tests compute it — never hardcoded —
+        // and is scoped to the filing's hop.
+        let search_url = {
+            let probe = FakeHttp::new();
+            obs_client(&probe)
+                .search_url_for_target("home:alice", "foo", "home:devel", "foo")
+                .unwrap()
+        };
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                OBS_LISTING_REV1,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .submit_from_checkout(&wc, &obs_submit_filing(), None, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(
+            outcome.submitted,
+            Some(Submitted {
+                reference: PullRequestRef::Obs(1400001),
+                superseded: vec![],
+                provenance: None,
+            })
+        );
+        let SubmitTarget::Obs(payload) = &outcome.target else {
+            panic!("an OBS checkout must resolve an OBS target");
+        };
+        assert_eq!(payload.target_project(), "home:devel");
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn submit_from_checkout_gitea_dry_run_plans_without_filing() {
+        let (_dir, wc) = git_submit_checkout();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+                &fork_repo_json(),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            );
+        let gitea = gitea_client(&http);
+        let outcome = act_client(None, Some(&gitea))
+            .submit_from_checkout(
+                &wc,
+                &gitea_submit_filing(),
+                Some("test-token"),
+                &DryRun::new(true),
+            )
+            .unwrap();
+        assert_eq!(outcome.submitted, None);
+        let SubmitTarget::Gitea {
+            owner,
+            repo,
+            options,
+        } = &outcome.target
+        else {
+            panic!("a git checkout must resolve a Gitea target");
+        };
+        assert_eq!(owner, "openSUSE");
+        assert_eq!(repo, "geectl");
+        assert_eq!(options.head, "scarabeus_iv:main");
+        assert_eq!(options.base, "main");
+        assert_eq!(options.title, "Update foo");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn submit_from_checkout_gitea_live_without_a_token_fails_closed() {
+        let (_dir, wc) = git_submit_checkout();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+                &fork_repo_json(),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .submit_from_checkout(&wc, &gitea_submit_filing(), None, &DryRun::new(false))
+            .expect_err("a live git-backed filing without a token must fail closed");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err
+            .to_string()
+            .contains("a git-backed submit needs a Gitea token"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_from_checkout_gitea_live_files() {
+        // A live git-backed filing, end to end: the pre-filing
+        // fetch goes to a local bare repo through an `insteadOf`
+        // rewrite of the fork URL, so no network runs; the create
+        // POST is the only mutation, and the filed submission
+        // carries the create answer's provenance. The bare repo
+        // lives in its own tempdir, outside the checkout, so the
+        // checkout stays clean.
+        let (_dir, wc) = git_submit_checkout();
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare = bare_dir.path().join("bare");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&wc.root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "--bare", "-b", "main", bare.to_str().unwrap()])
+            .status
+            .success());
+        assert!(git(&["push", "--quiet", bare.to_str().unwrap(), "main"])
+            .status
+            .success());
+        assert!(git(&[
+            "config",
+            "--local",
+            &format!("url.{}.insteadOf", bare.to_str().unwrap()),
+            "https://src.opensuse.org/scarabeus_iv/foo",
+        ])
+        .status
+        .success());
+        let created = PR_JSON
+            .replace("\"number\": 122", "\"number\": 123")
+            .replace("\"ref\": \"change-review-state\"", "\"ref\": \"main\"")
+            .replace(
+                "\"label\": \"scarabeusiv:change-review-state\"",
+                "\"label\": \"scarabeus_iv:main\"",
+            )
+            .replace(
+                "\"full_name\": \"scarabeusiv/geectl\"",
+                "\"full_name\": \"scarabeus_iv/foo\"",
+            );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+                &fork_repo_json(),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &created,
+            );
+        let gitea = gitea_client(&http);
+        let outcome = act_client(None, Some(&gitea))
+            .submit_from_checkout(
+                &wc,
+                &gitea_submit_filing(),
+                Some("test-token"),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome.submitted,
+            Some(Submitted {
+                reference: PullRequestRef::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    number: 123,
+                },
+                superseded: vec![],
+                provenance: Some(SubmittedProvenance {
+                    source_repo: "scarabeus_iv/foo".to_string(),
+                    source_branch: "main".to_string(),
+                    base_repo: "openSUSE/geectl".to_string(),
+                    base_branch: "main".to_string(),
+                    instance: "https://src.opensuse.org".to_string(),
+                }),
+            })
+        );
+        let SubmitTarget::Gitea {
+            owner,
+            repo,
+            options,
+        } = &outcome.target
+        else {
+            panic!("a git checkout must resolve a Gitea target");
+        };
+        assert_eq!(owner, "openSUSE");
+        assert_eq!(repo, "geectl");
+        assert_eq!(options.head, "scarabeus_iv:main");
+        assert_eq!(options.base, "main");
+        assert_eq!(options.title, "Update foo");
+        assert_eq!(http.get_calls().len(), 2);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].0,
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls"
+        );
+        assert!(posts[0].1.contains("\"head\":\"scarabeus_iv:main\""));
+        assert!(posts[0].1.contains("\"title\":\"Update foo\""));
     }
 }
