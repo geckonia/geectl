@@ -58,6 +58,27 @@ pub(crate) fn validate_request_id(id: &str) -> Result<u64, GeectlError> {
     Ok(number)
 }
 
+/// Validate a comment's body and parent before any read or post:
+/// the parent is a comment id, so the same positive-number shape
+/// as a request id applies, and an empty body says nothing. Returns
+/// the parsed parent, for the re-read match to compare against.
+pub(crate) fn validate_comment_body_and_parent(
+    body: &str,
+    parent_id: Option<&str>,
+) -> Result<Option<u64>, GeectlError> {
+    let parent = match parent_id {
+        Some(parent) => Some(validate_request_id(parent)?),
+        None => None,
+    };
+    if body.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "a comment with no text says nothing; refusing an empty comment",
+        ));
+    }
+    Ok(parent)
+}
+
 /// The state name a changestate accepts for `state`: `new`, `review`,
 /// `accepted`, `declined`, or `revoked`. `superseded` is refused:
 /// superseding needs a replacement id, and
@@ -4743,18 +4764,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
-        // The parent is a comment id: the same positive-number shape
-        // as a request id, so the same check applies.
-        let parent = match parent_id {
-            Some(parent) => Some(validate_request_id(parent)?),
-            None => None,
-        };
-        if body.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "a comment with no text says nothing; refusing an empty comment",
-            ));
-        }
+        let parent = validate_comment_body_and_parent(body, parent_id)?;
         if !dry_run.allow(&format!("comment on submit request {id}")) {
             return Ok(());
         }
