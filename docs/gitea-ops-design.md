@@ -73,8 +73,10 @@ The `request` group carries the OBS backend spelling of read and act; the
 `person search` runs both arms by default, OBS first then Gitea,
 and returns both lists under the one payload. The OBS arm matches the login
 exactly; the Gitea arm matches the keyword against login, full name, and
-email. A search on an arm whose credentials are missing raises the missing-arm
-error from the search itself, naming the missing token.
+email. An arm whose credentials are missing is skipped and the search runs
+on the other arm, naming the skipped arm in the result; only a search with
+no arm at all fails closed, and a search scoped to the missing arm fails
+closed naming the missing token.
 
 ### The `gitea` group
 

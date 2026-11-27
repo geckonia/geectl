@@ -3727,15 +3727,22 @@ mod tests {
     }
 
     #[test]
-    fn search_without_backend_fails_when_an_arm_is_missing() {
-        // No backend means both arms run, so a missing arm fails
-        // the search closed instead of silently returning one
-        // backend's results: the caller scopes with --backend.
+    fn search_without_backend_runs_the_configured_arm() {
+        // No backend means both arms run — but an arm without
+        // credentials is skipped, so the search returns the
+        // configured arm's results instead of failing on the
+        // missing one. Only a search with no arm at all fails
+        // closed.
         let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D",
-            &collection,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D",
+                &collection,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                &format!("[{}]", issue_json(122, "open", false, "scarabeusiv")),
+            );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
         let query = PullRequestSearch::default();
@@ -3771,6 +3778,10 @@ mod tests {
             .search(&query)
             .expect_err("a search without arms must fail");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("OBS credentials"),
+            "the missing-arm error must name the credentials; got {err}"
+        );
     }
 
     #[test]
