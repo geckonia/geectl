@@ -1970,7 +1970,7 @@ fn read_body_bytes_capped(reader: impl Read) -> Result<Vec<u8>, GeectlError> {
     Ok(bytes)
 }
 
-/// Read a response body with a cap, transcoding it to UTF-8 (see [`decode_mixed_utf8`]): only the build-log read uses it, and the cap is the same as `read_body_bytes_capped`, so an over-cap body still fails.
+/// Read a response body with a cap, transcoding it to UTF-8 (see [`decode_mixed_utf8`]): the transcoding read for a body that is not machine-read, where one bad byte must not fail the whole read. The cap is the same as `read_body_bytes_capped`, so an over-cap body still fails.
 fn read_response_body_transcoded(reader: impl Read) -> Result<String, GeectlError> {
     let bytes = read_body_bytes_capped(reader)?;
     Ok(decode_mixed_utf8(&bytes))
