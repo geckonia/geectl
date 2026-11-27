@@ -4793,7 +4793,7 @@ impl<'a> ObsClient<'a> {
     /// any name the server already holds deletes — one-character
     /// names, dotfiles — only an empty name, a `/`, and `.`/`..`
     /// are rejected. The server records the delete with the fixed
-    /// comment `removed <file>`; there is no `--message` option,
+    /// comment `removed <file>`; there is no `--comment` option,
     /// unlike `delete-package` — the asymmetry is intentional.
     /// The delete is not idempotent: deleting a file that is
     /// already gone is refused by the server ([`ErrorKind::NotFound`]).
