@@ -41,7 +41,7 @@
 //! `show` call away.
 
 use crate::auth::{Credentials, EnvGiteaAuth};
-use crate::config::{self, DEFAULT_GITEA_URL};
+use crate::config;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
@@ -969,7 +969,7 @@ fn submit(
             // config never fails an OBS-native filing that never
             // reaches Gitea.
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
+            let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
             with_obs(debug, live, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
@@ -1061,17 +1061,17 @@ fn current_dir() -> Result<std::path::PathBuf, GeectlError> {
 /// `[instances]` table, for the alias-aware token resolution.
 /// Config only — no credentials are read here, so the target build
 /// (flag validation, origin-host check) can run before any
-/// credential resolution.
+/// credential resolution. The base is the effective Gitea URL, not
+/// the flagged alias's URL: the submit arm is dual-backend like
+/// the working-copy leaves — the alias URL names the OBS host,
+/// while the checkout's origin lives on the Gitea host — so the
+/// alias URL as the base would fail the origin-host check and
+/// withhold the token and key from the real origin. The flag still
+/// selects the alias's token variables (see `gitea_token_for`).
 fn gitea_instance() -> Result<(String, Vec<(String, String)>), GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
-    let effective = config::effective_config(&file_config)?;
-    let base = effective
-        .config
-        .gitea_url
-        .as_deref()
-        .unwrap_or(DEFAULT_GITEA_URL)
-        .to_string();
+    let base = config::gitea_base_url(&file_config)?;
     Ok((base, file_config.instances))
 }
 

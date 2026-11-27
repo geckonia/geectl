@@ -1477,33 +1477,50 @@ impl<'a> GiteaClient<'a> {
     /// malformed `gitea_url`/instance config never fails an
     /// OBS-native filing that never reaches Gitea; a dry-run plan
     /// reads nothing, so no client is built there either.
+    /// Kept as the public no-instance entry point; the filing path
+    /// resolves through [`Self::try_from_config_for`].
     pub fn try_from_config(
         http: &'a dyn HttpClient,
         debug: &Debug,
     ) -> Result<Option<Self>, GeectlError> {
+        Self::try_from_config_for(http, None, debug)
+    }
+
+    /// The lazy client for the filing-path freshness check, for one
+    /// instance: with `--instance`, the effective Gitea URL is the
+    /// base and only the alias's token variables authenticate — the
+    /// default token must never serve an aliased operation. The flag
+    /// selects the account, never the host: the alias's URL is the
+    /// OBS host in the dual-host world, never the Gitea base.
+    /// Without it, the effective URL with the per-URL resolution.
+    pub fn try_from_config_for(
+        http: &'a dyn HttpClient,
+        instance: Option<&str>,
+        debug: &Debug,
+    ) -> Result<Option<Self>, GeectlError> {
         let path = config::config_path()?;
         let file_config = config::load_config_at(&path)?;
-        let effective = config::effective_config(&file_config)?;
-        // Unreachable by construction — effective_config always yields
-        // Some(gitea_url) — but kept as a defensive default rather than
-        // an unwrap: a config change must not turn into a panic here.
-        let base = effective
-            .config
-            .gitea_url
-            .as_deref()
-            .unwrap_or(DEFAULT_GITEA_URL);
+        // The base is always the effective Gitea URL: the flag
+        // selects the account, never the host, so the alias's URL
+        // — the OBS host in the dual-host world — must never
+        // become the Gitea base (see `gitea_base_url`).
+        let base = config::gitea_base_url(&file_config)?;
         // Both arguments are `base`: it is the effective URL
         // (environment, then config file, then default), so the plain
         // variables belong to it — the same resolution `gitea_client`
-        // performs.
-        let credentials = EnvGiteaAuth::credentials_for_url(base, base, &file_config.instances)?;
+        // performs. With `--instance` the flag selects the account:
+        // strictly the alias's own token variables.
+        let credentials = match instance {
+            Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, &file_config.instances)?,
+            None => EnvGiteaAuth::credentials_for_url(&base, &base, &file_config.instances)?,
+        };
         if matches!(credentials, Credentials::None) {
             debug.emit(
                 "decision: no Gitea token configured; the filing-path freshness check is off",
             );
             return Ok(None);
         }
-        Self::with_base(http, base, credentials)
+        Self::with_base(http, &base, credentials)
             .map(|client| client.with_debug(debug.clone()))
             .map(Some)
     }
@@ -1514,13 +1531,17 @@ impl<'a> GiteaClient<'a> {
     /// malformed `gitea_url`/instance config then fails only a
     /// git-backed filing, never an OBS-native one. `None` when no
     /// token is configured: the freshness check is off without a
-    /// reader.
+    /// reader. With `--instance`, strictly the flagged alias's
+    /// token variables (see [`Self::try_from_config_for`]) — a missing
+    /// alias token fails the call instead of borrowing the plain
+    /// token, so an aliased filing resolves its head as the alias.
     pub fn scm_head_resolver(
         http: &'a dyn HttpClient,
+        instance: Option<&'a str>,
         debug: Debug,
     ) -> impl Fn(&str) -> Result<Option<String>, GeectlError> + 'a {
         move |scmsync: &str| {
-            let client = Self::try_from_config(http, &debug)?;
+            let client = Self::try_from_config_for(http, instance, &debug)?;
             match client {
                 Some(client) => client.expected_head_for_scmsync(scmsync).map(Some),
                 None => Ok(None),
@@ -5644,6 +5665,7 @@ mod tests {
     use crate::obs::test_support::basic_credentials;
     use crate::obs::test_support::FakeHttp;
     use crate::obs::test_support::RestoreVar;
+    use crate::obs::test_support::GITEA_ENV_LOCK;
     use crate::obs::{BuildResult, PackageBuildStatus};
 
     /// Fixture layout: the real openSUSE Gitea instance and the
@@ -9006,24 +9028,16 @@ mod tests {
         assert!(http.get_calls().is_empty());
     }
 
-    /// Serializes the tests that mutate the Gitea config
-    /// environment: the variables are process-global, so a guard
-    /// drop in one test would change what the other test's
-    /// resolver reads mid-call. Any future test that sets a Gitea
-    /// variable in the live process environment must take this lock
-    /// first; tests that only need fake variables use `test_vars`,
-    /// which passes a map and touches no process state.
-    static GITEA_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn scm_head_resolver_malformed_config_fails() {
         // A malformed `gitea_url` fails the resolver: the config
         // read runs on every call, so the failure surfaces here —
         // and only for a filing that reaches the resolver.
-        let _lock = GITEA_CONFIG_ENV_LOCK.lock().unwrap();
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _url = RestoreVar::set(config::GITEA_URL_VAR, "https://src.opensuse.org?x=1");
         let http = FakeHttp::new();
-        let resolver = GiteaClient::scm_head_resolver(&http, Debug::disabled());
+        let resolver = GiteaClient::scm_head_resolver(&http, None, Debug::disabled());
         let err = resolver("https://src.opensuse.org/adamm/gsl.git#factory").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
@@ -9039,11 +9053,11 @@ mod tests {
         // No Gitea token configured: the resolver resolves to no
         // head, so the freshness check is off — no client is built
         // and no read happens.
-        let _lock = GITEA_CONFIG_ENV_LOCK.lock().unwrap();
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _token = RestoreVar::remove(GITEA_TOKEN_VAR);
         let _token_file = RestoreVar::remove(GITEA_TOKEN_FILE_VAR);
         let http = FakeHttp::new();
-        let resolver = GiteaClient::scm_head_resolver(&http, Debug::disabled());
+        let resolver = GiteaClient::scm_head_resolver(&http, None, Debug::disabled());
         assert_eq!(
             resolver("https://src.opensuse.org/adamm/gsl.git#factory").unwrap(),
             None

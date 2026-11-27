@@ -1125,9 +1125,10 @@ pub fn gitea_alias_vars(alias: &str) -> (String, String) {
 /// `ConfigError` naming the variables to set — it fails closed
 /// even when nothing is configured anywhere, unlike
 /// [`resolve_gitea_bearer_for_url`], which returns
-/// [`Credentials::None`] in that case. The alias's URL is not
-/// used: the flag selects the account, not the host — the Gitea
-/// host stays the configured one.
+/// [`Credentials::None`] in that case. This resolves only the
+/// token: the flag selects the account, never the host — the
+/// caller pairs the token with the effective Gitea URL (see
+/// [`crate::config::gitea_base_url`]), not the alias's URL.
 pub fn resolve_gitea_for_instance(
     alias: &str,
     instances: &[(String, String)],

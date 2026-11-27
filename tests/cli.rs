@@ -946,6 +946,33 @@ fn debug_config_line_reports_alias_credentials() {
     assert!(!stderr.contains("target-secret"));
 }
 
+#[test]
+fn debug_config_line_reports_the_flagged_gitea_account_on_the_effective_host() {
+    // With `--instance`, the debug config line names the effective
+    // Gitea host with the alias token's kind — not the plain
+    // token's: the flag selects the account, never the host.
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "--debug", "version"])
+        .env("GEECTL_GITEA_URL", "https://src.opensuse.org")
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gitea src.opensuse.org (auth: bearer)"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("alias-token"));
+    assert!(!stderr.contains("plain-token"));
+}
+
 // --- remote-read integration tests ---
 
 #[test]
@@ -8056,6 +8083,354 @@ fn serve_obs_gitea_merge_forward_ambiguous(
     (addr, seen)
 }
 
+/// An OBS stub for an aliased filing: the alias URL serves the OBS
+/// backend only. The source package syncs from the Gitea stub's own
+/// repo on `factory`, with the obsinfo commit matching the branch
+/// head — so a freshness client that mistakes the alias URL for the
+/// Gitea host reads the branch from here and fails.
+fn serve_obs_aliased_filing(
+    gitea_addr: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
+    let head = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
+    let source_meta = format!(
+        "<package name=\"gsl\" project=\"science\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
+    );
+    let obsinfo = format!(
+        "mtime: 1774534342\ncommit: {head}\nurl: http://{gitea_addr}/adamm/gsl.git\nrevision: factory\n"
+    );
+    let empty_collection = "<collection matches=\"0\"></collection>";
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            seen_in_thread
+                .lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or("").to_string());
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (status, body) = if method == "POST" && target.contains("cmd=create") {
+                (
+                    200,
+                    "<request id=\"1400001\" creator=\"alice\"></request>".to_string(),
+                )
+            } else if target.contains("/_scmsync.obsinfo") {
+                (200, obsinfo.clone())
+            } else if target.contains("/_meta") {
+                (200, source_meta.clone())
+            } else if target.contains("search/request") {
+                (200, empty_collection.to_string())
+            } else {
+                (404, "<status code=\"not_found\" />".to_string())
+            };
+            let reason = http_reason(status);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
+}
+
+/// A Gitea stub for the freshness check's branch read: it answers
+/// only the branch endpoint, and records the authorization header
+/// it was called with, so the test proves which token the lazy
+/// client carried.
+fn serve_gitea_branch() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
+    let head = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
+    let branch = format!(
+        "{{\"name\": \"factory\", \"commit\": {{\"id\": \"{head}\", \"message\": \"OBS bridge sync\"}}, \"protected\": false}}"
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let mut recorded = text.lines().next().unwrap_or("").to_string();
+            if let Some(auth) = text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+            {
+                recorded.push('\n');
+                recorded.push_str(auth);
+            }
+            seen_in_thread.lock().unwrap().push(recorded);
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (status, body) =
+                if method == "GET" && target.contains("/api/v1/repos/adamm/gsl/branches/factory") {
+                    (200, branch.clone())
+                } else {
+                    (404, "{\"message\":\"not found\"}".to_string())
+                };
+            let reason = http_reason(status);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
+}
+
+#[test]
+fn request_file_aliased_filing_uses_the_flagged_token_on_the_effective_gitea_host() {
+    // The freshness check's lazy Gitea client resolves the branch
+    // read to the effective Gitea host with the flagged alias's
+    // token: the alias URL is the OBS host, never the Gitea host.
+    // A client using the alias URL as the host would read the
+    // branch from the OBS stub and fail; a client using the plain
+    // token would carry the wrong credential.
+    let (gitea_addr, gitea_seen) = serve_gitea_branch();
+    let (obs_addr, obs_seen) = serve_obs_aliased_filing(gitea_addr);
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        &format!("[instances]\nexample = \"http://{obs_addr}\"\n"),
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--live",
+            "--instance",
+            "example",
+            "request",
+            "file",
+            "--source-project",
+            "science",
+            "--source-package",
+            "gsl",
+            "--target-project",
+            "devel:languages:python",
+            "--target-package",
+            "gsl",
+            "--description",
+            "Update gsl to 2.0",
+            "--changes-entry",
+            "- Update to version 2.0.",
+        ])
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "test-token")
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], 1400001);
+    let gitea_seen = gitea_seen.lock().unwrap();
+    assert!(
+        gitea_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        gitea_seen.iter().any(|r| r.contains("test-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        !gitea_seen.iter().any(|r| r.contains("plain-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    let obs_seen = obs_seen.lock().unwrap();
+    assert!(
+        obs_seen.iter().any(|r| r.contains("cmd=create")),
+        "obs requests: {obs_seen:?}"
+    );
+    assert!(
+        !obs_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "obs requests: {obs_seen:?}"
+    );
+}
+
+/// An OBS stub for a live aliased `pull-request submit`: the alias
+/// URL serves the OBS backend only, including the base-revision
+/// listing the submit refusal reads. The source package syncs from
+/// the Gitea stub's own repo on `factory`, with the obsinfo commit
+/// matching the branch head.
+fn serve_obs_aliased_submit(
+    gitea_addr: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
+    let head = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
+    let source_meta = format!(
+        "<package name=\"foo\" project=\"home:alice\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
+    );
+    let obsinfo = format!(
+        "mtime: 1774534342\ncommit: {head}\nurl: http://{gitea_addr}/adamm/gsl.git\nrevision: factory\n"
+    );
+    let listing = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        </directory>";
+    let empty_collection = "<collection matches=\"0\"></collection>";
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            seen_in_thread
+                .lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or("").to_string());
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (status, body) = if method == "POST" && target.contains("cmd=create") {
+                (
+                    200,
+                    "<request id=\"1400001\" creator=\"alice\"></request>".to_string(),
+                )
+            } else if target.contains("/_scmsync.obsinfo") {
+                (200, obsinfo.clone())
+            } else if target.contains("/_meta") {
+                (200, source_meta.clone())
+            } else if target.contains("search/request") {
+                (200, empty_collection.to_string())
+            } else if target.contains("/source/home:alice/foo") {
+                (200, listing.to_string())
+            } else {
+                (404, "<status code=\"not_found\" />".to_string())
+            };
+            let reason = http_reason(status);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
+}
+
+#[test]
+fn pull_request_submit_obs_live_aliased_filing_uses_the_flagged_token_on_the_effective_gitea_host()
+{
+    // The OBS-arm submit threads the flagged instance into the
+    // filing path, so the freshness check's lazy Gitea client
+    // resolves the branch read to the effective Gitea host with
+    // the flagged alias's token: the alias URL is the OBS host,
+    // never the Gitea host. Without the threading, the check would
+    // use the plain token and the filing would carry the wrong
+    // credential.
+    let (gitea_addr, gitea_seen) = serve_gitea_branch();
+    let (obs_addr, obs_seen) = serve_obs_aliased_submit(gitea_addr);
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        &format!("[instances]\nexample = \"http://{obs_addr}\"\n"),
+    );
+    let checkout = obs_submit_checkout(&dir, &format!("http://{obs_addr}"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args([
+            "--live",
+            "--instance",
+            "example",
+            "pull-request",
+            "submit",
+            "--target-project",
+            "home:devel",
+            "--description",
+            "Update foo",
+            "--changes-entry",
+            "- Update to 1.1.",
+        ])
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "test-token")
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["reference"], "obs:1400001");
+    assert_eq!(value["dry_run"], false);
+    let gitea_seen = gitea_seen.lock().unwrap();
+    assert!(
+        gitea_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        gitea_seen.iter().any(|r| r.contains("test-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        !gitea_seen.iter().any(|r| r.contains("plain-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    let obs_seen = obs_seen.lock().unwrap();
+    assert!(
+        obs_seen.iter().any(|r| r.contains("cmd=create")),
+        "obs requests: {obs_seen:?}"
+    );
+    assert!(
+        !obs_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "obs requests: {obs_seen:?}"
+    );
+}
+
 #[test]
 fn pull_request_merge_gitea_live_forwards_after_merge() {
     let (gitea_addr, gitea_seen) = serve_gitea_merge_forward();
@@ -9272,6 +9647,9 @@ fn pull_request_submit_gitea_instance_flag_uses_the_alias_token() {
         &checkout,
         &["config", "--local", "remote.origin.url", origin.as_str()],
     );
+    // The alias URL names the OBS host, not the Gitea host: the
+    // git side keeps the configured Gitea URL (the mock server),
+    // and the flag selects only the alias's token variables.
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
@@ -9317,6 +9695,10 @@ fn pull_request_submit_gitea_instance_flag_never_borrows_the_plain_token() {
         &checkout,
         &["config", "--local", "remote.origin.url", origin.as_str()],
     );
+    // The alias URL names the OBS host, so the origin-host check
+    // runs against the configured Gitea URL (the mock server) and
+    // passes; the token resolution is what fails: the plain token
+    // never serves the flagged alias.
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
@@ -13337,6 +13719,38 @@ fn instance_flag_beats_environment_in_config_show() {
 }
 
 #[test]
+fn instance_flag_selects_the_gitea_account_not_the_host_in_config_show() {
+    // The flag selects the Gitea account, never the host: `config
+    // show --instance example` reports the effective Gitea URL
+    // with its own source and the alias token's status — not the
+    // alias URL, and not the default instance's token.
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_GITEA_URL", "https://src.opensuse.org")
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["gitea_url"], "https://src.opensuse.org");
+    assert_eq!(value["gitea_url_source"], "environment");
+    assert_eq!(value["gitea_auth"]["status"], "configured");
+    assert!(!stdout.contains("alias-token"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("alias-token"));
+}
+
+#[test]
 fn instance_flag_with_missing_credentials_fails_closed() {
     // Plain credentials and another instance's credentials are set;
     // neither may serve the flagged instance: the call fails naming
@@ -13426,7 +13840,9 @@ fn instance_flag_obs_leaf_success_reads_from_the_flagged_endpoint() {
 fn instance_flag_gitea_leaf_uses_the_alias_token() {
     // The flag selects the account on every Gitea leaf, not just on
     // pull-request filing: with only the alias token set, a `gitea`
-    // read succeeds and returns the fixture's repository.
+    // read succeeds and returns the fixture's repository. The host
+    // stays the configured URL (the mock server); the alias names
+    // an OBS host and selects only its token.
     let addr = serve_routes(&[("/api/v1/repos/owner/repo", SUBMIT_FORK_REPO_JSON)]);
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
@@ -13484,7 +13900,9 @@ fn instance_flag_gitea_leaf_never_borrows_the_plain_token() {
 #[test]
 fn instance_flag_person_search_gitea_uses_the_alias_token() {
     // `person search --backend gitea` builds its own Gitea client:
-    // the flag selects the account there too.
+    // the flag selects the account there too — the host stays the
+    // configured URL (the mock server), while the alias names an
+    // OBS host and selects only its token.
     let gitea_addr = serve_once(
         r#"{"ok": true, "data": [{"login": "alice", "full_name": "Alice", "email": "alice@example.com"}]}"#,
     );

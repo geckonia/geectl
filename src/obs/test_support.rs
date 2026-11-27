@@ -39,6 +39,14 @@ impl Drop for RestoreVar {
     }
 }
 
+/// Serializes the tests that read or mutate the process-wide Gitea URL and token
+/// variables: the variables are process-global, so a guard drop in one test would
+/// change what another test's resolver reads mid-call. Any future test that sets a
+/// Gitea variable in the live process environment must take this lock first; tests
+/// that only need fake variables use `test_vars`, which passes a map and touches
+/// no process state.
+pub(crate) static GITEA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A fake HTTP client with canned responses, for fixtures. GET,
 /// POST, PATCH, and DELETE are keyed separately by URL; a URL with
 /// no canned response is a transport error. Calls are recorded so
