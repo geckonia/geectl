@@ -50,7 +50,8 @@ use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, validate_gitea_base, GiteaClient, GiteaMergeMethod, PrCreateOptions,
+    parse_gitea_repo, parse_scmsync_url, validate_gitea_base, GiteaClient, GiteaMergeMethod,
+    PrCreateOptions,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::local_build::LocalBuild;
@@ -158,14 +159,14 @@ pub enum PullRequestCommand {
     /// checkout's backend decides; the other arm's flags are
     /// refused. Dry-run by default; mutates only with `--live`.
     Submit(SubmitArgs),
-    /// Clean the local build roots for the submit request filed
-    /// from the working copy in the current directory, when that
-    /// request is accepted. The request id was recorded by
-    /// `submit` in the checkout; the leaf reads the request state
-    /// once and wipes the roots only on `accepted`. A request in
-    /// any other state, and a checkout with nothing recorded,
-    /// delete nothing. Dry-run by default; mutates only with
-    /// `--live`.
+    /// Clean the local build roots for the submit request or pull
+    /// request filed from the working copy in the current
+    /// directory, when that request is accepted (OBS) or merged
+    /// (Gitea). The reference was recorded by `submit` in the
+    /// checkout; the leaf reads the state once and wipes the
+    /// roots only on `accepted`/`merged`. A request in any other
+    /// state, and a checkout with nothing recorded, delete
+    /// nothing. Dry-run by default; mutates only with `--live`.
     Cleanup,
 }
 
@@ -928,6 +929,7 @@ fn submit(
             )?;
             let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
             let submitted = client.submit(&target, &dry_run)?;
+            record_submitted_pull_request(&wc.root, &submitted);
             Ok((
                 submit_payload(&submitted, &dry_run)?,
                 submit_text(&target, &submitted, &dry_run),
@@ -2039,7 +2041,9 @@ fn edit_text(
 /// files a submit request: a Gitea pull request, or a dry run that
 /// filed nothing, records nothing. A record that fails to write is
 /// a warning, not a failed filing: the request was filed, only the
-/// bookkeeping failed.
+/// bookkeeping failed — but the stale record is cleared
+/// best-effort, so a partially written record never authorizes a
+/// wipe after the wrong request was accepted.
 fn record_submitted_request(root: &std::path::Path, submitted: &Option<Submitted>) {
     let Some(Submitted {
         reference: PullRequestRef::Obs(id),
@@ -2050,25 +2054,57 @@ fn record_submitted_request(root: &std::path::Path, submitted: &Option<Submitted
     };
     if let Err(err) = working_copy::record_submitted_request(root, *id) {
         eprintln!("warning: filed obs:{id} but could not record it in the checkout: {err}");
+        let _ = working_copy::clear_submitted_request(root);
+    }
+}
+
+/// Record a filed Gitea pull request in the checkout at `root`,
+/// for `pull-request cleanup` to watch. Only the Gitea arm files
+/// a pull request: an OBS submit request, or a dry run that filed
+/// nothing, records nothing. A record that fails to write is a
+/// warning, not a failed filing: the pull request was filed, only
+/// the bookkeeping failed — but the stale record is cleared
+/// best-effort, so a partially written record never authorizes a
+/// wipe after the wrong pull request merged.
+fn record_submitted_pull_request(root: &std::path::Path, submitted: &Option<Submitted>) {
+    let Some(Submitted {
+        reference,
+        provenance,
+        ..
+    }) = submitted
+    else {
+        return;
+    };
+    if !matches!(reference, PullRequestRef::Gitea { .. }) {
+        return;
+    }
+    if let Err(err) =
+        working_copy::record_submitted_pull_request(root, reference, provenance.as_ref())
+    {
+        eprintln!("warning: filed {reference} but could not record it in the checkout: {err}");
+        let _ = working_copy::clear_submitted_pull_request(root);
     }
 }
 
 /// One build root's cleanup outcome: wiped live, planned in
 /// dry-run, pending while the request is not accepted, or refused
-/// with the reason.
+/// with the reason. The metrics exist only when a wipe — live or
+/// planned — measured the root: a pending root carries none, so
+/// it never renders synthetic zeros.
 struct CleanupRootOutcome {
     root: std::path::PathBuf,
-    entries: usize,
-    bytes: u64,
+    entries: Option<usize>,
+    bytes: Option<u64>,
     status: &'static str,
     refused: Option<String>,
 }
 
-/// Clean the local build roots for the submit request recorded in
-/// the working copy in the current directory, when that request is
-/// accepted. The checkout opens first (a local read, no
-/// credentials); the request state is read once, live only — a dry
-/// run plans from the local record alone, with no server read.
+/// Clean the local build roots for the submit request or pull
+/// request recorded in the working copy in the current directory,
+/// when that request is accepted (OBS) or merged (Gitea). The
+/// checkout opens first (a local read, no credentials); the state
+/// is read once, live only — a dry run plans from the local record
+/// alone, with no server read.
 fn cleanup(
     debug: &Debug,
     live: bool,
@@ -2080,15 +2116,37 @@ fn cleanup(
     } else {
         working_copy::open_read(&current_dir()?)
     }?;
-    let Some(id) = working_copy::submitted_request(&wc.root)? else {
+    if let Some(id) = working_copy::submitted_request(&wc.root)? {
+        return with_obs(debug, live, instance, |obs| {
+            let path = config::config_path()?;
+            let file_config = config::load_config_at(&path)?;
+            let effective = config::effective_config(&file_config)?;
+            cleanup_with(obs, &effective.config, &wc, id, &dry_run)
+        });
+    }
+    let Some(reference) = working_copy::submitted_pull_request(&wc.root)? else {
         return cleanup_result(&wc.project, &wc.package, None, None, &[], false, &dry_run);
     };
-    with_obs(debug, live, instance, |obs| {
-        let path = config::config_path()?;
-        let file_config = config::load_config_at(&path)?;
-        let effective = config::effective_config(&file_config)?;
-        cleanup_with(obs, &effective.config, &wc, id, &dry_run)
-    })
+    match &reference {
+        PullRequestRef::Obs(id) => with_obs(debug, live, instance, |obs| {
+            let path = config::config_path()?;
+            let file_config = config::load_config_at(&path)?;
+            let effective = config::effective_config(&file_config)?;
+            cleanup_with(obs, &effective.config, &wc, *id, &dry_run)
+        }),
+        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+            let path = config::config_path()?;
+            let file_config = config::load_config_at(&path)?;
+            let effective = config::effective_config(&file_config)?;
+            // The wipe is local: the OBS client only supplies the
+            // local-build vertical, so it needs no credentials.
+            let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+            let base = config::obs_base_url(instance, &file_config)?;
+            let obs = ObsClient::with_base(&http, &base)?;
+            let client = PullRequestClient::new(None, Some(gitea));
+            cleanup_with_gitea(&obs, &client, &effective.config, &wc, &reference, &dry_run)
+        }),
+    }
 }
 
 /// The cleanup body over an already-built client: the state gate
@@ -2112,8 +2170,8 @@ fn cleanup_with(
             let outcome = vertical.wipe_named_root(root, true)?;
             planned.push(CleanupRootOutcome {
                 root: root.clone(),
-                entries: outcome.entries,
-                bytes: outcome.bytes,
+                entries: Some(outcome.entries),
+                bytes: Some(outcome.bytes),
                 status: "planned",
                 refused: None,
             });
@@ -2121,7 +2179,7 @@ fn cleanup_with(
         return cleanup_result(
             &wc.project,
             &wc.package,
-            Some(id),
+            Some(PullRequestRef::Obs(id)),
             None,
             &planned,
             false,
@@ -2150,13 +2208,14 @@ fn cleanup_with(
     }
     let state = request.state.name;
     if state != RequestState::Accepted {
+        // Pending: the roots are listed with no metrics — the
+        // wipe has not run, so there is nothing to measure yet.
         let mut pending = Vec::new();
         for root in &roots {
-            let outcome = vertical.wipe_named_root(root, true)?;
             pending.push(CleanupRootOutcome {
                 root: root.clone(),
-                entries: outcome.entries,
-                bytes: outcome.bytes,
+                entries: None,
+                bytes: None,
                 status: "pending",
                 refused: None,
             });
@@ -2164,7 +2223,7 @@ fn cleanup_with(
         return cleanup_result(
             &wc.project,
             &wc.package,
-            Some(id),
+            Some(PullRequestRef::Obs(id)),
             Some(state.as_str()),
             &pending,
             false,
@@ -2187,8 +2246,8 @@ fn cleanup_with(
         match vertical.wipe_named_root(root, false) {
             Ok(outcome) => outcomes.push(CleanupRootOutcome {
                 root: root.clone(),
-                entries: outcome.entries,
-                bytes: outcome.bytes,
+                entries: Some(outcome.entries),
+                bytes: Some(outcome.bytes),
                 status: "wiped",
                 refused: None,
             }),
@@ -2196,8 +2255,8 @@ fn cleanup_with(
                 refused = true;
                 outcomes.push(CleanupRootOutcome {
                     root: root.clone(),
-                    entries: 0,
-                    bytes: 0,
+                    entries: None,
+                    bytes: None,
                     status: "refused",
                     refused: Some(err.to_string()),
                 });
@@ -2206,18 +2265,213 @@ fn cleanup_with(
     }
     let mut record_cleared = false;
     if !refused {
-        match working_copy::clear_submitted_request(&wc.root) {
-            Ok(()) => record_cleared = true,
-            Err(err) => eprintln!(
-                "warning: cleaned the build roots for obs:{id} but could not clear the recorded request: {err}"
-            ),
-        }
+        // A record that cannot be cleared after its roots are
+        // gone fails the cleanup: leaving the record would wipe
+        // the same roots again — harmless — but the caller must
+        // know the cleanup did not finish, so the failure is an
+        // error naming the record, never a stderr note.
+        working_copy::clear_submitted_request(&wc.root).map_err(|err| {
+            GeectlError::new(
+                err.kind(),
+                format!(
+                    "cleaned the build roots for obs:{id} but could not clear the recorded request: {err}"
+                ),
+            )
+        })?;
+        record_cleared = true;
     }
     cleanup_result(
         &wc.project,
         &wc.package,
-        Some(id),
+        Some(PullRequestRef::Obs(id)),
         Some(state.as_str()),
+        &outcomes,
+        record_cleared,
+        dry_run,
+    )
+}
+
+/// The cleanup body for a recorded Gitea pull request, over an
+/// already-built client: the state gate and the wipe. The pull
+/// request must be merged: a closed-but-unmerged pull request
+/// keeps its roots like a request still in review, and the record
+/// stays. Separated from `cleanup` so tests can drive it with a
+/// canned pull-request read.
+fn cleanup_with_gitea(
+    obs: &ObsClient,
+    client: &PullRequestClient,
+    effective_config: &config::Config,
+    wc: &working_copy::WorkingCopy,
+    reference: &PullRequestRef,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    let vertical = LocalBuild::from_config(obs, effective_config)?;
+    let roots = vertical.roots_for_package(&wc.project, &wc.package)?;
+    if dry_run.enabled() {
+        // The plan from the local record alone: the state is
+        // unknown until the live check, so the roots plan as
+        // pending wipes, and nothing is read from the server.
+        let mut planned = Vec::new();
+        for root in &roots {
+            let outcome = vertical.wipe_named_root(root, true)?;
+            planned.push(CleanupRootOutcome {
+                root: root.clone(),
+                entries: Some(outcome.entries),
+                bytes: Some(outcome.bytes),
+                status: "planned",
+                refused: None,
+            });
+        }
+        return cleanup_result(
+            &wc.project,
+            &wc.package,
+            Some(reference.clone()),
+            None,
+            &planned,
+            false,
+            dry_run,
+        );
+    }
+    let pr = client.show(reference)?;
+    // The recorded pull request must be the one filed from this
+    // checkout, pinned at submit time: the record's provenance —
+    // the source repo and branch, the base repo and branch, and
+    // the instance — must match the live pull request. A handle
+    // without provenance is unverifiable and refuses; a deleted
+    // fork leaves the head repo empty on the server, so it refuses
+    // too — the record alone no longer authorizes a wipe. The
+    // instance must be the client's own: a record filed on
+    // another Gitea host never authorizes a wipe here.
+    let provenance = working_copy::submitted_pull_request_provenance(&wc.root)?;
+    let Some(provenance) = provenance else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded pull request {reference} carries no submit-time provenance; refusing to wipe its build roots"
+            ),
+        ));
+    };
+    if pr.source.repository.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded pull request {reference} has no source repo on the server (its fork is gone); refusing to wipe its build roots"
+            ),
+        ));
+    }
+    if pr.source.repository != provenance.source_repo
+        || pr.source.branch.as_deref() != Some(provenance.source_branch.as_str())
+        || pr.target.repository != provenance.base_repo
+        || pr.target.branch.as_deref() != Some(provenance.base_branch.as_str())
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded pull request {reference} was not filed from {}/{}; refusing to wipe its build roots",
+                wc.project, wc.package
+            ),
+        ));
+    }
+    if client.gitea_base_url() != Some(provenance.instance.as_str()) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded pull request {reference} was filed on another Gitea instance ({}); refusing to wipe its build roots",
+                provenance.instance
+            ),
+        ));
+    }
+    // The scmsync repo is a second guard on top of the
+    // provenance pin: the pull request head names the repo it
+    // was filed from — the fork — while the target names the
+    // parent it goes to, so the target never names this
+    // checkout in the fork-to-parent flow: refuse when the head
+    // is not the repo this checkout syncs from.
+    if let Some(scmsync) = &wc.scmsync_url {
+        let parsed = parse_scmsync_url(scmsync)?;
+        let scmsync_repo = format!("{}/{}", parsed.owner, parsed.repo);
+        if pr.source.repository != scmsync_repo {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "recorded pull request {reference} was not filed from {}/{}; refusing to wipe its build roots",
+                    wc.project, wc.package
+                ),
+            ));
+        }
+    }
+    let status = pr.status;
+    if status != PullRequestStatus::Merged {
+        // Pending: the roots are listed with no metrics — the
+        // wipe has not run, so there is nothing to measure yet.
+        let mut pending = Vec::new();
+        for root in &roots {
+            pending.push(CleanupRootOutcome {
+                root: root.clone(),
+                entries: None,
+                bytes: None,
+                status: "pending",
+                refused: None,
+            });
+        }
+        return cleanup_result(
+            &wc.project,
+            &wc.package,
+            Some(reference.clone()),
+            Some(status.as_str()),
+            &pending,
+            false,
+            dry_run,
+        );
+    }
+    // Merged: wipe live, collecting refusals instead of stopping
+    // at the first one. The record is cleared only when every
+    // matching root is gone, so a partial cleanup retries on the
+    // next run.
+    let mut outcomes = Vec::new();
+    let mut refused = false;
+    for root in &roots {
+        match vertical.wipe_named_root(root, false) {
+            Ok(outcome) => outcomes.push(CleanupRootOutcome {
+                root: root.clone(),
+                entries: Some(outcome.entries),
+                bytes: Some(outcome.bytes),
+                status: "wiped",
+                refused: None,
+            }),
+            Err(err) => {
+                refused = true;
+                outcomes.push(CleanupRootOutcome {
+                    root: root.clone(),
+                    entries: None,
+                    bytes: None,
+                    status: "refused",
+                    refused: Some(err.to_string()),
+                });
+            }
+        }
+    }
+    let mut record_cleared = false;
+    if !refused {
+        // A record that cannot be cleared after its roots are
+        // gone fails the cleanup: the caller must know the
+        // cleanup did not finish, so the failure is an error
+        // naming the record, never a stderr note.
+        working_copy::clear_submitted_pull_request(&wc.root).map_err(|err| {
+            GeectlError::new(
+                err.kind(),
+                format!(
+                    "cleaned the build roots for {reference} but could not clear the recorded pull request: {err}"
+                ),
+            )
+        })?;
+        record_cleared = true;
+    }
+    cleanup_result(
+        &wc.project,
+        &wc.package,
+        Some(reference.clone()),
+        Some(status.as_str()),
         &outcomes,
         record_cleared,
         dry_run,
@@ -2231,7 +2485,7 @@ fn cleanup_with(
 fn cleanup_result(
     project: &str,
     package: &str,
-    recorded: Option<u64>,
+    recorded: Option<PullRequestRef>,
     state: Option<&str>,
     roots: &[CleanupRootOutcome],
     record_cleared: bool,
@@ -2240,8 +2494,8 @@ fn cleanup_result(
     let mut payload = json!({
         "project": project,
         "package": package,
-        "recorded": match recorded {
-            Some(id) => payload_json(&PullRequestRef::Obs(id))?,
+        "recorded": match &recorded {
+            Some(reference) => payload_json(reference)?,
             None => Value::Null,
         },
         "state": state,
@@ -2259,8 +2513,8 @@ fn cleanup_result(
         "dry_run": dry_run.enabled(),
     });
     add_plan(&mut payload, dry_run);
-    let mut text = match recorded {
-        Some(id) => format!("project: {project} package: {package} request: obs:{id}"),
+    let mut text = match &recorded {
+        Some(reference) => format!("project: {project} package: {package} request: {reference}"),
         None => format!("project: {project} package: {package} request: none recorded"),
     };
     if let Some(state) = state {
@@ -2270,22 +2524,19 @@ fn cleanup_result(
         text.push('\n');
         match outcome.status {
             "wiped" => text.push_str(&format!(
-                "wiped {} ({} entries, {} bytes)",
+                "wiped {} {}",
                 outcome.root.display(),
-                outcome.entries,
-                outcome.bytes
+                metrics_text(outcome),
             )),
             "planned" => text.push_str(&format!(
-                "would wipe {} ({} entries, {} bytes)",
+                "would wipe {} {}",
                 outcome.root.display(),
-                outcome.entries,
-                outcome.bytes
+                metrics_text(outcome),
             )),
             "pending" => text.push_str(&format!(
-                "pending {} ({} entries, {} bytes)",
+                "pending {} {}",
                 outcome.root.display(),
-                outcome.entries,
-                outcome.bytes
+                metrics_text(outcome),
             )),
             _ => text.push_str(&format!(
                 "refused {}: {}",
@@ -2295,13 +2546,30 @@ fn cleanup_result(
         }
     }
     if dry_run.enabled() {
-        if let Some(id) = recorded {
+        if let Some(reference) = recorded {
+            // The verb matches the arm: OBS requests are
+            // accepted, Gitea pull requests are merged.
+            let verb = match reference {
+                PullRequestRef::Obs(_) => "accepted",
+                PullRequestRef::Gitea { .. } => "merged",
+            };
             text.push_str(&format!(
-                "\nrequest state not read in dry-run; the roots wipe only if obs:{id} is accepted"
+                "\nrequest state not read in dry-run; the roots wipe only if {reference} is {verb}"
             ));
         }
     }
     Ok((payload, text))
+}
+
+/// One cleanup root's metrics as text: the measured entries and
+/// bytes, or "—" when the wipe has not run and there is nothing
+/// to measure — a pending or refused root never renders
+/// synthetic zeros.
+fn metrics_text(outcome: &CleanupRootOutcome) -> String {
+    match (outcome.entries, outcome.bytes) {
+        (Some(entries), Some(bytes)) => format!("({entries} entries, {bytes} bytes)"),
+        _ => "(—)".to_string(),
+    }
 }
 
 /// The payload for a submit: the filed handle (`null` in
@@ -3566,6 +3834,39 @@ mod tests {
     }
 
     #[test]
+    fn record_submitted_pull_request_records_gitea_and_ignores_obs() {
+        let (_dir, wc) = git_parts_checkout(None);
+        record_submitted_pull_request(&wc.root, &Some(gitea_submitted_fixture()));
+        let reference = PullRequestRef::Gitea {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            number: 7,
+        };
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference.clone())
+        );
+        // The submit-time provenance lands beside the handle.
+        assert_eq!(
+            working_copy::submitted_pull_request_provenance(&wc.root).unwrap(),
+            gitea_submitted_fixture().provenance
+        );
+        // An OBS submit request is not a pull request: the
+        // earlier record stands.
+        record_submitted_pull_request(&wc.root, &Some(obs_submitted_fixture()));
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference.clone())
+        );
+        // A dry run that filed nothing records nothing.
+        record_submitted_pull_request(&wc.root, &None);
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
     fn cleanup_result_json_and_text_agree() {
         let dry_run = DryRun::new(false);
         let (payload, text) =
@@ -3580,15 +3881,15 @@ mod tests {
 
         let pending = CleanupRootOutcome {
             root: std::path::PathBuf::from("/cache/build-roots/home%3Aalice/foo/standard-x86_64"),
-            entries: 3,
-            bytes: 99,
+            entries: None,
+            bytes: None,
             status: "pending",
             refused: None,
         };
         let (payload, text) = cleanup_result(
             "home:alice",
             "foo",
-            Some(1398492),
+            Some(PullRequestRef::Obs(1398492)),
             Some("review"),
             std::slice::from_ref(&pending),
             false,
@@ -3599,22 +3900,24 @@ mod tests {
         assert_eq!(payload["state"], "review");
         assert_eq!(payload["roots"][0]["status"], "pending");
         assert_eq!(payload["record_cleared"], false);
+        assert_eq!(payload["roots"][0]["entries"], Value::Null);
+        assert_eq!(payload["roots"][0]["bytes"], Value::Null);
         assert_eq!(
             text,
-            "project: home:alice package: foo request: obs:1398492 state: review\npending /cache/build-roots/home%3Aalice/foo/standard-x86_64 (3 entries, 99 bytes)"
+            "project: home:alice package: foo request: obs:1398492 state: review\npending /cache/build-roots/home%3Aalice/foo/standard-x86_64 (\u{2014})"
         );
 
         let wiped = CleanupRootOutcome {
             root: std::path::PathBuf::from("/cache/build-roots/home%3Aalice/foo/standard-x86_64"),
-            entries: 3,
-            bytes: 99,
+            entries: Some(3),
+            bytes: Some(99),
             status: "wiped",
             refused: None,
         };
         let (payload, text) = cleanup_result(
             "home:alice",
             "foo",
-            Some(1398492),
+            Some(PullRequestRef::Obs(1398492)),
             Some("accepted"),
             std::slice::from_ref(&wiped),
             true,
@@ -3777,10 +4080,465 @@ mod tests {
         assert_eq!(payload["dry_run"], true);
         assert!(text.contains("would wipe"));
         assert!(text.contains("request state not read in dry-run"));
+        assert!(text.contains("obs:1398492 is accepted"));
         assert!(root.join("stale-output").exists());
         assert_eq!(
             working_copy::submitted_request(&wc.root).unwrap(),
             Some(1398492)
+        );
+    }
+
+    /// The Gitea pull request the cleanup tests read: number 122
+    /// in `openSUSE/geectl`, filed from the fork
+    /// `scarabeus_iv/foo` the fixture checkout syncs from — the
+    /// shape the submit path files: the head is the fork, the
+    /// base the parent — in the given state.
+    fn cleanup_pr_json(state: &str, merged: bool) -> String {
+        PR_JSON
+            .replace("\"state\": \"open\"", &format!("\"state\": \"{state}\""))
+            .replace("\"merged\": false", &format!("\"merged\": {merged}"))
+            .replace("scarabeusiv/geectl", "scarabeus_iv/foo")
+    }
+
+    /// The submit-time provenance matching `cleanup_pr_json`:
+    /// the fork and branch the pull request was filed from, the
+    /// repo and branch it targets, and the instance it was filed
+    /// on.
+    fn cleanup_provenance() -> SubmittedProvenance {
+        SubmittedProvenance {
+            source_repo: "scarabeus_iv/foo".to_string(),
+            source_branch: "change-review-state".to_string(),
+            base_repo: "openSUSE/geectl".to_string(),
+            base_branch: "main".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        }
+    }
+
+    /// The same pull request with the fork deleted after the
+    /// merge: the head repo is gone, so the head endpoint carries
+    /// no repository and the guard falls back to the record.
+    fn cleanup_pr_json_deleted_fork() -> String {
+        cleanup_pr_json("closed", true).replace(
+            "\"repo\": {\"full_name\": \"scarabeus_iv/foo\"}",
+            "\"repo\": null",
+        )
+    }
+
+    /// A fixture checkout whose scmsync URL names the given repo.
+    fn gitea_parts_checkout(url: &str) -> (tempfile::TempDir, working_copy::WorkingCopy) {
+        let (dir, _wc) = git_parts_checkout(None);
+        let root = dir.path();
+        assert!(std::process::Command::new("git")
+            .current_dir(root)
+            .args(["config", "--local", "geectl.scmsync-url", url])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let wc = working_copy::open(root).unwrap();
+        (dir, wc)
+    }
+
+    /// The recorded reference names the repo the pull request
+    /// was filed into — the parent — as `submit` records it, not
+    /// the fork it was filed from.
+    fn cleanup_gitea_reference() -> PullRequestRef {
+        PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 122,
+        }
+    }
+
+    #[test]
+    fn cleanup_with_gitea_wipes_roots_and_clears_the_record_on_merge() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&cleanup_provenance()))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let (payload, text) =
+            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        assert_eq!(payload["state"], "merged");
+        assert_eq!(payload["recorded"], "gitea:openSUSE/geectl#122");
+        assert_eq!(payload["roots"][0]["status"], "wiped");
+        assert_eq!(payload["record_cleared"], true);
+        assert!(text.contains("wiped"));
+        assert!(!root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_wipes_without_a_scmsync_url() {
+        let (_dir, wc) = git_parts_checkout(None);
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&cleanup_provenance()))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let (payload, _) =
+            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        assert_eq!(payload["roots"][0]["status"], "wiped");
+        assert_eq!(payload["record_cleared"], true);
+        assert!(!root.join("stale-output").exists());
+    }
+
+    #[test]
+    fn cleanup_with_gitea_keeps_roots_and_the_record_while_open() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&cleanup_provenance()))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("open", false),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let (payload, text) =
+            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        assert_eq!(payload["state"], "open");
+        assert_eq!(payload["roots"][0]["status"], "pending");
+        assert_eq!(payload["record_cleared"], false);
+        assert!(text.contains("pending"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_a_foreign_merged_pull_request() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/someone/else");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&cleanup_provenance()))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        // Merged, but filed from another checkout: the wipe must
+        // not happen and the record must stay.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not filed from home:alice/foo"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_when_the_live_head_differs_from_the_record() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        // The live pull request's head branch is
+        // "change-review-state"; the record claims another.
+        let provenance = SubmittedProvenance {
+            source_branch: "other-branch".to_string(),
+            ..cleanup_provenance()
+        };
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&provenance))
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not filed from home:alice/foo"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_a_handle_without_provenance() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        // A handle recorded without provenance is unverifiable:
+        // it never authorizes a wipe.
+        working_copy::record_submitted_pull_request(&wc.root, &reference, None).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("carries no submit-time provenance"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_a_record_filed_on_another_instance() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        let provenance = SubmittedProvenance {
+            instance: "https://other.example".to_string(),
+            ..cleanup_provenance()
+        };
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&provenance))
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("filed on another Gitea instance"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_when_the_fork_is_deleted_after_merge() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&cleanup_provenance()))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        // Merged, but the fork is gone: the head repo reads as
+        // null, so the live pull request carries no source repo
+        // for the provenance pin to check — unverifiable, and the
+        // cleanup refuses instead of wiping on the record alone.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json_deleted_fork(),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("no source repo on the server"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_plans_from_the_local_record_in_dry_run() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&cleanup_provenance()))
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        // No canned reads: a dry run must not touch the server.
+        let http = FakeHttp::new();
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(true);
+        let (payload, text) =
+            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        assert_eq!(payload["state"], serde_json::Value::Null);
+        assert_eq!(payload["roots"][0]["status"], "planned");
+        assert_eq!(payload["dry_run"], true);
+        assert!(text.contains("would wipe"));
+        assert!(text.contains("request state not read in dry-run"));
+        assert!(text.contains("gitea:openSUSE/geectl#122 is merged"));
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
         );
     }
 

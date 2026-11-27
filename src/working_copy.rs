@@ -40,6 +40,7 @@ use crate::obs::{
     valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing, DryRun,
     ObsClient, RevisionSpec, ServiceCode,
 };
+use crate::pull_request::{PullRequestRef, SubmittedProvenance};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
@@ -1542,6 +1543,151 @@ pub fn clear_submitted_request(dir: &Path) -> Result<(), GeectlError> {
     )?;
     if success || stderr.trim().is_empty() {
         Ok(())
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
+/// Record the pull request filed from the checkout in `dir`: the
+/// Gitea handle from `pull-request submit`, under
+/// `geectl.submitted-pull-request`. A later filing overwrites the
+/// earlier handle: only the live pull request can trigger cleanup.
+/// `provenance` is the submit-time pin beside the handle — the
+/// source repo and branch, the base repo and branch, and the
+/// instance — under `geectl.submitted-pull-request-source`,
+/// `-base`, and `-instance` (`owner/repo@branch`). The provenance
+/// keys are written first and the handle last, so a partially
+/// written record never carries a handle without the provenance
+/// it was filed with. `None` records the handle alone and clears
+/// any stale provenance keys, so the record never pairs a new
+/// handle with an old filing's provenance; the cleanup refuses a
+/// handle without provenance.
+pub fn record_submitted_pull_request(
+    dir: &Path,
+    reference: &PullRequestRef,
+    provenance: Option<&SubmittedProvenance>,
+) -> Result<(), GeectlError> {
+    match provenance {
+        Some(provenance) => {
+            git_config_set(
+                dir,
+                "submitted-pull-request-source",
+                &format!("{}@{}", provenance.source_repo, provenance.source_branch),
+            )?;
+            git_config_set(
+                dir,
+                "submitted-pull-request-base",
+                &format!("{}@{}", provenance.base_repo, provenance.base_branch),
+            )?;
+            git_config_set(dir, "submitted-pull-request-instance", &provenance.instance)?;
+        }
+        None => clear_submitted_pull_request_provenance(dir)?,
+    }
+    git_config_set(dir, "submitted-pull-request", &reference.to_string())
+}
+
+/// The submit-time provenance recorded for the checkout in `dir`,
+/// if `pull-request submit` recorded one beside the handle.
+/// `Ok(None)` when nothing was recorded — a handle without
+/// provenance, or no record at all. A present-but-incomplete or
+/// malformed value is an error: the record is geectl's own, so a
+/// corrupt value means the checkout record is broken, not
+/// something to silently ignore.
+pub fn submitted_pull_request_provenance(
+    dir: &Path,
+) -> Result<Option<SubmittedProvenance>, GeectlError> {
+    let source = git_config_get(dir, "submitted-pull-request-source")?;
+    let base = git_config_get(dir, "submitted-pull-request-base")?;
+    let instance = git_config_get(dir, "submitted-pull-request-instance")?;
+    match (source, base, instance) {
+        (None, None, None) => Ok(None),
+        (Some(source), Some(base), Some(instance)) => {
+            let (source_repo, source_branch) =
+                split_repo_at_branch(&source, "submitted-pull-request-source")?;
+            let (base_repo, base_branch) =
+                split_repo_at_branch(&base, "submitted-pull-request-base")?;
+            Ok(Some(SubmittedProvenance {
+                source_repo,
+                source_branch,
+                base_repo,
+                base_branch,
+                instance,
+            }))
+        }
+        _ => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "geectl.submitted-pull-request provenance is incomplete: the source, base, and instance keys are recorded together",
+        )),
+    }
+}
+
+/// Split a `owner/repo@branch` record value at its last `@`:
+/// branch names may contain `@`, repos never do.
+fn split_repo_at_branch(value: &str, key: &str) -> Result<(String, String), GeectlError> {
+    value
+        .rsplit_once('@')
+        .map(|(repo, branch)| (repo.to_string(), branch.to_string()))
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("geectl.{key} value {value:?} is not repo@branch"),
+            )
+        })
+}
+
+/// Clear the recorded pull-request provenance for the checkout in
+/// `dir`. A missing key is already clear.
+pub fn clear_submitted_pull_request_provenance(dir: &Path) -> Result<(), GeectlError> {
+    for key in [
+        "submitted-pull-request-source",
+        "submitted-pull-request-base",
+        "submitted-pull-request-instance",
+    ] {
+        let (success, _stdout, stderr) = git_status(
+            dir,
+            "config",
+            &["--local", "--unset", &format!("geectl.{key}")],
+            &[],
+        )?;
+        if !(success || stderr.trim().is_empty()) {
+            return Err(git_error("config", stderr.as_bytes()));
+        }
+    }
+    Ok(())
+}
+
+/// The pull request recorded for the checkout in `dir`, if
+/// `pull-request submit` filed one from it. `Ok(None)` when
+/// nothing was recorded. A recorded value that is not a
+/// pull-request handle is an error: the record is geectl's own,
+/// so a corrupt value means the checkout record is broken, not
+/// something to silently ignore.
+pub fn submitted_pull_request(dir: &Path) -> Result<Option<PullRequestRef>, GeectlError> {
+    let Some(value) = git_config_get(dir, "submitted-pull-request")? else {
+        return Ok(None);
+    };
+    value.parse::<PullRequestRef>().map(Some).map_err(|_| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("geectl.submitted-pull-request value {value:?} is not a pull-request handle"),
+        )
+    })
+}
+
+/// Clear the recorded pull request for the checkout in `dir`,
+/// once its roots are cleaned. A missing key is already clear.
+/// The provenance keys go with the handle: a handle without its
+/// provenance is refused, so a cleared record leaves nothing
+/// behind to authorize a later wipe.
+pub fn clear_submitted_pull_request(dir: &Path) -> Result<(), GeectlError> {
+    let (success, _stdout, stderr) = git_status(
+        dir,
+        "config",
+        &["--local", "--unset", "geectl.submitted-pull-request"],
+        &[],
+    )?;
+    if success || stderr.trim().is_empty() {
+        clear_submitted_pull_request_provenance(dir)
     } else {
         Err(git_error("config", stderr.as_bytes()))
     }
@@ -16542,5 +16688,104 @@ mod tests {
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         git_config_set(&dir.path, "submitted-request", "not-a-number").unwrap();
         assert!(submitted_request(&dir.path).is_err());
+    }
+
+    #[test]
+    fn submitted_pull_request_round_trip() {
+        let dir = TempDirGuard::new("submitted-pull-request");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
+        assert_eq!(submitted_pull_request_provenance(&dir.path).unwrap(), None);
+        let reference = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 122,
+        };
+        let provenance = SubmittedProvenance {
+            source_repo: "scarabeus_iv/foo".to_string(),
+            source_branch: "feature".to_string(),
+            base_repo: "openSUSE/geectl".to_string(),
+            base_branch: "main".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        };
+        record_submitted_pull_request(&dir.path, &reference, Some(&provenance)).unwrap();
+        assert_eq!(
+            submitted_pull_request(&dir.path).unwrap(),
+            Some(reference.clone())
+        );
+        assert_eq!(
+            submitted_pull_request_provenance(&dir.path).unwrap(),
+            Some(provenance.clone())
+        );
+        // A later filing overwrites the earlier handle and its
+        // provenance together.
+        let later = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 123,
+        };
+        let later_provenance = SubmittedProvenance {
+            source_branch: "feature-2".to_string(),
+            ..provenance.clone()
+        };
+        record_submitted_pull_request(&dir.path, &later, Some(&later_provenance)).unwrap();
+        assert_eq!(
+            submitted_pull_request(&dir.path).unwrap(),
+            Some(later.clone())
+        );
+        assert_eq!(
+            submitted_pull_request_provenance(&dir.path).unwrap(),
+            Some(later_provenance)
+        );
+        // A filing without provenance clears the stale keys, so
+        // the record never pairs a new handle with an old
+        // filing's provenance.
+        record_submitted_pull_request(&dir.path, &later, None).unwrap();
+        assert_eq!(submitted_pull_request_provenance(&dir.path).unwrap(), None);
+        clear_submitted_pull_request(&dir.path).unwrap();
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
+        // Clearing an already-clear record is a no-op.
+        clear_submitted_pull_request(&dir.path).unwrap();
+    }
+
+    #[test]
+    fn submitted_pull_request_provenance_incomplete_errors() {
+        // One provenance key without the others is a broken
+        // record, not a handle without provenance.
+        let dir = TempDirGuard::new("submitted-pull-request-provenance");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        git_config_set(
+            &dir.path,
+            "submitted-pull-request-source",
+            "scarabeus_iv/foo@feature",
+        )
+        .unwrap();
+        assert!(submitted_pull_request_provenance(&dir.path).is_err());
+    }
+
+    #[test]
+    fn submitted_pull_request_provenance_malformed_errors() {
+        // A source value without the `@` separator is corrupt.
+        let dir = TempDirGuard::new("submitted-pull-request-malformed");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        for (key, value) in [
+            ("submitted-pull-request-source", "scarabeus_iv/foo"),
+            ("submitted-pull-request-base", "openSUSE/geectl@main"),
+            (
+                "submitted-pull-request-instance",
+                "https://src.opensuse.org",
+            ),
+        ] {
+            git_config_set(&dir.path, key, value).unwrap();
+        }
+        assert!(submitted_pull_request_provenance(&dir.path).is_err());
+    }
+
+    #[test]
+    fn submitted_pull_request_corrupt_value_errors() {
+        let dir = TempDirGuard::new("submitted-pull-request-corrupt");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        git_config_set(&dir.path, "submitted-pull-request", "not-a-handle").unwrap();
+        assert!(submitted_pull_request(&dir.path).is_err());
     }
 }

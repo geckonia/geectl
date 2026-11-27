@@ -907,6 +907,14 @@ impl<'a> PullRequestClient<'a> {
         self.gitea
     }
 
+    /// The Gitea instance base URL, when the client carries a
+    /// Gitea arm: the instance a recorded pull request's
+    /// provenance is checked against, so a record filed on
+    /// another instance never authorizes a wipe here.
+    pub fn gitea_base_url(&self) -> Option<&str> {
+        self.gitea.map(|gitea| gitea.base_url())
+    }
+
     /// Read one pull request as the unified shape: the OBS arm
     /// reads the request with its reviews, the Gitea arm reads the
     /// PR and its reviews. A Gitea reviews fetch that fails fails
