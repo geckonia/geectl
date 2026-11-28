@@ -10,9 +10,10 @@ use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, parse_scmsync_url, validate_gitea_base, validate_gitea_name, GiteaClient,
-    GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
-    GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
+    looks_like_commit_sha, parse_gitea_repo, parse_scmsync_url, validate_gitea_base,
+    validate_gitea_name, GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest,
+    GiteaPullRequestRef, GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions,
+    ScmsyncUrl,
 };
 use crate::obs::request::{
     validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
@@ -2697,16 +2698,6 @@ fn resolve_forward_package(
     }
 }
 
-/// Whether `value` pins a commit rather than naming a branch: a
-/// full SHA-1 (40 hex) or SHA-256 (64 hex) — the shapes the server
-/// writes into a scmsync fragment when it pins a revision. A branch
-/// literally named 40 or 64 hex digits would read as a pin; no
-/// such branch exists in practice, and the server's own fixtures
-/// pin full SHAs.
-fn is_commit_pin(value: &str) -> bool {
-    (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Whether a parsed scmsync URL tracks `branch`: the fragment
 /// wins — when it names a branch, only that branch matches, and
 /// the tracking branch does not. When the fragment pins a commit
@@ -2715,7 +2706,7 @@ fn is_commit_pin(value: &str) -> bool {
 /// package tracks the repo's default branch.
 fn scmsync_branch_matches(parsed: &ScmsyncUrl, branch: &str, default_branch: &str) -> bool {
     match &parsed.branch {
-        Some(fragment) if is_commit_pin(fragment) => {
+        Some(fragment) if looks_like_commit_sha(fragment) => {
             parsed.tracking_branch.as_deref() == Some(branch)
         }
         Some(fragment) => fragment.as_str() == branch,

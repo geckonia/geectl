@@ -26,10 +26,13 @@
 //! repo-local identity `geectl` / `geectl@localhost`, never a real
 //! person's identity.
 
+use crate::auth::Credentials;
 use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::validate::{validate, PackageSnapshot, ValidateOptions};
 use crate::checkout_record::{
-    encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
+    clear_pending_base_rev, clear_pending_scmsync_url, encode_mtimes, git_config_get,
+    git_config_set, parse_base_message, pending_base_rev, pending_scmsync_url,
+    record_pending_base_rev, record_pending_scmsync_url, root_commit, root_message,
 };
 pub use crate::checkout_record::{open, open_read, Backend, Base, FileMtime, WorkingCopy};
 use crate::config::{Config, Identity};
@@ -37,14 +40,19 @@ use crate::error::{ErrorKind, GeectlError};
 #[cfg(test)]
 use crate::git_runner::classify_git_failure;
 use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
-use crate::gitea::{validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient};
+use crate::gitea::{
+    looks_like_commit_sha, percent_decode, validate_git_branch_name_for_clone, validate_gitea_name,
+    GiteaClient,
+};
 use crate::local_build::LocalBuild;
 use crate::obs::{
     valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing, DryRun,
     ObsClient, RevisionSpec, ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
-use crate::pull_request::{PullRequestRef, SubmittedProvenance};
+use crate::pull_request::{
+    PullRequestClient, PullRequestRef, PullRequestStatus, SubmittedProvenance,
+};
 use crate::url::build_url;
 use crate::xml::XmlDoc;
 use fs2::FileExt;
@@ -469,14 +477,34 @@ pub struct UpdateReport {
     pub new_base: Base,
     /// The files a stopped rebase left conflicted, empty when the
     /// rebase finished. Non-empty means the rebase is still in
-    /// progress: resolve the files, then run `resolve`.
+    /// progress: resolve the files, then run `update --continue`.
     pub conflicts: Vec<String>,
+    /// The files the update staged while resolving conflicts:
+    /// the resolutions `update --continue` carried into the
+    /// rebase. Empty for a plain `update`, which stages nothing.
+    pub resolved: Vec<String>,
     /// A stash entry from the update is still there: the worktree
     /// changes the rebase stashed could not be re-applied (they
     /// conflict with the new base). `resolve` restores them after
     /// the rebase continues; while set, the entry stays in the
     /// stash under the message `geectl autostash`.
     pub stash_remaining: bool,
+}
+
+impl UpdateReport {
+    /// A report with no conflicts, no resolutions, and no remaining
+    /// stash: the sites that stop with conflicts or carry a stash
+    /// fill those fields in with struct-update syntax.
+    fn new(updated: bool, old_base: Base, new_base: Base) -> Self {
+        Self {
+            updated,
+            old_base,
+            new_base,
+            conflicts: Vec::new(),
+            resolved: Vec::new(),
+            stash_remaining: false,
+        }
+    }
 }
 
 /// The result of a `pull`: whether the link moved, the old and new
@@ -1286,6 +1314,12 @@ pub fn clear_submitted_request(dir: &Path) -> Result<(), GeectlError> {
 /// any stale provenance keys, so the record never pairs a new
 /// handle with an old filing's provenance; the cleanup refuses a
 /// handle without provenance.
+/// These helpers stay in `working_copy`, not the record module:
+/// their types (`PullRequestRef`, `SubmittedProvenance`) live in
+/// `pull_request`, which depends on `working_copy`, so the record
+/// module — which `working_copy` depends on — cannot own them
+/// without a cycle. The pending keys live in the record module
+/// because they carry no such types.
 pub fn record_submitted_pull_request(
     dir: &Path,
     reference: &PullRequestRef,
@@ -1605,6 +1639,13 @@ fn index_file_list(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
 }
 
 /// The files a rebase or merge left unmerged.
+/// Whether a stopped rebase waits in the checkout: a rebase is in
+/// progress, or files are unmerged. `update --continue` acts on
+/// either; `update --abort` acts on a rebase in progress only.
+pub(crate) fn rebase_waiting(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    Ok(rebase_in_progress(wc)? || !unmerged_files(wc)?.is_empty())
+}
+
 fn unmerged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
     let out = git(
         &wc.root,
@@ -1623,7 +1664,7 @@ fn unmerged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
 }
 
 /// Whether a rebase is in progress in the repository.
-fn rebase_in_progress(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+pub(crate) fn rebase_in_progress(wc: &WorkingCopy) -> Result<bool, GeectlError> {
     let git_dir = git(&wc.root, "rev-parse", &["--absolute-git-dir"], &[])?;
     let git_dir = Path::new(git_dir.trim());
     Ok(git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir())
@@ -2253,8 +2294,8 @@ fn checkout_obs(
     })
 }
 
-/// Split a scmsync URL (`url#branch`) into the clone URL and the
-/// branch the fragment names, when one is present.
+/// Split a scmsync URL (`url#fragment`) into the clone URL and the
+/// revision the fragment names, when one is present.
 fn split_scmsync_url(url: &str) -> (&str, Option<&str>) {
     match url.split_once('#') {
         Some((repo, branch)) => (repo, Some(branch)),
@@ -2343,9 +2384,43 @@ fn checkout_git(
     // The `#branch` fragment names the branch to check out, but
     // git does not understand it: passing it to `git clone` makes
     // the fragment part of the path, and the clone fails. Strip it
-    // and check the branch out with `--branch` instead.
-    let (clone_url, branch) = split_scmsync_url(url);
+    // and check the branch out with `--branch` instead. The query
+    // is OBS sync metadata, not part of the repo: `trackingbranch`
+    // and `subdir` must not reach the clone URL or the origin, and
+    // the branch falls back to `trackingbranch` when no fragment
+    // names one. Both spellings are percent-decoded: a fragment or
+    // `trackingbranch` value of `feature%2Fx` is the branch
+    // `feature/x`.
+    let (repo_url, fragment) = split_scmsync_url(url);
+    let (clone_url, query) = match repo_url.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (repo_url, None),
+    };
+    let tracking_branch = query.and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "trackingbranch" && !value.is_empty()).then(|| percent_decode(value))
+        })
+    });
+    let branch = fragment
+        .filter(|fragment| !fragment.is_empty())
+        .map(percent_decode)
+        .or(tracking_branch);
+    let pin_fragment = branch
+        .as_deref()
+        .filter(|branch| looks_like_commit_sha(branch));
+    let branch = branch
+        .as_deref()
+        .filter(|branch| !branch.is_empty() && !looks_like_commit_sha(branch));
     let mut head = clone_git("scmsync URL", clone_url, branch, &target, dir, gitea_auth)?;
+    if let Some(pin) = pin_fragment {
+        // Detached: the pin is the base, and the checkout tracks
+        // no branch.
+        git(&target, "checkout", &["--detach", pin], &[])?;
+        head = git(&target, "rev-parse", &["HEAD"], &[])?
+            .trim()
+            .to_string();
+    }
     if let Some(sha) = pin {
         // A fresh clone has no local work to rebase: the branch
         // moves to the pin, keeping its upstream tracking, so a
@@ -2361,7 +2436,7 @@ fn checkout_git(
         package,
         &Base::Git { head: head.clone() },
         Some(url),
-        branch.filter(|branch| !branch.is_empty()),
+        branch,
     )?;
     Ok(WorkingCopy {
         root: target,
@@ -5458,9 +5533,9 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
 /// Update the working copy to the latest base (or to `rev`): the
 /// new base tree is built, and the local commits are rebased onto
 /// it. Conflicts stay in the tree: the report carries them, and the
-/// rebase stays in progress until `resolve` finishes it. A
-/// successful update updates this checkout's recorded base, on disk
-/// and in the struct. Returns `None` in dry-run.
+/// rebase stays in progress until `update --continue` finishes it.
+/// A successful update updates this checkout's recorded base, on
+/// disk and in the struct. Returns `None` in dry-run.
 pub fn update(
     wc: &mut WorkingCopy,
     client: &ObsClient,
@@ -5475,12 +5550,12 @@ pub fn update(
         "update working copy {}/{}",
         wc.project, wc.package
     )) {
-        record_update_plan(wc, client, rev, dry_run)?;
+        record_update_plan(wc, client, rev, gitea_auth.is_some(), dry_run)?;
         return Ok(None);
     }
     match wc.backend {
         Backend::Obs => update_obs(wc, client, rev).map(Some),
-        Backend::Git => update_git(wc, rev, gitea_auth).map(Some),
+        Backend::Git => update_git(wc, client, rev, gitea_auth).map(Some),
     }
 }
 
@@ -5551,6 +5626,7 @@ fn record_update_plan(
     wc: &WorkingCopy,
     client: &ObsClient,
     rev: Option<&str>,
+    has_gitea_auth: bool,
     dry_run: &DryRun,
 ) -> Result<(), GeectlError> {
     match wc.backend {
@@ -5612,17 +5688,56 @@ fn record_update_plan(
                     dry_run.note(&format!("would fetch origin and rebase onto {sha}"));
                 }
                 None => {
-                    // The plan does not fetch, so the last-fetched
-                    // head may not be the head the fetch would
-                    // rebase onto: name it as last fetched.
-                    match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-                        Ok(sha) => dry_run.note(&format!(
-                            "would fetch origin and rebase onto the upstream head (last fetched: {})",
-                            sha.trim()
-                        )),
-                        Err(_) => dry_run.note(
-                            "would fetch origin and rebase onto the upstream head",
+                    // The plan names the target the live update would
+                    // resolve, without fetching or resolving credentials:
+                    // the recorded pull request by its handle when it is
+                    // still open, the pinned revision by its re-read, the
+                    // upstream head unnamed.
+                    if let Some(reference) = submitted_pull_request(&wc.root)? {
+                        // A dry run cannot know whether the pull request is
+                        // still open: the live update falls through to the
+                        // pin or upstream when it is not.
+                        let PullRequestRef::Gitea { .. } = reference else {
+                            return Err(GeectlError::new(
+                        ErrorKind::WorkingCopyInconsistent,
+                        format!(
+                            "geectl.submitted-pull-request value {reference} is not a Gitea pull request"
                         ),
+                    ));
+                        };
+                        if has_gitea_auth {
+                            dry_run.note(&format!(
+                        "would fetch the pull-request base of {reference} and rebase onto it if it is still open"
+                    ));
+                        } else {
+                            // The live update cannot read the pull request
+                            // without a token: it falls through to the pin
+                            // or the upstream instead.
+                            dry_run.note(&format!(
+                        "cannot read {reference} without a Gitea token; the update would fall through to the pin or the upstream"
+                    ));
+                        }
+                    } else if let Some(fragment) = wc.scmsync_url.as_deref().and_then(|url| {
+                        split_scmsync_url(url)
+                            .1
+                            .filter(|fragment| looks_like_commit_sha(fragment))
+                    }) {
+                        dry_run.note(&format!(
+                    "would re-read the package meta and rebase onto the pinned revision {fragment} when it moves"
+                ));
+                    } else {
+                        // The plan does not fetch, so the last-fetched
+                        // head may not be the head the fetch would
+                        // rebase onto: name it as last fetched.
+                        match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+                            Ok(sha) => dry_run.note(&format!(
+                        "would fetch origin and rebase onto the upstream head (last fetched: {})",
+                        sha.trim()
+                    )),
+                            Err(_) => {
+                                dry_run.note("would fetch origin and rebase onto the upstream head")
+                            }
+                        }
                     }
                 }
             }
@@ -5638,7 +5753,7 @@ fn refuse_on_rebase(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if rebase_in_progress(wc)? {
         return Err(GeectlError::new(
             ErrorKind::FileConflict,
-            "a rebase is in progress in the working copy: run resolve to continue it first",
+            "a rebase is in progress in the working copy: run update --continue to finish it or update --abort to abandon it",
         ));
     }
     Ok(())
@@ -5895,7 +6010,7 @@ fn refuse_on_conflicts(wc: &WorkingCopy) -> Result<(), GeectlError> {
         return Err(GeectlError::new(
             ErrorKind::FileConflict,
             format!(
-                "the working copy has unresolved conflicts in: {}; resolve them and run resolve first",
+                "the working copy has unresolved conflicts in: {}; resolve them and run update --continue first",
                 conflicts.join(", ")
             ),
         ));
@@ -6040,16 +6155,14 @@ fn update_obs(
     let (pinned, rev_number) =
         resolve_echoed_rev(client, &wc.project, &wc.package, rev_text, &srcmd5)?;
     if wc.base.as_obs() == Some((rev_number.as_str(), srcmd5.as_str())) {
-        return Ok(UpdateReport {
-            updated: false,
-            old_base: wc.base.clone(),
-            new_base: Base::Obs {
+        return Ok(UpdateReport::new(
+            false,
+            wc.base.clone(),
+            Base::Obs {
                 rev: rev_number,
                 srcmd5,
             },
-            conflicts: Vec::new(),
-            stash_remaining: false,
-        });
+        ));
     }
     // The new base tree is built at the listing's revision, not
     // at the requested (or latest) spec: a revision landing
@@ -6081,14 +6194,15 @@ fn update_obs(
             git_config_set(&wc.root, "base-srcmd5", &srcmd5)?;
             refresh_mtimes(wc)?;
             let report = UpdateReport {
-                updated: true,
-                old_base: wc.base.clone(),
-                new_base: Base::Obs {
-                    rev: rev_number.clone(),
-                    srcmd5: srcmd5.clone(),
-                },
-                conflicts: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
+                ..UpdateReport::new(
+                    true,
+                    wc.base.clone(),
+                    Base::Obs {
+                        rev: rev_number.clone(),
+                        srcmd5: srcmd5.clone(),
+                    },
+                )
             };
             wc.base = Base::Obs {
                 rev: rev_number,
@@ -6097,22 +6211,190 @@ fn update_obs(
             Ok(report)
         }
         Some(conflicts) => Ok(UpdateReport {
-            updated: false,
-            old_base: wc.base.clone(),
-            new_base: Base::Obs {
-                rev: rev_number,
-                srcmd5,
-            },
             conflicts,
             stash_remaining: outcome.stash_remaining,
+            ..UpdateReport::new(
+                false,
+                wc.base.clone(),
+                Base::Obs {
+                    rev: rev_number,
+                    srcmd5,
+                },
+            )
         }),
     }
 }
 
-/// The git-backed update: fetch, then rebase onto the upstream
-/// head, or onto the pinned SHA when `--rev` names one.
+/// The git-backed update: fetch, then rebase onto the resolved
+/// target — the base of the recorded pull request, the pinned
+/// revision, or the upstream head — or onto the pinned SHA when
+/// `--rev` names one.
+/// Where a git-backed update rebases onto, resolved from the
+/// working-copy record before any fetch.
+enum GitUpdateTarget {
+    /// The base of the pull request this checkout filed: the base
+    /// head SHA from `pull-request show`, with the base repo and
+    /// branch for the error when the fetch did not bring it.
+    PrBase {
+        sha: String,
+        repo: String,
+        branch: String,
+    },
+    /// The revision the package's scmsync fragment pins: the SHA
+    /// itself, with the meta's current scmsync URL for the record.
+    Pin { sha: String, url: String },
+    /// The upstream branch, as today.
+    Upstream,
+}
+
+/// Resolve the target of a git-backed update from the record, in
+/// order: the base of the pull request this checkout filed, the
+/// revision the package's scmsync fragment pins, the upstream
+/// branch. A pull request that is no longer open — or is gone —
+/// clears its record and falls through; a pin that moved resolves
+/// to the new SHA. `--rev` names the target directly; otherwise
+/// it resolves from the record.
+fn resolve_git_update_target(
+    wc: &WorkingCopy,
+    client: &ObsClient,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+) -> Result<GitUpdateTarget, GeectlError> {
+    if let Some(reference) = submitted_pull_request(&wc.root)? {
+        let PullRequestRef::Gitea { .. } = reference else {
+            // `submitted-pull-request` only ever records Gitea handles; an
+            // OBS handle here is a corrupt record, not a fallback.
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                format!(
+                    "geectl.submitted-pull-request value {reference} is not a Gitea pull request"
+                ),
+            ));
+        };
+        // No credentials: the pull request's state cannot be
+        // read, so the resolution skips it and falls through
+        // to the pin or upstream with the record intact — the
+        // next update with credentials re-resolves it.
+        // Erroring here would deadlock the update for a
+        // checkout whose owner never configured a token.
+        if let Some(auth) = gitea_auth {
+            let gitea = GiteaClient::with_base(
+                client.http,
+                auth.url,
+                Credentials::Bearer {
+                    token: auth.token.to_string(),
+                },
+            )?;
+            // A deleted pull request reads as NotFound: like a
+            // closed one, it clears the record and falls through
+            // instead of deadlocking the update.
+            let pr = match PullRequestClient::new(None, Some(&gitea)).show(&reference) {
+                Ok(pr) => Some(pr),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(pr) = pr {
+                if pr.status == PullRequestStatus::Open {
+                    let sha = pr
+                        .target
+                        .commit
+                        .filter(|sha| !sha.is_empty())
+                        .ok_or_else(|| {
+                            GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!("the pull request {reference} names no base commit"),
+                            )
+                        })?;
+                    let branch = pr
+                        .target
+                        .branch
+                        .filter(|branch| !branch.is_empty())
+                        .ok_or_else(|| {
+                            GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!("the pull request {reference} names no base branch"),
+                            )
+                        })?;
+                    return Ok(GitUpdateTarget::PrBase {
+                        sha,
+                        repo: pr.target.repository,
+                        branch,
+                    });
+                }
+            }
+            // The pull request is no longer open or is gone: the
+            // checkout backs no live pull request, so the record
+            // clears and the resolution falls through to the pin
+            // or the upstream.
+            clear_submitted_pull_request(&wc.root)?;
+        }
+    }
+    if let Some(url) = &wc.scmsync_url {
+        let (_, fragment) = split_scmsync_url(url);
+        if fragment.is_some_and(looks_like_commit_sha) {
+            if !client.has_auth() {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "updating a SHA-pinned checkout needs OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]): the pinned revision is read from the authenticated package meta",
+                ));
+            }
+            let meta = client.package_meta_authenticated(&wc.project, &wc.package)?;
+            let new_url = meta.scmsync.ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the package {}/{} no longer names a scmsync URL: the checkout is git-backed but the package is not; check it out again",
+                        wc.project, wc.package
+                    ),
+                )
+            })?;
+            let (_, new_fragment) = split_scmsync_url(&new_url);
+            return match new_fragment.filter(|fragment| !fragment.is_empty()) {
+                Some(fragment) if looks_like_commit_sha(fragment) => Ok(GitUpdateTarget::Pin {
+                    sha: fragment.to_string(),
+                    url: new_url,
+                }),
+                Some(branch) => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the package {}/{} now tracks branch {branch} instead of a pinned revision: check it out again",
+                        wc.project, wc.package
+                    ),
+                )),
+                None => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the package {}/{} names a scmsync URL with no fragment: the pinned revision cannot be resolved; check it out again",
+                        wc.project, wc.package
+                    ),
+                )),
+            };
+        }
+    }
+    Ok(GitUpdateTarget::Upstream)
+}
+
+/// Fail closed when `sha` is not in the checkout after the fetch:
+/// the target the record resolved to is not something the fetch
+/// brought, so rebasing onto it would rebase onto nothing.
+fn verify_commit_present(wc: &WorkingCopy, sha: &str, what: &str) -> Result<(), GeectlError> {
+    let arg = format!("{sha}^{{commit}}");
+    if git(&wc.root, "rev-parse", &["--verify", "--quiet", &arg], &[]).is_err() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{what} {sha} is not in this checkout after fetching origin"),
+        ));
+    }
+    Ok(())
+}
+
+/// The git-backed update: resolve the target from the record —
+/// the base of the pull request this checkout filed, the revision
+/// the package's scmsync fragment pins, or the upstream branch —
+/// fetch, then rebase onto it. `--rev` names a SHA target
+/// directly; otherwise the target resolves from the record.
 fn update_git(
     wc: &mut WorkingCopy,
+    client: &ObsClient,
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<UpdateReport, GeectlError> {
@@ -6135,58 +6417,159 @@ fn update_git(
         Some(auth) => token_env(auth, &mut header, &mut key).to_vec(),
         None => Vec::new(),
     };
-    git_network(&wc.root, "fetch", &["origin"], &env)?;
-    let upstream = match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-        Ok(sha) => sha.trim().to_string(),
-        Err(_) => {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the working copy has no upstream branch to update from",
-            ));
-        }
+    // The target, resolved from the record before any fetch: the
+    // base of the pull request this checkout filed, the revision
+    // the package's scmsync fragment pins, or the upstream branch.
+    // An explicit `--rev` names the target instead: the record is
+    // not resolved, and the pin must already be an ancestor of
+    // the upstream head.
+    let resolution = if pin.is_none() {
+        Some(resolve_git_update_target(wc, client, gitea_auth)?)
+    } else {
+        None
     };
-    // A pin rebase targets the pinned commit, not the upstream
-    // head — but only when the upstream already has it.
-    let target = match &pin {
-        Some(sha) => {
-            refuse_when_pin_not_ancestor(&wc.root, sha, &upstream)?;
-            sha.clone()
+    git_network(&wc.root, "fetch", &["origin"], &env)?;
+    let (target, pin_url) = if let Some(sha) = pin {
+        let upstream = match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+            Ok(sha) => sha.trim().to_string(),
+            Err(_) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the working copy has no upstream branch to update from",
+                ));
+            }
+        };
+        refuse_when_pin_not_ancestor(&wc.root, &sha, &upstream)?;
+        (sha, None)
+    } else {
+        match resolution {
+            Some(GitUpdateTarget::PrBase { sha, repo, branch }) => {
+                if verify_commit_present(
+                    wc,
+                    &sha,
+                    &format!("the pull-request base {repo}#{branch} head"),
+                )
+                .is_err()
+                {
+                    // The base lives in another repo: a fork
+                    // checkout whose base is the parent. Fetch
+                    // the parent repo explicitly — the fetch of
+                    // `origin` above only brings the fork — then
+                    // the head is present to verify.
+                    let Some(auth) = gitea_auth else {
+                        return Err(GeectlError::new(
+                            ErrorKind::InternalError,
+                            "the pull-request base was resolved without Gitea credentials",
+                        ));
+                    };
+                    let (owner, name) = repo.split_once('/').ok_or_else(|| {
+                        GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "unexpected Gitea pull-request response: base repo {repo:?} is not owner/repo"
+                            ),
+                        )
+                    })?;
+                    validate_gitea_name(owner, "base owner")?;
+                    validate_gitea_name(name, "base repo")?;
+                    let repo_name = format!("{name}.git");
+                    let clone_url = build_url(auth.url, &[owner, &repo_name], &[]);
+                    // The branch is server-supplied: a leading dash would
+                    // parse as a fetch option, so `--` ends option
+                    // parsing first (the URL and branch stay positionals).
+                    git_network(&wc.root, "fetch", &["--", &clone_url, &branch], &env)?;
+                    verify_commit_present(
+                        wc,
+                        &sha,
+                        &format!("the pull-request base {repo}#{branch} head"),
+                    )?;
+                }
+                (sha, None)
+            }
+            Some(GitUpdateTarget::Pin { sha, url }) => {
+                verify_commit_present(wc, &sha, "the pinned revision")?;
+                (sha, Some(url))
+            }
+            Some(GitUpdateTarget::Upstream) => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+                Ok(sha) => (sha.trim().to_string(), None),
+                Err(_) => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "the working copy has no upstream branch to update from",
+                    ));
+                }
+            },
+            None => unreachable!("the record target is resolved whenever --rev does not name one"),
         }
-        None => upstream,
     };
     if wc.base.as_git() == Some(target.as_str()) {
-        return Ok(UpdateReport {
-            updated: false,
-            old_base: wc.base.clone(),
-            new_base: Base::Git { head: target },
-            conflicts: Vec::new(),
-            stash_remaining: false,
-        });
+        // The pin did not move, but its URL may have (a repo
+        // move): the record still converges on the meta's URL.
+        if let Some(url) = pin_url {
+            git_config_set(&wc.root, "scmsync-url", &url)?;
+            wc.scmsync_url = Some(url);
+        }
+        // The update is a no-op on the resolved target: a pending
+        // base or pin with no rebase in progress is stale — the
+        // rebase it waited out was finished or abandoned outside
+        // geectl — so it clears now that the record converged. A
+        // failed update leaves the pending target for a later
+        // update to clear or adopt.
+        clear_pending_base_rev(&wc.root)?;
+        clear_pending_scmsync_url(&wc.root)?;
+        return Ok(UpdateReport::new(
+            false,
+            wc.base.clone(),
+            Base::Git { head: target },
+        ));
     }
     let outcome = rebase_onto(wc, &target)?;
     match outcome.conflicts {
         None => {
             git_config_set(&wc.root, "base-rev", &target)?;
+            if let Some(url) = pin_url {
+                // The pin moved: the record follows the meta's
+                // current scmsync URL, so the next update re-reads
+                // from the new pin.
+                git_config_set(&wc.root, "scmsync-url", &url)?;
+                wc.scmsync_url = Some(url);
+            }
             refresh_mtimes(wc)?;
+            // The rebase finished onto the resolved target: a
+            // pending target it waited out is stale, so it clears
+            // now that the update succeeded.
+            clear_pending_base_rev(&wc.root)?;
+            clear_pending_scmsync_url(&wc.root)?;
             let report = UpdateReport {
-                updated: true,
-                old_base: wc.base.clone(),
-                new_base: Base::Git {
-                    head: target.clone(),
-                },
-                conflicts: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
+                ..UpdateReport::new(
+                    true,
+                    wc.base.clone(),
+                    Base::Git {
+                        head: target.clone(),
+                    },
+                )
             };
             wc.base = Base::Git { head: target };
             Ok(report)
         }
-        Some(conflicts) => Ok(UpdateReport {
-            updated: false,
-            old_base: wc.base.clone(),
-            new_base: Base::Git { head: target },
-            conflicts,
-            stash_remaining: outcome.stash_remaining,
-        }),
+        Some(conflicts) => {
+            // The rebase stopped: its resolved target waits as a
+            // pending base until the rebase finishes
+            // (`update --continue` applies it) or is abandoned
+            // (`update --abort` drops it).
+            record_pending_base_rev(&wc.root, &target)?;
+            if let Some(url) = pin_url {
+                // The pin moved but the rebase stopped: the new URL
+                // waits as a pending pin alongside the pending base.
+                record_pending_scmsync_url(&wc.root, &url)?;
+            }
+            Ok(UpdateReport {
+                conflicts,
+                stash_remaining: outcome.stash_remaining,
+                ..UpdateReport::new(false, wc.base.clone(), Base::Git { head: target })
+            })
+        }
     }
 }
 
@@ -6625,7 +7008,7 @@ fn refuse_on_conflict_markers(wc: &WorkingCopy, files: &[String]) -> Result<(), 
     Err(GeectlError::new(
         ErrorKind::FileConflict,
         format!(
-            "these files still contain conflict markers (<<<<<<< / ======= / >>>>>>>): {}; edit them to remove the markers, then run resolve again",
+            "these files still contain conflict markers (<<<<<<< / ======= / >>>>>>>): {}; edit them to remove the markers, then run update --continue again",
             marked.join(", ")
         ),
     ))
@@ -6669,8 +7052,16 @@ fn restore_autostash(wc: &WorkingCopy) -> Result<(), GeectlError> {
 fn record_resolve_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlError> {
     let before = unmerged_files(wc)?;
     let in_progress = rebase_in_progress(wc)?;
+    let parked = pending_target_waiting(wc)?;
     if before.is_empty() && !in_progress {
-        dry_run.note("nothing to resolve: no conflicts and no rebase in progress");
+        // Nothing waits in the tree — but a stopped update
+        // finished by hand may have parked its target, and live
+        // adopts it here.
+        if parked {
+            dry_run.note("would adopt the parked update target");
+        } else {
+            dry_run.note("nothing to resolve: no conflicts and no rebase in progress");
+        }
         return Ok(());
     }
     // The plan refuses what live would refuse: markers still in
@@ -6682,7 +7073,45 @@ fn record_resolve_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlE
     if in_progress {
         dry_run.note("would continue the rebase");
     }
+    // A parked target is adopted when the rebase finishes — or,
+    // with no rebase in progress, when the staged files are
+    // resolved.
+    if parked {
+        dry_run.note("would adopt the parked update target");
+    }
     Ok(())
+}
+
+/// Adopt a target parked by a stopped update: the resolved base
+/// (`pending-base-rev`) and, when the pin moved, the new scmsync
+/// URL (`pending-scmsync-url`). Returns true when anything was
+/// adopted. Git-backed only: only `update_git` ever writes the
+/// keys.
+fn adopt_pending_target(wc: &mut WorkingCopy) -> Result<bool, GeectlError> {
+    let mut pending_applied = false;
+    if wc.backend == Backend::Git {
+        if let Some(target) = pending_base_rev(&wc.root)? {
+            git_config_set(&wc.root, "base-rev", &target)?;
+            wc.base = Base::Git { head: target };
+            clear_pending_base_rev(&wc.root)?;
+            pending_applied = true;
+        }
+        if let Some(url) = pending_scmsync_url(&wc.root)? {
+            git_config_set(&wc.root, "scmsync-url", &url)?;
+            wc.scmsync_url = Some(url);
+            clear_pending_scmsync_url(&wc.root)?;
+            pending_applied = true;
+        }
+    }
+    Ok(pending_applied)
+}
+
+/// Whether a stopped update parked a target that still waits to
+/// be adopted. Git-backed only: only `update_git` ever writes
+/// the keys.
+pub(crate) fn pending_target_waiting(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    Ok(wc.backend == Backend::Git
+        && (pending_base_rev(&wc.root)?.is_some() || pending_scmsync_url(&wc.root)?.is_some()))
 }
 
 /// Resolve the conflicts a stopped rebase left in the tree: stage
@@ -6702,10 +7131,16 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
     let before = unmerged_files(wc)?;
     let in_progress = rebase_in_progress(wc)?;
     if before.is_empty() && !in_progress {
-        // No conflicts and no rebase — but an autostash entry
-        // from an earlier stopped update may still be waiting:
-        // restore it now, instead of leaving it stranded.
+        // No conflicts and no rebase — but a stopped update
+        // finished by hand may have parked its target, and an
+        // autostash entry from it may still be waiting: adopt
+        // the parked target and restore the stash now, instead
+        // of leaving them stranded.
+        let pending_applied = adopt_pending_target(wc)?;
         restore_autostash(wc)?;
+        if pending_applied {
+            refresh_mtimes(wc)?;
+        }
         return Ok(Some(Vec::new()));
     }
     if !before.is_empty() {
@@ -6852,6 +7287,35 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
             }
         }
     }
+    // No rebase is in progress, but the base may still have
+    // moved: an OBS update whose rebase finished inside the update
+    // — its autostash pop conflicted, not the rebase — parks no
+    // target, so there is nothing to adopt below. The new base is
+    // the root commit's message, the same read the rebase-continue
+    // path above makes. A root that is not a base commit, or one
+    // that still names the recorded base, changes nothing.
+    let obs_base_adopted = if !in_progress && wc.backend == Backend::Obs {
+        let root = root_commit(&wc.root)?;
+        let message = root_message(&wc.root, &root)?;
+        match parse_base_message(&message) {
+            Some((rev, srcmd5)) if wc.base.as_obs() != Some((rev.as_str(), srcmd5.as_str())) => {
+                git_config_set(&wc.root, "base-rev", &rev)?;
+                git_config_set(&wc.root, "base-srcmd5", &srcmd5)?;
+                wc.base = Base::Obs { rev, srcmd5 };
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    // A stopped update parked its resolved target: adopt it now
+    // that the rebase is done — whether the rebase finished here
+    // or finished during the update and only the staged files
+    // waited. For a rebase finished here the values are the ones
+    // just adopted; the pending keys are the record of the same
+    // move.
+    let pending_applied = adopt_pending_target(wc)?;
     // An update whose rebase stopped left the pre-update worktree
     // changes in the `geectl autostash` entry: restore them now
     // that the rebase is done (or was never in progress).
@@ -6859,11 +7323,87 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
     // A finished rebase moved the base: the worktree files are
     // rewritten (and the stashed changes restored), so the
     // recorded mtimes are re-snapshotted. A resolve that only
-    // staged files moved no base and records nothing new.
-    if in_progress {
+    // staged files moved no base and records nothing new — unless
+    // a parked base was just adopted, which is a base move too,
+    // as is an OBS base adopted from the root commit above.
+    if in_progress || pending_applied || obs_base_adopted {
         refresh_mtimes(wc)?;
     }
     Ok(Some(before))
+}
+
+/// Continue a stopped rebase through `update --continue`: the
+/// same stage-and-continue path as `resolve`, reported as an
+/// update. A rebase that finishes adopts the new base, on disk
+/// and in this checkout; a resolve that only staged files moved
+/// no base. When the rebase already finished by hand, the parked
+/// target is still adopted. Returns `None` in dry-run.
+pub fn update_continue(
+    wc: &mut WorkingCopy,
+    dry_run: &DryRun,
+) -> Result<Option<UpdateReport>, GeectlError> {
+    // A live continue with no rebase in progress, no
+    // conflicts to stage, and no parked target to adopt is a
+    // refusal, like `--abort`: a dry run still plans (the plan
+    // names that there is nothing to do).
+    if !dry_run.enabled() && !rebase_waiting(wc)? && !pending_target_waiting(wc)? {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "no rebase is in progress in the working copy: nothing to continue",
+        ));
+    }
+    let old_base = wc.base.clone();
+    let resolved = resolve(wc, dry_run)?;
+    let Some(resolved) = resolved else {
+        return Ok(None);
+    };
+    Ok(Some(UpdateReport {
+        resolved,
+        // `resolve` restores the autostash or fails: read the
+        // stash state instead of asserting it.
+        stash_remaining: !autostash_entries(wc)?.is_empty(),
+        ..UpdateReport::new(wc.base != old_base, old_base, wc.base.clone())
+    }))
+}
+
+/// Abandon a stopped rebase through `update --abort`: the rebase
+/// state is dropped and the pre-rebase worktree changes are
+/// restored, so the checkout is back at its recorded base.
+/// Refused when no rebase is in progress. Returns `None` in
+/// dry-run.
+pub fn abort_rebase(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<()>, GeectlError> {
+    // The rebase check comes before the dry-run gate, like
+    // `update --continue`: a dry run plans "nothing to abort"
+    // instead of claiming an abort a live run would refuse.
+    if !rebase_in_progress(wc)? {
+        if dry_run.enabled() {
+            dry_run.note("nothing to abort: no rebase is in progress");
+            return Ok(None);
+        }
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "no rebase is in progress in the working copy: nothing to abort",
+        ));
+    }
+    if !dry_run.allow(&format!(
+        "abort the stopped rebase in {}",
+        wc.root.display()
+    )) {
+        return Ok(None);
+    }
+    let (success, _, stderr) = git_status(&wc.root, "rebase", &["--abort"], &[])?;
+    if !success {
+        return Err(git_error("rebase --abort", stderr.as_bytes()));
+    }
+    // The rebase is abandoned: a pending base and pin move die
+    // with it — the base stays old, so the record keeps the old
+    // pin.
+    clear_pending_base_rev(&wc.root)?;
+    clear_pending_scmsync_url(&wc.root)?;
+    // The rebase is gone: restore the worktree changes the
+    // stopped update stashed before rebasing.
+    restore_autostash(wc)?;
+    Ok(Some(()))
 }
 
 #[cfg(test)]
@@ -11763,6 +12303,40 @@ mod tests {
         )
     }
 
+    /// The `_meta` for a git-backed package whose scmsync URL
+    /// carries the given fragment. The checkout reads the
+    /// authenticated twin, and the update re-reads it: the
+    /// sequence answers the checkout with the fragment the
+    /// checkout was made from, and the plain canned response
+    /// answers later reads — a test that chains its own
+    /// `with_get` for the same URL replaces the later answer
+    /// with the moved pin.
+    fn git_checkout_http_fragment(origin_url: &str, fragment: &str) -> FakeHttp {
+        let body = format!(
+            "<package name=\"foo\" project=\"home:alice\"><scmsync>{origin_url}#{fragment}</scmsync></package>",
+        );
+        FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &[body.as_str()],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &body,
+            )
+    }
+
+    /// The `_meta` for a git-backed package whose scmsync URL is
+    /// the given value verbatim.
+    fn git_checkout_http_scmsync(scmsync: &str) -> FakeHttp {
+        FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{scmsync}</scmsync></package>",
+            ),
+        )
+    }
+
     /// The Gitea auth for tests: a token against the default
     /// instance.
     fn test_auth() -> GiteaAuth<'static> {
@@ -11770,6 +12344,21 @@ mod tests {
             token: "token",
             url: "https://src.opensuse.org",
         }
+    }
+
+    /// The Gitea pull request JSON for a PR whose base is
+    /// `base_branch` at `base_sha` and whose head is `head_sha`.
+    fn pr_json(
+        number: u64,
+        state: &str,
+        merged: bool,
+        base_branch: &str,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> String {
+        format!(
+            "{{\"number\": {number}, \"title\": \"t\", \"body\": \"b\", \"state\": \"{state}\", \"draft\": false, \"merged\": {merged}, \"mergeable\": true, \"user\": {{\"login\": \"alice\"}}, \"labels\": [], \"head\": {{\"label\": \"alice:work\", \"ref\": \"work\", \"sha\": \"{head_sha}\", \"repo\": {{\"full_name\": \"alice/foo\"}} }}, \"base\": {{\"label\": \"{base_branch}\", \"ref\": \"{base_branch}\", \"sha\": \"{base_sha}\", \"repo\": {{\"full_name\": \"alice/foo\"}} }}, \"merge_base\": null}}"
+        )
     }
 
     fn do_git_checkout(http: &FakeHttp, dir: &TempDirGuard) -> WorkingCopy {
@@ -12809,6 +13398,101 @@ mod tests {
     }
 
     #[test]
+    fn checkout_git_checks_out_a_sha_fragment_detached() {
+        let dir = TempDirGuard::new("git-checkout-sha-frag");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        // A second branch, `other`, becomes the origin's default:
+        // the clone must still check out the fragment's SHA, not
+        // the default branch.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        let http = git_checkout_http_fragment(&origin.url, &main_head);
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        // Detached at the pin: no branch is checked out.
+        assert!(git(&wc.root, "symbolic-ref", &["HEAD"], &[]).is_err());
+        // The pin is recorded as the scmsync URL; no branch is
+        // recorded for it.
+        let expected_url = format!("{}#{}", origin.url, main_head);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch, None);
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_strips_the_scmsync_query_from_the_clone_url() {
+        let dir = TempDirGuard::new("git-checkout-scmsync-query");
+        let origin = git_origin(&dir.path);
+        // The query is OBS sync metadata: it must not reach the
+        // clone URL or the origin.
+        let scmsync = format!("{}?trackingbranch=main&subdir=foo#main", origin.url);
+        let http = git_checkout_http_scmsync(&scmsync);
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+        let origin_url = git(&wc.root, "config", &["--get", "remote.origin.url"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_url, origin.url);
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_decodes_the_scmsync_branch() {
+        let dir = TempDirGuard::new("git-checkout-scmsync-encoded");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "feature/x"]);
+        write_file(&work, "foo.spec", "Name: feature\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "feature branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "feature/x"]);
+        let scmsync = format!("{}#feature%2Fx", origin.url);
+        let http = git_checkout_http_scmsync(&scmsync);
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: feature\n");
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("feature/x"));
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_honours_trackingbranch_without_a_fragment() {
+        let dir = TempDirGuard::new("git-checkout-scmsync-tracking");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        let scmsync = format!("{}?trackingbranch=other", origin.url);
+        let http = git_checkout_http_scmsync(&scmsync);
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: other\n");
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("other"));
+        let _ = origin;
+    }
+
+    #[test]
     fn checkout_refuses_rev_for_a_git_backed_package() {
         let dir = TempDirGuard::new("git-checkout-rev");
         let origin = git_origin(&dir.path);
@@ -13378,6 +14062,1156 @@ mod tests {
     }
 
     #[test]
+    fn update_git_moves_a_sha_pin_to_the_new_fragment() {
+        let dir = TempDirGuard::new("git-update-pin");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        // The remote moves: a second clone pushes a new commit,
+        // and the package meta now names the new head.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let second_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}#{}</scmsync></package>",
+                origin.url, second_head
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(first_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(second_head.as_str()));
+        assert!(report.conflicts.is_empty());
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        // Detached at the new pin, and the record follows it.
+        assert!(git(&wc.root, "symbolic-ref", &["HEAD"], &[]).is_err());
+        let expected_url = format!("{}#{}", origin.url, second_head);
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(reopened.base.as_git(), Some(second_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_applies_a_moved_pin() {
+        let dir = TempDirGuard::new("git-update-pin-continue");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let first_url = format!("{}#{}", origin.url, first_head);
+        // The remote moves, the package meta names the new head,
+        // and the local commit conflicts with the move.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let second_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let expected_url = format!("{}#{}", origin.url, second_head);
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}</scmsync></package>",
+                expected_url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        // The pin move waits out the stopped rebase; the record
+        // still names the old pin.
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some(expected_url.clone())
+        );
+        assert_eq!(wc.scmsync_url.as_deref(), Some(first_url.as_str()));
+        write_file(&wc.root, "foo.spec", "Name: resolved\n");
+        let report = update_continue(&mut wc, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(second_head.as_str()));
+        assert!(!rebase_in_progress(&wc).unwrap());
+        // The record follows the new pin, and nothing pends.
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(reopened.base.as_git(), Some(second_head.as_str()));
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_abort_drops_a_moved_pin() {
+        let dir = TempDirGuard::new("git-update-pin-abort");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let first_url = format!("{}#{}", origin.url, first_head);
+        // The remote moves, the package meta names the new head,
+        // and the local commit conflicts with the move.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let second_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let expected_url = format!("{}#{}", origin.url, second_head);
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}</scmsync></package>",
+                expected_url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), Some(expected_url));
+        abort_rebase(&mut wc, &DryRun::new(false)).unwrap().unwrap();
+        assert!(!rebase_in_progress(&wc).unwrap());
+        // Back at the recorded base, with the old pin and nothing
+        // pending.
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.base.as_git(), Some(first_head.as_str()));
+        assert_eq!(reopened.scmsync_url.as_deref(), Some(first_url.as_str()));
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_applies_a_moved_pin_after_an_autostash_conflict() {
+        let dir = TempDirGuard::new("git-update-pin-autostash");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let first_url = format!("{}#{}", origin.url, first_head);
+        // The remote moves, the package meta names the new head,
+        // and a dirty change conflicts with the move.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        write_file(&work, "bar.txt", "bar\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let second_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let expected_url = format!("{}#{}", origin.url, second_head);
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}</scmsync></package>",
+                expected_url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert!(report.stash_remaining);
+        // The stopped rebase parked its target and the new pin.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap(),
+            Some(second_head.clone())
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some(expected_url.clone())
+        );
+        assert_eq!(wc.scmsync_url.as_deref(), Some(first_url.as_str()));
+        // Finish by keeping the stashed change: the parked base
+        // and pin are both adopted.
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        let report = update_continue(&mut wc, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(second_head.as_str()));
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.base.as_git(), Some(second_head.as_str()));
+        assert_eq!(reopened.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        let found: Vec<(String, StatusCode)> = status(&wc)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.code))
+            .collect();
+        assert_eq!(found, vec![("foo.spec".to_string(), StatusCode::Modified)]);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pin_that_became_a_branch() {
+        let dir = TempDirGuard::new("git-update-pin-branch");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}#main</scmsync></package>",
+                origin.url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pin_whose_scmsync_is_gone() {
+        let dir = TempDirGuard::new("git-update-pin-gone");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            "<package name=\"foo\" project=\"home:alice\"></package>",
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pin_without_obs_credentials() {
+        let dir = TempDirGuard::new("git-update-pin-noauth");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::new(&http);
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pin_that_never_arrived() {
+        let dir = TempDirGuard::new("git-update-pin-absent");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let absent = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}#{}</scmsync></package>",
+                origin.url, absent
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_clears_a_stale_pending_pin() {
+        let dir = TempDirGuard::new("git-update-stale-pending");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A pending pin and base with no rebase in progress:
+        // the rebase they waited out was finished outside geectl.
+        record_pending_scmsync_url(&wc.root, "https://src.opensuse.org/lua/lua54#abc").unwrap();
+        record_pending_base_rev(&wc.root, "abc").unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        // The record still names the branch it tracks.
+        let expected_url = format!("{}#main", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_keeps_a_pending_pin_when_resolution_fails() {
+        let dir = TempDirGuard::new("git-update-pending-survives-failure");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A pending pin and base with no rebase in progress.
+        record_pending_scmsync_url(&wc.root, "https://src.opensuse.org/lua/lua54#abc").unwrap();
+        record_pending_base_rev(&wc.root, "abc").unwrap();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // No mock for the pull-request endpoint: resolving the
+        // recorded PR fails, so the update fails before it fetches
+        // — and the pending pin survives for a later update to
+        // clear or adopt.
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some("https://src.opensuse.org/lua/lua54#abc".to_string())
+        );
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), Some("abc".to_string()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_keeps_a_pending_pin_when_the_rebase_fails() {
+        let dir = TempDirGuard::new("git-update-pending-survives-rebase-failure");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A pending pin and base with no rebase in progress.
+        record_pending_scmsync_url(&wc.root, "https://src.opensuse.org/lua/lua54#abc").unwrap();
+        record_pending_base_rev(&wc.root, "abc").unwrap();
+        // The upstream moves, adding a file the checkout also
+        // carries untracked: the rebase fails without conflicts,
+        // after resolution and the fetch succeeded.
+        let work = dir.path.join("work");
+        write_file(&work, "new.txt", "Name: new\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "upstream change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        write_file(&wc.root, "new.txt", "Name: local\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some("https://src.opensuse.org/lua/lua54#abc".to_string())
+        );
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), Some("abc".to_string()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn resolve_adopts_a_parked_target_with_nothing_waiting() {
+        let dir = TempDirGuard::new("git-resolve-parked-target");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A stopped update finished by hand parked its target,
+        // but nothing waits in the tree: no rebase, no unmerged
+        // files.
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let resolved = resolve(&mut wc, &DryRun::new(false)).unwrap().unwrap();
+        assert!(resolved.is_empty());
+        assert_eq!(wc.base.as_git(), Some(parked_base));
+        assert_eq!(wc.scmsync_url.as_deref(), Some(parked_url));
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.base.as_git(), Some(parked_base));
+        assert_eq!(reopened.scmsync_url.as_deref(), Some(parked_url));
+        let _ = origin;
+    }
+
+    #[test]
+    fn resolve_clears_a_parked_target_equal_to_the_record() {
+        let dir = TempDirGuard::new("git-resolve-parked-equal");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A parked target equal to the record: the keys are
+        // cleared, but the record does not move.
+        let recorded_url = wc.scmsync_url.clone().unwrap();
+        record_pending_base_rev(&wc.root, &origin.head).unwrap();
+        record_pending_scmsync_url(&wc.root, &recorded_url).unwrap();
+        let resolved = resolve(&mut wc, &DryRun::new(false)).unwrap().unwrap();
+        assert!(resolved.is_empty());
+        assert_eq!(wc.base.as_git(), Some(origin.head.as_str()));
+        assert_eq!(wc.scmsync_url.as_deref(), Some(recorded_url.as_str()));
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn resolve_dry_run_plans_the_parked_target_adoption() {
+        let dir = TempDirGuard::new("git-resolve-parked-dry");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A stopped update finished by hand parked its target,
+        // but nothing waits in the tree.
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = resolve(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would adopt the parked update target")),
+            "plan: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("nothing to resolve")),
+            "plan: {plan:?}"
+        );
+        // A dry run changes nothing: the target still waits.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap(),
+            Some(parked_base.to_string())
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some(parked_url.to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_adopts_a_parked_target_with_nothing_waiting() {
+        let dir = TempDirGuard::new("git-update-continue-parked");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A stopped update finished by hand parked its target,
+        // but nothing waits in the tree.
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let report = update_continue(&mut wc, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(parked_base));
+        assert_eq!(wc.base.as_git(), Some(parked_base));
+        assert_eq!(wc.scmsync_url.as_deref(), Some(parked_url));
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_dry_run_plans_the_parked_target_adoption() {
+        let dir = TempDirGuard::new("git-update-continue-parked-dry");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A stopped update finished by hand parked its target,
+        // but nothing waits in the tree.
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update_continue(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would adopt the parked update target")),
+            "plan: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("nothing to resolve")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn resolve_dry_run_plans_the_parked_target_adoption_with_unmerged_files() {
+        let dir = TempDirGuard::new("git-resolve-parked-dry-unmerged");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let first_url = format!("{}#{}", origin.url, first_head);
+        // The remote moves, the package meta names the new head,
+        // and a dirty change conflicts with the move.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        write_file(&work, "bar.txt", "bar\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let second_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let expected_url = format!("{}#{}", origin.url, second_head);
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}</scmsync></package>",
+                expected_url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert!(report.stash_remaining);
+        // The stopped rebase parked its target and the new pin.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap(),
+            Some(second_head.clone())
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some(expected_url.clone())
+        );
+        assert_eq!(wc.scmsync_url.as_deref(), Some(first_url.as_str()));
+        // The conflict is resolved by hand; the dry run plans
+        // the staging and the parked adoption together.
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        let dry_run = DryRun::new(true);
+        let out = resolve(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would stage foo.spec")),
+            "plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would adopt the parked update target")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn resolve_dry_run_plans_the_rebase_continue_and_the_parked_target_adoption() {
+        let dir = TempDirGuard::new("git-resolve-parked-dry-rebase");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let first_url = format!("{}#{}", origin.url, first_head);
+        // The remote moves, the package meta names the new head,
+        // and the local commit conflicts with the move: the
+        // rebase stops in progress and parks the pin move.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let second_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let expected_url = format!("{}#{}", origin.url, second_head);
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}</scmsync></package>",
+                expected_url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert!(rebase_in_progress(&wc).unwrap());
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap(),
+            Some(second_head.clone())
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap(),
+            Some(expected_url.clone())
+        );
+        assert_eq!(wc.scmsync_url.as_deref(), Some(first_url.as_str()));
+        // The conflict is resolved by hand; the rebase is still
+        // in progress, so the dry run plans the staging, the
+        // rebase continue, and the parked adoption together.
+        write_file(&wc.root, "foo.spec", "Name: resolved\n");
+        let dry_run = DryRun::new(true);
+        let out = resolve(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would stage foo.spec")),
+            "plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would continue the rebase")),
+            "plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would adopt the parked update target")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_adopts_a_moved_pin_url_at_the_same_revision() {
+        let dir = TempDirGuard::new("git-update-pin-url-move");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let moved_url = format!("https://src.opensuse.org/lua/lua54#{}", first_head);
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}</scmsync></package>",
+                moved_url
+            ),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(
+            open(&wc.root).unwrap().scmsync_url.as_deref(),
+            Some(moved_url.as_str())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_prefers_the_pr_base_over_the_upstream() {
+        let dir = TempDirGuard::new("git-update-pr-base");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The PR's base, `factory`, moves; main does not.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "factory"]);
+        write_file(&work, "foo.spec", "Name: factory\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "factory change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "factory"]);
+        let factory_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "open", false, "factory", &factory_head, &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(factory_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: factory\n");
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(factory_head.as_str())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_fetches_the_pr_base_from_its_own_repo() {
+        let dir = TempDirGuard::new("git-update-pr-base-fork");
+        // The parent repo holds the PR base, `factory`; the fork
+        // holds only the initial `main` the checkout was made from.
+        std::fs::create_dir_all(dir.path.join("alice")).unwrap();
+        std::fs::create_dir_all(dir.path.join("bob")).unwrap();
+        let parent = dir.path.join("alice").join("foo.git");
+        git(
+            &dir.path,
+            "init",
+            &["--bare", "-b", "main", "alice/foo.git"],
+            &[],
+        )
+        .unwrap();
+        git(&parent, "config", &["http.receivepack", "true"], &[]).unwrap();
+        let fork = dir.path.join("bob").join("foo.git");
+        git(
+            &dir.path,
+            "init",
+            &["--bare", "-b", "main", "bob/foo.git"],
+            &[],
+        )
+        .unwrap();
+        git(&fork, "config", &["http.receivepack", "true"], &[]).unwrap();
+        let work = dir.path.join("work");
+        git(
+            &dir.path,
+            "clone",
+            &["--quiet", "alice/foo.git", "work"],
+            &[],
+        )
+        .unwrap();
+        git(&work, "config", &["--local", "user.name", "geectl"], &[]).unwrap();
+        git(
+            &work,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+            &[],
+        )
+        .unwrap();
+        write_file(&work, "foo.spec", "Name: foo\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "initial"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let fork_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let fork_path = fork.to_str().unwrap();
+        git_ok(&work, &["push", "--quiet", fork_path, "main"]);
+        // The base moves on the parent only; the fork never sees it.
+        git_ok(&work, &["checkout", "--quiet", "-b", "factory"]);
+        write_file(&work, "foo.spec", "Name: factory\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "factory change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "factory"]);
+        let factory_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let server = HttpBackendServer::new(dir.path.to_path_buf());
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let fork_url = format!("{base}/bob/foo.git");
+        let http = git_checkout_http(&fork_url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let http = http
+            .with_get(
+                &format!("{base}/api/v1/repos/alice/foo/pulls/7"),
+                &pr_json(7, "open", false, "factory", &factory_head, &fork_head),
+            )
+            .with_get(
+                &format!("{base}/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50"),
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = GiteaAuth {
+            token: "x",
+            url: base.as_str(),
+        };
+        let report = update(&mut wc, &client, None, Some(&auth), &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(factory_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: factory\n");
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(factory_head.as_str())
+        );
+        let _ = server;
+    }
+
+    #[test]
+    fn update_git_refuses_a_dash_prefixed_pr_base_branch() {
+        let dir = TempDirGuard::new("git-update-pr-base-dash");
+        std::fs::create_dir_all(dir.path.join("alice")).unwrap();
+        std::fs::create_dir_all(dir.path.join("bob")).unwrap();
+        let parent = dir.path.join("alice").join("foo.git");
+        git(
+            &dir.path,
+            "init",
+            &["--bare", "-b", "main", "alice/foo.git"],
+            &[],
+        )
+        .unwrap();
+        git(&parent, "config", &["http.receivepack", "true"], &[]).unwrap();
+        let fork = dir.path.join("bob").join("foo.git");
+        git(
+            &dir.path,
+            "init",
+            &["--bare", "-b", "main", "bob/foo.git"],
+            &[],
+        )
+        .unwrap();
+        git(&fork, "config", &["http.receivepack", "true"], &[]).unwrap();
+        let work = dir.path.join("work");
+        git(
+            &dir.path,
+            "clone",
+            &["--quiet", "alice/foo.git", "work"],
+            &[],
+        )
+        .unwrap();
+        git(&work, "config", &["--local", "user.name", "geectl"], &[]).unwrap();
+        git(
+            &work,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+            &[],
+        )
+        .unwrap();
+        write_file(&work, "foo.spec", "Name: foo\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "initial"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let fork_path = fork.to_str().unwrap();
+        git_ok(&work, &["push", "--quiet", fork_path, "main"]);
+        let server = HttpBackendServer::new(dir.path.to_path_buf());
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let fork_url = format!("{base}/bob/foo.git");
+        let http = git_checkout_http(&fork_url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // A branch that parses as a fetch option: the fetch must
+        // treat it as a ref, never as `--upload-pack`. The error
+        // proves the fetch refused the ref instead of fetching the
+        // default refspec and failing later at verify; the probe
+        // assertion is belt-and-braces (over HTTP no upload-pack
+        // command could run locally anyway).
+        let probe = dir.path.join("probe");
+        // Forward slashes: a raw Windows path would break the
+        // hand-built PR JSON below (backslashes are invalid JSON
+        // escapes); git accepts forward slashes on Windows.
+        let dash_branch = format!(
+            "--upload-pack=touch {}",
+            probe.display().to_string().replace('\\', "/")
+        );
+        let fake_head = "0248963040e64980fbbec71639182e80b2590508";
+        let http = http
+            .with_get(
+                &format!("{base}/api/v1/repos/alice/foo/pulls/7"),
+                &pr_json(7, "open", false, &dash_branch, fake_head, fake_head),
+            )
+            .with_get(
+                &format!("{base}/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50"),
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = GiteaAuth {
+            token: "x",
+            url: base.as_str(),
+        };
+        let err = update(&mut wc, &client, None, Some(&auth), &DryRun::new(false)).unwrap_err();
+        assert!(err.to_string().contains("invalid refspec"), "error: {err}");
+        assert!(!probe.exists(), "the dash branch ran as an option");
+        let _ = server;
+    }
+
+    #[test]
+    fn update_git_falls_through_when_the_pr_is_merged() {
+        let dir = TempDirGuard::new("git-update-pr-merged");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "closed", true, "main", &origin.head, &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        // The merged PR is no longer the update base: main has
+        // not moved, so nothing updates — and the record is clear.
+        assert!(!report.updated);
+        assert_eq!(submitted_pull_request(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_falls_through_when_the_pr_is_deleted() {
+        let dir = TempDirGuard::new("git-update-pr-deleted");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // The upstream moves; the recorded pull request is gone
+        // (deleted): the update falls through to the upstream
+        // instead of deadlocking, and the record clears.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: moved\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "upstream change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = http.with_get_error(
+            "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: moved\n");
+        assert_eq!(submitted_pull_request(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_falls_through_to_the_upstream_without_gitea_credentials() {
+        let dir = TempDirGuard::new("git-update-pr-no-auth");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The upstream moves; no token is configured, so the
+        // recorded pull request cannot be read — the update falls
+        // through to the upstream instead of deadlocking, and the
+        // record stays for the next update with credentials.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: moved\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "upstream change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: moved\n");
+        assert_eq!(
+            submitted_pull_request(&wc.root).unwrap(),
+            Some("gitea:alice/foo#7".parse().unwrap())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_dry_run_names_the_pr_base() {
+        let dir = TempDirGuard::new("git-update-pr-dry");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // No pull-request stub: the plan names the recorded
+        // handle without reading the pull request.
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update(&mut wc, &client, None, Some(&test_auth()), &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter().any(|line| line.contains("gitea:alice/foo#7")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_dry_run_names_the_fall_through_without_a_token() {
+        let dir = TempDirGuard::new("git-update-pr-dry-no-token");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // No token is configured: the plan names the fall-through
+        // instead of a fetch that will not happen.
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update(&mut wc, &client, None, None, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("fall through to the pin or the upstream")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pr_with_no_base_commit() {
+        let dir = TempDirGuard::new("git-update-pr-no-commit");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "open", false, "main", "", &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pr_with_no_base_branch() {
+        let dir = TempDirGuard::new("git-update-pr-no-branch");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "open", false, "", &origin.head, &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_dry_run_names_the_pin() {
+        let dir = TempDirGuard::new("git-update-pin-dry");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update(&mut wc, &client, None, None, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter().any(|line| line.contains(&first_head)),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_dry_run_refuses_a_non_gitea_pr_record() {
+        let dir = TempDirGuard::new("git-update-pr-dry-corrupt");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_config_set(&wc.root, "submitted-pull-request", "obs:123").unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = update(&mut wc, &client, None, None, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        let _ = origin;
+    }
+
+    #[test]
     fn update_git_stops_on_a_conflict() {
         let dir = TempDirGuard::new("git-update-conflict");
         let origin = git_origin(&dir.path);
@@ -13407,6 +15241,83 @@ mod tests {
             open(&wc.root).unwrap().base.as_git(),
             Some(initial.as_str())
         );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_stops_on_a_conflicting_autostash_pop() {
+        let dir = TempDirGuard::new("git-update-autostash-conflict");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // A dirty change the remote also changed: the update
+        // stashes it, rebases, and the stash pop conflicts — the
+        // rebase itself finished, so no rebase is in progress,
+        // but the files are unmerged.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        write_file(&work, "bar.txt", "bar\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert!(report.stash_remaining);
+        // The rebase finished; only the unmerged files wait.
+        assert!(!rebase_in_progress(&wc).unwrap());
+        assert!(rebase_waiting(&wc).unwrap());
+        // The stopped rebase parked its target.
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), Some(new_head.clone()));
+        // The dry-run continue plan stages the files and names
+        // no rebase: live stages them too, and runs no rebase
+        // continue.
+        write_file(&wc.root, "foo.spec", "Name: resolved\n");
+        let dry_run = DryRun::new(true);
+        let out = update_continue(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would stage foo.spec")),
+            "plan: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("would continue the rebase")),
+            "plan: {plan:?}"
+        );
+        // Finish by keeping the stashed change: the pop applies
+        // cleanly, the parked base is adopted, and the record
+        // points at the new base — the remote-only file is not
+        // local work.
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        let report = update_continue(&mut wc, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(new_head.as_str())
+        );
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
+        assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
+        let found: Vec<(String, StatusCode)> = status(&wc)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.code))
+            .collect();
+        assert_eq!(found, vec![("foo.spec".to_string(), StatusCode::Modified)]);
         let _ = origin;
     }
 
@@ -13456,6 +15367,210 @@ mod tests {
             .map(|entry| (entry.path, entry.code))
             .collect();
         assert_eq!(found, vec![("foo.spec".to_string(), StatusCode::Modified)]);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_finishes_a_stopped_rebase() {
+        let dir = TempDirGuard::new("git-update-continue");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves on the same line the local commit
+        // changed: the rebase stops with the conflict.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert!(rebase_in_progress(&wc).unwrap());
+        write_file(&wc.root, "foo.spec", "Name: resolved\n");
+        let report = update_continue(&mut wc, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        assert!(report.conflicts.is_empty());
+        assert!(!rebase_in_progress(&wc).unwrap());
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(new_head.as_str())
+        );
+        assert_eq!(wc.base.as_git(), Some(new_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_abort_abandons_a_stopped_rebase() {
+        let dir = TempDirGuard::new("git-update-abort");
+        let origin = git_origin(&dir.path);
+        let initial = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves on the same line the local commit
+        // changed: the rebase stops with the conflict.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        abort_rebase(&mut wc, &DryRun::new(false)).unwrap().unwrap();
+        assert!(!rebase_in_progress(&wc).unwrap());
+        // Back at the recorded base, with the local commit on top.
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(initial.as_str())
+        );
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: local\n");
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_abort_refuses_without_a_rebase() {
+        let dir = TempDirGuard::new("git-update-abort-none");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let err = abort_rebase(&mut wc, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_refuses_without_a_rebase() {
+        let dir = TempDirGuard::new("git-update-continue-none");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let err = update_continue(&mut wc, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_refuses_unresolved_markers() {
+        let dir = TempDirGuard::new("git-update-continue-markers");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves on the same line the local commit
+        // changed: the rebase stops with the conflict.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        // The conflict markers are still in the file: continuing
+        // refuses instead of staging them.
+        let err = update_continue(&mut wc, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        assert!(rebase_in_progress(&wc).unwrap());
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_dry_run_plans_nothing_without_a_rebase() {
+        let dir = TempDirGuard::new("git-update-continue-dry-none");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let dry_run = DryRun::new(true);
+        let out = update_continue(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter().any(|line| line.contains("nothing to resolve")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn abort_rebase_dry_run_plans_nothing_without_a_rebase() {
+        let dir = TempDirGuard::new("git-update-abort-dry-none");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let dry_run = DryRun::new(true);
+        let out = abort_rebase(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter().any(|line| line.contains("nothing to abort")),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn abort_rebase_dry_run_plans_the_abort() {
+        let dir = TempDirGuard::new("git-update-abort-dry");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves on the same line the local commit
+        // changed: the rebase stops with the conflict.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        let dry_run = DryRun::new(true);
+        let out = abort_rebase(&mut wc, &dry_run).unwrap();
+        assert!(out.is_none());
+        // A dry run changes nothing: the rebase is still in
+        // progress, and the plan names the abort.
+        assert!(rebase_in_progress(&wc).unwrap());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("abort the stopped rebase")),
+            "plan: {plan:?}"
+        );
         let _ = origin;
     }
 
@@ -14690,6 +16805,11 @@ mod tests {
         assert_eq!(resolved, vec!["foo.spec".to_string()]);
         assert_eq!(read_file(&wc.root, "foo.spec"), "Name: local\n");
         assert!(autostash_entries(&wc).unwrap().is_empty());
+        // The rebase finished inside the update — the autostash
+        // pop conflicted, not the rebase — so the record adopts
+        // the new base from the root commit.
+        assert_eq!(open(&wc.root).unwrap().base.as_obs(), Some(("2", SRCMD5_2)));
+        assert_eq!(wc.base.as_obs(), Some(("2", SRCMD5_2)));
         let _ = dir;
     }
 

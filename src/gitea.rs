@@ -5537,7 +5537,7 @@ fn parse_legacy_maintainership(
 /// `trackingbranch` value may carry an encoded branch name). A
 /// malformed sequence is left as-is rather than failing the whole
 /// parse — the branch is validated again by the server.
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -5560,7 +5560,7 @@ fn percent_decode(value: &str) -> String {
 /// 64 hex for SHA-256): a scmsync fragment shaped like this pins a
 /// commit instead of naming a branch — the `trackingbranch` query
 /// names the branch it tracks.
-fn looks_like_commit_sha(value: &str) -> bool {
+pub(crate) fn looks_like_commit_sha(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -10108,6 +10108,59 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn looks_like_commit_sha_accepts_hex_shas_only() {
+        // The real SHA fragment from `devel:languages:lua/lua54`.
+        assert!(looks_like_commit_sha(
+            "0248963040e64980fbbec71639182e80b259050837de64a4079c716238774b58"
+        ));
+        assert!(looks_like_commit_sha(
+            "0248963040e64980fbbec71639182e80b2590508"
+        ));
+        assert!(!looks_like_commit_sha("main"));
+        assert!(!looks_like_commit_sha(
+            "0248963040e64980fbbec71639182e80b259050"
+        ));
+        assert!(!looks_like_commit_sha(
+            "0248963040e64980fbbec71639182e80b25905083"
+        ));
+        assert!(!looks_like_commit_sha(
+            "0248963040e64980fbbec71639182e80b259050837de64a4079c716238774b5g"
+        ));
+        assert!(!looks_like_commit_sha(""));
+    }
+
+    #[test]
+    fn normalize_repo_url_matches_the_parse() {
+        // Every spelling the parse accepts normalises to the same
+        // repo URL the prefix search sends.
+        for spelling in [
+            "https://src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org/pool/systemd.git",
+            "git+https://src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org:443/pool/systemd",
+            "https://fbui@src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org/pool/systemd/",
+        ] {
+            assert_eq!(
+                normalize_repo_url(spelling).unwrap(),
+                "https://src.opensuse.org/pool/systemd",
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            normalize_repo_url("https://src.opensuse.org:8443/pool/systemd").unwrap(),
+            "https://src.opensuse.org:8443/pool/systemd"
+        );
+        for invalid in [
+            "pool/systemd",
+            "ssh://git@src.opensuse.org/pool/systemd",
+            "https:///pool/systemd",
+        ] {
+            assert!(normalize_repo_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn branch_dry_run_records_plan_and_touches_nothing() {
         let gitea_http = FakeHttp::new();

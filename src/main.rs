@@ -118,9 +118,18 @@ fn run(
         Some(Command::CheckoutPr { reference }) => {
             geectl::cli_working_copy::checkout_pr(&reference, debug, cli.live, instance)?
         }
-        Some(Command::Update { rev }) => {
-            geectl::cli_working_copy::update(rev.as_deref(), debug, cli.live, instance)?
-        }
+        Some(Command::Update {
+            rev,
+            continue_,
+            abort,
+        }) => geectl::cli_working_copy::update(
+            rev.as_deref(),
+            continue_,
+            abort,
+            debug,
+            cli.live,
+            instance,
+        )?,
         Some(Command::Status) => geectl::cli_working_copy::status(debug)?,
         Some(Command::Diff) => geectl::cli_working_copy::diff(debug, instance)?,
         Some(Command::Add { files }) => geectl::cli_working_copy::add(&files, debug, cli.live)?,

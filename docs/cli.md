@@ -374,7 +374,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 
 - `geectl checkout <PROJECT> [PACKAGE]` — Check out a package into a git working copy, under the current directory; without a package, every package in the project; key flags: --rev <REV>
 - `geectl checkout-pr gitea:<owner>/<repo>#<number>` — Check out a Gitea pull request into a git working copy, under the current directory: the pull request's head repo at its head branch.
-- `geectl update` — Update the working copy in the current directory to the latest base; key flags: --rev <REV>
+- `geectl update` — Update the working copy in the current directory to the latest base; key flags: --rev <REV>, --continue, --abort
 - `geectl status` — Show the working copy's state against the base.
 - `geectl diff` — Show the diff of the worktree and the index against the base, plus the link diff on a linked checkout.
 - `geectl add <FILES>...` — Stage files for commit.

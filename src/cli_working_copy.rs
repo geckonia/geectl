@@ -64,11 +64,20 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
     })
 }
 
-/// Whether the leaf resolves OBS credentials for this run: pull and checkout read authed routes even in dry-run, commit only when live, the rest never.
+/// Whether the leaf resolves OBS credentials for this run:
+/// `pull` and `checkout` read authed routes even in dry-run
+/// (their plans are read-only), `commit` and `update` mutate and
+/// resolve only when live — a live `update` of a SHA-pinned
+/// checkout re-reads the package meta from the authenticated
+/// route, so without credentials it could never succeed; the
+/// rest read public routes. The single source of truth for the
+/// credential wiring, pinned by the `leaf_credential_wiring`
+/// test; read only through `obs_client`, which is the single
+/// choke point.
 fn resolves_obs_credentials(leaf: &str, live: bool) -> bool {
     match leaf {
         "pull" | "checkout" => true,
-        "commit" => live,
+        "commit" | "update" => live,
         _ => false,
     }
 }
@@ -580,13 +589,25 @@ fn checkout_pr_result(
 }
 
 /// Update the working copy in the current directory to the latest
-/// base (or to `--rev`).
+/// base (or to `--rev`); `--continue` finishes a stopped rebase,
+/// `--abort` abandons it.
 pub fn update(
     rev: Option<&str>,
+    continue_: bool,
+    abort: bool,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
+    // A continue or abort is local git only: no OBS client, no
+    // Gitea token — the rebase state and the stash are already in
+    // the checkout.
+    if continue_ {
+        return update_continue(debug, live);
+    }
+    if abort {
+        return update_abort(debug, live);
+    }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let client = obs_client(&http, &endpoints, "update", live, debug)?;
@@ -609,6 +630,115 @@ pub fn update(
     ))
 }
 
+/// Continue a stopped rebase: stage the resolved files and finish
+/// the rebase, reported as an update.
+fn update_continue(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let mut wc = open_working_copy(live, None)?;
+    match working_copy::update_continue(&mut wc, &dry_run)? {
+        Some(report) => Ok(update_result(&wc, Some(&report), false, None)),
+        None => {
+            let payload = json!({
+                "project": wc.project,
+                "package": wc.package,
+            });
+            // Four states, matching the plan: a rebase in
+            // progress continues; unmerged files with no rebase
+            // stage (the rebase already finished); a parked
+            // target with neither adopts; neither means nothing
+            // waits.
+            let result_line = if working_copy::rebase_in_progress(&wc)? {
+                if working_copy::pending_target_waiting(&wc)? {
+                    format!(
+                        "dry-run: would continue the stopped rebase and adopt the parked update target in {}/{}",
+                        wc.project, wc.package
+                    )
+                } else {
+                    format!(
+                        "dry-run: would continue the stopped rebase in {}/{}",
+                        wc.project, wc.package
+                    )
+                }
+            } else if working_copy::rebase_waiting(&wc)? {
+                // The continue also adopts a target parked by the
+                // stopped update, when one waits.
+                let parked = working_copy::pending_target_waiting(&wc)?;
+                if parked {
+                    format!(
+                        "dry-run: would stage the resolved files and adopt the parked update target in {}/{}",
+                        wc.project, wc.package
+                    )
+                } else {
+                    format!(
+                        "dry-run: would stage the resolved files in {}/{}",
+                        wc.project, wc.package
+                    )
+                }
+            } else if working_copy::pending_target_waiting(&wc)? {
+                format!(
+                    "dry-run: would adopt the parked update target in {}/{}",
+                    wc.project, wc.package
+                )
+            } else {
+                format!("nothing to continue in {}/{}", wc.project, wc.package)
+            };
+            Ok(mutation_result(
+                payload,
+                format!("project: {} package: {}", wc.project, wc.package),
+                result_line,
+                true,
+                plan_of(&dry_run),
+            ))
+        }
+    }
+}
+
+/// Abandon a stopped rebase: drop the rebase state and restore
+/// the pre-rebase tree.
+fn update_abort(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let mut wc = open_working_copy(live, None)?;
+    let header = format!("project: {} package: {}", wc.project, wc.package);
+    match working_copy::abort_rebase(&mut wc, &dry_run)? {
+        Some(()) => {
+            let payload = json!({
+                "project": wc.project,
+                "package": wc.package,
+                "aborted": true,
+                "base_rev": wc.base.display(),
+            });
+            let result_line = format!(
+                "aborted the rebase in {}/{}; base unchanged at {}",
+                wc.project,
+                wc.package,
+                wc.base.display()
+            );
+            Ok(mutation_result(payload, header, result_line, false, None))
+        }
+        None => {
+            let payload = json!({
+                "project": wc.project,
+                "package": wc.package,
+            });
+            let result_line = if working_copy::rebase_in_progress(&wc)? {
+                format!(
+                    "dry-run: would abort the stopped rebase in {}/{}",
+                    wc.project, wc.package
+                )
+            } else {
+                format!("nothing to abort in {}/{}", wc.project, wc.package)
+            };
+            Ok(mutation_result(
+                payload,
+                header,
+                result_line,
+                true,
+                plan_of(&dry_run),
+            ))
+        }
+    }
+}
+
 /// The `update` result: the old and new base, and the conflicts a
 /// stopped rebase left.
 fn update_result(
@@ -627,6 +757,7 @@ fn update_result(
                 "old_base": report.old_base.to_json(),
                 "new_base": report.new_base.to_json(),
                 "conflicts": report.conflicts,
+                "resolved": report.resolved,
                 "stash_remaining": report.stash_remaining,
             });
             let mut result_line = if !report.conflicts.is_empty() {
@@ -651,8 +782,11 @@ fn update_result(
             };
             if report.stash_remaining {
                 result_line.push_str(
-                    "; stashed changes remain in the stash (resolve the conflicts, then run resolve to restore them)",
+                    "; stashed changes remain in the stash (resolve the conflicts, then run update --continue to restore them)",
                 );
+            }
+            if !report.resolved.is_empty() {
+                result_line.push_str(&format!("; resolved {}", report.resolved.join(", ")));
             }
             mutation_result(payload, header, result_line, dry_run, plan)
         }
@@ -1020,7 +1154,7 @@ fn pull_result(
             };
             if report.stash_remaining {
                 result_line.push_str(
-                    "; stashed changes remain in the stash (resolve the conflicts, then run resolve to restore them)",
+                    "; stashed changes remain in the stash (resolve the conflicts, then run update --continue to restore them)",
                 );
             }
             mutation_result(payload, header, result_line, dry_run, plan)
@@ -1041,19 +1175,32 @@ pub fn resolve(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError
     let _ = debug;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let mut wc = open_working_copy(live, None)?;
+    // A parked target adopted by the resolve moves the record:
+    // snapshot the wait and the record so the result names the
+    // adoption instead of claiming nothing happened — and a
+    // parked target that moves nothing is not claimed either.
+    let parked = working_copy::pending_target_waiting(&wc)?;
+    let old_base = wc.base.clone();
+    let old_scmsync_url = wc.scmsync_url.clone();
     let resolved = working_copy::resolve(&mut wc, &dry_run)?;
+    let adopted = parked
+        && !working_copy::pending_target_waiting(&wc)?
+        && (wc.base != old_base || wc.scmsync_url != old_scmsync_url);
     Ok(resolve_result(
         &wc,
         resolved.as_deref(),
+        adopted,
         dry_run.enabled(),
         plan_of(&dry_run),
     ))
 }
 
-/// The `resolve` result: the files that were resolved.
+/// The `resolve` result: the files that were resolved, and
+/// whether a parked update target was adopted along the way.
 fn resolve_result(
     wc: &WorkingCopy,
     resolved: Option<&[String]>,
+    adopted: bool,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
@@ -1064,9 +1211,28 @@ fn resolve_result(
                 "project": wc.project,
                 "package": wc.package,
                 "resolved": resolved,
+                "adopted": adopted,
+                "base_rev": wc.base.display(),
             });
             let result_line = if resolved.is_empty() {
-                format!("nothing to resolve in {}/{}", wc.project, wc.package)
+                if adopted {
+                    format!(
+                        "adopted the parked update target in {}/{}; base is now {}",
+                        wc.project,
+                        wc.package,
+                        wc.base.display()
+                    )
+                } else {
+                    format!("nothing to resolve in {}/{}", wc.project, wc.package)
+                }
+            } else if adopted {
+                format!(
+                    "resolved {} in {}/{} and adopted the parked update target; base is now {}",
+                    resolved.join(", "),
+                    wc.project,
+                    wc.package,
+                    wc.base.display()
+                )
             } else {
                 format!(
                     "resolved {} in {}/{}",
@@ -1269,6 +1435,7 @@ mod tests {
                 srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
             },
             conflicts: Vec::new(),
+            resolved: vec![],
             stash_remaining: false,
         };
         let (_, text) = update_result(&wc(), Some(&report), false, None);
@@ -1284,6 +1451,7 @@ mod tests {
                 srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
             },
             conflicts: vec!["foo.spec".to_string()],
+            resolved: vec![],
             stash_remaining: false,
         };
         let (_, text) = update_result(&wc(), Some(&conflicted), false, None);
@@ -1299,6 +1467,7 @@ mod tests {
                 srcmd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             },
             conflicts: Vec::new(),
+            resolved: vec![],
             stash_remaining: false,
         };
         let (_, text) = update_result(&wc(), Some(&current), false, None);
@@ -1397,10 +1566,25 @@ mod tests {
 
     #[test]
     fn resolve_result_names_the_resolved_files() {
-        let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), false, None);
+        let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), false, false, None);
         assert!(text.contains("resolved foo.spec in home:alice/foo"));
-        let (_, text) = resolve_result(&wc(), Some(&[]), false, None);
+        let (_, text) = resolve_result(&wc(), Some(&[]), false, false, None);
         assert!(text.contains("nothing to resolve in home:alice/foo"));
+    }
+
+    #[test]
+    fn resolve_result_names_an_adopted_parked_target() {
+        let (payload, text) = resolve_result(&wc(), Some(&[]), true, false, None);
+        assert!(text.contains("adopted the parked update target in home:alice/foo"));
+        assert_eq!(payload["adopted"], json!(true));
+        assert_eq!(payload["base_rev"], json!(wc().base.display()));
+        let (payload, text) =
+            resolve_result(&wc(), Some(&["foo.spec".to_string()]), true, false, None);
+        assert!(text
+            .contains("resolved foo.spec in home:alice/foo and adopted the parked update target"));
+        assert_eq!(payload["adopted"], json!(true));
+        let (payload, _) = resolve_result(&wc(), Some(&[]), false, false, None);
+        assert_eq!(payload["adopted"], json!(false));
     }
 
     #[test]
@@ -1430,14 +1614,16 @@ mod tests {
 
     #[test]
     fn leaf_credential_wiring_pins_which_leaves_need_credentials() {
-        // `pull` and `checkout` read authed routes even in dry-run; `commit` mutates, so it resolves only when live.
+        // `pull` and `checkout` read authed routes even in dry-run; `commit` and `update` mutate, so they resolve only when live.
         for leaf in ["pull", "checkout"] {
             assert!(resolves_obs_credentials(leaf, true));
             assert!(resolves_obs_credentials(leaf, false));
         }
-        assert!(resolves_obs_credentials("commit", true));
-        assert!(!resolves_obs_credentials("commit", false));
-        for leaf in ["update", "status", "diff", "checkout-pr"] {
+        for leaf in ["commit", "update"] {
+            assert!(resolves_obs_credentials(leaf, true));
+            assert!(!resolves_obs_credentials(leaf, false));
+        }
+        for leaf in ["status", "diff", "checkout-pr"] {
             assert!(!resolves_obs_credentials(leaf, true));
             assert!(!resolves_obs_credentials(leaf, false));
         }
@@ -1498,6 +1684,7 @@ mod tests {
                 srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
             },
             conflicts: vec!["foo.spec".to_string()],
+            resolved: vec![],
             stash_remaining: true,
         };
         let (payload, text) = update_result(&wc(), Some(&report), false, None);

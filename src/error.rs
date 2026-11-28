@@ -296,7 +296,7 @@ impl ErrorKind {
             }
             ErrorKind::PrePushCheckFailed => "fix the named check and retry the commit",
             ErrorKind::FileConflict => {
-                "resolve the conflicted files, then run resolve to mark them resolved"
+                "resolve the conflicted files, then run update --continue to mark them resolved"
             }
             ErrorKind::NothingToCommit => {
                 "stage a change with add first, or check status for what is staged"

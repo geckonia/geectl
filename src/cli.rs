@@ -197,6 +197,13 @@ pub enum Command {
         /// git-backed package. The latest when omitted.
         #[arg(long)]
         rev: Option<String>,
+        /// Continue a stopped rebase: stage the resolved files and
+        /// finish the rebase.
+        #[arg(long = "continue", conflicts_with_all = ["rev", "abort"])]
+        continue_: bool,
+        /// Abandon a stopped rebase: restore the pre-rebase tree.
+        #[arg(long, conflicts_with_all = ["rev", "continue_"])]
+        abort: bool,
     },
     /// Show the working copy's state against the base.
     Status,

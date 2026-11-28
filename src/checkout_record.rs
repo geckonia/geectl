@@ -448,6 +448,61 @@ pub(crate) fn git_config_set(dir: &Path, key: &str, value: &str) -> Result<(), G
     Ok(())
 }
 
+/// Clear one `geectl.*` config key. A missing key is already
+/// clear: `git config --unset` fails on a missing key with empty
+/// stderr, which reads as already clear.
+pub(crate) fn git_config_unset(dir: &Path, key: &str) -> Result<(), GeectlError> {
+    let (success, _stdout, stderr) = record_git_status(
+        dir,
+        "config",
+        &["--local", "--unset", &format!("geectl.{key}")],
+    )?;
+    if success || stderr.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
+/// The parked resolved base a stopped update waits to adopt:
+/// transient record state, owned by the record module like the
+/// core keys above. `update` parks the resolved target here when
+/// its rebase stops; `update --continue` adopts it (or
+/// `update --abort` drops it) once the rebase finishes.
+pub(crate) fn record_pending_base_rev(dir: &Path, rev: &str) -> Result<(), GeectlError> {
+    git_config_set(dir, "pending-base-rev", rev)
+}
+
+/// The resolved base a stopped update parked in `dir`, if one
+/// waits to be adopted.
+pub(crate) fn pending_base_rev(dir: &Path) -> Result<Option<String>, GeectlError> {
+    git_config_get(dir, "pending-base-rev")
+}
+
+/// Clear the parked resolved base in `dir`. A missing key is
+/// already clear.
+pub(crate) fn clear_pending_base_rev(dir: &Path) -> Result<(), GeectlError> {
+    git_config_unset(dir, "pending-base-rev")
+}
+
+/// The scmsync URL a stopped update parked in `dir`, for
+/// `update --continue` to adopt once the rebase finishes.
+pub(crate) fn record_pending_scmsync_url(dir: &Path, url: &str) -> Result<(), GeectlError> {
+    git_config_set(dir, "pending-scmsync-url", url)
+}
+
+/// The scmsync URL a stopped update parked in `dir`, if one
+/// waits to be adopted.
+pub(crate) fn pending_scmsync_url(dir: &Path) -> Result<Option<String>, GeectlError> {
+    git_config_get(dir, "pending-scmsync-url")
+}
+
+/// Clear the parked scmsync URL in `dir`. A missing key is
+/// already clear.
+pub(crate) fn clear_pending_scmsync_url(dir: &Path) -> Result<(), GeectlError> {
+    git_config_unset(dir, "pending-scmsync-url")
+}
+
 /// Encode mtimes as one record line: `name=secs.nanos` entries
 /// joined by `,`. The record stays one line per key
 /// (`git_config_set` refuses newlines), so the name escapes the

@@ -12341,7 +12341,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__update)
-            opts="-h --rev --format --debug --debug-body --live --instance --help"
+            opts="-h --rev --continue --abort --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

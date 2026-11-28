@@ -74,9 +74,12 @@
 //! `live_working_copy_checkout_by_md5_records_the_numeric_revision`,
 //! `live_working_copy_pull_pulls_a_linked_package`) exercise the git
 //! working-copy layer the same way: checkout through the library, edit
-//! and commit, then read the committed content back from the server; the
-//! git-backed path has no live test — the ephemeral instance serves no
-//! scmsync package.
+//! and commit, then read the committed content back from the server. The
+//! git-backed path is covered by
+//! `live_working_copy_checkout_sha_fragment_and_update`: the package lives
+//! on the live instance with a scmsync URL pinning a commit of a public
+//! repo, so the checkout and the update run against real server state
+//! without the instance serving a scmsync package itself.
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -4252,6 +4255,97 @@ fn live_create_package_with_scmsync() {
         .expect("create a package with scmsync on the live instance");
     let meta = read_meta(&base, &project, &package);
     assert!(meta.contains("<scmsync>https://mygitea1.com#main</scmsync>"));
+}
+
+/// The HEAD commit of a public git repository, resolved with
+/// `git ls-remote`: the SHA-fragment test pins a real commit
+/// without naming a SHA that rots as the branch moves.
+fn git_ls_remote_head(url: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args(["ls-remote", url, "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().map(str::to_string)
+}
+
+/// The SHA-fragment scmsync contract, live: a package whose
+/// scmsync URL pins a commit checks out detached at that commit,
+/// and the update re-reads the pin from the authenticated package
+/// meta. The package itself lives on the live instance, so the
+/// meta round-trips through a real OBS; the pinned commit is the
+/// current head of the public `pool/libstrophe` repo, resolved at
+/// runtime so the test never names a stale SHA.
+#[test]
+fn live_working_copy_checkout_sha_fragment_and_update() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let sha = git_ls_remote_head("https://src.opensuse.org/pool/libstrophe.git")
+        .expect("resolve the public repo head with git ls-remote");
+    let project = format!("geectl-tmp-sha-{}", unique_suffix());
+    client
+        .create_project(
+            &project,
+            "geectl live test package target",
+            "Created by the geectl live live test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create package target project on the live instance");
+    let package = live_package();
+    let scmsync = format!("https://src.opensuse.org/pool/libstrophe#{sha}");
+    let options = CreatePackageOptions {
+        scmsync: Some(scmsync.clone()),
+        ..CreatePackageOptions::default()
+    };
+    client
+        .create_package_with_options(&project, &package, "", "", &options, &DryRun::new(false))
+        .expect("create a package with a SHA-fragment scmsync on the live instance");
+    let dir = TempDir::new();
+    let mut wc = working_copy::checkout(
+        &client,
+        &project,
+        &package,
+        None,
+        dir.path(),
+        None,
+        &DryRun::new(false),
+    )
+    .expect("checkout the SHA-pinned package")
+    .expect("checkout is live, not a dry run");
+    assert_eq!(wc.backend, working_copy::Backend::Git);
+    assert_eq!(wc.base.as_git(), Some(sha.as_str()));
+    assert_eq!(wc.scmsync_url.as_deref(), Some(scmsync.as_str()));
+    assert_eq!(wc.scmsync_branch, None);
+    // Detached at the pin: no branch is checked out.
+    let head = Command::new("git")
+        .args(["-C", &wc.root.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .expect("read the checked-out HEAD");
+    assert!(head.status.success());
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), sha);
+    let symbolic = Command::new("git")
+        .args([
+            "-C",
+            &wc.root.to_string_lossy(),
+            "symbolic-ref",
+            "-q",
+            "HEAD",
+        ])
+        .output()
+        .expect("read the checked-out HEAD ref");
+    assert!(!symbolic.status.success());
+    // The pin did not move: the update re-reads it from the
+    // authenticated package meta and reports nothing to do.
+    let report = working_copy::update(&mut wc, &client, None, None, &DryRun::new(false))
+        .expect("update the SHA-pinned checkout")
+        .expect("update is live, not a dry run");
+    assert!(!report.updated);
+    assert_eq!(report.new_base.as_git(), Some(sha.as_str()));
 }
 
 /// Creating the same package again with a different scmsync is

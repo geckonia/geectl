@@ -6,6 +6,8 @@
 //! stdout, and errors go to stderr with a structured shape.
 
 use geectl::changelog::changes::{parse_changes, parse_header};
+use geectl::pull_request::PullRequestRef;
+use geectl::working_copy::record_submitted_pull_request;
 use std::process::Command;
 
 fn geectl() -> Command {
@@ -13310,6 +13312,80 @@ fn obs_native_checkout(dir: &TempDir) -> std::path::PathBuf {
     checkout
 }
 
+/// A hand-built git-backed checkout: a local bare origin plus a
+/// work clone recorded as the checkout, base rev the clone's HEAD,
+/// scmsync URL a branch fragment. The dry-run update plan reads
+/// the record only, so no server is needed.
+fn git_backed_checkout(dir: &TempDir) -> std::path::PathBuf {
+    git_in(
+        &dir.0,
+        &["init", "--bare", "--quiet", "-b", "main", "origin"],
+    );
+    let work = dir.0.join("work");
+    git_in(&dir.0, &["clone", "--quiet", "origin", "work"]);
+    git_in(&work, &["config", "--local", "user.name", "geectl"]);
+    git_in(
+        &work,
+        &["config", "--local", "user.email", "geectl@localhost"],
+    );
+    std::fs::write(work.join("foo.spec"), "Name: foo\n").unwrap();
+    git_in(&work, &["add", "-A"]);
+    git_in(&work, &["commit", "--quiet", "-m", "initial"]);
+    git_in(&work, &["push", "--quiet", "origin", "main"]);
+    let head = Command::new("git")
+        .current_dir(&work)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    for (key, value) in [
+        ("geectl.apiurl", "https://api.opensuse.org".to_string()),
+        ("geectl.project", "home:alice".to_string()),
+        ("geectl.package", "foo".to_string()),
+        ("geectl.backend", "git".to_string()),
+        ("geectl.base-rev", head),
+        ("geectl.base-srcmd5", String::new()),
+        (
+            "geectl.scmsync-url",
+            "https://src.opensuse.org/pool/foo#main".to_string(),
+        ),
+        ("geectl.scmsync-branch", "main".to_string()),
+    ] {
+        git_in(&work, &["config", "--local", key, &value]);
+    }
+    work
+}
+
+/// A hand-built git-backed checkout like `git_backed_checkout`,
+/// but with a SHA-fragment scmsync URL and no `scmsync-branch`
+/// key: a pin tracks no branch. The dry-run update plan reads
+/// the record only, so no server is needed.
+fn pinned_git_backed_checkout(dir: &TempDir) -> std::path::PathBuf {
+    let work = git_backed_checkout(dir);
+    let head = Command::new("git")
+        .current_dir(&work)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    git_in(
+        &work,
+        &[
+            "config",
+            "--local",
+            "geectl.scmsync-url",
+            &format!("https://src.opensuse.org/pool/foo#{head}"),
+        ],
+    );
+    git_in(
+        &work,
+        &["config", "--local", "--unset", "geectl.scmsync-branch"],
+    );
+    work
+}
+
 fn write_instances_config(dir: &TempDir, content: &str) {
     let config_dir = dir.0.join("geectl");
     fs::create_dir_all(&config_dir).unwrap();
@@ -13540,5 +13616,178 @@ fn instance_flag_beats_working_copy_state() {
     assert!(
         message.contains("https://api.example.org"),
         "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn update_help_names_continue_and_abort() {
+    let out = geectl().args(["update", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("--continue"),
+        "update --help misses --continue"
+    );
+    assert!(text.contains("--abort"), "update --help misses --abort");
+}
+
+#[test]
+fn update_continue_conflicts_with_rev() {
+    let out = geectl()
+        .args(["update", "--rev", "2", "--continue"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
+}
+
+#[test]
+fn update_abort_conflicts_with_continue() {
+    let out = geectl()
+        .args(["update", "--continue", "--abort"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot be used with"), "stderr: {stderr}");
+}
+
+#[test]
+fn update_continue_without_a_rebase_errors_as_json() {
+    let dir = TempDir::new();
+    let checkout = obs_native_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .args(["--live", "update", "--continue"])
+        .current_dir(&checkout)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("no rebase is in progress"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn update_abort_without_a_rebase_errors_as_json() {
+    let dir = TempDir::new();
+    let checkout = obs_native_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .args(["--live", "update", "--abort"])
+        .current_dir(&checkout)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("nothing to abort"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn update_dry_run_plan_names_the_upstream() {
+    let dir = TempDir::new();
+    let checkout = git_backed_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .args(["update"])
+        .current_dir(&checkout)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["project"], "home:alice");
+    assert_eq!(value["package"], "foo");
+    assert_eq!(value["dry_run"], true);
+    let plan = value["plan"]
+        .as_array()
+        .expect("dry-run plan in the payload");
+    assert!(
+        plan.iter().any(|line| line.as_str().is_some_and(
+            |line| line.contains("would fetch origin and rebase onto the upstream head")
+        )),
+        "plan: {plan:?}"
+    );
+}
+
+#[test]
+fn update_dry_run_plan_names_the_pinned_revision() {
+    let dir = TempDir::new();
+    let checkout = pinned_git_backed_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .args(["update"])
+        .current_dir(&checkout)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    let plan = value["plan"]
+        .as_array()
+        .expect("dry-run plan in the payload");
+    assert!(
+        plan.iter().any(|line| line.as_str().is_some_and(|line| line
+            .contains("would re-read the package meta and rebase onto the pinned revision"))),
+        "plan: {plan:?}"
+    );
+}
+
+#[test]
+fn update_dry_run_plan_names_the_pull_request_base() {
+    let dir = TempDir::new();
+    let checkout = git_backed_checkout(&dir);
+    record_submitted_pull_request(
+        &checkout,
+        &PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number: 1,
+        },
+        None,
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args(["update"])
+        .current_dir(&checkout)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    let plan = value["plan"]
+        .as_array()
+        .expect("dry-run plan in the payload");
+    assert!(
+        plan.iter().any(|line| line.as_str().is_some_and(|line| line.contains(
+            "cannot read gitea:alice/foo#1 without a Gitea token; the update would fall through to the pin or the upstream"
+        ))),
+        "plan: {plan:?}"
     );
 }
