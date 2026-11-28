@@ -8297,7 +8297,7 @@ fn live_working_copy_checkout_edit_commit_update() {
     .expect("checkout the package")
     .expect("checkout is live, not a dry run");
     assert_eq!(wc.backend, working_copy::Backend::Obs);
-    assert_eq!(wc.base_rev, "2");
+    assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("2"));
     let spec_path = wc.root.join(&spec);
     assert_eq!(
         std::fs::read_to_string(&spec_path).expect("read the checked-out spec"),
@@ -8321,7 +8321,10 @@ fn live_working_copy_checkout_edit_commit_update() {
     )
     .expect("commit the edit")
     .expect("commit is live, not a dry run");
-    assert_eq!(report.rev, Some(3), "the commit is revision 3");
+    assert!(
+        matches!(&report.landed, working_copy::Base::Obs { rev, .. } if rev == "3"),
+        "the commit is revision 3"
+    );
     assert_eq!(
         file_content(&base, &source_project, &package, &spec),
         v2,
@@ -8342,7 +8345,7 @@ fn live_working_copy_checkout_edit_commit_update() {
         .expect("update the working copy")
         .expect("update is live, not a dry run");
     assert!(update.updated, "the base moved to revision 4");
-    assert_eq!(update.new_base_rev, "4");
+    assert!(matches!(&update.new_base, working_copy::Base::Obs { rev, .. } if rev == "4"));
     assert_eq!(
         std::fs::read_to_string(&spec_path).expect("read the updated spec"),
         v3
@@ -8383,7 +8386,11 @@ fn live_working_copy_checkout_by_md5_records_the_numeric_revision() {
     )
     .expect("checkout the package")
     .expect("checkout is live, not a dry run");
-    let md5 = wc.base_srcmd5.clone();
+    let md5 = wc
+        .base
+        .as_obs()
+        .map(|(_, srcmd5)| srcmd5.to_string())
+        .expect("the checkout records an OBS base");
     assert!(
         md5.len() == 32,
         "the checkout records a source md5 to ask for: {md5}"
@@ -8402,10 +8409,14 @@ fn live_working_copy_checkout_by_md5_records_the_numeric_revision() {
     .expect("checkout by source md5")
     .expect("checkout is live, not a dry run");
     assert_eq!(
-        wc2.base_rev, wc.base_rev,
+        wc2.base.as_obs().map(|(rev, _)| rev),
+        wc.base.as_obs().map(|(rev, _)| rev),
         "the md5 checkout records the numeric revision"
     );
-    assert_eq!(wc2.base_srcmd5, md5);
+    assert_eq!(
+        wc2.base.as_obs().map(|(_, srcmd5)| srcmd5),
+        Some(md5.as_str())
+    );
     assert!(
         working_copy::status(&wc2)
             .expect("status the md5 checkout")
