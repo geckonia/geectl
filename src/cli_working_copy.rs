@@ -558,7 +558,7 @@ fn checkout_pr_result(
                 "package": package,
                 "dir": wc.root.to_string_lossy(),
                 "backend": backend_name(wc.backend),
-                "base_rev": wc.base_rev,
+                "base_rev": wc.base.as_git().unwrap_or_default(),
                 "pr_head_repo": wc.pr_head_repo,
                 "pr_head_branch": wc.pr_head_branch,
             });
@@ -566,12 +566,12 @@ fn checkout_pr_result(
                 (Some(head_repo), Some(head_branch)) => format!(
                     "checked out {reference} into {} (git base {}, head {head_repo}@{head_branch})",
                     wc.root.display(),
-                    wc.base_rev,
+                    wc.base.as_git().unwrap_or_default(),
                 ),
                 _ => format!(
                     "checked out {reference} into {} (git base {})",
                     wc.root.display(),
-                    wc.base_rev,
+                    wc.base.as_git().unwrap_or_default(),
                 ),
             };
             mutation_result(payload, header, result_line, dry_run, plan)
@@ -1576,8 +1576,9 @@ mod tests {
             package: "foo".to_string(),
             apiurl: "https://api.opensuse.org".to_string(),
             backend: Backend::Git,
-            base_rev: "0123456789abcdef0123456789abcdef01234567".to_string(),
-            base_srcmd5: String::new(),
+            base: Base::Git {
+                head: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            },
             mtimes: Vec::new(),
             scmsync_url: None,
             scmsync_branch: None,
