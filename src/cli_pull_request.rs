@@ -214,7 +214,10 @@ pub struct SubmitArgs {
     without_cleanup: bool,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only; the parent of the checkout's origin remote
-    /// (the fork's parent, never the fork) when unset.
+    /// (the fork's parent, never the fork) when unset. When the
+    /// checkout's origin is the target repo itself, the head comes
+    /// from the checkout's `fork` remote, which must name a fork
+    /// of the target.
     #[arg(long)]
     repo: Option<String>,
     /// The branch the change comes from. Gitea only; the
@@ -1163,9 +1166,10 @@ fn refuse_gitea_flags(args: &SubmitArgs) -> Result<(), GeectlError> {
 
 /// The parts of a Gitea filing target the checkout already
 /// knows, before any API read: the target repo when the flags name
-/// it (else the origin, for the parent resolution), the head, and
-/// the base when the flags or the checkout name it (else the
-/// target's default branch). Built before any credential
+/// it (else the origin, for the parent resolution), the head, the
+/// base when the flags or the checkout name it (else the target's
+/// default branch), and the fork remote when the checkout has one.
+/// Built before any credential
 /// resolution, so an invalid flag fails as InvalidInput whether or
 /// not credentials are configured.
 #[derive(Debug)]
@@ -1175,12 +1179,22 @@ struct GitSubmitParts {
     repo: Option<(String, String)>,
     /// The origin repo, when it was read: always, for the head
     /// qualification in phase two — a bare head names a branch on
-    /// the fork, and only the origin says which fork that is. None
+    /// the fork, and only the origin says which fork that is,
+    /// except when the origin is the target repo itself, where
+    /// the `fork` remote says so. None
     /// when `--repo` was explicit and the checkout carries no
     /// readable origin; the target verification re-reads the origin
     /// before anything files, so an unreadable origin is refused
     /// there, not silently filed bare.
     origin: Option<(String, String)>,
+    /// The fork repo, when the checkout has a `fork` remote: the
+    /// head lives on it when the origin is the target repo itself
+    /// — a bare head names a branch on the fork, and only the fork
+    /// says which fork that is. None when the checkout carries no
+    /// `fork` remote; the target verification re-reads the fork
+    /// before anything files, so an unreadable fork is refused
+    /// there, not silently filed bare.
+    fork: Option<(String, String)>,
     /// The branch the change comes from.
     head: String,
     /// The target branch when the flags or the checkout's scmsync
@@ -1200,7 +1214,8 @@ struct GitSubmitParts {
 /// and what the checkout already knows is resolved — the repo from
 /// `--repo` or the origin remote, the head from `--head` or the
 /// current branch, the base from `--base` or the checkout's
-/// scmsync branch. The origin is read whether or not `--repo`
+/// scmsync branch, and the fork from the checkout's `fork` remote
+/// when it has one. The origin is read whether or not `--repo`
 /// names the target: the default path resolves the parent from
 /// it, and the explicit path qualifies the head with it (phase
 /// two). The `factory` base is refused here when it is already
@@ -1229,6 +1244,12 @@ fn git_submit_parts(
             (None, Some(origin))
         }
     };
+    // The fork remote is read best-effort, like the origin under
+    // an explicit `--repo`: it only matters when the origin is the
+    // target repo itself — a pool checkout files its head from the
+    // fork — and the target verification re-reads it before
+    // anything files, so an unreadable fork is refused there.
+    let fork = working_copy::fork_repo(wc, instance_url).ok();
     let head = match &args.head {
         Some(head) => head.clone(),
         None => working_copy::current_branch(wc)?,
@@ -1249,6 +1270,7 @@ fn git_submit_parts(
     Ok(GitSubmitParts {
         repo,
         origin,
+        fork,
         head,
         base,
         title: title.to_string(),
@@ -1291,12 +1313,15 @@ fn qualify_head(head: &str, owner: &str) -> String {
 /// on the origin) and the base to the target repo's default branch
 /// (via `repo_get`, only when the checkout carries no scmsync
 /// branch). The head is qualified with the origin owner
-/// (`owner:branch`) whenever the target is not the origin repo:
-/// Gitea resolves a bare head against the base repo, so a bare
-/// branch that also exists on the target would file from the
-/// target's branch — or fail head-not-found when it does not. A
-/// parentless origin is not a fork and names no target; a default
-/// branch of `factory` is refused like an explicit one.
+/// (`owner:branch`) whenever the target is not the origin repo;
+/// when the origin is the target repo itself, the head qualifies
+/// with the checkout's `fork` remote owner instead (bare when
+/// there is no fork remote): Gitea resolves a bare head against
+/// the base repo, so a bare branch that also exists on the target
+/// would file from the target's branch — or fail head-not-found
+/// when it does not. A parentless origin is not a fork and names
+/// no target; a default branch of `factory` is refused like an
+/// explicit one.
 fn resolve_git_submit_target(
     parts: GitSubmitParts,
     gitea: &GiteaClient,
@@ -1307,6 +1332,7 @@ fn resolve_git_submit_target(
     let GitSubmitParts {
         repo,
         origin,
+        fork,
         head,
         base,
         title,
@@ -1347,17 +1373,27 @@ fn resolve_git_submit_target(
         }
     };
     // The head lives on the fork: qualify it with the origin
-    // owner whenever the target is not the origin repo itself. A
-    // head into the origin repo stays bare — it already names a
-    // branch on the target. Without a readable origin there is no
-    // fork owner to qualify with and the head stays bare; the
-    // target verification re-reads the origin before anything
-    // files, so that case never files unqualified.
+    // owner whenever the target is not the origin repo. When the
+    // origin is the target repo itself, the head lives on the
+    // checkout's `fork` remote instead, so it qualifies with the
+    // fork owner; without a fork remote there is no owner to
+    // qualify with and the head stays bare. Without a readable
+    // origin there is no fork owner to qualify with either. The
+    // target verification re-reads the origin and the fork before
+    // anything files, so a bare head in those cases never files
+    // unqualified.
     let head = match &origin {
-        Some((origin_owner, origin_repo)) if origin_owner != &owner || origin_repo != &repo => {
+        Some((origin_owner, origin_repo))
+            if !(origin_owner.eq_ignore_ascii_case(&owner)
+                && origin_repo.eq_ignore_ascii_case(&repo)) =>
+        {
             qualify_head(&head, origin_owner)
         }
-        _ => head,
+        Some(_) => match &fork {
+            Some((fork_owner, _)) => qualify_head(&head, fork_owner),
+            None => head,
+        },
+        None => head,
     };
     let mut options = PrCreateOptions::new(&head, &base, &title)?;
     options.body = body;
@@ -4425,6 +4461,33 @@ mod tests {
         assert_eq!(parts.base, None);
     }
 
+    /// Set one local git config key in a parts checkout.
+    fn git_parts_config(dir: &tempfile::TempDir, key: &str, value: &str) {
+        assert!(std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["config", "--local", key, value])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    #[test]
+    fn git_submit_parts_reads_the_fork_remote() {
+        let (dir, wc) = git_parts_checkout(None);
+        git_parts_config(
+            &dir,
+            "remote.fork.url",
+            "https://src.opensuse.org/scarabeus_iv/foo",
+        );
+        let args = gitea_submit_args();
+        let parts = git_submit_parts(&args, &wc, "https://src.opensuse.org").unwrap();
+        assert_eq!(
+            parts.fork,
+            Some(("scarabeus_iv".to_string(), "foo".to_string()))
+        );
+    }
+
     /// A read-only HTTP fake for the phase-two resolve tests:
     /// canned GET bodies by URL, every mutation refused — resolve
     /// only reads. The lib's `FakeHttp` cannot serve here: it is
@@ -4701,6 +4764,74 @@ mod tests {
                 assert_eq!(repo, "foo");
                 assert_eq!(options.head, "main");
                 assert_eq!(options.base, "devel");
+            }
+            SubmitTarget::Obs(_) => panic!("expected a Gitea target"),
+        }
+    }
+
+    #[test]
+    fn resolve_git_submit_target_from_the_pool_qualifies_the_head_with_the_fork_owner() {
+        // The checkout files from the target repo itself: origin
+        // is pool/foo, and the head lives on the fork remote.
+        let (dir, wc) = git_parts_checkout(None);
+        git_parts_config(
+            &dir,
+            "remote.origin.url",
+            "https://src.opensuse.org/pool/foo",
+        );
+        git_parts_config(
+            &dir,
+            "remote.fork.url",
+            "https://src.opensuse.org/scarabeus_iv/foo",
+        );
+        let mut args = gitea_submit_args();
+        args.repo = Some("pool/foo".to_string());
+        let parts = git_submit_parts(&args, &wc, "https://src.opensuse.org").unwrap();
+        let http = ResolveHttp::with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/foo",
+            &resolve_repo_json("pool", "foo", "devel", None),
+        );
+        let gitea = resolve_gitea_client(&http);
+        let target = resolve_git_submit_target(parts, &gitea).unwrap();
+        match target {
+            SubmitTarget::Gitea {
+                owner,
+                repo,
+                options,
+            } => {
+                assert_eq!(owner, "pool");
+                assert_eq!(repo, "foo");
+                assert_eq!(options.head, "scarabeus_iv:main");
+                assert_eq!(options.base, "devel");
+            }
+            SubmitTarget::Obs(_) => panic!("expected a Gitea target"),
+        }
+    }
+
+    #[test]
+    fn resolve_git_submit_target_from_the_pool_without_a_fork_keeps_a_bare_head() {
+        // Resolve alone leaves the head bare — it does not refuse;
+        // the refusal happens in verification
+        // (`refuse_not_submittable_git_refuses_a_pool_checkout_without_a_fork_remote`).
+        // This test pins that split, not the fix.
+        let (dir, wc) = git_parts_checkout(None);
+        git_parts_config(
+            &dir,
+            "remote.origin.url",
+            "https://src.opensuse.org/pool/foo",
+        );
+        let mut args = gitea_submit_args();
+        args.repo = Some("pool/foo".to_string());
+        let parts = git_submit_parts(&args, &wc, "https://src.opensuse.org").unwrap();
+        let http = ResolveHttp::with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/foo",
+            &resolve_repo_json("pool", "foo", "devel", None),
+        );
+        let gitea = resolve_gitea_client(&http);
+        let target = resolve_git_submit_target(parts, &gitea).unwrap();
+        match target {
+            SubmitTarget::Gitea { options, .. } => {
+                assert_eq!(options.head, "main");
             }
             SubmitTarget::Obs(_) => panic!("expected a Gitea target"),
         }
