@@ -1866,6 +1866,7 @@ impl<'a> PullRequestClient<'a> {
                     "no OBS package is synced from {}#{}",
                     inputs.repo_url, inputs.base_branch
                 ),
+                no_recorded_devel: None,
             }),
         }
     }
@@ -6828,8 +6829,11 @@ please fix this</comment></comments>"#,
                 assert_eq!(forward.actions.len(), 1);
                 assert!(matches!(
                     &forward.actions[0],
-                    ForwardActionResult::Skipped { source, reason }
-                        if source == "xyz/abc" && reason == "the action names no target project"
+                    ForwardActionResult::Skipped {
+                        source,
+                        reason,
+                        no_recorded_devel: None,
+                    } if source == "xyz/abc" && reason == "the action names no target project"
                 ));
             }
             other => panic!("expected the OBS forward, got {other:?}"),

@@ -1422,7 +1422,7 @@ fn merge_gitea(
             map.insert(
                 "forward".to_string(),
                 json!({
-                    "actions": [crate::cli_request::forward_action_json(action)],
+                    "actions": [crate::cli_request::forward_action_json(action, &dry_run)],
                     "dry_run": false,
                 }),
             );
