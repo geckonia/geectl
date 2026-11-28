@@ -1660,6 +1660,60 @@ fn serve_gitea_comments() -> (
     (addr, rx)
 }
 
+/// A one-shot Gitea fixture for the edit reads: the PATCH of a
+/// pull request answers the edited PR, carrying the new title and
+/// body. Anything else answers 404.
+fn serve_gitea_edit() -> (
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<(String, String, String)>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).to_string();
+            let first = text.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let body = text
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .unwrap_or("")
+                .to_string();
+            let _ = tx.send((method, target.clone(), body));
+            let (status, response_body) = if target == "/api/v1/repos/owner/repo/pulls/122" {
+                (
+                    "200 OK".to_string(),
+                    r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "New title", "body": "New body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:pool-pr", "ref": "pool-pr", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#
+                        .to_string(),
+                )
+            } else if target == "/api/v1/repos/owner/repo/pulls/122/reviews?page=1&limit=50" {
+                // The edit re-reads the reviews after the PATCH,
+                // like show() does; the PR carries none here.
+                ("200 OK".to_string(), "[]".to_string())
+            } else {
+                ("404 Not Found".to_string(), String::new())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, rx)
+}
+
 /// A many-shot Gitea fixture for the submit reads: repo bodies by
 /// exact path, and a branch body built from the requested branch
 /// name (the branch parse requires the name to match the request)
@@ -9168,6 +9222,219 @@ fn pull_request_build_comment_without_credentials_fails_with_config_error() {
             .as_str()
             .unwrap()
             .contains("GEECTL_OBS_USERNAME"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn edit_setup() -> (
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<(String, String, String)>,
+    TempDir,
+) {
+    let (gitea, recorded) = serve_gitea_edit();
+    let dir = TempDir::new();
+    (gitea, recorded, dir)
+}
+
+fn edit_env(
+    cmd: &mut std::process::Command,
+    gitea: std::net::SocketAddr,
+) -> &mut std::process::Command {
+    cmd.env("GEECTL_GITEA_URL", format!("http://{gitea}"))
+        .env("GEECTL_GITEA_TOKEN", "dummy-token")
+}
+
+#[test]
+fn pull_request_edit_dry_run_plans_and_patches_nothing() {
+    let (gitea, recorded, dir) = edit_setup();
+    let run = |format: &str| {
+        let mut cmd = geectl_isolated(&dir);
+        cmd.args([
+            "--format",
+            format,
+            "pull-request",
+            "edit",
+            "gitea:owner/repo#122",
+            "--title",
+            "New title",
+            "--body",
+            "New body.",
+        ]);
+        edit_env(&mut cmd, gitea);
+        cmd.output().unwrap()
+    };
+    let out = run("text");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains(
+            "dry-run: would edit gitea:owner/repo#122 \u{2014} title: New title \u{2014} body: New body."
+        ),
+        "stdout: {stdout}"
+    );
+    // The plan carries the edit; the Gitea stub saw nothing.
+    let out = run("json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["pull_request"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    let plan = value["plan"].as_array().expect("payload carries a plan");
+    assert!(
+        plan.iter().any(|line| line
+            .as_str()
+            .unwrap()
+            .contains("edit pull request owner/repo#122")),
+        "plan: {plan:?}"
+    );
+    assert!(
+        recorded.try_iter().next().is_none(),
+        "dry-run patched Gitea"
+    );
+}
+
+#[test]
+fn pull_request_edit_live_patches_once() {
+    let (gitea, recorded, dir) = edit_setup();
+    let mut cmd = geectl_isolated(&dir);
+    cmd.args([
+        "--live",
+        "--format",
+        "text",
+        "pull-request",
+        "edit",
+        "gitea:owner/repo#122",
+        "--title",
+        "New title",
+        "--body",
+        "New body.",
+    ]);
+    edit_env(&mut cmd, gitea);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains(
+            "edited gitea:owner/repo#122 \u{2014} title: New title \u{2014} body: New body."
+        ),
+        "stdout: {stdout}"
+    );
+    let requests: Vec<_> = recorded.try_iter().collect();
+    assert_eq!(
+        requests.len(),
+        2,
+        "live patches once and re-reads the reviews: {requests:?}"
+    );
+    let (method, target, body) = &requests[0];
+    assert_eq!(method, "PATCH");
+    assert_eq!(target, "/api/v1/repos/owner/repo/pulls/122");
+    assert_eq!(body, r#"{"title":"New title","body":"New body."}"#);
+    let (method, target, _) = &requests[1];
+    assert_eq!(method, "GET");
+    assert_eq!(
+        target,
+        "/api/v1/repos/owner/repo/pulls/122/reviews?page=1&limit=50"
+    );
+}
+
+#[test]
+fn pull_request_edit_live_title_only_echoes_no_body() {
+    // The live text echoes the requested fields, not the
+    // resulting record: a title-only edit carries no body suffix
+    // even though the stub's PATCH response carries a body.
+    let (gitea, recorded, dir) = edit_setup();
+    let mut cmd = geectl_isolated(&dir);
+    cmd.args([
+        "--live",
+        "--format",
+        "text",
+        "pull-request",
+        "edit",
+        "gitea:owner/repo#122",
+        "--title",
+        "New title",
+    ]);
+    edit_env(&mut cmd, gitea);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains("edited gitea:owner/repo#122 \u{2014} title: New title"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("\u{2014} body:"), "stdout: {stdout}");
+    let requests: Vec<_> = recorded.try_iter().collect();
+    assert_eq!(
+        requests.len(),
+        2,
+        "live patches once and re-reads the reviews: {requests:?}"
+    );
+    let (method, target, body) = &requests[0];
+    assert_eq!(method, "PATCH");
+    assert_eq!(target, "/api/v1/repos/owner/repo/pulls/122");
+    assert_eq!(body, r#"{"title":"New title"}"#);
+}
+
+#[test]
+fn pull_request_edit_refuses_an_obs_reference() {
+    // The refusal happens before any credential resolution, so no
+    // servers and no credentials are needed.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["pull-request", "edit", "obs:123", "--title", "New title"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("OBS submit request"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pull_request_edit_without_title_or_body_is_refused() {
+    // The Gitea client builds from the token, but the refusal
+    // lands before any network, so no stub answers are needed.
+    let (gitea, _recorded, dir) = edit_setup();
+    let mut cmd = geectl_isolated(&dir);
+    cmd.args(["pull-request", "edit", "gitea:owner/repo#122"]);
+    edit_env(&mut cmd, gitea);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("--title or --body"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );

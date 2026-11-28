@@ -7,7 +7,7 @@
 //! the same values in a human-readable form.
 //!
 //! Reads are always live; the act leaves (`approve`,
-//! `request-changes`, `comment`, `build-comment`, `cancel-review-request`,
+//! `request-changes`, `comment`, `edit`, `build-comment`, `cancel-review-request`,
 //! `merge`, `decline`, `withdraw`, `reopen`, `submit`, `cleanup`) are
 //! dry-run by default and mutate only with the global `--live`.
 //! `submit` files from the working copy in the current directory:
@@ -110,6 +110,10 @@ pub enum PullRequestCommand {
     /// Comment on a pull request. Dry-run by default; mutates
     /// only with `--live`.
     Comment(CommentArgs),
+    /// Edit a pull request's title and body. Dry-run by default;
+    /// mutates only with `--live`. Gitea only: an OBS submit
+    /// request has no title or body to edit.
+    Edit(EditArgs),
     /// Post the build-link comment on a Gitea pull request: the
     /// OBS build results for the test project and package, as a
     /// link plus a one-line per-instance summary. The comment is
@@ -283,6 +287,26 @@ pub struct CommentArgs {
     /// only; refused on a Gitea ref).
     #[arg(long)]
     parent: Option<String>,
+}
+
+/// Arguments for `pull-request edit`.
+#[derive(Debug, Args)]
+pub struct EditArgs {
+    /// The pull-request handle: `gitea:<owner>/<repo>#<number>`.
+    /// An OBS handle is refused: an OBS submit request has no
+    /// title or body to edit.
+    reference: String,
+    /// The new title. Values starting with `-` are taken
+    /// literally. At least one of `--title` and `--body` is
+    /// required.
+    #[arg(long, allow_hyphen_values = true)]
+    title: Option<String>,
+    /// The new body. Values starting with `-` are taken
+    /// literally: the body may open with a `- ` bullet. An empty
+    /// body clears the pull request's body. At least one of
+    /// `--title` and `--body` is required.
+    #[arg(long, allow_hyphen_values = true)]
+    body: Option<String>,
 }
 
 /// Arguments for `pull-request build-comment`.
@@ -485,6 +509,35 @@ pub fn run_pull_request(
                     ))
                 }),
             }
+        }
+        PullRequestCommand::Edit(args) => {
+            // The OBS ref is refused before any credential
+            // resolution, so the refusal is reachable without
+            // credentials — the library refuses again, as
+            // enforcement.
+            let reference: PullRequestRef = args.reference.parse()?;
+            if let PullRequestRef::Obs(id) = &reference {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "edit changes the title and body of a Gitea pull request; {id} is an OBS submit request"
+                    ),
+                ));
+            }
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            with_gitea(debug, instance, |gitea| {
+                let client = PullRequestClient::new(None, Some(gitea));
+                let pr = client.edit(
+                    &reference,
+                    args.title.as_deref(),
+                    args.body.as_deref(),
+                    &dry_run,
+                )?;
+                Ok((
+                    edit_payload(&reference, &pr, &dry_run)?,
+                    edit_text(&reference, &args.title, &args.body, &dry_run),
+                ))
+            })
         }
         PullRequestCommand::BuildComment(args) => {
             // The OBS ref is refused before any credential
@@ -2350,6 +2403,50 @@ fn comment_text(
             None => format!("commented on {reference}: {body}"),
         }
     }
+}
+
+/// The payload for an edit: the reference, the edited pull
+/// request (`null` in dry-run), and `dry_run`, plus the plan in
+/// dry-run.
+fn edit_payload(
+    reference: &PullRequestRef,
+    pr: &Option<PullRequest>,
+    dry_run: &DryRun,
+) -> Result<Value, GeectlError> {
+    let mut payload = json!({
+        "reference": reference.to_string(),
+        "pull_request": match pr {
+            Some(pr) => payload_json(pr)?,
+            None => Value::Null,
+        },
+        "dry_run": dry_run.enabled(),
+    });
+    add_plan(&mut payload, dry_run);
+    Ok(payload)
+}
+
+/// The text for an edit: the reference first, then the
+/// requested title and body — the edit's own fields, not the
+/// resulting record, so a title-only edit does not echo the
+/// unchanged body.
+fn edit_text(
+    reference: &PullRequestRef,
+    title: &Option<String>,
+    body: &Option<String>,
+    dry_run: &DryRun,
+) -> String {
+    let mut text = if dry_run.enabled() {
+        format!("dry-run: would edit {reference}")
+    } else {
+        format!("edited {reference}")
+    };
+    if let Some(title) = title {
+        text.push_str(&format!(" — title: {title}"));
+    }
+    if let Some(body) = body {
+        text.push_str(&format!(" — body: {body}"));
+    }
+    text
 }
 
 /// The payload for a build-link comment: the reference, the

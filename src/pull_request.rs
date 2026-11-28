@@ -1122,6 +1122,69 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
+    /// Edit a pull request's title and body. The OBS arm has no
+    /// equivalent operation, so an OBS ref is refused before any
+    /// argument validation. On Gitea the PATCH answers the edited
+    /// pull request, so the edited record is returned directly —
+    /// but the reviews are read after the PATCH, like `show()`
+    /// reads them, so the returned record never claims a
+    /// review-less PR. At least one of title and body must be
+    /// given; an empty title is refused (an empty body clears the
+    /// pull request's body). Returns the edited pull request, or
+    /// `None` in dry-run.
+    pub fn edit(
+        &self,
+        reference: &PullRequestRef,
+        title: Option<&str>,
+        body: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<Option<PullRequest>, GeectlError> {
+        match reference {
+            PullRequestRef::Obs(id) => Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "edit changes the title and body of a Gitea pull request; {id} is an OBS submit request"
+                ),
+            )),
+            PullRequestRef::Gitea {
+                owner,
+                repo,
+                number,
+            } => {
+                if title.is_none() && body.is_none() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "edit needs --title or --body: nothing to change",
+                    ));
+                }
+                if let Some(title) = title {
+                    if title.is_empty() {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "edit needs a non-empty --title",
+                        ));
+                    }
+                }
+                let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                let pr = gitea.pr_edit(owner, repo, *number, title, body, dry_run)?;
+                match pr {
+                    Some(pr) => {
+                        let (reviews, reviews_error) =
+                            match gitea.pr_reviews(owner, repo, *number) {
+                                Ok(reviews) => (reviews, None),
+                                Err(err) => (Vec::new(), Some(err.to_string())),
+                            };
+                        let mut pull_request =
+                            PullRequest::from_gitea(owner, repo, &pr, &reviews)?;
+                        pull_request.reviews_error = reviews_error;
+                        Ok(Some(pull_request))
+                    }
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
     /// Post the build-link comment on a pull request: one comment
     /// carrying the OBS package page for the test project and
     /// package, plus a one-line per-instance status summary from
@@ -3589,6 +3652,171 @@ mod tests {
             .expect_err("a parent on a Gitea ref must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("--parent 7"));
+    }
+
+    #[test]
+    fn edit_gitea_patches_title_and_body() {
+        let http = FakeHttp::new()
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                "[]",
+            );
+        let gitea = gitea_client(&http);
+        let pr = act_client(None, Some(&gitea))
+            .edit(
+                &gitea_ref(),
+                Some("New title"),
+                Some("New body."),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.title, "change_review_state");
+        assert_eq!(pr.description, "A test PR body.");
+        assert_eq!(pr.author, "scarabeusiv");
+        assert!(pr.reviews.is_empty());
+        assert_eq!(pr.reviews_error, None);
+        let patches = http.patch_calls();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].1, r#"{"title":"New title","body":"New body."}"#);
+    }
+
+    #[test]
+    fn edit_gitea_with_empty_body_clears_it() {
+        let http = FakeHttp::new()
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                "[]",
+            );
+        let gitea = gitea_client(&http);
+        let pr = act_client(None, Some(&gitea))
+            .edit(&gitea_ref(), None, Some(""), &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.title, "change_review_state");
+        let patches = http.patch_calls();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].1, r#"{"body":""}"#);
+    }
+
+    #[test]
+    fn edit_gitea_reads_the_pr_when_the_reviews_re_read_fails() {
+        // The reviews are enrichment: when their fetch fails the
+        // edit still returns the PR, with no reviews and the error
+        // recorded, instead of failing the whole edit.
+        let http = FakeHttp::new()
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                ErrorKind::NetworkError,
+            );
+        let gitea = gitea_client(&http);
+        let pr = act_client(None, Some(&gitea))
+            .edit(&gitea_ref(), Some("New title"), None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.title, "change_review_state");
+        assert!(pr.reviews.is_empty());
+        assert_eq!(
+            pr.reviews_error.as_deref(),
+            Some("network_error: a network error occurred (canned GET error for https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50)")
+        );
+        let patches = http.patch_calls();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].1, r#"{"title":"New title"}"#);
+    }
+
+    #[test]
+    fn edit_gitea_attaches_the_re_read_reviews() {
+        let http = FakeHttp::new()
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let pr = act_client(None, Some(&gitea))
+            .edit(&gitea_ref(), Some("New title"), None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.reviews.len(), 2);
+        assert_eq!(pr.reviews[0].reviewer, "plusky");
+        assert_eq!(pr.reviews[0].state, OpinionState::Approved);
+        assert_eq!(pr.reviews[0].comment, "Looks good.");
+        assert_eq!(pr.reviews_error, None);
+    }
+
+    #[test]
+    fn edit_obs_without_title_or_body_is_refused_as_obs() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .edit(&obs_ref(), None, None, &DryRun::new(false))
+            .expect_err("an OBS edit with nothing to change must fail as OBS");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("is an OBS submit request"));
+    }
+
+    #[test]
+    fn edit_gitea_dry_run_patches_nothing() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            PR_JSON,
+        );
+        let gitea = gitea_client(&http);
+        let dry = DryRun::new(true);
+        let pr = act_client(None, Some(&gitea))
+            .edit(&gitea_ref(), Some("New title"), None, &dry)
+            .unwrap();
+        assert!(pr.is_none());
+        assert!(http.patch_calls().is_empty());
+    }
+
+    #[test]
+    fn edit_obs_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .edit(&obs_ref(), Some("New title"), None, &DryRun::new(false))
+            .expect_err("an edit of an OBS submit request must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("is an OBS submit request"));
+    }
+
+    #[test]
+    fn edit_without_title_or_body_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .edit(&gitea_ref(), None, None, &DryRun::new(false))
+            .expect_err("an edit with nothing to change must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--title or --body"));
+    }
+
+    #[test]
+    fn edit_with_an_empty_title_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .edit(&gitea_ref(), Some(""), None, &DryRun::new(false))
+            .expect_err("an edit with an empty title must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("non-empty --title"));
     }
 
     fn build_outcomes() -> Vec<InstanceBuildResults> {

@@ -3145,6 +3145,20 @@ _arguments "${_arguments_options[@]}" : \
 ':reference -- The pull-request handle\: `obs\:<id>` or `gitea\:<owner>/<repo>#<number>`:_default' \
 && ret=0
 ;;
+(edit)
+_arguments "${_arguments_options[@]}" : \
+'--title=[The new title. Values starting with \`-\` are taken literally. At least one of \`--title\` and \`--body\` is required]:TITLE:_default' \
+'--body=[The new body. Values starting with \`-\` are taken literally\: the body may open with a \`- \` bullet. An empty body clears the pull request'\''s body. At least one of \`--title\` and \`--body\` is required]:BODY:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`. An OBS handle is refused\: an OBS submit request has no title or body to edit:_default' \
+&& ret=0
+;;
 (build-comment)
 _arguments "${_arguments_options[@]}" : \
 '--project=[The test project the build results are read from]:PROJECT:_default' \
@@ -3309,6 +3323,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (comment)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(edit)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4531,6 +4549,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (comment)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(edit)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -6037,6 +6059,7 @@ _geectl__subcmd__help__subcmd__pull-request_commands() {
 'approve:Approve a pull request as the review asked of the target\: with no target flag, as the review asked of the acting user (OBS) or the token owner (Gitea). Dry-run by default; mutates only with \`--live\`' \
 'request-changes:Ask for changes on a pull request, as \`approve\` but with the review declined instead of accepted. Dry-run by default; mutates only with \`--live\`' \
 'comment:Comment on a pull request. Dry-run by default; mutates only with \`--live\`' \
+'edit:Edit a pull request'\''s title and body. Dry-run by default; mutates only with \`--live\`. Gitea only\: an OBS submit request has no title or body to edit' \
 'build-comment:Post the build-link comment on a Gitea pull request\: the OBS build results for the test project and package, as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry-run by default; mutates only with \`--live\`' \
 'comments:List the comments on a pull request, oldest first. A read, always live' \
 'cancel-review-request:Cancel pending review requests on a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the cancel fails closed' \
@@ -6088,6 +6111,11 @@ _geectl__subcmd__help__subcmd__pull-request__subcmd__decline_commands() {
 _geectl__subcmd__help__subcmd__pull-request__subcmd__diff_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help pull-request diff commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__pull-request__subcmd__edit_commands] )) ||
+_geectl__subcmd__help__subcmd__pull-request__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help pull-request edit commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__pull-request__subcmd__merge_commands] )) ||
 _geectl__subcmd__help__subcmd__pull-request__subcmd__merge_commands() {
@@ -6942,6 +6970,7 @@ _geectl__subcmd__pull-request_commands() {
 'approve:Approve a pull request as the review asked of the target\: with no target flag, as the review asked of the acting user (OBS) or the token owner (Gitea). Dry-run by default; mutates only with \`--live\`' \
 'request-changes:Ask for changes on a pull request, as \`approve\` but with the review declined instead of accepted. Dry-run by default; mutates only with \`--live\`' \
 'comment:Comment on a pull request. Dry-run by default; mutates only with \`--live\`' \
+'edit:Edit a pull request'\''s title and body. Dry-run by default; mutates only with \`--live\`. Gitea only\: an OBS submit request has no title or body to edit' \
 'build-comment:Post the build-link comment on a Gitea pull request\: the OBS build results for the test project and package, as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry-run by default; mutates only with \`--live\`' \
 'comments:List the comments on a pull request, oldest first. A read, always live' \
 'cancel-review-request:Cancel pending review requests on a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the cancel fails closed' \
@@ -6995,6 +7024,11 @@ _geectl__subcmd__pull-request__subcmd__diff_commands() {
     local commands; commands=()
     _describe -t commands 'geectl pull-request diff commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__pull-request__subcmd__edit_commands] )) ||
+_geectl__subcmd__pull-request__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl pull-request edit commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__pull-request__subcmd__help_commands] )) ||
 _geectl__subcmd__pull-request__subcmd__help_commands() {
     local commands; commands=(
@@ -7004,6 +7038,7 @@ _geectl__subcmd__pull-request__subcmd__help_commands() {
 'approve:Approve a pull request as the review asked of the target\: with no target flag, as the review asked of the acting user (OBS) or the token owner (Gitea). Dry-run by default; mutates only with \`--live\`' \
 'request-changes:Ask for changes on a pull request, as \`approve\` but with the review declined instead of accepted. Dry-run by default; mutates only with \`--live\`' \
 'comment:Comment on a pull request. Dry-run by default; mutates only with \`--live\`' \
+'edit:Edit a pull request'\''s title and body. Dry-run by default; mutates only with \`--live\`. Gitea only\: an OBS submit request has no title or body to edit' \
 'build-comment:Post the build-link comment on a Gitea pull request\: the OBS build results for the test project and package, as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry-run by default; mutates only with \`--live\`' \
 'comments:List the comments on a pull request, oldest first. A read, always live' \
 'cancel-review-request:Cancel pending review requests on a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the cancel fails closed' \
@@ -7056,6 +7091,11 @@ _geectl__subcmd__pull-request__subcmd__help__subcmd__decline_commands() {
 _geectl__subcmd__pull-request__subcmd__help__subcmd__diff_commands() {
     local commands; commands=()
     _describe -t commands 'geectl pull-request help diff commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__pull-request__subcmd__help__subcmd__edit_commands] )) ||
+_geectl__subcmd__pull-request__subcmd__help__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl pull-request help edit commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__pull-request__subcmd__help__subcmd__help_commands] )) ||
 _geectl__subcmd__pull-request__subcmd__help__subcmd__help_commands() {
