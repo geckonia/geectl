@@ -61,6 +61,7 @@
 
 pub mod auth;
 pub mod changelog;
+pub mod checkout_record;
 pub mod cli;
 pub mod cli_branch;
 pub mod cli_build;

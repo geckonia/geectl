@@ -75,6 +75,7 @@ use fs2::FileExt;
 use serde::Serialize;
 
 use crate::auth::{split_api_url, Credentials};
+use crate::checkout_record;
 use crate::config::Config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::ErrorKind;
@@ -86,7 +87,6 @@ use crate::obs::ObsClient;
 use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
 use crate::url::encode_path_segment;
-use crate::working_copy;
 
 /// The default build image: Tumbleweed `latest`. One image, one
 /// target — a Leap pool build stays OBS-ONLY.
@@ -656,7 +656,7 @@ fn resolve_service_context(
             ));
         }
     }
-    let checkout = match working_copy::open_read(source_dir) {
+    let checkout = match checkout_record::open_read(source_dir) {
         Ok(checkout) => Some(checkout),
         Err(err) => match err.kind() {
             ErrorKind::WorkingCopyNotFound | ErrorKind::InvalidInput => None,
