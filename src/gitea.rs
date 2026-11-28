@@ -786,6 +786,17 @@ struct EditIssueRequest {
     state: &'static str,
 }
 
+/// The body of a pull-request PATCH: the title and body the PR
+/// moves to. Each field is omitted when unset, so a title-only
+/// edit leaves the body alone.
+#[derive(Serialize)]
+struct EditPullRequestRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+}
+
 /// One comment on a pull request's issue thread: the issue
 /// comments are where pull-request comments live, since a review
 /// event carries no standalone comment thread of its own.
@@ -3480,6 +3491,61 @@ impl<'a> GiteaClient<'a> {
         dry_run: &DryRun,
     ) -> Result<Option<GiteaIssue>, GeectlError> {
         self.edit_issue_state(owner, repo, number, "open", "reopen", dry_run)
+    }
+
+    /// Edit a pull request (`PATCH
+    /// /api/v1/repos/{owner}/{repo}/pulls/{number}` with `{title?,
+    /// body?}`) and return the edited PR. DryRun-guarded like
+    /// `pr_review`: the guard runs before the PATCH, and the result
+    /// is `None` in dry-run.
+    pub fn pr_edit(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaPullRequest>, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        validate_pr_number(number)?;
+        if !dry_run.allow(&format!("edit pull request {owner}/{repo}#{number}")) {
+            return Ok(None);
+        }
+        let request = EditPullRequestRequest {
+            title: title.map(str::to_string),
+            body: body.map(str::to_string),
+        };
+        let body = serde_json::to_string(&request).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot serialize the Gitea edit pull request request: {err}"),
+            )
+        })?;
+        let url = build_url(
+            &self.base,
+            &[
+                "api",
+                "v1",
+                "repos",
+                owner,
+                repo,
+                "pulls",
+                &number.to_string(),
+            ],
+            &[],
+        );
+        let response = self.http.patch_json_with(&url, &body, &self.credentials)?;
+        let pr: GiteaPullRequest = serde_json::from_str(&response).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea pull request response for pull request {owner}/{repo}#{number}: {err}"
+                ),
+            )
+        })?;
+        Ok(Some(pr))
     }
 
     /// Create a pull request (`POST
@@ -8172,6 +8238,146 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, r#"{"state":"open"}"#);
         assert!(calls[0].2);
+    }
+
+    #[test]
+    fn pr_edit_patches_title_and_body() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json(122, "open", false),
+        );
+        let pr = client(&http)
+            .pr_edit(
+                "openSUSE",
+                "geectl",
+                122,
+                Some("New title"),
+                Some("New body."),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.number, 122);
+        assert_eq!(pr.title, "change_review_state");
+        assert_eq!(pr.body.as_deref(), Some("A test PR body."));
+        let calls = http.patch_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, r#"{"title":"New title","body":"New body."}"#);
+        assert!(calls[0].2);
+    }
+
+    #[test]
+    fn pr_edit_patches_title_only_and_omits_the_body() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json(122, "open", false),
+        );
+        let pr = client(&http)
+            .pr_edit(
+                "openSUSE",
+                "geectl",
+                122,
+                Some("New title"),
+                None,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.number, 122);
+        let calls = http.patch_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, r#"{"title":"New title"}"#);
+    }
+
+    #[test]
+    fn pr_edit_patches_body_only() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json(122, "open", false),
+        );
+        let pr = client(&http)
+            .pr_edit(
+                "openSUSE",
+                "geectl",
+                122,
+                None,
+                Some("New body."),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.number, 122);
+        let calls = http.patch_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, r#"{"body":"New body."}"#);
+    }
+
+    #[test]
+    fn pr_edit_empty_body_is_sent_not_omitted() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json(122, "open", false),
+        );
+        let pr = client(&http)
+            .pr_edit(
+                "openSUSE",
+                "geectl",
+                122,
+                None,
+                Some(""),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pr.number, 122);
+        let calls = http.patch_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, r#"{"body":""}"#);
+    }
+
+    #[test]
+    fn pr_edit_dry_run_patches_nothing() {
+        let http = FakeHttp::new().with_patch(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json(122, "open", false),
+        );
+        let dry = DryRun::new(true);
+        let pr = client(&http)
+            .pr_edit(
+                "openSUSE",
+                "geectl",
+                122,
+                Some("New title"),
+                Some("New body."),
+                &dry,
+            )
+            .unwrap();
+        assert!(pr.is_none());
+        assert!(http.patch_calls().is_empty());
+        assert_eq!(dry.plan().len(), 1);
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: edit pull request openSUSE/geectl#122"
+        );
+    }
+
+    #[test]
+    fn pr_edit_on_a_missing_pr_fails() {
+        let http = FakeHttp::new().with_patch_error(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            ErrorKind::NotFound,
+        );
+        let err = client(&http)
+            .pr_edit(
+                "openSUSE",
+                "geectl",
+                122,
+                Some("New title"),
+                Some("New body."),
+                &DryRun::new(false),
+            )
+            .expect_err("an edit of a missing PR must fail");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]

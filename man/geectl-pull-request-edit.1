@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-pull-request-edit 1  "geectl-pull-request-edit 0.3.0" 
+.SH NAME
+geectl\-pull\-request\-edit \- Edit a pull request\*(Aqs title and body. Dry\-run by default; mutates only with `\-\-live`. Gitea only: an OBS submit request has no title or body to edit
+.SH SYNOPSIS
+\fBgeectl pull\-request edit\fR [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
+.SH DESCRIPTION
+Edit a pull request\*(Aqs title and body. Dry\-run by default; mutates only with `\-\-live`. Gitea only: an OBS submit request has no title or body to edit
+.SH OPTIONS
+.TP
+\fB\-\-title\fR \fI<TITLE>\fR
+The new title. Values starting with `\-` are taken literally. At least one of `\-\-title` and `\-\-body` is required
+.TP
+\fB\-\-body\fR \fI<BODY>\fR
+The new body. Values starting with `\-` are taken literally: the body may open with a `\- ` bullet. An empty body clears the pull request\*(Aqs body. At least one of `\-\-title` and `\-\-body` is required
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREFERENCE\fR>
+The pull\-request handle: `gitea:<owner>/<repo>#<number>`. An OBS handle is refused: an OBS submit request has no title or body to edit
+.SH VERSION
+v0.3.0
