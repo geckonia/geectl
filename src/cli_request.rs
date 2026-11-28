@@ -69,6 +69,7 @@ use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::obs::payload::change_devel_remediation;
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledRequest, ForwardActionResult, ForwardResult,
@@ -1362,41 +1363,6 @@ fn file_request_json(
     })
 }
 
-/// Quote one word for a shell command: single-quote it, escaping
-/// an embedded single quote, so a value can never split into
-/// words or redirect.
-fn shell_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
-
-/// The exact change-devel command for a Factory target that
-/// records no devel project: complete and shell-safe, with the
-/// description the leaf requires and `--live` so it files. The
-/// proposed devel is the submit's source project, or the
-/// `<devel-project>` placeholder when the source is a home/branch
-/// project and proposes none.
-fn change_devel_command(data: &NoRecordedDevel) -> String {
-    let source_project = data.proposed_devel_project().unwrap_or("<devel-project>");
-    let description = match data.proposed_devel_project() {
-        Some(proposed) => format!(
-            "Record {proposed} as the devel project of {}/{}",
-            data.target_project, data.target_package
-        ),
-        None => format!(
-            "Record the devel project of {}/{}",
-            data.target_project, data.target_package
-        ),
-    };
-    format!(
-        "geectl request file-change-devel --source-project {} --source-package {} --target-project {} --target-package {} --description {} --live",
-        shell_quote(source_project),
-        shell_quote(&data.source_package),
-        shell_quote(&data.target_project),
-        shell_quote(&data.target_package),
-        shell_quote(&description),
-    )
-}
-
 /// The remediation value for a no-recorded-devel outcome: the
 /// lead-in that fits the mode plus the exact command, without the
 /// `remediation: ` prefix. The JSON field carries this value; the
@@ -1407,7 +1373,7 @@ fn no_devel_remediation_value(data: &NoRecordedDevel, live: bool) -> String {
     } else {
         "record the devel project first:"
     };
-    format!("{lead} {}", change_devel_command(data))
+    change_devel_remediation(data, lead)
 }
 
 /// The remediation line for a no-recorded-devel outcome: the
@@ -1699,10 +1665,8 @@ fn accept(
     // Live: the accept landed; forward the now-accepted request.
     let (forward_payload, forward_text) = forward(debug, id, forward_message, live, instance)
         .map_err(|err| {
-            GeectlError::new(
-                err.kind(),
-                format!("accepted request {id}, but the forward failed: {err}"),
-            )
+            let message = format!("accepted request {id}, but the forward failed: {err}");
+            err.with_context(message)
         })?;
     if let Value::Object(map) = &mut payload {
         map.insert("forward".to_string(), forward_payload);
@@ -3082,6 +3046,7 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::payload::change_devel_command;
     use crate::obs::{parse_comments, parse_request};
     use clap::Parser;
 
@@ -4096,24 +4061,8 @@ mod tests {
     }
 
     #[test]
-    fn change_devel_command_is_complete_and_shell_safe() {
+    fn no_devel_remediation_line_uses_the_live_and_dry_run_leads() {
         let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo");
-        assert_eq!(
-            change_devel_command(&data),
-            "geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
-        );
-        // A home/branch source proposes no devel: the placeholder
-        // is quoted, so it cannot parse as a redirection.
-        let home = NoRecordedDevel::new(
-            "home:alice:branches:openSUSE:Factory",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
-        );
-        assert_eq!(
-            change_devel_command(&home),
-            "geectl request file-change-devel --source-project '<devel-project>' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record the devel project of openSUSE:Factory/foo' --live"
-        );
         assert_eq!(
             no_devel_remediation_line(&data, true),
             "remediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
@@ -4227,9 +4176,75 @@ mod tests {
     }
 
     #[test]
-    fn shell_quote_escapes_a_single_quote() {
-        assert_eq!(shell_quote("plain"), "'plain'");
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    fn forward_refusal_remediation_parses_as_file_change_devel() {
+        // The forward refusal renders its remediation through the
+        // same builder, with the refusal's own lead-in: strip the
+        // lead, and the remaining argv parses with the real
+        // top-level clap definition, yielding the coordinates the
+        // refusal was rendered from.
+        use crate::obs::payload::change_devel_remediation;
+        for (lead, data) in [
+            (
+                "record the devel project first:",
+                NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo"),
+            ),
+            (
+                "change the devel project:",
+                NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo"),
+            ),
+            (
+                "record the devel project first:",
+                NoRecordedDevel::new(
+                    "home:alice:branches:openSUSE:Factory",
+                    "foo",
+                    "openSUSE:Factory",
+                    "foo",
+                ),
+            ),
+        ] {
+            let remediation = change_devel_remediation(&data, lead);
+            let command = remediation
+                .strip_prefix(lead)
+                .expect("remediation starts with its lead")
+                .trim_start();
+            let argv = shell_split(command);
+            let cli = crate::cli::Cli::try_parse_from(argv).expect("remediation argv parses");
+            assert!(cli.live, "remediation argv carries --live");
+            match cli.command {
+                Some(crate::cli::Command::Request { command }) => match *command {
+                    RequestCommand::FileChangeDevel {
+                        source_project,
+                        source_package,
+                        target_project,
+                        target_package,
+                        description,
+                    } => {
+                        assert_eq!(
+                            source_project,
+                            data.proposed_devel_project().unwrap_or("<devel-project>")
+                        );
+                        assert_eq!(source_package, data.source_package);
+                        assert_eq!(target_project, data.target_project);
+                        assert_eq!(target_package, data.target_package);
+                        assert_eq!(
+                            description,
+                            match data.proposed_devel_project() {
+                                Some(proposed) => format!(
+                                    "Record {proposed} as the devel project of {}/{}",
+                                    data.target_project, data.target_package
+                                ),
+                                None => format!(
+                                    "Record the devel project of {}/{}",
+                                    data.target_project, data.target_package
+                                ),
+                            }
+                        );
+                    }
+                    other => panic!("unexpected request command: {other:?}"),
+                },
+                other => panic!("unexpected top-level command: {other:?}"),
+            }
+        }
     }
 
     #[test]
