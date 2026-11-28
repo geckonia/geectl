@@ -37,18 +37,15 @@ use crate::auth::{
     alias_for_url, gitea_alias_vars, resolve_gitea_bearer_for_url, same_api_url, Credentials,
     EnvGiteaAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
 };
+use crate::branch_marker::format_branch_marker;
+use crate::branch_marker::parse_branch_marker;
+use crate::branch_marker::BranchMarker;
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::http::HttpClient;
-use crate::obs::build_url;
-use crate::obs::common::is_bare_authority;
-use crate::obs::format_branch_marker;
-use crate::obs::parse_branch_marker;
-use crate::obs::valid_obs_name;
-use crate::obs::BranchMarker;
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
 use crate::obs::DeleteProjectOptions;
@@ -56,6 +53,12 @@ use crate::obs::DryRun;
 use crate::obs::ObsClient;
 use crate::obs::Repository;
 use crate::obs::ResultsQuery;
+use crate::obs::ScmHead;
+use crate::obs_name::valid_obs_name;
+use crate::url::build_url;
+use crate::url::is_bare_authority;
+use crate::url::normalize_authority;
+use crate::url::normalize_repo_url;
 use crate::url::UrlBuilder;
 use serde::Deserialize;
 use serde::Serialize;
@@ -1336,6 +1339,50 @@ pub fn require_credentials_for_url(
     Ok(credentials)
 }
 
+impl ScmHead for GiteaClient<'_> {
+    /// The commit the OBS side should carry for a scmsync URL: the
+    /// expected head the filing-path freshness check compares
+    /// against `_scmsync.obsinfo`. A fragment that pins a commit (a
+    /// full SHA) is the expected head itself — no branch read, so a
+    /// branch that moved on does not change the answer. Otherwise
+    /// the scmsync branch (fragment, else `trackingbranch`, else
+    /// the repo's default branch) is read through
+    /// [`GiteaClient::branch_head`]. A URL on another host than
+    /// this client refuses with `ConfigError`, like the fork path
+    /// (decision 5).
+    fn expected_head_for_scmsync(&self, scmsync: &str) -> Result<String, GeectlError> {
+        let parsed = parse_scmsync_url(scmsync)?;
+        let scheme = if self.base.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        if !parsed
+            .authority
+            .eq_ignore_ascii_case(&normalize_authority(self.authority(), scheme))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "the scmsync URL {scmsync:?} is on another Gitea host; this client is configured for {}",
+                    self.base
+                ),
+            ));
+        }
+        match parsed.branch {
+            Some(branch) if looks_like_commit_sha(&branch) => Ok(branch),
+            Some(branch) => self.branch_head(&parsed.owner, &parsed.repo, &branch),
+            None => {
+                let default = self.repo_get(&parsed.owner, &parsed.repo)?.default_branch;
+                self.debug.emit(&format!(
+                    "decision: no branch named in the scmsync URL; using the default branch {default}"
+                ));
+                self.branch_head(&parsed.owner, &parsed.repo, &default)
+            }
+        }
+    }
+}
+
 impl<'a> GiteaClient<'a> {
     /// Build a client for the configured Gitea instance
     /// (`DEFAULT_GITEA_URL`) with the given Bearer credentials.
@@ -1459,6 +1506,26 @@ impl<'a> GiteaClient<'a> {
         Self::with_base(http, base, credentials)
             .map(|client| client.with_debug(debug.clone()))
             .map(Some)
+    }
+
+    /// A lazy resolver for the filing-path expected head: calling
+    /// it reads the config and resolves the client, so the caller
+    /// calls it only after the source meta says `<scmsync>` — a
+    /// malformed `gitea_url`/instance config then fails only a
+    /// git-backed filing, never an OBS-native one. `None` when no
+    /// token is configured: the freshness check is off without a
+    /// reader.
+    pub fn scm_head_resolver(
+        http: &'a dyn HttpClient,
+        debug: Debug,
+    ) -> impl Fn(&str) -> Result<Option<String>, GeectlError> + 'a {
+        move |scmsync: &str| {
+            let client = Self::try_from_config(http, &debug)?;
+            match client {
+                Some(client) => client.expected_head_for_scmsync(scmsync).map(Some),
+                None => Ok(None),
+            }
+        }
     }
 
     /// Report the channel's decision lines to `debug` instead of
@@ -2716,48 +2783,6 @@ impl<'a> GiteaClient<'a> {
         branch: &str,
     ) -> Result<String, GeectlError> {
         Ok(self.branch_get(owner, repo, branch)?.commit.id)
-    }
-
-    /// The commit the OBS side should carry for a scmsync URL: the
-    /// expected head the filing-path freshness check compares
-    /// against `_scmsync.obsinfo`. A fragment that pins a commit (a
-    /// full SHA) is the expected head itself — no branch read, so a
-    /// branch that moved on does not change the answer. Otherwise
-    /// the scmsync branch (fragment, else `trackingbranch`, else
-    /// the repo's default branch) is read through
-    /// [`GiteaClient::branch_head`]. A URL on another host than
-    /// this client refuses with `ConfigError`, like the fork path
-    /// (decision 5).
-    pub fn expected_head_for_scmsync(&self, scmsync: &str) -> Result<String, GeectlError> {
-        let parsed = parse_scmsync_url(scmsync)?;
-        let scheme = if self.base.starts_with("https://") {
-            "https"
-        } else {
-            "http"
-        };
-        if !parsed
-            .authority
-            .eq_ignore_ascii_case(&normalize_authority(self.authority(), scheme))
-        {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "the scmsync URL {scmsync:?} is on another Gitea host; this client is configured for {}",
-                    self.base
-                ),
-            ));
-        }
-        match parsed.branch {
-            Some(branch) if looks_like_commit_sha(&branch) => Ok(branch),
-            Some(branch) => self.branch_head(&parsed.owner, &parsed.repo, &branch),
-            None => {
-                let default = self.repo_get(&parsed.owner, &parsed.repo)?.default_branch;
-                self.debug.emit(&format!(
-                    "decision: no branch named in the scmsync URL; using the default branch {default}"
-                ));
-                self.branch_head(&parsed.owner, &parsed.repo, &default)
-            }
-        }
     }
 
     /// Read the maintainers recorded in a git project's
@@ -5508,26 +5533,6 @@ fn parse_legacy_maintainership(
     })
 }
 
-/// Strip what does not change which instance an authority names:
-/// userinfo (`user@host`) and the scheme's default port
-/// (`:443` for https, `:80` for http). A non-default port is
-/// kept — it names a different instance.
-fn normalize_authority(authority: &str, scheme: &str) -> String {
-    let hostport = authority
-        .rsplit_once('@')
-        .map(|(_, after)| after)
-        .unwrap_or(authority);
-    let default_port = match scheme {
-        "https" => ":443",
-        "http" => ":80",
-        _ => "",
-    };
-    hostport
-        .strip_suffix(default_port)
-        .unwrap_or(hostport)
-        .to_string()
-}
-
 /// Decode `%XX` sequences in a branch value (the fragment or the
 /// `trackingbranch` value may carry an encoded branch name). A
 /// malformed sequence is left as-is rather than failing the whole
@@ -5557,48 +5562,6 @@ fn percent_decode(value: &str) -> String {
 /// names the branch it tracks.
 fn looks_like_commit_sha(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// Normalize a repo URL the way [`parse_scmsync_url`] does, so the
-/// prefix search and the parse cannot disagree on what names a
-/// repo: strip a `git+` scheme prefix, strip userinfo and the
-/// scheme's default port from the authority, strip a trailing
-/// `.git` and trailing slashes from the path. The scheme must be
-/// https (or http for a test instance); anything else is not a
-/// repo URL this client can name.
-pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
-    let invalid = |reason: &str| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid repo URL {url:?}: {reason}"),
-        )
-    };
-    let (scheme, rest) = url.split_once("://").ok_or_else(|| invalid("no scheme"))?;
-    let scheme = scheme.strip_prefix("git+").unwrap_or(scheme);
-    if scheme != "https" && scheme != "http" {
-        return Err(invalid(
-            "the scheme must be https (or http for a test instance)",
-        ));
-    }
-    let (authority, path) = rest
-        .split_once('/')
-        .ok_or_else(|| invalid("no host/path"))?;
-    if authority.is_empty() {
-        return Err(invalid("no host"));
-    }
-    // Userinfo and the scheme's default port do not change which
-    // instance the URL names, so both are stripped before the
-    // authority is compared — the same strip the parse applies.
-    let authority = normalize_authority(authority, scheme);
-    // Strip a trailing `.git` from the path, like the server, and
-    // trailing slashes, which the parse ignores when it splits the
-    // path into segments.
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let path = path.trim_end_matches('/');
-    if path.is_empty() {
-        return Err(invalid("no host/path"));
-    }
-    Ok(format!("{scheme}://{authority}/{path}"))
 }
 
 /// Parse a scmsync URL (`url#branch`, `trackingbranch` query
@@ -9042,6 +9005,80 @@ mod tests {
         assert!(http.get_calls().is_empty());
     }
 
+    /// Serializes the tests that mutate the Gitea config
+    /// environment: the variables are process-global, so a guard
+    /// drop in one test would change what the other test's
+    /// resolver reads mid-call. Any future test that sets a Gitea
+    /// variable in the live process environment must take this lock
+    /// first; tests that only need fake variables use `test_vars`,
+    /// which passes a map and touches no process state.
+    static GITEA_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Sets an environment variable, restoring the previous value
+    /// (or removing it) on drop: the resolver reads the live
+    /// config, so a changed variable must not leak into later
+    /// tests.
+    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
+
+    impl RestoreVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(name);
+            std::env::set_var(name, value);
+            RestoreVar(name, old)
+        }
+
+        fn remove(name: &'static str) -> Self {
+            let old = std::env::var_os(name);
+            std::env::remove_var(name);
+            RestoreVar(name, old)
+        }
+    }
+
+    impl Drop for RestoreVar {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(old) => std::env::set_var(self.0, old),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    #[test]
+    fn scm_head_resolver_malformed_config_fails() {
+        // A malformed `gitea_url` fails the resolver: the config
+        // read runs on every call, so the failure surfaces here —
+        // and only for a filing that reaches the resolver.
+        let _lock = GITEA_CONFIG_ENV_LOCK.lock().unwrap();
+        let _url = RestoreVar::set(config::GITEA_URL_VAR, "https://src.opensuse.org?x=1");
+        let http = FakeHttp::new();
+        let resolver = GiteaClient::scm_head_resolver(&http, Debug::disabled());
+        let err = resolver("https://src.opensuse.org/adamm/gsl.git#factory").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains(config::GITEA_URL_VAR),
+            "{}",
+            err.context
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn scm_head_resolver_without_token_resolves_to_none() {
+        // No Gitea token configured: the resolver resolves to no
+        // head, so the freshness check is off — no client is built
+        // and no read happens.
+        let _lock = GITEA_CONFIG_ENV_LOCK.lock().unwrap();
+        let _token = RestoreVar::remove(GITEA_TOKEN_VAR);
+        let _token_file = RestoreVar::remove(GITEA_TOKEN_FILE_VAR);
+        let http = FakeHttp::new();
+        let resolver = GiteaClient::scm_head_resolver(&http, Debug::disabled());
+        assert_eq!(
+            resolver("https://src.opensuse.org/adamm/gsl.git#factory").unwrap(),
+            None
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
     /// A v1.0 `_maintainership.json`, shaped like the file osc's
     /// `test_maintainership.py::test_from_string_v1` parses.
     const MAINTAINERSHIP_V1: &str = r#"{
@@ -10099,37 +10136,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn normalize_repo_url_matches_the_parse() {
-        // Every spelling the parse accepts normalises to the same
-        // repo URL the prefix search sends.
-        for spelling in [
-            "https://src.opensuse.org/pool/systemd",
-            "https://src.opensuse.org/pool/systemd.git",
-            "git+https://src.opensuse.org/pool/systemd",
-            "https://src.opensuse.org:443/pool/systemd",
-            "https://fbui@src.opensuse.org/pool/systemd",
-            "https://src.opensuse.org/pool/systemd/",
-        ] {
-            assert_eq!(
-                normalize_repo_url(spelling).unwrap(),
-                "https://src.opensuse.org/pool/systemd",
-                "{spelling}"
-            );
-        }
-        assert_eq!(
-            normalize_repo_url("https://src.opensuse.org:8443/pool/systemd").unwrap(),
-            "https://src.opensuse.org:8443/pool/systemd"
-        );
-        for invalid in [
-            "pool/systemd",
-            "ssh://git@src.opensuse.org/pool/systemd",
-            "https:///pool/systemd",
-        ] {
-            assert!(normalize_repo_url(invalid).is_err(), "{invalid}");
-        }
-    }
-
     #[test]
     fn branch_dry_run_records_plan_and_touches_nothing() {
         let gitea_http = FakeHttp::new();

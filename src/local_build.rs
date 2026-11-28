@@ -82,11 +82,11 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs::services::parse_services;
-use crate::obs::valid_obs_name;
 use crate::obs::BuildDep;
 use crate::obs::ObsClient;
 use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
+use crate::obs_name::valid_obs_name;
 use crate::url::encode_path_segment;
 
 /// The default build image: Tumbleweed `latest`. One image, one

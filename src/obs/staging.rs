@@ -1,11 +1,11 @@
-use super::build_url;
 use super::elements;
 use super::meta_envelope;
 use super::tag_attr;
-use super::valid_obs_name;
 use super::ObsClient;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs_name::valid_obs_name;
+use crate::url::build_url;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_unescape;
 

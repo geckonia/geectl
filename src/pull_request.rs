@@ -14,13 +14,14 @@ use crate::gitea::{
     GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
     GiteaPullRequestState, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
 };
-use crate::http::HttpClient;
 use crate::obs::request::{
     validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
     ForwardActionResult, ForwardResult, Request, RequestAction, RequestSearch, RequestState,
     ReviewState, ReviewTarget,
 };
-use crate::obs::{CveId, DryRun, InstanceBuildResults, ObsClient, SrFiling, SrPayload};
+use crate::obs::{
+    CveId, DryRun, InstanceBuildResults, ObsClient, ScmHead, ScmHeadResolver, SrFiling, SrPayload,
+};
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
     GitTargetVerification, GiteaAuth, WorkingCopy,
@@ -941,7 +942,7 @@ pub struct SubmitOutcome {
 pub struct PullRequestClient<'a> {
     obs: Option<&'a ObsClient<'a>>,
     gitea: Option<&'a GiteaClient<'a>>,
-    gitea_http: Option<&'a dyn HttpClient>,
+    scm_head_resolver: Option<&'a ScmHeadResolver<'a>>,
     debug: Debug,
 }
 
@@ -954,7 +955,7 @@ impl<'a> PullRequestClient<'a> {
         PullRequestClient {
             obs,
             gitea,
-            gitea_http: None,
+            scm_head_resolver: None,
             debug: Debug::disabled(),
         }
     }
@@ -969,11 +970,11 @@ impl<'a> PullRequestClient<'a> {
         self
     }
 
-    /// Wire the HTTP client the OBS-arm filing path resolves its
-    /// Gitea client from — lazily, only after the source meta says
-    /// `<scmsync>`. See [`SrFiling::with_gitea_http`].
-    pub fn with_gitea_http(mut self, http: Option<&'a dyn HttpClient>) -> Self {
-        self.gitea_http = http;
+    /// Wire the resolver the OBS-arm filing path reads the expected
+    /// head through — lazily, only after the source meta says
+    /// `<scmsync>`. See [`SrFiling::with_scm_head_resolver`].
+    pub fn with_scm_head_resolver(mut self, resolver: Option<&'a ScmHeadResolver<'a>>) -> Self {
+        self.scm_head_resolver = resolver;
         self
     }
 
@@ -2206,8 +2207,8 @@ impl<'a> PullRequestClient<'a> {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let filing = SrFiling::new(obs, dry_run)
                     .with_debug(self.debug.clone())
-                    .with_gitea(self.gitea)
-                    .with_gitea_http(self.gitea_http);
+                    .with_scm_head(self.gitea.map(|gitea| gitea as &dyn ScmHead))
+                    .with_scm_head_resolver(self.scm_head_resolver);
                 let filed = filing.file(payload)?;
                 let Some(filed) = filed else {
                     return Ok(None);
@@ -7077,7 +7078,7 @@ please fix this</comment></comments>"#,
         // Two OBS packages sync the base repo and branch: the
         // preflight refuses before the merge lands, so the pull
         // request stays open and nothing is posted.
-        use crate::obs::common::build_url;
+        use crate::url::build_url;
         let match_expr = "starts-with(scmsync,'https://src.opensuse.org/openSUSE/geectl')";
         let search_url = build_url(
             "https://api.opensuse.org",

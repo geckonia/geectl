@@ -87,15 +87,16 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::obs::{
-    parse_package_meta, parse_project_meta, valid_obs_name, validate_meta_file_roles,
-    validate_role, AddChannelsOptions, AddContainersOptions, AggregateOptions,
-    CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
-    DeleteProjectOptions, DryRun, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient,
-    Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProjectMatch,
-    ProjectMeta, ReleaseOptions, Repository, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant,
+    parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
+    AddChannelsOptions, AddContainersOptions, AggregateOptions, CreatePackageOptions,
+    CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DryRun,
+    FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner, PackageDiff,
+    PackageDiffStatus, PackageMatch, PackageMeta, Person, ProjectMatch, ProjectMeta,
+    ReleaseOptions, Repository, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant,
     ScmsyncProjectList, SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry,
     TokenOperation, FACTORY_PROJECT,
 };
+use crate::obs_name::valid_obs_name;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};

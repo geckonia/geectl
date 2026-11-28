@@ -1,9 +1,7 @@
-use super::build_url;
 use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
 use super::tag_attr;
-use super::valid_obs_name;
 use super::DryRun;
 use super::MaintainedInstance;
 use super::MaintenanceBranchOptions;
@@ -11,6 +9,8 @@ use super::MaintenanceBranchResult;
 use super::ObsClient;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs_name::valid_obs_name;
+use crate::url::build_url;
 
 /// The maintained instances in a dry-run branch report:
 /// `<collection><package project package><devel project package/>?

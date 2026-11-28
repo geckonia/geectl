@@ -3,7 +3,6 @@ use super::changelog_names_cve;
 use super::common::parse_obsinfo_commit;
 use super::request_block_matches_action;
 use super::valid_attribute_name;
-use super::valid_obs_name;
 use super::validate_request_id;
 use super::ActionShape;
 use super::ActionTarget;
@@ -14,8 +13,7 @@ use super::FACTORY_PROJECT;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::gitea::GiteaClient;
-use crate::http::HttpClient;
+use crate::obs_name::valid_obs_name;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
 
@@ -1570,6 +1568,23 @@ const SUBMIT_REQUIRED_PATHS: &[&str] = &[
     "request/description",
 ];
 
+/// The one read the filing path needs from the SCM side: the git
+/// head a scmsync URL names. The filing path reads it through this
+/// trait, never through a Gitea type, so `obs` does not depend on
+/// `gitea`; `GiteaClient` implements it in `gitea.rs`.
+pub trait ScmHead {
+    /// The expected git head for `scmsync`: the commit the OBS
+    /// side must carry for the source to be current.
+    fn expected_head_for_scmsync(&self, scmsync: &str) -> Result<String, GeectlError>;
+}
+
+/// A lazy resolver for the expected head: resolving reads config,
+/// so it runs only after the source meta says `<scmsync>` — a
+/// malformed config fails only a git-backed filing. `None` means
+/// no reader is configured and the freshness check is off. The
+/// closure takes the scmsync URL and returns the head it names.
+pub type ScmHeadResolver<'a> = dyn Fn(&str) -> Result<Option<String>, GeectlError> + 'a;
+
 /// Files a submit request through the OBS API, and refiles one over
 /// an existing request.
 ///
@@ -1584,8 +1599,8 @@ const SUBMIT_REQUIRED_PATHS: &[&str] = &[
 /// ones superseded pointing at it, in that order.
 pub struct SrFiling<'a> {
     obs: &'a ObsClient<'a>,
-    gitea: Option<&'a GiteaClient<'a>>,
-    gitea_http: Option<&'a dyn HttpClient>,
+    scm_head: Option<&'a dyn ScmHead>,
+    scm_head_resolver: Option<&'a ScmHeadResolver<'a>>,
     dry_run: &'a DryRun,
     debug: Debug,
     /// The no-recorded-devel outcome of the last filing on this
@@ -1722,8 +1737,8 @@ impl<'a> SrFiling<'a> {
     pub fn new(obs: &'a ObsClient<'a>, dry_run: &'a DryRun) -> Self {
         SrFiling {
             obs,
-            gitea: None,
-            gitea_http: None,
+            scm_head: None,
+            scm_head_resolver: None,
             dry_run,
             debug: Debug::disabled(),
             no_recorded_devel: RefCell::new(None),
@@ -1738,26 +1753,25 @@ impl<'a> SrFiling<'a> {
         self
     }
 
-    /// Wire the Gitea client the freshness check reads the git head
-    /// through. `None` (the default) leaves the check off: a filing
-    /// without a Gitea client proceeds exactly as before, and the
+    /// Wire the SCM head reader the freshness check reads the git
+    /// head through. `None` (the default) leaves the check off: a
+    /// filing without a reader proceeds exactly as before, and the
     /// skip is recorded on the debug channel — see
-    /// [`SrFiling::check_source_freshness`]. An explicit client wins
-    /// over the lazy HTTP client wired by
-    /// [`SrFiling::with_gitea_http`].
-    pub fn with_gitea(mut self, gitea: Option<&'a GiteaClient<'a>>) -> Self {
-        self.gitea = gitea;
+    /// [`SrFiling::check_source_freshness`]. An explicit reader wins
+    /// over the resolver wired by [`SrFiling::with_scm_head_resolver`].
+    pub fn with_scm_head(mut self, scm_head: Option<&'a dyn ScmHead>) -> Self {
+        self.scm_head = scm_head;
         self
     }
 
-    /// Wire the HTTP client the freshness check resolves its Gitea
-    /// client from — lazily, only after the source meta says
-    /// `<scmsync>`. The caller builds no Gitea client up front: a
+    /// Wire the resolver the freshness check reads the expected
+    /// head through — lazily, only after the source meta says
+    /// `<scmsync>`. The caller builds no reader up front: a
     /// malformed `gitea_url`/instance config must not fail an
-    /// OBS-native filing that never reaches Gitea. See
+    /// OBS-native filing that never reaches the SCM side. See
     /// [`SrFiling::check_source_freshness`].
-    pub fn with_gitea_http(mut self, http: Option<&'a dyn HttpClient>) -> Self {
-        self.gitea_http = http;
+    pub fn with_scm_head_resolver(mut self, resolver: Option<&'a ScmHeadResolver<'a>>) -> Self {
+        self.scm_head_resolver = resolver;
         self
     }
 
@@ -2025,8 +2039,8 @@ impl<'a> SrFiling<'a> {
     /// would submit a stale source. The source package meta decides
     /// git-backed-ness: no `<scmsync>` means an OBS-native source
     /// and the check passes after that one read. With one, the
-    /// expected head comes from the Gitea side
-    /// ([`GiteaClient::expected_head_for_scmsync`]) and the OBS side
+    /// expected head comes from the SCM side
+    /// ([`ScmHead::expected_head_for_scmsync`]) and the OBS side
     /// from the source `_scmsync.obsinfo` `commit:` — the same
     /// comparison the commit path polls on, read here once instead
     /// of polled. A mismatch, a missing obsinfo, or an obsinfo with
@@ -2042,15 +2056,15 @@ impl<'a> SrFiling<'a> {
     ///
     /// The check runs on the live path only: dry-run reads nothing,
     /// so a dry-run plan prints "would file" for a filing the live
-    /// check would refuse. The Gitea client resolves lazily, only
-    /// after the source meta says `<scmsync>`: an explicit client
-    /// wired in ([`SrFiling::with_gitea`]) is used as-is, otherwise
-    /// the HTTP client wired in ([`SrFiling::with_gitea_http`])
-    /// resolves one through [`GiteaClient::try_from_config`]. A
+    /// check would refuse. The expected head resolves lazily, only
+    /// after the source meta says `<scmsync>`: an explicit reader
+    /// wired in ([`SrFiling::with_scm_head`]) is used as-is, otherwise
+    /// the resolver wired in ([`SrFiling::with_scm_head_resolver`])
+    /// resolves it. A
     /// malformed `gitea_url`/instance config therefore fails only a
-    /// git-backed filing, never an OBS-native one. Without any client
+    /// git-backed filing, never an OBS-native one. Without any reader
     /// wired in the check is off before any read — the meta read only
-    /// decides whether a wired client resolves — and the filing
+    /// decides whether a wired reader resolves — and the filing
     /// proceeds exactly as before, like `refuse_when_remote_ahead`
     /// skipping a checkout with no upstream: the comparison cannot
     /// be made, so it is not made; the debug channel records the
@@ -2058,14 +2072,14 @@ impl<'a> SrFiling<'a> {
     fn check_source_freshness(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
-        // Without a client to resolve — neither an explicit client
-        // nor an HTTP client to resolve one from — the check is off
+        // Without a reader to resolve — neither an explicit reader
+        // nor a resolver to resolve the head from — the check is off
         // before any read: the meta read only decides whether a wired
-        // client resolves, so with nothing wired there is nothing to
-        // decide, and a filing without a client reads nothing extra.
-        if self.gitea.is_none() && self.gitea_http.is_none() {
+        // reader resolves, so with nothing wired there is nothing to
+        // decide, and a filing without a reader reads nothing extra.
+        if self.scm_head.is_none() && self.scm_head_resolver.is_none() {
             self.debug.emit(&format!(
-                "decision: no Gitea client wired into the filing path; skipping the freshness check for {source}"
+                "decision: no SCM head reader wired into the filing path; skipping the freshness check for {source}"
             ));
             return Ok(());
         }
@@ -2075,31 +2089,24 @@ impl<'a> SrFiling<'a> {
         let Some(scmsync) = meta.scmsync else {
             return Ok(());
         };
-        // The source is git-backed: only now does the Gitea client
-        // resolve. An explicit client wins; otherwise the wired HTTP
-        // client resolves one through `try_from_config`, so a
-        // malformed `gitea_url`/instance config fails here — a filing
-        // that needs Gitea — and never an OBS-native filing. A
-        // missing token is not an error: the check is off and the
-        // skip is recorded on the debug channel.
-        let lazy;
-        let gitea: &GiteaClient<'_> = match (self.gitea, self.gitea_http) {
-            (Some(client), _) => client,
-            (None, Some(http)) => {
-                lazy = GiteaClient::try_from_config(http, &self.debug)?;
-                match lazy.as_ref() {
-                    Some(client) => client,
-                    None => return Ok(()),
-                }
-            }
-            (None, None) => {
-                self.debug.emit(&format!(
-                    "decision: no Gitea client wired into the filing path; skipping the freshness check for {source}"
-                ));
-                return Ok(());
-            }
+        // The source is git-backed: only now does the expected head
+        // resolve. An explicit reader wins; otherwise the wired
+        // resolver resolves it, so a malformed `gitea_url`/instance
+        // config fails here — a filing that needs the SCM side — and
+        // never an OBS-native filing. A resolver that resolves to no
+        // head is not an error: the check is off and the skip is
+        // recorded on the debug channel.
+        let expected = match (self.scm_head, self.scm_head_resolver) {
+            (Some(head), _) => head.expected_head_for_scmsync(&scmsync)?,
+            (None, Some(resolver)) => match resolver(&scmsync)? {
+                Some(head) => head,
+                None => return Ok(()),
+            },
+            // Unreachable: the early return above already skipped
+            // the check when neither reader is wired in, so the
+            // match only runs with at least one of the two.
+            (None, None) => unreachable!("no SCM head reader wired in"),
         };
-        let expected = gitea.expected_head_for_scmsync(&scmsync)?;
         let obsinfo = match self.obs.authed_cat(
             &payload.source_project,
             &payload.source_package,
@@ -2634,9 +2641,9 @@ mod tests {
     use crate::auth::Credentials;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::gitea::GiteaClient;
-    use crate::obs::build_url;
     use crate::obs::test_support::{basic_credentials, payload, FakeHttp};
+    use crate::url::build_url;
+    use std::cell::Cell;
 
     fn payload_with_cve() -> SrPayload {
         SrPayload::new(
@@ -3956,18 +3963,23 @@ mod tests {
         );
     }
 
-    /// A Gitea client over the canned transport, for the freshness
-    /// tests: the configured instance is `src.opensuse.org`, the
-    /// instance the scmsync fixtures name.
-    fn freshness_gitea_client(http: &FakeHttp) -> GiteaClient<'_> {
-        GiteaClient::with_base(
-            http,
-            "https://src.opensuse.org",
-            Credentials::Bearer {
-                token: "test-token".to_string(),
-            },
-        )
-        .unwrap()
+    /// A canned SCM head reader for the freshness tests: the
+    /// expected head is fixed, so no Gitea read happens — the
+    /// filing path reads only OBS.
+    struct FakeScmHead {
+        head: String,
+    }
+
+    impl ScmHead for FakeScmHead {
+        fn expected_head_for_scmsync(&self, _scmsync: &str) -> Result<String, GeectlError> {
+            Ok(self.head.clone())
+        }
+    }
+
+    fn freshness_scm_head(head: &str) -> FakeScmHead {
+        FakeScmHead {
+            head: head.to_string(),
+        }
     }
 
     /// A payload from a git-backed source: the real pair from the
@@ -3995,13 +4007,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A branch JSON body, shaped like Gitea 1.24.7 answers.
-    fn freshness_branch_json(name: &str, sha: &str) -> String {
-        format!(
-            r#"{{"name": "{name}", "commit": {{"id": "{sha}", "message": "OBS bridge sync"}}, "protected": false}}"#
-        )
-    }
-
     /// The `science/gsl` obsinfo body, shaped like the live file:
     /// the `commit:` line is the synced commit, `revision:` the
     /// tracked branch.
@@ -4025,8 +4030,9 @@ mod tests {
     fn file_live_stale_git_backed_source_refuses() {
         // The OBS side lags the git head: the filing is refused
         // before anything is filed, naming both SHAs and the
-        // remedy. The reads run in order: source meta, branch head
-        // (the expected head), obsinfo (the synced commit).
+        // remedy. The reads run in order: source meta, obsinfo (the
+        // synced commit) — the expected head is the fake's, so no
+        // Gitea read happens.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
@@ -4035,15 +4041,11 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                 &gsl_obsinfo(GSL_HEAD),
-            )
-            .with_get(
-                "https://src.opensuse.org/api/v1/repos/adamm/gsl/branches/factory",
-                &freshness_branch_json("factory", OTHER_HEAD),
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = freshness_gitea_client(&http);
+        let head = freshness_scm_head(OTHER_HEAD);
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry).with_gitea(Some(&gitea));
+        let filing = SrFiling::new(&obs, &dry).with_scm_head(Some(&head));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -4060,10 +4062,6 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
-                    true
-                ),
-                (
-                    "https://src.opensuse.org/api/v1/repos/adamm/gsl/branches/factory".to_string(),
                     true
                 ),
                 (
@@ -4087,19 +4085,15 @@ mod tests {
                 "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                 &gsl_obsinfo(GSL_HEAD),
             )
-            .with_get(
-                "https://src.opensuse.org/api/v1/repos/adamm/gsl/branches/factory",
-                &freshness_branch_json("factory", GSL_HEAD),
-            )
             .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = freshness_gitea_client(&http);
+        let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry).with_gitea(Some(&gitea));
+        let filing = SrFiling::new(&obs, &dry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -4108,7 +4102,7 @@ mod tests {
                 no_recorded_devel: None,
             })
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4128,9 +4122,9 @@ mod tests {
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = freshness_gitea_client(&http);
+        let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry).with_gitea(Some(&gitea));
+        let filing = SrFiling::new(&obs, &dry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -4144,8 +4138,8 @@ mod tests {
     }
 
     #[test]
-    fn file_live_without_gitea_client_files_as_before() {
-        // No Gitea client wired in: the check is off and the filing
+    fn file_live_without_scm_head_files_as_before() {
+        // No SCM head reader wired in: the check is off and the filing
         // reads nothing extra — the canned source meta is never
         // requested, so a git-backed source files exactly as before.
         let http = FakeHttp::new()
@@ -4174,28 +4168,162 @@ mod tests {
     }
 
     #[test]
-    fn file_live_missing_obsinfo_refuses() {
-        // A git-backed source with no `_scmsync.obsinfo` on the OBS
-        // side has not synced yet: refuse, do not file blind. The
-        // expected head is resolved first, so the branch read runs
-        // before the missing obsinfo refuses.
+    fn file_live_scm_head_resolver_stays_unresolved_for_obs_native_source() {
+        // No `<scmsync>` on the source: the resolver is never
+        // called, so a resolver that would fail still files — the
+        // laziness the CLI wiring relies on.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/science/gsl/_meta",
+                "<package name=\"gsl\" project=\"science\"></package>",
+            )
+            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let resolved = Cell::new(false);
+        let resolver = |_scmsync: &str| -> Result<Option<String>, GeectlError> {
+            resolved.set(true);
+            Ok(Some(GSL_HEAD.to_string()))
+        };
+        let filing = SrFiling::new(&obs, &dry).with_scm_head_resolver(Some(&resolver));
+        assert_eq!(
+            filing.file(&git_backed_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+            })
+        );
+        assert!(!resolved.get());
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_scm_head_resolver_resolves_for_git_backed_source() {
+        // The source is git-backed: the resolver runs after the
+        // source meta says `<scmsync>`, and the stale source
+        // refuses — the resolver ran, and the filing read only OBS
+        // plus the resolver's head.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
             )
             .with_get(
-                "https://src.opensuse.org/api/v1/repos/adamm/gsl/branches/factory",
-                &freshness_branch_json("factory", GSL_HEAD),
+                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
+                &gsl_obsinfo(GSL_HEAD),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let resolved = Cell::new(false);
+        let resolver = |_scmsync: &str| -> Result<Option<String>, GeectlError> {
+            resolved.set(true);
+            Ok(Some(OTHER_HEAD.to_string()))
+        };
+        let filing = SrFiling::new(&obs, &dry).with_scm_head_resolver(Some(&resolver));
+        let err = filing.file(&git_backed_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit science/gsl to devel:languages:python/gsl: the OBS side has not synced the git head yet"
+            ),
+            "{}",
+            err.context
+        );
+        assert!(resolved.get());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_scm_head_resolver_without_head_files_as_before() {
+        // The resolver resolves to no head: the check is off and
+        // the filing reads nothing extra — a git-backed source files
+        // exactly as before.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/science/gsl/_meta",
+                gsl_source_meta(),
+            )
+            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let resolver = |_scmsync: &str| -> Result<Option<String>, GeectlError> { Ok(None) };
+        let filing = SrFiling::new(&obs, &dry).with_scm_head_resolver(Some(&resolver));
+        assert_eq!(
+            filing.file(&git_backed_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+            })
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_scm_head_resolver_error_fails_the_filing() {
+        // The source is git-backed and the resolver fails: the
+        // filing fails with that error — the git-backed half of
+        // the malformed-config rule — before any obsinfo read and
+        // before anything is filed.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            gsl_source_meta(),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let resolved = Cell::new(false);
+        let resolver = |_scmsync: &str| -> Result<Option<String>, GeectlError> {
+            resolved.set(true);
+            Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "GEECTL_GITEA_URL: endpoint URL must not contain '?' or '#'".to_string(),
+            ))
+        };
+        let filing = SrFiling::new(&obs, &dry).with_scm_head_resolver(Some(&resolver));
+        let err = filing.file(&git_backed_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("GEECTL_GITEA_URL"), "{}", err.context);
+        assert!(resolved.get());
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
+                true
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_missing_obsinfo_refuses() {
+        // A git-backed source with no `_scmsync.obsinfo` on the OBS
+        // side has not synced yet: refuse, do not file blind. The
+        // expected head resolves first, before the missing obsinfo
+        // refuses.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/science/gsl/_meta",
+                gsl_source_meta(),
             )
             .with_get_error(
                 "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = freshness_gitea_client(&http);
+        let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry).with_gitea(Some(&gitea));
+        let filing = SrFiling::new(&obs, &dry).with_scm_head(Some(&head));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -4211,26 +4339,21 @@ mod tests {
     #[test]
     fn file_live_obsinfo_without_commit_refuses() {
         // An obsinfo body with no `commit:` line names no synced
-        // commit: refuse, do not file blind. The expected head is
-        // resolved first, so the branch read runs before the
-        // commit-less obsinfo refuses.
+        // commit: refuse, do not file blind. The expected head
+        // resolves first, before the commit-less obsinfo refuses.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
             )
             .with_get(
-                "https://src.opensuse.org/api/v1/repos/adamm/gsl/branches/factory",
-                &freshness_branch_json("factory", GSL_HEAD),
-            )
-            .with_get(
                 "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                 "mtime: 1774534342\nurl: https://src.opensuse.org/adamm/gsl.git\nrevision: factory\n",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = freshness_gitea_client(&http);
+        let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry).with_gitea(Some(&gitea));
+        let filing = SrFiling::new(&obs, &dry).with_scm_head(Some(&head));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -4291,9 +4414,9 @@ mod tests {
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = freshness_gitea_client(&http);
+        let head = freshness_scm_head(pin);
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry).with_gitea(Some(&gitea));
+        let filing = SrFiling::new(&obs, &dry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -5538,7 +5661,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                "decision: no Gitea client wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
+                "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: no open submit request targets foo; filing".to_string()
             ]
@@ -5581,7 +5704,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                "decision: no Gitea client wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
+                "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: filing for foo; superseding open submit request(s) 1398492 with the new request"
                     .to_string()

@@ -10,11 +10,9 @@
 //! The commit path is intended to reuse `service_state` as its
 //! settlement read.
 
-use super::build_url;
 use super::parse_status_code;
 use super::parse_status_ok;
 use super::tag_attr;
-use super::valid_obs_name;
 use super::DirectoryListing;
 use super::DryRun;
 use super::ObsClient;
@@ -22,6 +20,8 @@ use super::ServiceState;
 use crate::debug::{format_body_preview, strip_terminal_controls};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs_name::valid_obs_name;
+use crate::url::build_url;
 use crate::xml::find_tag_end;
 use crate::xml::xml_child_elements;
 use crate::xml::xml_direct_comments;

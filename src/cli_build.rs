@@ -49,11 +49,12 @@ use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debu
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::obs::{
-    parse_build_log_url, results_across_instances, valid_obs_filename, valid_obs_name, BinaryFile,
+    parse_build_log_url, results_across_instances, valid_obs_filename, BinaryFile,
     BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildResults, DryRun, ExtDependency, FileInfo,
     InstanceBuildResults, JobHistoryEntry, JobStatus, ObsClient, PackageDeps, ProvidedBy,
     Repository, ResultsQuery, WipeBinariesOptions, WipeCode,
 };
+use crate::obs_name::valid_obs_name;
 use clap::{Args, Subcommand};
 use fs2::FileExt;
 use serde_json::{json, Value};

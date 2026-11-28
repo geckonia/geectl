@@ -251,6 +251,157 @@ pub(crate) fn is_credential_name(name: &str) -> bool {
     .any(|candidate| normalized.contains(candidate))
 }
 
+/// Build a request URL from a base, path segments, and query pairs,
+/// using the encoders in this module. Segments are encoded as exactly
+/// one element each; query pairs as `name=value`.
+pub(crate) fn build_url(base: &str, segments: &[&str], query: &[(&str, &str)]) -> String {
+    let mut url = base.trim_end_matches('/').to_string();
+    for segment in segments {
+        url.push('/');
+        url.push_str(&encode_path_segment(segment));
+    }
+    if !query.is_empty() {
+        url.push('?');
+        for (i, (name, value)) in query.iter().enumerate() {
+            if i > 0 {
+                url.push('&');
+            }
+            url.push_str(&encode_query_value(name));
+            url.push('=');
+            url.push_str(&encode_query_value(value));
+        }
+    }
+    url
+}
+
+/// True when the authority's `:port`, if present, is a decimal port
+/// number (0-65535). A port is never anything else: `api.opensuse.org:abc`
+/// names no server, and today it sails through validation only to fail
+/// at the first request inside the transport, with a transport error
+/// instead of the bare-base message. Neither downstream check looks at
+/// the port — `UrlBuilder::new` checks scheme and host only, and
+/// `is_loopback_url` classifies the host and ignores the port — so this
+/// is the one place that can reject it early. An empty port
+/// (`api.opensuse.org:`) stays accepted: it means the default port.
+fn port_is_valid(authority: &str) -> bool {
+    // The port separator is the `:` after the closing bracket of a
+    // bracketed host, or the first `:` of a bare host (a bare host
+    // carries no `:` of its own).
+    let after_host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[end + 1..],
+            // Unterminated bracket: the bracket check rejects the
+            // authority; this check has nothing to say about it.
+            None => return true,
+        }
+    } else {
+        match authority.find(':') {
+            Some(pos) => &authority[pos..],
+            None => return true,
+        }
+    };
+    let Some(port) = after_host.strip_prefix(':') else {
+        return true;
+    };
+    port.is_empty()
+        || (port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u32>().is_ok_and(|p| p <= 65535))
+}
+
+/// True when `authority` is a bare authority: non-empty, with no path,
+/// query, fragment, userinfo, whitespace, or control character, and with
+/// a non-empty host. A control character is not whitespace (`\x01`,
+/// `\x7f`), so the whitespace check alone lets one through into a base
+/// URL that is then string-concatenated into every request URL.
+/// The authority ends at the first `/`, `?`, or `#`; an `@` inside it
+/// is userinfo, which a base must never carry (credentials belong in
+/// `Credentials`, not in the URL). An authority starting with `:` or
+/// `[]` carries no host at all. A bracketed host is only a bracketed
+/// host if the closing bracket is followed by the end of the authority
+/// or a `:port`: without that, `[::1]evil.com` is not a host at all.
+/// A `:port`, when present, must be a decimal port number (see
+/// `port_is_valid`).
+pub(crate) fn is_bare_authority(authority: &str) -> bool {
+    !authority.is_empty()
+        && !authority.contains(['/', '?', '#', '@'])
+        && !authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && !authority.starts_with(':')
+        && !authority.starts_with("[]")
+        && (!authority.starts_with('[')
+            || match authority.find(']') {
+                Some(end) => {
+                    let rest = &authority[end + 1..];
+                    rest.is_empty() || rest.starts_with(':')
+                }
+                None => false,
+            })
+        && port_is_valid(authority)
+}
+
+/// Strip what does not change which instance an authority names:
+/// userinfo (`user@host`) and the scheme's default port
+/// (`:443` for https, `:80` for http). A non-default port is
+/// kept — it names a different instance.
+pub(crate) fn normalize_authority(authority: &str, scheme: &str) -> String {
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, after)| after)
+        .unwrap_or(authority);
+    let default_port = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    hostport
+        .strip_suffix(default_port)
+        .unwrap_or(hostport)
+        .to_string()
+}
+
+/// Normalize a repo URL the way the scmsync URL parser does, so the
+/// prefix search and the parse cannot disagree on what names a
+/// repo: strip a `git+` scheme prefix, strip userinfo and the
+/// scheme's default port from the authority, strip a trailing
+/// `.git` and trailing slashes from the path. The scheme must be
+/// https (or http for a test instance); anything else is not a
+/// repo URL this client can name.
+pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
+    let invalid = |reason: &str| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid repo URL {url:?}: {reason}"),
+        )
+    };
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| invalid("no scheme"))?;
+    let scheme = scheme.strip_prefix("git+").unwrap_or(scheme);
+    if scheme != "https" && scheme != "http" {
+        return Err(invalid(
+            "the scheme must be https (or http for a test instance)",
+        ));
+    }
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or_else(|| invalid("no host/path"))?;
+    if authority.is_empty() {
+        return Err(invalid("no host"));
+    }
+    // Userinfo and the scheme's default port do not change which
+    // instance the URL names, so both are stripped before the
+    // authority is compared — the same strip the parse applies.
+    let authority = normalize_authority(authority, scheme);
+    // Strip a trailing `.git` from the path, like the server, and
+    // trailing slashes, which the parse ignores when it splits the
+    // path into segments.
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return Err(invalid("no host/path"));
+    }
+    Ok(format!("{scheme}://{authority}/{path}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +621,67 @@ mod tests {
             "/source/foo"
         );
         assert_eq!(url_path("https://api.opensuse.org"), "/");
+    }
+
+    #[test]
+    fn normalize_repo_url_matches_the_parse() {
+        // Every spelling the parse accepts normalises to the same
+        // repo URL the prefix search sends.
+        for spelling in [
+            "https://src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org/pool/systemd.git",
+            "git+https://src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org:443/pool/systemd",
+            "https://fbui@src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org/pool/systemd/",
+        ] {
+            assert_eq!(
+                normalize_repo_url(spelling).unwrap(),
+                "https://src.opensuse.org/pool/systemd",
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            normalize_repo_url("https://src.opensuse.org:8443/pool/systemd").unwrap(),
+            "https://src.opensuse.org:8443/pool/systemd"
+        );
+        for invalid in [
+            "pool/systemd",
+            "ssh://git@src.opensuse.org/pool/systemd",
+            "https:///pool/systemd",
+        ] {
+            assert!(normalize_repo_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn bare_authority_rejects_whitespace_and_empty_host() {
+        assert!(is_bare_authority("api.opensuse.org"));
+        assert!(is_bare_authority("127.0.0.1:3000"));
+        assert!(is_bare_authority("[::1]:3000"));
+        assert!(is_bare_authority("[::1]"));
+        assert!(is_bare_authority("[::1]:8080"));
+        // Whitespace anywhere in the authority is not a host.
+        assert!(!is_bare_authority("api.opensuse.org "));
+        assert!(!is_bare_authority("api .opensuse.org"));
+        assert!(!is_bare_authority("api\t.opensuse.org"));
+        // An empty host: a bare port, or empty brackets.
+        assert!(!is_bare_authority(":3000"));
+        assert!(!is_bare_authority("[]"));
+        assert!(!is_bare_authority("[]:3000"));
+        // An unterminated or spoofed bracketed host is not a host.
+        assert!(!is_bare_authority("["));
+        assert!(!is_bare_authority("[::1"));
+        assert!(!is_bare_authority("[::1]evil.com"));
+        assert!(!is_bare_authority(""));
+        // A port, when present, is a decimal port number.
+        assert!(is_bare_authority("api.opensuse.org:443"));
+        assert!(is_bare_authority("api.opensuse.org:65535"));
+        // An empty port means the default port: accepted, as before.
+        assert!(is_bare_authority("api.opensuse.org:"));
+        assert!(!is_bare_authority("api.opensuse.org:abc"));
+        assert!(!is_bare_authority("api.opensuse.org:80x"));
+        assert!(!is_bare_authority("api.opensuse.org:99999"));
+        assert!(!is_bare_authority("[::1]:abc"));
     }
 }

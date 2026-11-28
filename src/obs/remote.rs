@@ -1,7 +1,6 @@
 use super::build::xml_attr;
 use super::build::xml_split_element;
 use super::build_link_meta;
-use super::build_url;
 use super::common::parse_obsinfo_commit;
 use super::element_text;
 use super::elements;
@@ -16,7 +15,6 @@ use super::single_element_text;
 use super::tag_attr;
 use super::valid_obs_filename;
 use super::valid_obs_filename_for_delete;
-use super::valid_obs_name;
 use super::AddChannelsOptions;
 use super::AddContainersOptions;
 use super::AggregateOptions;
@@ -62,7 +60,9 @@ use crate::auth::Credentials;
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs_name::valid_obs_name;
 use crate::text::decode_legacy_text;
+use crate::url::build_url;
 use crate::xml::find_attr;
 use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
@@ -4035,7 +4035,7 @@ impl<'a> ObsClient<'a> {
         // userinfo, default ports, a trailing `.git` — so a stored
         // spelling the parser accepts is found by the search too,
         // instead of resolving to Skipped after the merge.
-        let repo_url = crate::gitea::normalize_repo_url(repo_url)?;
+        let repo_url = crate::url::normalize_repo_url(repo_url)?;
         let repo_url = validate_search_term(&repo_url)?;
         if !self.has_auth() {
             return Err(GeectlError::new(

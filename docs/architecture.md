@@ -21,6 +21,8 @@ The library modules:
 | `obs` | The OBS operations (devel lookup, open-SR check, SR filing, superseding, branch cleanup, request read/act — see below). |
 | `debug` | The debug channel (one coherent `--debug` stream on stderr). |
 | `xml` | Minimal XML document editing for the small documents rewritten in place (`_meta`, `_link`). |
+| `branch_marker` | The branch marker line a git-backed branch writes into its test project's description, and its parse. |
+| `obs_name` | The OBS project/package name rule. |
 
 
 ## CLI topology
@@ -95,7 +97,7 @@ The server's error body is parsed with the same hardened XML parser as everythin
 
 ## The URL builder (`src/url.rs`)
 
-There is exactly one place that builds URLs, and one encoder per context:
+There is exactly one place that builds URLs, and one encoder per context: the request-URL builder (`build_url`), the bare-authority check, and the repo-URL normaliser live here too, so the OBS and Gitea clients build their URLs through them, never inline.
 Path segments are encoded with an empty safe set except `:` (the OBS `project:package` separator). `/` is always encoded, and segments pass through exactly — a segment containing `/` becomes one encoded element (`%2F`).
 Query values use the query encoder, where `+` is encoded (`%2B`) because a query string decodes `+` as a space.
 Query pairs go through the encoder.
@@ -178,7 +180,7 @@ expression), and `ReviewTarget` (who a review is asked of).
 Behaviour rules (from the openSUSE packaging guide):
 
 A submit request targets the DEVEL project, or Factory from the recorded devel project and package — or, when the target records no devel project at all, from the source as given, with the output naming the change-devel command that records the source as the devel (a home/branch source names no proposed devel): a Factory target is verified live at filing against the target package meta.
-A live filing from a git-backed source verifies the source is current first: the OBS side must carry the git head, read once from the source `_scmsync.obsinfo` against the Gitea branch head. A stale source, a missing obsinfo, or an obsinfo with no `commit:` refuses the filing, naming both SHAs and the remedy (wait for the git→OBS sync and retry); a scmsync URL on another Gitea host refuses too. The check is live-only — a dry-run plan still prints "would file" — and off with no Gitea token configured, in which case the filing proceeds exactly as before and the skip is recorded on the debug channel. The Gitea client resolves lazily, after the source meta says `<scmsync>`, so a malformed `gitea_url`/instance config fails only a git-backed filing, never an OBS-native one.
+A live filing from a git-backed source verifies the source is current first: the OBS side must carry the git head, read once from the source `_scmsync.obsinfo` against the Gitea branch head. A stale source, a missing obsinfo, or an obsinfo with no `commit:` refuses the filing, naming both SHAs and the remedy (wait for the git→OBS sync and retry); a scmsync URL on another Gitea host refuses too. The check is live-only — a dry-run plan still prints "would file" — and off with no Gitea token configured, in which case the filing proceeds exactly as before and the skip is recorded on the debug channel. The expected head resolves lazily, through the resolver the CLI wires, after the source meta says `<scmsync>`, so a malformed `gitea_url`/instance config fails only a git-backed filing, never an OBS-native one.
 Regular flow: Home -> devel -> Factory -> updates. Devel projects have maintainers and owners, and they are allowed to skip the home step: Devel -> Factory -> updates. That is the legitimate path — the devel project's maintainers and owners work in devel directly and submit straight to Factory. The develprj check exists because only the devel project may submit to Factory when one is recorded; with none recorded the submit proceeds and names the fix.
 Filing supersedes the open submit requests for the payload's hop — the same source and target — from the authenticated user. `SrFiling::file` files the new request first, then supersedes each open one for that hop with it; the supersede is unconditional within the hop — a second filing at the same head files and supersedes again. An open request for the same package from another source, or aimed at another target, stays open. The open-request check is also available on its own as `ObsClient::has_open_sr`.
 The SR description follows the guide's message format: one headline of at most 160 characters of prose, then `- ` lines for staging, needs, and rebuilds. The library validates the description is non-empty; the headline shape is the caller's responsibility.

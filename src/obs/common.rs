@@ -7,8 +7,7 @@ use super::RevisionSpec;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
-use crate::url::encode_path_segment;
-use crate::url::encode_query_value;
+use crate::url::is_bare_authority;
 use crate::url::UrlBuilder;
 use crate::xml::find_tag_end;
 use crate::xml::xml_attr_blank;
@@ -21,21 +20,6 @@ pub const OBS_API_BASE: &str = "https://api.opensuse.org";
 
 /// The Factory project: the devel lookup starts here.
 pub const FACTORY_PROJECT: &str = "openSUSE:Factory";
-
-/// True when `name` is a valid OBS package or project name
-/// (`[A-Za-z0-9_.+-:]`, and not `.` or `..`). Anything else is
-/// rejected rather than quoted into a URL or an XPath literal, where
-/// a `/`, `?`, or quote would rewrite the request — and so would a
-/// dot-segment, which a front end normalizes away even when
-/// percent-encoded.
-pub fn valid_obs_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
-}
 
 /// Map a permission-denied error from a maintenance branch or a
 /// maintenance-incident filing to an error naming the `:Update`
@@ -153,29 +137,6 @@ pub(crate) fn parse_obsinfo_commit(body: &str) -> Option<String> {
     })
 }
 
-/// Build a request URL from a base, path segments, and query pairs,
-/// using the encoders from `url.rs`. Segments are encoded as exactly
-/// one element each; query pairs as `name=value`.
-pub(crate) fn build_url(base: &str, segments: &[&str], query: &[(&str, &str)]) -> String {
-    let mut url = base.trim_end_matches('/').to_string();
-    for segment in segments {
-        url.push('/');
-        url.push_str(&encode_path_segment(segment));
-    }
-    if !query.is_empty() {
-        url.push('?');
-        for (i, (name, value)) in query.iter().enumerate() {
-            if i > 0 {
-                url.push('&');
-            }
-            url.push_str(&encode_query_value(name));
-            url.push('=');
-            url.push_str(&encode_query_value(value));
-        }
-    }
-    url
-}
-
 /// Validate an OBS API base URL. It must be a bare `https://` URL
 /// (scheme plus authority, no path, query, fragment, or userinfo)
 /// with a host (the production API), or a bare `http://` URL on a
@@ -219,72 +180,6 @@ pub(crate) fn validate_base(base: &str) -> Result<(), GeectlError> {
             "OBS base URL must be https:// (or http:// loopback for a test instance)",
         ))
     }
-}
-
-/// True when the authority's `:port`, if present, is a decimal port
-/// number (0-65535). A port is never anything else: `api.opensuse.org:abc`
-/// names no server, and today it sails through validation only to fail
-/// at the first request inside the transport, with a transport error
-/// instead of the bare-base message. Neither downstream check looks at
-/// the port — `UrlBuilder::new` checks scheme and host only, and
-/// `is_loopback_url` classifies the host and ignores the port — so this
-/// is the one place that can reject it early. An empty port
-/// (`api.opensuse.org:`) stays accepted: it means the default port.
-fn port_is_valid(authority: &str) -> bool {
-    // The port separator is the `:` after the closing bracket of a
-    // bracketed host, or the first `:` of a bare host (a bare host
-    // carries no `:` of its own).
-    let after_host = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => &authority[end + 1..],
-            // Unterminated bracket: the bracket check rejects the
-            // authority; this check has nothing to say about it.
-            None => return true,
-        }
-    } else {
-        match authority.find(':') {
-            Some(pos) => &authority[pos..],
-            None => return true,
-        }
-    };
-    let Some(port) = after_host.strip_prefix(':') else {
-        return true;
-    };
-    port.is_empty()
-        || (port.chars().all(|c| c.is_ascii_digit())
-            && port.parse::<u32>().is_ok_and(|p| p <= 65535))
-}
-
-/// True when `authority` is a bare authority: non-empty, with no path,
-/// query, fragment, userinfo, whitespace, or control character, and with
-/// a non-empty host. A control character is not whitespace (`\x01`,
-/// `\x7f`), so the whitespace check alone lets one through into a base
-/// URL that is then string-concatenated into every request URL.
-/// The authority ends at the first `/`, `?`, or `#`; an `@` inside it
-/// is userinfo, which a base must never carry (credentials belong in
-/// `Credentials`, not in the URL). An authority starting with `:` or
-/// `[]` carries no host at all. A bracketed host is only a bracketed
-/// host if the closing bracket is followed by the end of the authority
-/// or a `:port`: without that, `[::1]evil.com` is not a host at all.
-/// A `:port`, when present, must be a decimal port number (see
-/// `port_is_valid`).
-pub(crate) fn is_bare_authority(authority: &str) -> bool {
-    !authority.is_empty()
-        && !authority.contains(['/', '?', '#', '@'])
-        && !authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        && !authority.starts_with(':')
-        && !authority.starts_with("[]")
-        && (!authority.starts_with('[')
-            || match authority.find(']') {
-                Some(end) => {
-                    let rest = &authority[end + 1..];
-                    rest.is_empty() || rest.starts_with(':')
-                }
-                None => false,
-            })
-        && port_is_valid(authority)
 }
 
 /// Extract the `matches` count from an OBS search response
@@ -1137,23 +1032,6 @@ pub(crate) fn meta_envelope<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn valid_obs_name_accepts_and_rejects() {
-        assert!(valid_obs_name("python3-requests"));
-        assert!(valid_obs_name("foo:bar"));
-        assert!(valid_obs_name("gcc-c++"));
-        assert!(!valid_obs_name(""));
-        assert!(!valid_obs_name("foo/bar"));
-        assert!(!valid_obs_name("foo?x=1"));
-        assert!(!valid_obs_name("foo' or '1'='1"));
-        // Dot-segments: a front end normalizing `/source/prj/.` to
-        // `/source/prj/` would aim a package operation at the project.
-        assert!(!valid_obs_name("."));
-        assert!(!valid_obs_name(".."));
-        assert!(valid_obs_name("..."));
-        assert!(valid_obs_name("15.6"));
-    }
 
     #[test]
     fn map_maintenance_permission_denied_names_update_fallback_on_auth_failed() {
