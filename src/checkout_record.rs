@@ -79,6 +79,71 @@ pub struct FileMtime {
     pub nanos: u32,
 }
 
+/// The base a checkout stands on: an OBS revision with its source
+/// md5, or a git head SHA. One value, one meaning, on both
+/// backends — no field whose meaning depends on a sibling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base {
+    /// An OBS revision: the revision number and its source md5.
+    Obs { rev: String, srcmd5: String },
+    /// A git head SHA.
+    Git { head: String },
+}
+
+impl Base {
+    /// The OBS revision and source md5, when this is an OBS base.
+    pub fn as_obs(&self) -> Option<(&str, &str)> {
+        match self {
+            Base::Obs { rev, srcmd5 } => Some((rev, srcmd5)),
+            Base::Git { .. } => None,
+        }
+    }
+
+    /// The git head SHA, when this is a git base.
+    pub fn as_git(&self) -> Option<&str> {
+        match self {
+            Base::Obs { .. } => None,
+            Base::Git { head } => Some(head),
+        }
+    }
+
+    /// The backend this base belongs to: an OBS base is
+    /// OBS-native, a git base is git-backed. The one place the
+    /// backend/base tie is stated, so a record never pairs them
+    /// across kinds.
+    pub fn backend(&self) -> Backend {
+        match self {
+            Base::Obs { .. } => Backend::Obs,
+            Base::Git { .. } => Backend::Git,
+        }
+    }
+
+    /// The base as one JSON object: `{"kind": "obs", "rev", "srcmd5"}`
+    /// or `{"kind": "git", "head"}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Base::Obs { rev, srcmd5 } => serde_json::json!({
+                "kind": "obs",
+                "rev": rev,
+                "srcmd5": srcmd5,
+            }),
+            Base::Git { head } => serde_json::json!({
+                "kind": "git",
+                "head": head,
+            }),
+        }
+    }
+
+    /// The base as one short string for human-facing text: the
+    /// revision number for an OBS base, the head SHA for a git one.
+    pub fn display(&self) -> &str {
+        match self {
+            Base::Obs { rev, .. } => rev,
+            Base::Git { head } => head,
+        }
+    }
+}
+
 /// One checked-out package: its root, its coordinates, and its base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkingCopy {
@@ -92,11 +157,8 @@ pub struct WorkingCopy {
     pub apiurl: String,
     /// The backend kind.
     pub backend: Backend,
-    /// The base revision: the OBS revision number, or the pushed
-    /// head SHA for a git-backed checkout.
-    pub base_rev: String,
-    /// The base source md5. Empty for a git-backed checkout.
-    pub base_srcmd5: String,
+    /// The base the checkout stands on.
+    pub base: Base,
     /// The files' mtimes as of the last base move, sorted by
     /// name. Empty for a checkout recorded before mtimes existed.
     pub mtimes: Vec<FileMtime>,
@@ -127,9 +189,9 @@ impl WorkingCopy {
     /// an OBS-native checkout, the recorded head SHA for a
     /// git-backed one.
     pub fn base_commit(&self) -> Result<String, GeectlError> {
-        match self.backend {
-            Backend::Obs => root_commit(&self.root),
-            Backend::Git => Ok(self.base_rev.clone()),
+        match &self.base {
+            Base::Obs { .. } => root_commit(&self.root),
+            Base::Git { head } => Ok(head.clone()),
         }
     }
 
@@ -260,14 +322,23 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
         None => Vec::new(),
         Some(encoded) => decode_mtimes(&encoded)?,
     };
+    // The record keeps the base as two keys (`base-rev` /
+    // `base-srcmd5`); the struct reads them as one base: an OBS
+    // revision with its md5, or a git head SHA.
+    let base = match backend {
+        Backend::Obs => Base::Obs {
+            rev: base_rev,
+            srcmd5: base_srcmd5,
+        },
+        Backend::Git => Base::Git { head: base_rev },
+    };
     let mut working_copy = WorkingCopy {
         root: dir.to_path_buf(),
         project,
         package,
         apiurl,
         backend,
-        base_rev,
-        base_srcmd5,
+        base,
         mtimes,
         scmsync_url: git_config_get(dir, "scmsync-url")?,
         scmsync_branch: git_config_get(dir, "scmsync-branch")?.filter(|branch| !branch.is_empty()),
@@ -284,13 +355,12 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
                 "the working copy root commit is not a geectl base commit",
             )
         })?;
-        if rev != working_copy.base_rev || srcmd5 != working_copy.base_srcmd5 {
+        if working_copy.base.as_obs() != Some((rev.as_str(), srcmd5.as_str())) {
             if heal {
                 git_config_set(dir, "base-rev", &rev)?;
                 git_config_set(dir, "base-srcmd5", &srcmd5)?;
             }
-            working_copy.base_rev = rev;
-            working_copy.base_srcmd5 = srcmd5;
+            working_copy.base = Base::Obs { rev, srcmd5 };
         }
     }
     Ok(working_copy)
