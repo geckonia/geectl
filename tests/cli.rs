@@ -7060,6 +7060,55 @@ fn pull_request_help_lists_the_subcommands() {
 }
 
 #[test]
+fn pull_request_search_gitea_skipped_read_back_goes_to_stderr() {
+    // A Gitea search item whose read-back 404s is skipped, not
+    // fatal: the JSON payload carries it under `skipped_items`
+    // and one `skipped: <reference>: <error>` line goes to
+    // stderr, never to stdout.
+    let issue = r#"{"number": 7, "user": {"login": "alice"}, "title": "change_review_state", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "alice/foo"}}"#;
+    let search_body = format!("[{issue}]");
+    let (gitea_addr, _rx) = serve_routes_queued(
+        "application/json",
+        &[
+            (
+                "GET",
+                "/api/v1/repos/issues/search",
+                &[(200, search_body.as_str())],
+            ),
+            ("GET", "/api/v1/repos/alice/foo/pulls/7", &[(404, "")]),
+        ],
+    );
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["pull-request", "search", "--backend", "gitea"])
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["count"], 0);
+    assert_eq!(value["pull_requests"].as_array().unwrap().len(), 0);
+    let skipped = value["skipped_items"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["kind"], "not_found");
+    assert!(
+        !stdout.contains("skipped:"),
+        "skipped read-backs are stderr diagnostics, never stdout text:\n{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("skipped: gitea:alice/foo#7:"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn top_help_lists_the_pull_request_group() {
     let out = geectl().arg("--help").output().unwrap();
     assert!(out.status.success());

@@ -819,7 +819,10 @@ impl PullRequestSearch {
 /// The result of a pull-request search: the summaries, plus which
 /// arms ran and which were skipped for missing credentials — a
 /// partial result names the arm it did not read, so no caller
-/// re-derives the skip from the credential state.
+/// re-derives the skip from the credential state. The global Gitea
+/// search also names the items it skipped when their read-back
+/// failed as not-found, so a deleted pull request never fails the
+/// search silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestSearchResult {
     /// The pull requests found, OBS first then Gitea.
@@ -828,6 +831,25 @@ pub struct PullRequestSearchResult {
     pub searched: Vec<PullRequestBackend>,
     /// The in-scope arms skipped for missing credentials.
     pub skipped: Vec<PullRequestBackend>,
+    /// The global-search items skipped on a failed read-back, in
+    /// search order, each with the error that skipped it.
+    pub skipped_items: Vec<SkippedSearchItem>,
+}
+
+/// One global-search item skipped on a failed read-back: the
+/// reference the search answer carried, and the error that
+/// skipped it. The kind stays structured — the error is never
+/// reduced to a bare string — so a caller can tell a deleted
+/// pull request from a failure that should have aborted the
+/// search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedSearchItem {
+    /// The skipped pull request.
+    pub reference: PullRequestRef,
+    /// The kind of the error that skipped it.
+    pub kind: ErrorKind,
+    /// Why the read-back failed.
+    pub error: String,
 }
 
 /// What to file: a submit request or a Gitea pull request. The
@@ -1057,6 +1079,14 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
+    /// The read-back cap on the global Gitea search: past this
+    /// many read-backs the search fails naming the search to
+    /// narrow instead of reading every surviving item back one
+    /// by one. The verified searches read back a handful of
+    /// items, so 1000 leaves wide headroom while bounding the
+    /// worst case to 1000 sequential reads.
+    const GITEA_SEARCH_READ_BACK_CAP: usize = 1000;
+
     /// Search pull requests as the list shape. With no backend
     /// both arms run, OBS first then Gitea; a backend scopes the
     /// search to that arm. An arm without credentials is skipped:
@@ -1146,6 +1176,7 @@ impl<'a> PullRequestClient<'a> {
         }
         let mut summaries = Vec::new();
         let mut searched = Vec::new();
+        let mut skipped_items = Vec::new();
         let skipped: Vec<PullRequestBackend> = in_scope
             .iter()
             .copied()
@@ -1184,6 +1215,7 @@ impl<'a> PullRequestClient<'a> {
                         .collect::<Result<Vec<_>, _>>()?,
                     _ => {
                         let mut items = Vec::new();
+                        let mut read_backs = 0usize;
                         for issue in &gitea.pr_search_scoped(
                             wire,
                             query.creator.as_deref(),
@@ -1207,7 +1239,32 @@ impl<'a> PullRequestClient<'a> {
                             else {
                                 unreachable!("a Gitea issue-search item always builds a Gitea ref");
                             };
-                            let pr = gitea.pr_get(&owner, &repo, number)?;
+                            if read_backs >= Self::GITEA_SEARCH_READ_BACK_CAP {
+                                return Err(GeectlError::new(
+                                    ErrorKind::SearchTooBroad,
+                                    format!(
+                                        "the global Gitea search read back more than {} pull requests; narrow the search (a creator, a reviewer, a repo, or a state) and retry",
+                                        Self::GITEA_SEARCH_READ_BACK_CAP
+                                    ),
+                                ));
+                            }
+                            read_backs += 1;
+                            let pr = match gitea.pr_get(&owner, &repo, number) {
+                                Ok(pr) => pr,
+                                Err(err) if err.kind() == ErrorKind::NotFound => {
+                                    skipped_items.push(SkippedSearchItem {
+                                        reference: PullRequestRef::Gitea {
+                                            owner: owner.clone(),
+                                            repo: repo.clone(),
+                                            number,
+                                        },
+                                        kind: err.kind(),
+                                        error: err.to_string(),
+                                    });
+                                    continue;
+                                }
+                                Err(err) => return Err(err),
+                            };
                             items.push(PullRequestSummary::from_gitea(&owner, &repo, &pr)?);
                         }
                         items
@@ -1231,6 +1288,7 @@ impl<'a> PullRequestClient<'a> {
             summaries,
             searched,
             skipped,
+            skipped_items,
         })
     }
 
@@ -3839,6 +3897,22 @@ mod tests {
   <state name="superseded" when="2016-04-15T06:32:27" who="adrianSuSE" />
 </request>"#;
 
+    const RELEASE_REQUEST_XML: &str = r#"<request creator="alice" id="107539">
+  <action type="release">
+    <source project="home:alice" />
+    <target project="openSUSE:Maintenance" />
+  </action>
+  <state name="superseded" when="2016-04-15T06:32:27" who="alice" />
+</request>"#;
+
+    const MAINTENANCE_RELEASE_REQUEST_XML: &str = r#"<request creator="alice" id="107540">
+  <action type="maintenance_release">
+    <source project="home:alice" />
+    <target project="openSUSE:Maintenance" />
+  </action>
+  <state name="superseded" when="2016-04-15T06:32:27" who="alice" />
+</request>"#;
+
     /// A pull-request JSON body, shaped like Gitea 1.24.7 answers.
     const PR_JSON: &str = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
 
@@ -4165,6 +4239,58 @@ mod tests {
     }
 
     #[test]
+    fn search_obs_reads_a_project_only_release() {
+        // A superseded release over a whole project names no
+        // source package: the search parses it and reports the
+        // project as the source.
+        let collection =
+            format!("<collection matches=\"1\">\n{RELEASE_REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27superseded%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            states: vec![PullRequestStatus::Superseded],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].reference, PullRequestRef::Obs(107539));
+        assert_eq!(summaries[0].status, PullRequestStatus::Superseded);
+        assert_eq!(summaries[0].source.repository, "home:alice");
+        assert_eq!(summaries[0].target.repository, "openSUSE:Maintenance");
+    }
+
+    #[test]
+    fn search_obs_reads_a_project_only_maintenance_release() {
+        // A superseded maintenance release over a whole project
+        // names no source package: the search parses it and
+        // reports the project as the source.
+        let collection =
+            format!("<collection matches=\"1\">\n{MAINTENANCE_RELEASE_REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27superseded%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            states: vec![PullRequestStatus::Superseded],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].reference, PullRequestRef::Obs(107540));
+        assert_eq!(summaries[0].status, PullRequestStatus::Superseded);
+        assert_eq!(summaries[0].source.repository, "home:alice");
+        assert_eq!(summaries[0].target.repository, "openSUSE:Maintenance");
+    }
+
+    #[test]
     fn search_obs_maps_merged_to_accepted_and_filters_creator() {
         let collection = "<collection matches=\"0\"></collection>".to_string();
         let http = FakeHttp::new().with_get(
@@ -4305,6 +4431,138 @@ mod tests {
     }
 
     #[test]
+    fn search_gitea_skips_a_failed_read_back_and_reports_it() {
+        // A read-back that fails as not-found skips that item and
+        // reports it instead of failing the whole search: the surviving
+        // item still carries its endpoints, and the skipped item
+        // carries the reference and the error.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50",
+                &format!(
+                    "[{}, {}]",
+                    issue_json(122, "open", false, "scarabeusiv"),
+                    issue_json(123, "open", false, "scarabeusiv"),
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/123",
+                ErrorKind::NotFound,
+            );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open, PullRequestStatus::Merged],
+            ..Default::default()
+        };
+        let result = client.search(&query).unwrap();
+        assert_eq!(result.summaries.len(), 1);
+        assert_eq!(
+            result.summaries[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "geectl".to_string(),
+                number: 122,
+            }
+        );
+        assert_eq!(result.skipped_items.len(), 1);
+        assert_eq!(
+            result.skipped_items[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "geectl".to_string(),
+                number: 123,
+            }
+        );
+        assert_eq!(result.skipped_items[0].kind, ErrorKind::NotFound);
+        assert!(
+            !result.skipped_items[0].error.is_empty(),
+            "the skipped item must carry the error: {:?}",
+            result.skipped_items[0]
+        );
+    }
+
+    #[test]
+    fn search_gitea_propagates_a_systemic_read_back_failure() {
+        // Only a not-found read-back skips: a server failure
+        // aborts the search instead of landing in `skipped_items`
+        // with exit 0 and partial results.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50",
+                &format!(
+                    "[{}, {}]",
+                    issue_json(122, "open", false, "scarabeusiv"),
+                    issue_json(123, "open", false, "scarabeusiv"),
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/123",
+                ErrorKind::ServerError,
+            );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open, PullRequestStatus::Merged],
+            ..Default::default()
+        };
+        let err = client.search(&query).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn search_gitea_read_back_stops_past_the_cap() {
+        // The global search reads each surviving item back, so
+        // the read-backs are bounded: past 1000 the search fails
+        // naming the search to narrow, and the 1001st item is
+        // never read.
+        let mut issues = Vec::new();
+        for number in 1..=1001u64 {
+            issues.push(issue_json(number, "open", false, "scarabeusiv"));
+        }
+        let mut http = FakeHttp::new();
+        for page in 1..=21u32 {
+            let start = ((page - 1) * 50) as usize;
+            let end = (start + 50).min(issues.len());
+            let url = format!(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page={page}&limit=50"
+            );
+            http = http.with_get(&url, &format!("[{}]", issues[start..end].join(", ")));
+        }
+        for number in 1..=1000u64 {
+            let url =
+                format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/{number}");
+            let pr = PR_JSON.replace("\"number\": 122", &format!("\"number\": {number}"));
+            http = http.with_get(&url, &pr);
+        }
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open, PullRequestStatus::Merged],
+            ..Default::default()
+        };
+        let err = client.search(&query).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url.contains("/pulls/"))
+                .count(),
+            1000
+        );
+    }
+
     #[test]
     fn search_gitea_stops_past_the_endpoint_page_cap() {
         // The search-endpoint read is bounded like the read-backs:
