@@ -2,6 +2,11 @@
 //! of the acceptance list runs for real in the podman build
 //! vertical's container, with real side effects.
 //!
+//! The chroot tests at the end build real packages against
+//! openSUSE:Leap:16.0 and enter the preserved build root with
+//! `build_chroot` — the real-engine coverage the stub tests
+//! cannot give.
+//!
 //! These tests are NOT part of the per-PR gate. They run only when
 //! `GEECTL_LOCAL_BUILD_LIVE=1` is set, inside the runner container
 //! (the `geectl-gate` image plus `podman`, `openssh`, and `git`,
@@ -26,7 +31,7 @@ use geectl::auth::Credentials;
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::http::{Timeout, UreqClient};
-use geectl::local_build::{LocalBuild, ServiceRunMode, ServiceRunRequest};
+use geectl::local_build::{BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRequest};
 use geectl::obs::{ObsClient, OBS_API_BASE};
 use std::collections::HashMap;
 use std::fs;
@@ -105,6 +110,37 @@ fn with_vertical<R>(f: impl FnOnce(&LocalBuild) -> R) -> R {
     let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
     let client = ObsClient::with_base_and_credentials(&http, OBS_API_BASE, Credentials::None)
         .expect("a client without credentials builds");
+    let vertical = LocalBuild::new(&client, live_cache_dir()).with_debug(Debug::disabled());
+    f(&vertical)
+}
+/// The OBS credentials for the chroot live tests, from the standard
+/// variables (the Mac wires them from oscrc; the live runner must
+/// wire them too). The `/build` reads require Basic auth, so a build
+/// cannot run anonymously — a missing credential panics, like the
+/// e2e tests panic when their live URL is missing, so a broken
+/// fixture never goes green silently.
+fn chroot_credentials() -> Credentials {
+    let username = std::env::var("GEECTL_OBS_USERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let password = std::env::var("GEECTL_OBS_PASSWORD")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    match (username, password) {
+        (Some(username), Some(password)) => Credentials::Basic { username, password },
+        _ => panic!(
+            "the chroot live tests need OBS credentials: set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD"
+        ),
+    }
+}
+
+/// Run `f` with a credentialed vertical for the chroot live tests:
+/// the `/build` reads (buildinfo) require Basic auth, so the
+/// anonymous `with_vertical` client cannot build.
+fn with_chroot_vertical<R>(f: impl FnOnce(&LocalBuild) -> R) -> R {
+    let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
+    let client = ObsClient::with_base_and_credentials(&http, OBS_API_BASE, chroot_credentials())
+        .expect("a client with OBS credentials builds");
     let vertical = LocalBuild::new(&client, live_cache_dir()).with_debug(Debug::disabled());
     f(&vertical)
 }
@@ -821,5 +857,131 @@ fn live_precommit_runs_script_in_the_container() {
             .precommit(fixture.src(), None, 3600, false)
             .expect_err("a failing pre_checkin.sh must block precommit");
         assert_eq!(err.kind(), ErrorKind::ServiceFailed);
+    });
+}
+
+/// The preserved root after a real rootless build: a minimal
+/// `hello` spec builds green against Leap 16.0, and `build_chroot`
+/// enters the actual preserved root — the shell runs, the build
+/// leftovers are there, and the built RPM is in the topdir.
+/// A real-engine test: the stub hid both the missing recipe
+/// positional and the unpatched engine mounts.
+///
+/// The package is `hello`: the `_buildinfo` read is per-package,
+/// and `hello` is the minimal package whose buildinfo resolves in
+/// Leap 16.0 (a fixture name like `geectl-e2e-hello` 404s — the
+/// package does not exist in the project).
+#[test]
+fn live_chroot_after_rootless_build() {
+    if !live_enabled() {
+        return;
+    }
+    let arch = std::env::consts::ARCH;
+    let fixture = Fixture::new("chroot-hello");
+    fs::write(
+        fixture.src().join("hello.spec"),
+        "Name:           hello\nVersion:        1.0\nRelease:        1\nSummary:        Minimal hello for the chroot e2e\nLicense:        MIT\nBuildArch:      noarch\n\n%description\nMinimal hello.\n\n%prep\n%build\n%install\nmkdir -p %{buildroot}/usr/share/doc/hello\nprintf 'hello\\n' > %{buildroot}/usr/share/doc/hello/README\n\n%files\n%dir /usr/share/doc/hello\n/usr/share/doc/hello/README\n\n%changelog\n* Sat Nov 28 2026 Test <test@example.com> - 1.0-1\n- Minimal hello for the chroot e2e.\n",
+    )
+    .expect("write the hello spec into the fixture");
+    with_chroot_vertical(|vertical| {
+        let req = BuildRequest::new(
+            fixture.src().to_path_buf(),
+            "openSUSE:Leap:16.0",
+            "standard",
+            arch,
+        );
+        let record = vertical.build(&req).expect("the hello spec builds green");
+        assert_eq!(record.verdict, "green");
+        assert!(
+            record.preserved_root_bytes.is_some(),
+            "a rootless build preserves its root"
+        );
+        let chroot = vertical
+            .build_chroot(
+                fixture.src(),
+                "openSUSE:Leap:16.0",
+                "standard",
+                arch,
+                &None,
+                &[
+                    "echo CHROOT-OK".to_string(),
+                    "test -d /home/abuild/rpmbuild/BUILD && echo LEFTOVERS-OK".to_string(),
+                    "ls /home/abuild/rpmbuild/RPMS/noarch/ | grep hello-1.0-1.noarch.rpm && echo RPM-OK"
+                        .to_string(),
+                ],
+                600,
+                false,
+            )
+            .expect("chroot enters the preserved root");
+        assert!(!chroot.dry_run);
+        let result = chroot.result.expect("a live chroot has a result");
+        assert_eq!(
+            result.exit_code, 0,
+            "chroot stdout: {}\nstderr: {}",
+            result.stdout, result.stderr
+        );
+        assert!(result.stdout.contains("CHROOT-OK"), "{}", result.stdout);
+        assert!(result.stdout.contains("LEFTOVERS-OK"), "{}", result.stdout);
+        assert!(result.stdout.contains("RPM-OK"), "{}", result.stdout);
+        assert!(
+            result.stdout.contains("hello-1.0-1.noarch.rpm"),
+            "{}",
+            result.stdout
+        );
+    });
+}
+
+/// A failed build still preserves its root: the `hello` spec exits
+/// 1 in %build, the build returns BuildFailed, and `build_chroot`
+/// enters the actual failed build's root, with its build dir
+/// leftovers. It builds against Leap 15.6 (whose `hello`
+/// buildinfo also resolves) so its root does not collide with the
+/// green test's Leap 16.0 root.
+#[test]
+fn live_chroot_after_failed_build() {
+    if !live_enabled() {
+        return;
+    }
+    let arch = std::env::consts::ARCH;
+    let fixture = Fixture::new("chroot-fail");
+    fs::write(
+        fixture.src().join("hello.spec"),
+        "Name:           hello\nVersion:        1.0\nRelease:        1\nSummary:        Failing hello for the chroot e2e\nLicense:        MIT\nBuildArch:      noarch\n\n%description\nFailing hello.\n\n%prep\n%build\nexit 1\n%install\n%files\n\n%changelog\n* Sat Nov 28 2026 Test <test@example.com> - 1.0-1\n- Failing hello for the chroot e2e.\n",
+    )
+    .expect("write the failing hello spec into the fixture");
+    with_chroot_vertical(|vertical| {
+        let req = BuildRequest::new(
+            fixture.src().to_path_buf(),
+            "openSUSE:Leap:15.6",
+            "standard",
+            arch,
+        );
+        let err = vertical.build(&req).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BuildFailed, "{err}");
+        let chroot = vertical
+            .build_chroot(
+                fixture.src(),
+                "openSUSE:Leap:15.6",
+                "standard",
+                arch,
+                &None,
+                &[
+                    "echo CHROOT-OK".to_string(),
+                    "test -d /home/abuild/rpmbuild/BUILD && echo LEFTOVERS-OK".to_string(),
+                    "ls /home/abuild/rpmbuild/BUILD".to_string(),
+                ],
+                600,
+                false,
+            )
+            .expect("chroot enters the failed build's root");
+        assert!(!chroot.dry_run);
+        let result = chroot.result.expect("a live chroot has a result");
+        assert_eq!(
+            result.exit_code, 0,
+            "chroot stdout: {}\nstderr: {}",
+            result.stdout, result.stderr
+        );
+        assert!(result.stdout.contains("CHROOT-OK"), "{}", result.stdout);
+        assert!(result.stdout.contains("LEFTOVERS-OK"), "{}", result.stdout);
     });
 }
