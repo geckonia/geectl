@@ -1247,6 +1247,14 @@ struct PrCreateRequest {
 const LIST_PAGE_SIZE: u32 = 50;
 const MAX_LIST_PAGES: u32 = 10;
 
+/// The page bound on the instance-wide pull-request search: past
+/// this many full pages the search fails as `SearchTooBroad`
+/// instead of reading unboundedly. Mirrors the OBS arm's 100-page
+/// bound on its paged re-read; 100 pages of 50 rows is 5,000
+/// issues, and the endpoint read is bounded independently of
+/// the 1,000 read-back cap.
+const GITEA_SEARCH_PAGE_CAP: u32 = 100;
+
 /// A parsed scmsync URL, following the server's
 /// `generate_scmsyncinfo` (backend `BSSrcServer/ScmsyncDB.pm`):
 /// the repo is scheme + host + path with a trailing `.git`
@@ -2968,9 +2976,10 @@ impl<'a> GiteaClient<'a> {
     /// the token owner: the server filters review requests for
     /// the authenticated user only (`review_requested`), so a
     /// reviewer naming anyone else fails as invalid input.
-    /// Paginates internally and reads every page: the search cannot
-    /// be narrowed per repo, so it returns the full list, like the
-    /// OBS arm. The
+    /// Paginates internally, bounded at `GITEA_SEARCH_PAGE_CAP`
+    /// full pages: past the bound the search fails as
+    /// `SearchTooBroad` naming the search to narrow, like the OBS
+    /// arm bounds its paged re-read. The
     /// token needs the `read:issue` scope: the server gates the
     /// issues search on it (403 without it).
     /// Search pull requests across the instance, unscoped: the
@@ -3005,10 +3014,11 @@ impl<'a> GiteaClient<'a> {
             }
             params.push(("review_requested", "true"));
         }
-        self.list_paged_unbounded::<GiteaIssue>(
+        self.list_paged_capped::<GiteaIssue>(
             &["api", "v1", "repos", "issues", "search"],
             &params,
             "pull requests on the instance",
+            GITEA_SEARCH_PAGE_CAP,
         )
     }
 
@@ -3781,14 +3791,18 @@ impl<'a> GiteaClient<'a> {
 
     /// Read every page of a paged endpoint (`page`/`limit` query)
     /// into one typed list, fetching each page through
-    /// `fetch_page`, with no bound: a page shorter than the page
-    /// size ends the list. Only the instance-wide pull-request
-    /// search uses it — that list cannot be narrowed (there is no
-    /// repo list to scope it by) and must return the full list,
-    /// like the OBS arm. Every other list uses `read_paged` and
-    /// fails past 500 entries instead of reading unboundedly.
-    fn read_paged_unbounded<T>(
+    /// `fetch_page`, bounded at `max_pages` full pages: a page
+    /// shorter than the page size ends the list, and a full page
+    /// at the bound fails as `SearchTooBroad` naming `scope` and
+    /// the search to narrow, instead of reading unboundedly or
+    /// silently truncating. The instance-wide pull-request search
+    /// uses it — its endpoint read is bounded like the read-back
+    /// cap bounds the per-item reads, and like the OBS arm bounds
+    /// its paged re-read.
+    fn read_paged_capped<T>(
         fetch_page: impl Fn(u32) -> Result<Vec<T>, GeectlError>,
+        max_pages: u32,
+        scope: &str,
     ) -> Result<Vec<T>, GeectlError> {
         let mut items = Vec::new();
         let mut page = 1;
@@ -3798,6 +3812,14 @@ impl<'a> GiteaClient<'a> {
             items.extend(page_items);
             if !full {
                 return Ok(items);
+            }
+            if page >= max_pages {
+                return Err(GeectlError::new(
+                    ErrorKind::SearchTooBroad,
+                    format!(
+                        "the search for {scope} exceeds the bounded read of {max_pages} pages of {LIST_PAGE_SIZE} rows; narrow the search (a creator, a reviewer, or a state) and retry",
+                    ),
+                ));
             }
             page += 1;
         }
@@ -3842,36 +3864,42 @@ impl<'a> GiteaClient<'a> {
     }
 
     /// Read every page of a list endpoint (`page`/`limit` query)
-    /// into one typed list, with no bound — the unbounded form of
-    /// `list_paged`. Only the instance-wide pull-request search
-    /// uses it; see `read_paged_unbounded`.
-    fn list_paged_unbounded<T>(
+    /// into one typed list, bounded at `max_pages` full pages —
+    /// the capped form of the unbounded read. Only the
+    /// instance-wide pull-request search uses it; see
+    /// `read_paged_capped`.
+    fn list_paged_capped<T>(
         &self,
         segments: &[&str],
         params: &[(&str, &str)],
         scope: &str,
+        max_pages: u32,
     ) -> Result<Vec<T>, GeectlError>
     where
         T: for<'de> Deserialize<'de>,
     {
-        Self::read_paged_unbounded(|page| {
-            let page_arg = page.to_string();
-            let limit_arg = LIST_PAGE_SIZE.to_string();
-            let mut query: Vec<(&str, &str)> = params.to_vec();
-            query.push(("page", &page_arg));
-            query.push(("limit", &limit_arg));
-            let url = build_url(&self.base, segments, &query);
-            let body = self.http.get_with(&url, &self.credentials)?;
-            let page_items: Vec<T> = serde_json::from_str::<Option<Vec<T>>>(&body)
-                .map_err(|err| {
-                    GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!("unexpected Gitea {scope} response (page {page}): {err}"),
-                    )
-                })?
-                .unwrap_or_default();
-            Ok(page_items)
-        })
+        Self::read_paged_capped(
+            |page| {
+                let page_arg = page.to_string();
+                let limit_arg = LIST_PAGE_SIZE.to_string();
+                let mut query: Vec<(&str, &str)> = params.to_vec();
+                query.push(("page", &page_arg));
+                query.push(("limit", &limit_arg));
+                let url = build_url(&self.base, segments, &query);
+                let body = self.http.get_with(&url, &self.credentials)?;
+                let page_items: Vec<T> = serde_json::from_str::<Option<Vec<T>>>(&body)
+                    .map_err(|err| {
+                        GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!("unexpected Gitea {scope} response (page {page}): {err}"),
+                        )
+                    })?
+                    .unwrap_or_default();
+                Ok(page_items)
+            },
+            max_pages,
+            scope,
+        )
     }
 
     /// Read every page of a search endpoint (`page`/`limit` query)
