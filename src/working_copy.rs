@@ -2528,37 +2528,24 @@ fn split_scmsync_url(url: &str) -> (&str, Option<&str>) {
     }
 }
 
-    let head = git(target, "rev-parse", &["HEAD"], &[])?.trim().to_string();
-    Ok(head)
-}
-/// The git-backed checkout: clone the scmsync repository. The
-/// clone's HEAD is the base. The scmsync URL and the branch its
-/// fragment names are recorded, so the checkout remembers which
-/// branch it tracks.
-fn checkout_git(
-    client: &ObsClient,
-    project: &str,
-    package: &str,
-    url: &str,
+/// Clone a git repository over http(s) into `target`, checking
+/// out `branch` when one is named, and return the cloned HEAD:
+/// the base of the checkout the caller records. Only http(s) is
+/// accepted: a `file://` URL, a local path, `ssh://` (the user's
+/// keys and agent), or `git://` would hand the clone to a
+/// transport the checkout never asked for. The refusal runs before
+/// anything is created on disk. The branch travels as
+/// `--branch=<branch>`, never as a separate argument: a
+/// server-named branch starting with `-` is a value, never an
+/// option.
+fn clone_git(
+    label: &str,
+    clone_url: &str,
+    branch: Option<&str>,
+    target: &Path,
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
-    pin: Option<&str>,
-) -> Result<WorkingCopy, GeectlError> {
-    let target = checkout_target(dir, project, package)?;
-    // The `#branch` fragment names the branch to check out, but
-    // git does not understand it: passing it to `git clone` makes
-    // the fragment part of the path, and the clone fails. Strip it
-    // and check the branch out with `--branch` instead.
-    let (clone_url, branch) = split_scmsync_url(url);
-    let mut head = clone_git("scmsync URL", clone_url, branch, &target, dir, gitea_auth)?;
-    if let Some(sha) = pin {
-        // A fresh clone has no local work to rebase: the branch
-        // moves to the pin, keeping its upstream tracking, so a
-        // later update still resolves `@{u}`.
-        refuse_when_pin_not_ancestor(&target, sha, &head)?;
-        git(&target, "reset", &["--hard", sha], &[])?;
-        head = sha.to_string();
-    }
+) -> Result<String, GeectlError> {
     if !(clone_url.starts_with("http://") || clone_url.starts_with("https://")) {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2769,9 +2756,9 @@ fn checkout_pull_request_inner(
         &client.base,
         owner,
         repo,
-        Backend::Git,
-        &head_sha,
-        "",
+        &Base::Git {
+            head: head_sha.clone(),
+        },
         None,
         None,
     )?;
@@ -2784,8 +2771,7 @@ fn checkout_pull_request_inner(
         package: repo.to_string(),
         apiurl: client.base.clone(),
         backend: Backend::Git,
-        base_rev: head_sha,
-        base_srcmd5: String::new(),
+        base: Base::Git { head: head_sha },
         mtimes,
         scmsync_url: None,
         scmsync_branch: None,
@@ -3161,8 +3147,9 @@ pub fn diff(
 /// Whether the checkout is a linked OBS package: the OBS backend
 /// with a `_link` file in the index. A git-backed checkout never
 /// counts, even when it carries a file named `_link` — such a
-/// checkout is refused by `diff`/`commit`/`pull` (`refuse_git_link`)
-/// before this is consulted, so the link is never silently ignored.
+/// checkout is refused by `diff`/`commit`/`pull`/`submit`
+/// (`refuse_git_link`) before the link section consults this, so
+/// the link is never silently ignored.
 pub fn is_linked(wc: &WorkingCopy) -> Result<bool, GeectlError> {
     Ok(wc.backend == Backend::Obs && index_has(wc, "_link")?)
 }
@@ -4865,14 +4852,10 @@ fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
     Ok(())
 }
 
-/// Refuse a git-backed checkout carrying a staged `_link`: the
-/// scmsync sync never carries a `_link` at HEAD to OBS, so a link
-/// in a git-backed checkout is honoured nowhere — `diff` shows no
-/// link section, `commit` pushes the file as ordinary content, and
-/// `pull` has no link to follow. Refusing here makes the
-/// constraint visible in every leaf instead of silent in most and
-/// loud in one. Remove the `_link`, or check the package out
-/// OBS-native to follow the link.
+/// Refuse a git-backed checkout carrying a `_link` in its index:
+/// the scmsync sync never carries a `_link` at HEAD to OBS, so a
+/// link in a git-backed checkout is honoured nowhere. Remove the
+/// `_link`, or check the package out OBS-native to follow the link.
 fn refuse_git_link(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if wc.backend == Backend::Git && index_has(wc, "_link")? {
         return Err(GeectlError::new(
@@ -5414,27 +5397,6 @@ fn commit_git(
                     last_err = None;
                     if synced.as_deref() == Some(head.as_str()) {
                         break;
-                    }
-                }
-                Err(e) => last_err = Some(e.to_string()),
-            }
-            if Instant::now() >= deadline {
-                return Err(GeectlError::new(
-                    ErrorKind::Timeout,
-                    match last_err {
-                        Some(last) => format!(
-                            "the OBS side did not sync the pushed head within 60 seconds; the last sync read failed: {last}"
-                        ),
-                        None => {
-                            "the OBS side did not sync the pushed head within 60 seconds"
-                                .to_string()
-                        }
-                    },
-                ));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-    }
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -6120,14 +6082,14 @@ fn verify_git_submit_fork(
 }
 
 /// Refuse to file from a git-backed checkout that is not ready:
-/// the filed target is verified first (when one is given) — the
+/// a `_link` is refused before anything else in this function — a
+/// link is honoured nowhere on the git path (see `refuse_git_link`)
+/// — then the filed target is verified (when one is given) — the
 /// target repo is the parent of the checkout's origin — or, when the
 /// origin is the target repo itself, the parent of the checkout's
-/// `fork` remote — and the base exists on the target — then a remote
-/// ahead of the checkout,
-/// conflicts, or changes against the base. The order after the
-/// verification mirrors `commit_git`: the remote check first, then
-/// conflicts, then the uncommitted check. Live, the remote is fetched first, so the
+/// `fork` remote — and the base exists on the target — then, in
+/// `commit_git` order, a remote ahead of the checkout, conflicts,
+/// or changes against the base. Live, the remote is fetched first, so the
 /// check judges the current remote; the dry-run plan does not
 /// fetch, so it refuses only when the checkout is behind what was
 /// last fetched — like the commit plan. The fetch only refreshes
@@ -6140,6 +6102,11 @@ pub fn refuse_not_submittable_git(
     target: Option<&GitTargetVerification<'_>>,
     dry_run: &DryRun,
 ) -> Result<(), GeectlError> {
+    // A `_link` is honoured nowhere on the git path: refuse before
+    // the target verification and the fetch, so this function spends
+    // no further server read on a filing that can never land (see
+    // `refuse_git_link`).
+    refuse_git_link(wc)?;
     if let Some(target) = target {
         verify_git_submit_target(wc, target)?;
     }
@@ -11237,7 +11204,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(report.rev, Some(2));
+        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
         let _ = dir;
     }
 
@@ -11282,7 +11249,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(report.rev, Some(2));
+        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
         let _ = dir;
     }
 
@@ -12650,8 +12617,8 @@ mod tests {
         assert_eq!(wc.package, "foo");
         assert_eq!(wc.backend, Backend::Git);
         assert_eq!(wc.apiurl, "https://api.opensuse.org");
-        assert_eq!(wc.base_rev, origin.head);
-        assert_eq!(wc.base_srcmd5, "");
+        assert_eq!(wc.base.as_git(), Some(origin.head.as_str()));
+
         assert_eq!(wc.scmsync_url, None);
         assert_eq!(wc.scmsync_branch, None);
         assert_eq!(wc.pr_ref.as_deref(), Some("gitea:alice/foo#7"));
@@ -12759,18 +12726,17 @@ mod tests {
             &client,
             &Config::default(),
             "test",
-            false,
+            ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(report.pushed_head, Some(head.clone()));
-        assert_eq!(report.rev, None);
+        assert_eq!(report.landed.as_git(), Some(head.as_str()));
         // The commit moves the base but keeps the pull-request
         // record: the checkout still names its pull request.
         let reopened = open(&wc.root).unwrap();
-        assert_eq!(reopened.base_rev, head);
+        assert_eq!(reopened.base.as_git(), Some(head.as_str()));
         assert_eq!(reopened.pr_ref, wc.pr_ref);
         assert_eq!(reopened.pr_head_repo, wc.pr_head_repo);
         assert_eq!(reopened.pr_head_branch, wc.pr_head_branch);
@@ -12814,14 +12780,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(report.updated);
-        assert_eq!(report.new_base_rev, new_head);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
         assert!(report.conflicts.is_empty());
         assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
         // The update moved the base but kept the pull-request
         // record: the checkout still names its pull request, and
         // still records no scmsync URL.
         let reopened = open(&wc.root).unwrap();
-        assert_eq!(reopened.base_rev, new_head);
+        assert_eq!(reopened.base.as_git(), Some(new_head.as_str()));
         assert_eq!(reopened.pr_ref, wc.pr_ref);
         assert_eq!(reopened.pr_head_repo, wc.pr_head_repo);
         assert_eq!(reopened.pr_head_branch, wc.pr_head_branch);
@@ -12861,11 +12827,19 @@ mod tests {
             .trim()
             .to_string();
         // The OBS side already synced the pushed head: the poll
-        // finds it on the first read.
-        let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
-        );
+        // finds it on the first read. The client holds credentials,
+        // so the poll reads the authenticated twin (577's hidden
+        // package guarantee): can both routes.
+        let obsinfo = format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n");
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &obsinfo,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &obsinfo,
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let report = commit(
@@ -12873,14 +12847,14 @@ mod tests {
             &client,
             &Config::default(),
             "test",
-            false,
+            ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(report.pushed_head, Some(head.clone()));
-        assert_eq!(open(&wc.root).unwrap().base_rev, head);
+        assert_eq!(report.landed.as_git(), Some(head.as_str()));
+        assert_eq!(open(&wc.root).unwrap().base.as_git(), Some(head.as_str()));
         let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
             .unwrap()
             .trim()
@@ -13022,7 +12996,7 @@ mod tests {
         };
         let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap();
-        assert_eq!(wc.base_rev, head);
+        assert_eq!(wc.base.as_git(), Some(head.as_str()));
         assert_eq!(wc.pr_head_branch.as_deref(), Some("fix#1"));
         assert_eq!(read_file(&wc.root, "fix.txt"), "fix\n");
         let _ = dir;
@@ -13072,8 +13046,8 @@ mod tests {
         // pull-request record: the checkout still names its pull
         // request, and still records no scmsync URL.
         let reopened = open(&wc.root).unwrap();
-        assert_eq!(reopened.base_rev, new_head);
-        assert_eq!(wc.base_rev, new_head);
+        assert_eq!(reopened.base.as_git(), Some(new_head.as_str()));
+        assert_eq!(wc.base.as_git(), Some(new_head.as_str()));
         assert_eq!(reopened.pr_ref, wc.pr_ref);
         assert_eq!(reopened.pr_head_repo, wc.pr_head_repo);
         assert_eq!(reopened.pr_head_branch, wc.pr_head_branch);
@@ -13151,7 +13125,7 @@ mod tests {
             &client,
             &Config::default(),
             "test",
-            false,
+            ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
         )
@@ -13212,7 +13186,7 @@ mod tests {
             &client,
             &Config::default(),
             "test",
-            false,
+            ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(true),
         )
@@ -13259,7 +13233,7 @@ mod tests {
             &client,
             &Config::default(),
             "test",
-            false,
+            ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
         )
@@ -13398,7 +13372,7 @@ mod tests {
             &client,
             &Config::default(),
             "test",
-            false,
+            ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
         )
@@ -17647,6 +17621,89 @@ mod tests {
         let err = refuse_not_submittable_git(&wc, None, None, &DryRun::new(true)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("commit them first"));
+        let _ = origin;
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_staged_link() {
+        let dir = TempDirGuard::new("submit-git-link");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>\n",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let err = refuse_not_submittable_git(&wc, None, None, &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("scmsync never syncs a _link"),
+            "message: {}",
+            err
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_committed_link() {
+        // The `_link` is committed, but `status` compares the
+        // index against the recorded base, not HEAD, so the
+        // uncommitted check would refuse with the unactionable
+        // "commit them first" message: submit readiness must refuse
+        // with the link error instead.
+        let dir = TempDirGuard::new("submit-git-link-committed");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>\n",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "link"]);
+        let err = refuse_not_submittable_git(&wc, None, None, &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("scmsync never syncs a _link"),
+            "message: {}",
+            err
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_link_at_the_base() {
+        // The `_link` is already at the recorded base, so the index
+        // matches the base, status is clean, and the remote is not
+        // ahead — only the link refusal catches it.
+        let dir = TempDirGuard::new("submit-git-link-base");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        write_file(
+            &work,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>\n",
+        );
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "link"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        assert!(status(&wc).unwrap().is_empty());
+        let err = refuse_not_submittable_git(&wc, None, None, &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("scmsync never syncs a _link"),
+            "message: {}",
+            err
+        );
         let _ = origin;
     }
 
