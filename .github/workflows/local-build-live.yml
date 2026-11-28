@@ -1,0 +1,117 @@
+# Live chroot tests: the preserved-root chroot tests in
+# tests/local_build_live.rs, from
+# https://github.com/scarabeusiv/geectl/pull/620.
+#
+# A minimal hello spec builds green against Leap 16.0, and build_chroot
+# enters the actual preserved root; a deliberately failing hello spec
+# against Leap 15.6 still preserves its root for chroot (15.6 is used
+# so its root does not collide with the green test's Leap 16.0 root).
+# Only the chroot tests run here: three of the file's service tests
+# need a host file server the nested container cannot reach on a
+# GitHub runner, so the service tests stay on the manual geectl-gate
+# runner. The tests run only when GEECTL_LOCAL_BUILD_LIVE=1 is set;
+# the REQUIRED marker makes a missing marker fail loudly instead of
+# silently skipping. The guard step below asserts the chroot tests
+# exist before running them: a filter matching zero tests would
+# otherwise exit 0 with 0 passed and go green with nothing run.
+#
+# Unlike the local-build end-to-end job, this job provisions no local
+# OBS instance: the tests build against api.opensuse.org directly
+# (the buildinfo reads need the real Leap projects), and the /build
+# reads require Basic auth, so the job authenticates with the
+# GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD repository secrets.
+# The host needs podman only: the engine runs inside the build
+# container.
+#
+# The job never runs on pull requests: the workflow file is
+# PR-modifiable, so a pull request run would execute PR-controlled
+# code with the repository secrets in env. The credentialed tests
+# run on pushes to main, the weekly run, and on demand. This job
+# is not a required status check: the ruleset lists its required
+# checks explicitly, and this job is not on that list.
+
+name: local-build-live
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly, Mondays 06:00 UTC.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A superseded run is never cancelled: a push to main must never
+# cancel a running main build. Unlike test.yml (and
+# local-build-e2e.yml), which cancel only on pull requests, this
+# workflow has no pull-request trigger, so this is a plain false.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  local-build-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      # Pinned to the v7 tag's commit so the action cannot move under us;
+      # Dependabot tracks SHA pins and proposes updates.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Pinned to the v1 tag's commit so the action cannot move under us
+      # and the SHA cannot be garbage-collected; Dependabot tracks SHA
+      # pins and proposes updates. The toolchain is pinned to 1.99.1
+      # (matching rust-toolchain.toml): the action requires an
+      # explicit toolchain and does not read rust-toolchain.toml,
+      # so CI and local developers use the same compiler.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.99.1
+      # Pinned to the v2 tag's commit; Dependabot tracks SHA pins and
+      # proposes updates. Plain cache (no OS-release scoping): geectl
+      # is pure Rust with no bindgen or system libraries, so the cache
+      # is not tied to a distro release the way rpmcrab's is.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> target
+      # Podman: the engine runs inside the build container, so the
+      # host needs podman.
+      - name: Install podman
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y podman
+          podman --version
+      - name: Assert the chroot tests exist
+        # The `live_chroot` filter matches zero tests until
+        # https://github.com/scarabeusiv/geectl/pull/620 lands, and
+        # would match zero again if the chroot tests were renamed or
+        # removed — cargo test exits 0 with 0 passed either way. Fail
+        # the job unless exactly the two chroot tests are listed;
+        # update the count when a chroot test is added or removed.
+        run: |
+          set -euo pipefail
+          cargo test --locked --test local_build_live live_chroot -- --list > "${RUNNER_TEMP:-/tmp}/chroot-tests.txt"
+          count=$(grep -c "live_chroot_after_" "${RUNNER_TEMP:-/tmp}/chroot-tests.txt" || true)
+          if [ "$count" -ne 2 ]; then
+            echo "expected 2 live_chroot_after_* tests, found $count" >&2
+            exit 1
+          fi
+      - name: Run the live chroot tests
+        env:
+          # The tests skip without this marker: a missing marker here
+          # would silently pass the job with no build run, so the
+          # marker is the job's own proof it ran.
+          GEECTL_LOCAL_BUILD_LIVE: "1"
+          # A missing marker with this set fails the test instead of
+          # silently skipping, so a broken wiring is visible.
+          GEECTL_LOCAL_BUILD_LIVE_REQUIRED: "true"
+          GEECTL_OBS_USERNAME: ${{ secrets.GEECTL_OBS_USERNAME }}
+          GEECTL_OBS_PASSWORD: ${{ secrets.GEECTL_OBS_PASSWORD }}
+        # Only the chroot tests: three of the file's service tests need
+        # a host file server the nested container cannot reach on a
+        # GitHub runner, so they stay on the manual geectl-gate runner.
+        run: cargo test --locked --test local_build_live live_chroot
