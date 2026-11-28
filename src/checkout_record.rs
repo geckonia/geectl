@@ -109,6 +109,17 @@ pub struct WorkingCopy {
     /// present and non-empty: the branch the checkout tracks, and
     /// the pull-request base it defaults to. None otherwise.
     pub scmsync_branch: Option<String>,
+    /// The pull-request handle (`gitea:owner/repo#number`) the
+    /// checkout came from. `Some` only for a checkout of a pull
+    /// request's head branch: an OBS or scmsync checkout has none.
+    pub pr_ref: Option<String>,
+    /// The head repo (`owner/name`) of the pull request the
+    /// checkout came from. `Some` only for a pull-request checkout.
+    pub pr_head_repo: Option<String>,
+    /// The head branch of the pull request the checkout came from:
+    /// the branch the checkout tracks, and the branch a commit
+    /// pushes to. `Some` only for a pull-request checkout.
+    pub pr_head_branch: Option<String>,
 }
 
 impl WorkingCopy {
@@ -260,6 +271,9 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
         mtimes,
         scmsync_url: git_config_get(dir, "scmsync-url")?,
         scmsync_branch: git_config_get(dir, "scmsync-branch")?.filter(|branch| !branch.is_empty()),
+        pr_ref: git_config_get(dir, "pr-ref")?.filter(|value| !value.is_empty()),
+        pr_head_repo: git_config_get(dir, "pr-head-repo")?.filter(|value| !value.is_empty()),
+        pr_head_branch: git_config_get(dir, "pr-head-branch")?.filter(|value| !value.is_empty()),
     };
     if backend == Backend::Obs {
         let root = root_commit(dir)?;
