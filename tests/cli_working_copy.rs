@@ -533,6 +533,8 @@ fn checkout_with_instance_needs_the_alias_token() {
     )
     .expect("write config");
     let out = geectl_isolated(&home)
+        .env("GEECTL_OBS_USERNAME_FOO", "alice")
+        .env("GEECTL_OBS_PASSWORD_FOO", "secret")
         .env("GEECTL_GITEA_TOKEN", "plain-token")
         .env_remove("GEECTL_GITEA_TOKEN_FOO")
         .env_remove("GEECTL_GITEA_TOKEN_FILE_FOO")
