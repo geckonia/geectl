@@ -2169,6 +2169,7 @@ mod tests {
             root_path: PathBuf::from("/tmp/root"),
             root_reused: true,
             privileged: false,
+            preserved_root_bytes: Some(1_000_000),
             sccache: Some(true),
             cache: CacheStats {
                 pkg_hits: 3,
@@ -2198,6 +2199,7 @@ mod tests {
             root_path: PathBuf::from("/tmp/root"),
             root_reused: false,
             privileged: false,
+            preserved_root_bytes: None,
             sccache: None,
             cache: CacheStats::default(),
             eviction: EvictionReport::default(),

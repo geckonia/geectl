@@ -448,11 +448,20 @@ pub struct BuildRecord {
     /// True when the build reused an existing root.
     pub root_reused: bool,
     /// True when the build ran in a privileged container
-    /// (`--privileged`): the default rootless container discards
-    /// its root with the container, so the host root holds only
-    /// the synced-out log and RPMs.
+    /// (`--privileged`): the privileged root is the host root
+    /// itself, bind-mounted, so it persists. The rootless root is
+    /// preserved on the host after the build (see
+    /// `preserved_root_bytes`).
     #[serde(default)]
     pub privileged: bool,
+    /// The preserved build root's streamed size in bytes, when a
+    /// rootless build preserved its root (`Some`); `None` for a
+    /// privileged build (the root is the host root already), for a
+    /// timed-out build (the container was killed), and when the
+    /// preserve failed (see the debug channel). The preserved root
+    /// lives at `<root>/.mount` and is what `build-shell` enters.
+    #[serde(default)]
+    pub preserved_root_bytes: Option<u64>,
     /// Whether sccache was resolved in the target repo and the
     /// engine ran with `--sccache-uri`: `Some(true)` when resolved,
     /// `Some(false)` when the repo carries no sccache package (the
@@ -1093,14 +1102,14 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
             "--noinit and --preinstall-image conflict: no deps are installed without initialization",
         ));
     }
-    // `--noinit` builds in the existing root: the default rootless
-    // container discards its root with the container, so there is
-    // no existing root to build in — pass `--privileged` to build
-    // in a preserved root.
+    // `--noinit` builds in the existing root, and the rootless shape
+    // starts every build in a fresh in-container root — the preserved
+    // host tree is not reused as a build input — pass `--privileged`
+    // to build in a preserved root.
     if req.noinit && !req.privileged {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "--noinit needs a preserved root: the default rootless container discards its root — pass --privileged to build in a preserved root",
+            "--noinit needs a preserved root: the rootless shape starts every build in a fresh in-container root — pass --privileged to build in a preserved root",
         ));
     }
     // `--privileged` is refused on macOS: the privileged shape
@@ -1331,6 +1340,7 @@ impl<'a> LocalBuild<'a> {
                 root_path: root.clone(),
                 root_reused: root_existed,
                 privileged: req.privileged,
+                preserved_root_bytes: None,
                 sccache: None,
                 cache: CacheStats::default(),
                 eviction: EvictionReport {
@@ -1603,9 +1613,35 @@ impl<'a> LocalBuild<'a> {
         // the container, so there is nothing left to copy, and the
         // budget is already spent — the sync would only mask the
         // timeout with a budget-exhausted error.
-        if !req.privileged && !outcome.timed_out {
-            container.sync_out(&engine_root, &root, outcome.exit_code, deadline)?;
-        }
+        // The rootless container discards its root with the
+        // container: sync the log and RPMs out, then preserve the
+        // root on the host so `build-shell` can enter the actual
+        // build, failed or green. A preserve failure is debug
+        // output, not a build failure — the build already ran, and
+        // the log and RPMs are already synced out.
+        let preserved_root_bytes = if !req.privileged && !outcome.timed_out {
+            let synced_rpms =
+                container.sync_out(&engine_root, &root, outcome.exit_code, deadline)?;
+            match container.preserve_root(&engine_root, &root, deadline, synced_rpms) {
+                Ok(bytes) => {
+                    self.debug.emit(&format!(
+                        "local-build: preserved build root {} ({} bytes)",
+                        root.display(),
+                        bytes
+                    ));
+                    Some(bytes)
+                }
+                Err(e) => {
+                    self.debug.emit(&format!(
+                        "local-build: cannot preserve build root {}: {e}",
+                        root.display()
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let record = self.finish_build(
             req,
             &package,
@@ -1620,6 +1656,7 @@ impl<'a> LocalBuild<'a> {
             sccache,
             trusted_foreign_projects,
             outcome,
+            preserved_root_bytes,
         )?;
         Ok(record)
     }
@@ -4274,6 +4311,7 @@ impl<'a> LocalBuild<'a> {
         sccache: bool,
         trusted_foreign_projects: Vec<String>,
         outcome: EngineOutcome,
+        preserved_root_bytes: Option<u64>,
     ) -> Result<BuildRecord, GeectlError> {
         // Lossy on purpose: a non-UTF-8 log must still parse (a
         // strict read would empty the log and fail a good build on
@@ -4314,6 +4352,7 @@ impl<'a> LocalBuild<'a> {
             root_path: root.to_path_buf(),
             root_reused,
             privileged: req.privileged,
+            preserved_root_bytes,
             sccache: Some(sccache),
             cache,
             eviction,
@@ -5043,14 +5082,14 @@ impl BuildContainer {
         host_root: &Path,
         exit_code: i32,
         deadline: std::time::Instant,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<usize, GeectlError> {
         self.copy_out(
             &engine_root.join(BUILD_LOG),
             &host_root.join(BUILD_LOG),
             deadline,
         )?;
         if exit_code != 0 {
-            return Ok(());
+            return Ok(0);
         }
         let packages = engine_root.join(".mount").join(".build.packages");
         let output = self.exec(
@@ -5066,7 +5105,7 @@ impl BuildContainer {
             deadline,
         )?;
         if !output.status.success() {
-            return Ok(());
+            return Ok(0);
         }
         let out_dir = host_root.join(".mount").join(".build.packages");
         fs::create_dir_all(&out_dir).map_err(|e| {
@@ -5078,12 +5117,329 @@ impl BuildContainer {
                 ),
             )
         })?;
+        let mut synced = 0;
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
             self.copy_out(Path::new(line), &out_dir, deadline)?;
+            synced += 1;
+        }
+        Ok(synced)
+    }
+
+    /// Preserve the rootless build's in-container root on the host:
+    /// stream the in-container root's `.mount` out through a tar
+    /// pipe into a staging directory, then swap it into place as
+    /// the host root's `.mount`. The create side runs in the
+    /// container (it reads the native overlay); the extract side is
+    /// the host tar (it writes natively — extracting in the
+    /// container writes through the virtiofs bind at ~1–2 s per
+    /// file, while the host tar copies the same 548 MB root in ~4 s).
+    /// The live mounts (`proc`, `sys`, `dev`) are excluded — they
+    /// are virtual, and the engine recreates them — and so is the
+    /// `.build.packages` symlink: the synced real directory is
+    /// moved into the staged copy instead, so the record still
+    /// finds the RPMs through it. Ownership maps to the invoking
+    /// user (the container runs rootless) and modes are preserved;
+    /// xattrs ride the stream and the host tar restores what its
+    /// platform allows. A failure here does not fail the build (the
+    /// caller logs it and the build proceeds): the root is still
+    /// inspectable from the log and the RPMs. Returns the streamed
+    /// bytes. `synced_rpms` scopes the `.build.packages` move to
+    /// this build's sync: a build that wrote no RPMs must not carry
+    /// the previous tree's outputs into the new staged root.
+    fn preserve_root(
+        &self,
+        engine_root: &Path,
+        host_root: &Path,
+        deadline: std::time::Instant,
+        synced_rpms: usize,
+    ) -> Result<u64, GeectlError> {
+        let staging = host_root.join(".mount.staging");
+        // A stale staging dir is a crashed earlier preserve: drop
+        // it, never resume into it (a partial copy is not a root).
+        if staging.exists() {
+            #[cfg(unix)]
+            LocalBuild::make_tree_writable(&staging);
+            fs::remove_dir_all(&staging).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot clear stale preserved-root staging {}: {e}",
+                        staging.display()
+                    ),
+                )
+            })?;
+        }
+        fs::create_dir_all(&staging).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "cannot create preserved-root staging {}: {e}",
+                    staging.display()
+                ),
+            )
+        })?;
+        let tar = which(Path::new("tar")).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                "tar not found on PATH; cannot preserve the build root",
+            )
+        })?;
+        let mut create = Command::new(&self.podman);
+        create
+            .arg("exec")
+            .arg(&self.name)
+            .arg("tar")
+            .arg("--exclude=.mount/proc")
+            .arg("--exclude=.mount/sys")
+            .arg("--exclude=.mount/dev")
+            .arg("--exclude=.mount/.build.packages")
+            .arg("--xattrs")
+            .arg("-cf")
+            .arg("-")
+            .arg("-C")
+            .arg(engine_root)
+            .arg(".mount");
+        let mut extract = Command::new(&tar);
+        extract
+            .arg("--xattrs")
+            .arg("-xf")
+            .arg("-")
+            .arg("-C")
+            .arg(&staging);
+        let bytes = run_tar_pipe(&mut create, &mut extract, deadline).map_err(|e| {
+            #[cfg(unix)]
+            LocalBuild::make_tree_writable(&staging);
+            let _ = fs::remove_dir_all(&staging);
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                self.kill();
+                GeectlError::new(
+                    ErrorKind::BuildTimeout,
+                    "preserving the build root timed out; the build container was killed",
+                )
+            } else {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot stream the build root out of the container: {e}"),
+                )
+            }
+        })?;
+        // The staged copy holds the tree; the synced real
+        // `.build.packages` directory moves into it, so the record
+        // still finds the RPMs through it. The move is scoped to
+        // this build's sync: a build that wrote no RPMs leaves the
+        // previous tree's outputs behind with the old tree instead
+        // of carrying them into the new staged root.
+        // A root previously built in the privileged shape keeps the
+        // engine's `.build.packages` -> `topdir` symlink instead of
+        // a directory: renaming the link would strand the RPMs in
+        // its target, which the swap then deletes. Move the resolved
+        // directory — but only when it lives inside this root; a
+        // target outside it is a mixed-shape root the swap refuses
+        // rather than relocates.
+        let staged_mount = staging.join(".mount");
+        let host_mount = host_root.join(".mount");
+        let host_packages = host_mount.join(".build.packages");
+        if synced_rpms > 0 && host_packages.exists() {
+            let packages_source = if host_packages.is_symlink() {
+                let target = fs::read_link(&host_packages).map_err(|e| {
+                    #[cfg(unix)]
+                    LocalBuild::make_tree_writable(&staging);
+                    let _ = fs::remove_dir_all(&staging);
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot read the .build.packages link {}: {e}",
+                            host_packages.display()
+                        ),
+                    )
+                })?;
+                let joined = if target.is_absolute() {
+                    target
+                } else {
+                    host_packages
+                        .parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+                let resolved = fs::canonicalize(&joined).map_err(|e| {
+                    #[cfg(unix)]
+                    LocalBuild::make_tree_writable(&staging);
+                    let _ = fs::remove_dir_all(&staging);
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot resolve the .build.packages link {}: {e}",
+                            host_packages.display()
+                        ),
+                    )
+                })?;
+                // Compare canonical paths: on macOS the temp dir
+                // sits under /var, a symlink to /private/var, so
+                // the unresolved host path never prefixes the
+                // resolved target.
+                let host_mount_canonical =
+                    fs::canonicalize(&host_mount).unwrap_or_else(|_| host_mount.clone());
+                if resolved == host_mount_canonical || !resolved.starts_with(&host_mount_canonical)
+                {
+                    #[cfg(unix)]
+                    LocalBuild::make_tree_writable(&staging);
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            ".build.packages is a symlink to {} which is not a subdirectory of the build root's .mount directory (a root built in the privileged shape); refusing the swap",
+                            resolved.display()
+                        ),
+                    ));
+                }
+                resolved
+            } else {
+                host_packages
+            };
+            if let Err(e) = fs::rename(&packages_source, staged_mount.join(".build.packages")) {
+                #[cfg(unix)]
+                LocalBuild::make_tree_writable(&staging);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot move the synced .build.packages into the preserved root: {e}"),
+                ));
+            }
+        }
+        // Swap the staged copy into place as the host root's
+        // `.mount` (see `swap_preserved_root`): backup-rename with
+        // restore, so a failed install never loses the root.
+        Self::swap_preserved_root(host_root, &staging, &staged_mount)?;
+        let _ = fs::remove_dir_all(&staging);
+        Ok(bytes)
+    }
+
+    /// Swap the staged preserved root into place as the host root's
+    /// `.mount`. The old tree carries the engine's read-only system
+    /// dirs, so it is made writable first (see `wipe_root_contents`).
+    /// The swap is backup-rename, not delete-then-install: deleting
+    /// the old tree first and then failing the install would leave
+    /// no `.mount` at all. The old tree moves aside, the staged
+    /// copy installs, and the backup is dropped. A failed install
+    /// restores the backup — packages included, or the record would
+    /// see a green build with no RPMs — so the root keeps its
+    /// `.mount` either way. A failure leaves the staged copy in
+    /// place for recovery and reports it, rather than deleting it.
+    fn swap_preserved_root(
+        host_root: &Path,
+        staging: &Path,
+        staged_mount: &Path,
+    ) -> Result<(), GeectlError> {
+        let host_mount = host_root.join(".mount");
+        let backup = host_root.join(".mount.bak");
+        if backup.exists() {
+            if host_mount.exists() {
+                // A stale backup is a crashed earlier swap: the live
+                // `.mount` is authoritative, so the backup is dropped.
+                #[cfg(unix)]
+                LocalBuild::make_tree_writable(&backup);
+                if let Err(e) = fs::remove_dir_all(&backup) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot clear stale preserved-root backup {}: {e}",
+                            backup.display()
+                        ),
+                    ));
+                }
+            } else {
+                // No live `.mount`: the backup holds the only
+                // preserved tree (a crash between the backup-rename
+                // and the install, or a failed restore). Put it back
+                // instead of deleting it.
+                if let Err(e) = fs::rename(&backup, &host_mount) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot restore the preserved-root backup {} to {}: {e}",
+                            backup.display(),
+                            host_mount.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut backed_up = false;
+        if host_mount.exists() {
+            #[cfg(unix)]
+            LocalBuild::make_tree_writable(&host_mount);
+            if let Err(e) = fs::rename(&host_mount, &backup) {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot move the build root {} aside for the preserved copy in {}: {e}",
+                        host_mount.display(),
+                        staging.display()
+                    ),
+                ));
+            }
+            backed_up = true;
+        }
+        if let Err(e) = fs::rename(staged_mount, &host_mount) {
+            let restored = backed_up && fs::rename(&backup, &host_mount).is_ok();
+            // The packages were already moved into the staged copy:
+            // move them back with the restored tree, or the record
+            // would see a green build with no RPMs. Best-effort — a
+            // failed move-back leaves the RPMs in the staged copy,
+            // named in the error.
+            let mut packages_restored = true;
+            if restored {
+                let staged_packages = staged_mount.join(".build.packages");
+                if staged_packages.exists() {
+                    // A privileged-shape root leaves a dangling
+                    // `.build.packages` symlink in the restored
+                    // tree (its target moved into staging): drop
+                    // the link so the directory can move back.
+                    let restored_packages = host_mount.join(".build.packages");
+                    if restored_packages.is_symlink() {
+                        let _ = fs::remove_file(&restored_packages);
+                    }
+                    packages_restored = fs::rename(&staged_packages, restored_packages).is_ok();
+                }
+            }
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                if restored && packages_restored {
+                    format!(
+                        "cannot install the preserved build root at {}: {e}; the staged copy is in {} and the previous root was restored",
+                        host_mount.display(),
+                        staged_mount.display()
+                    )
+                } else if restored {
+                    format!(
+                        "cannot install the preserved build root at {}: {e}; the staged copy is in {} and the previous root was restored, but its .build.packages could not be moved back",
+                        host_mount.display(),
+                        staged_mount.display()
+                    )
+                } else if backed_up {
+                    format!(
+                        "cannot install the preserved build root at {}: {e}; the staged copy is in {} and the previous root is in {}",
+                        host_mount.display(),
+                        staged_mount.display(),
+                        backup.display()
+                    )
+                } else {
+                    format!(
+                        "cannot install the preserved build root at {}: {e}; the staged copy is in {}",
+                        host_mount.display(),
+                        staged_mount.display()
+                    )
+                },
+            ));
+        }
+        if backed_up {
+            #[cfg(unix)]
+            LocalBuild::make_tree_writable(&backup);
+            let _ = fs::remove_dir_all(&backup);
         }
         Ok(())
     }
@@ -5383,6 +5739,172 @@ fn run_with_stdin(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+/// Stream a tar archive from `create` (its stdout) into `extract`
+/// (its stdin), bounded by the deadline. Returns the bytes copied.
+/// The copy runs on its own thread: the create side blocks when the
+/// pipe fills and the extract side blocks when it starves, so
+/// neither may wait on the caller. Both stderrs are drained (and
+/// reported when a side fails); the extract's stdout is drained and
+/// dropped. On expiry both children are killed and `TimedOut` is
+/// returned. A side that exits nonzero fails the pipe with its
+/// stderr in the message — the extract first (a consumer failure is
+/// the cause; a create failure with a healthy consumer is the
+/// create's own error). A broken pipe from the copy is tolerated
+/// once both sides exited successfully, for a tar-like consumer
+/// only: one that exits 0 solely after a complete archive. GNU tar
+/// exits after the end-of-archive marker without draining the
+/// trailing padding, and the padding is not data. The byte count
+/// on the tolerated path is a lower bound — a chunk that partially
+/// delivers before the pipe breaks is uncounted.
+fn run_tar_pipe(
+    create: &mut Command,
+    extract: &mut Command,
+    deadline: std::time::Instant,
+) -> std::io::Result<u64> {
+    let mut create_child = spawn_with_retry(|| {
+        create
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })?;
+    let mut extract_child = match spawn_with_retry(|| {
+        extract
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }) {
+        Ok(child) => child,
+        Err(e) => {
+            // The create child is already running: kill and reap
+            // it like the timeout path, or it leaks behind the
+            // error.
+            let _ = create_child.kill();
+            let _ = create_child.wait();
+            return Err(e);
+        }
+    };
+    let create_stdout = create_child.stdout.take();
+    let extract_stdin = extract_child.stdin.take();
+    // The copy's result rides a channel, like the drains' `done`
+    // signal: a pipe holder outliving both children would leave
+    // the copy thread without EOF, so the join is bounded and the
+    // thread is detached on expiry, never hung past the deadline.
+    let (copy_tx, copy_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // A manual loop, not `io::copy`: the byte count is owed on
+        // the tolerated broken-pipe path — the caller reports it —
+        // and a short read must not end the stream.
+        let mut copied: u64 = 0;
+        let result = (|| -> std::io::Result<()> {
+            let (Some(mut out), Some(mut input)) = (create_stdout, extract_stdin) else {
+                return Ok(());
+            };
+            let mut buf = [0u8; 8192];
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        input.write_all(&buf[..n])?;
+                        copied += n as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        let _ = copy_tx.send((copied, result));
+    });
+    let create_err = spawn_drain(create_child.stderr.take());
+    let extract_out = spawn_drain(extract_child.stdout.take());
+    let extract_err = spawn_drain(extract_child.stderr.take());
+    let mut create_status = None;
+    let mut extract_status = None;
+    loop {
+        if create_status.is_none() {
+            match create_child.try_wait() {
+                Ok(Some(status)) => create_status = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = create_child.kill();
+                    let _ = extract_child.kill();
+                    let _ = create_child.wait();
+                    let _ = extract_child.wait();
+                    return Err(e);
+                }
+            }
+        }
+        if extract_status.is_none() {
+            match extract_child.try_wait() {
+                Ok(Some(status)) => extract_status = Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = create_child.kill();
+                    let _ = extract_child.kill();
+                    let _ = create_child.wait();
+                    let _ = extract_child.wait();
+                    return Err(e);
+                }
+            }
+        }
+        if create_status.is_some() && extract_status.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = create_child.kill();
+            let _ = extract_child.kill();
+            let _ = create_child.wait();
+            let _ = extract_child.wait();
+            drop(create_err);
+            drop(extract_out);
+            drop(extract_err);
+            let _ = copy_rx.recv_timeout(Duration::from_secs(DRAIN_JOIN_TIMEOUT_SECS));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "tar pipe timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let create_status = create_status.unwrap();
+    let extract_status = extract_status.unwrap();
+    let create_stderr = take_drain(create_err);
+    let _ = take_drain(extract_out);
+    let extract_stderr = take_drain(extract_err);
+    if !extract_status.success() {
+        return Err(std::io::Error::other(format!(
+            "tar extract failed with exit {}: {}",
+            extract_status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&extract_stderr).trim()
+        )));
+    }
+    if !create_status.success() {
+        return Err(std::io::Error::other(format!(
+            "tar create failed with exit {}: {}",
+            create_status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&create_stderr).trim()
+        )));
+    }
+    match copy_rx.recv_timeout(Duration::from_secs(DRAIN_JOIN_TIMEOUT_SECS)) {
+        Ok((copied, Ok(()))) => Ok(copied),
+        // Both children already exited successfully — their failures
+        // return above — so a broken pipe means the consumer closed
+        // its stdin after a complete archive: GNU tar exits after
+        // the end-of-archive marker without draining the trailing
+        // padding. The padding is not data; the pipe delivered the
+        // archive. Any other copy error still fails the pipe.
+        Ok((copied, Err(e))) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(copied),
+        Ok((_, Err(e))) => Err(e),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::other(
+            "tar pipe copy did not finish after both children exited",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("tar pipe copy thread failed"))
         }
     }
 }
@@ -10585,10 +11107,12 @@ mod tests {
         struct PodmanStubOpts {
             with_image: bool,
             shell_exit: i32,
+            engine_exit: i32,
             version_fails: bool,
             install_fails: bool,
             engine_sleeps: bool,
             finish_line: bool,
+            tar_fails: bool,
         }
 
         impl PodmanStubOpts {
@@ -10596,10 +11120,12 @@ mod tests {
                 PodmanStubOpts {
                     with_image,
                     shell_exit: 0,
+                    engine_exit: 0,
                     version_fails: false,
                     install_fails: false,
                     engine_sleeps: false,
                     finish_line: true,
+                    tar_fails: false,
                 }
             }
         }
@@ -10644,6 +11170,11 @@ mod tests {
                 "echo \"install failed\" >&2; exit 1"
             } else {
                 "exit 0"
+            };
+            let tar_line = if opts.tar_fails {
+                "echo \"tar create failed\" >&2; exit 1"
+            } else {
+                "tar \"$@\"; exit $?"
             };
             let sleep_line = if opts.engine_sleeps {
                 "sleep 30"
@@ -10703,7 +11234,7 @@ if [ "$1" = "exec" ]; then
   if [ "$1" = "-i" ]; then shift 1; fi
   if [ "$1" = "-w" ]; then shift 2; fi
   shift 1
-  if [ "$1" = "tar" ]; then shift 1; tar "$@"; exit $?; fi
+  if [ "$1" = "tar" ]; then shift 1; {tar_line}; fi
   if [ "$1" = "zypper" ]; then {install_line}; fi
   if [ "$1" = "rpm" ]; then {version_line}; exit 0; fi
   if [ "$1" = "build" ]; then
@@ -10726,17 +11257,21 @@ if [ "$1" = "exec" ]; then
     if [ -n "$shell_cmd" ]; then cmd=$(cat); echo "shell output: $cmd"; echo "shell error: $cmd" >&2; exit {shell_exit}; fi
     if [ -n "$spec" ]; then
       pkg=$(basename "$spec" .spec)
-      # The real engine links `.build.packages` to the topdir
-      # (it is a symlink, not a directory): the sync finds the
-      # RPMs through the link, so the stub must too.
       mkdir -p "$root/topdir/RPMS"
-      touch "$root/topdir/RPMS/$pkg-1.0-1.{arch}.rpm"
-      rm -f "$root/.build.packages"
-      ln -s topdir "$root/.build.packages"
       # A completed init leaves these behind: the image gate reads them.
       mkdir -p "$root/installed-pkg" "$root/.build"
       touch "$root/.build/init_buildsystem.data"
       touch "$root/.buildenv"
+      if [ "{engine_exit}" != "0" ]; then
+        if [ -n "$logfile" ]; then printf 'build log\\nfailed\\n' > "$logfile"; fi
+        exit {engine_exit}
+      fi
+      # The real engine links `.build.packages` to the topdir
+      # (it is a symlink, not a directory): the sync finds the
+      # RPMs through the link, so the stub must too.
+      touch "$root/topdir/RPMS/$pkg-1.0-1.{arch}.rpm"
+      rm -f "$root/.build.packages"
+      ln -s topdir "$root/.build.packages"
       if [ -n "$logfile" ]; then if {finish_line}; then printf 'build log\\nfinished "build %s.spec"\\n' "$pkg" > "$logfile"; else printf 'build log\\nno finished line\\n' > "$logfile"; fi; fi
     fi
     exit 0
@@ -10754,9 +11289,11 @@ exit 0
                     install_line = install_line,
                     version_line = version_line,
                     sleep_line = sleep_line,
+                    tar_line = tar_line,
                     finish_line = opts.finish_line,
                     arch = host_arch(),
                     shell_exit = opts.shell_exit,
+                    engine_exit = opts.engine_exit,
                 ),
             );
             (script, call_log, argv_log)
@@ -14104,10 +14641,371 @@ exit 0
         }
 
         #[test]
+        fn rootless_build_preserves_the_root_on_the_host() {
+            // A rootless build preserves its in-container root on
+            // the host: the preserved tree holds the engine's
+            // `.buildenv`, and the synced `.build.packages` is a
+            // real directory inside it (not the engine's symlink),
+            // with the built RPM. The record carries the streamed
+            // bytes.
+
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let preserved = record
+                .preserved_root_bytes
+                .expect("a rootless build preserves its root");
+            assert!(preserved > 0);
+            let mount = record.root_path.join(".mount");
+            assert!(mount.join(".buildenv").is_file());
+            let packages = mount.join(".build.packages");
+            assert!(packages.is_dir());
+            assert!(!packages.is_symlink());
+            assert!(packages
+                .join(format!("foo-1.0-1.{}.rpm", host_arch()))
+                .is_file());
+        }
+
+        #[test]
+        fn failed_build_preserves_its_root_for_the_shell() {
+            // A failed build still preserves its root: the shell
+            // enters the actual failed build, with its leftovers,
+            // rather than refusing for want of a tree.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let no_flavor: Option<String> = None;
+            let root =
+                vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
+            assert!(root.join(".mount").join(".buildenv").is_file());
+            let chroot = vertical
+                .build_chroot(
+                    &source,
+                    "testproject",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &["echo CHROOT-OK".to_string()],
+                    60,
+                    false,
+                )
+                .unwrap();
+            assert!(!chroot.dry_run);
+            let result = chroot.result.unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert!(result.stdout.contains("shell output: echo CHROOT-OK"));
+        }
+
+        #[test]
+        fn failed_build_preserves_no_stale_rpms() {
+            // A failed build writes no RPMs, so the preserve must
+            // not carry the previous tree's outputs into the new
+            // staged root: the preserved root keeps the failed
+            // build's tree for the shell, but no `.build.packages`.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical1 = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical1.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let rpm = format!("foo-1.0-1.{}.rpm", host_arch());
+            let root_path = record.root_path.clone();
+            assert!(root_path
+                .join(".mount")
+                .join(".build.packages")
+                .join(&rpm)
+                .is_file());
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let vertical2 = vertical(&client, dir.path(), podman);
+            let err = vertical2.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            assert!(root_path.join(".mount").join(".buildenv").is_file());
+            assert!(!root_path.join(".mount").join(".build.packages").exists());
+        }
+
+        #[test]
+        fn swap_restores_the_root_and_its_rpms_on_install_failure() {
+            // The install rename fails (the staging dir is
+            // read-only): the backup is restored with its RPMs
+            // moved back, so the root keeps its `.mount` and the
+            // record still sees the build's RPMs.
+            let dir = TempDir::new();
+            let root = dir.path().join("root");
+            let mount = root.join(".mount");
+            let packages = mount.join(".build.packages");
+            fs::create_dir_all(&packages).unwrap();
+            fs::write(packages.join("foo-1.0-1.aarch64.rpm"), b"rpm").unwrap();
+            fs::write(mount.join(".buildenv"), b"env").unwrap();
+            let staging = root.join(".mount.staging");
+            let staged_mount = staging.join(".mount");
+            fs::create_dir_all(&staged_mount).unwrap();
+            fs::write(staged_mount.join(".buildenv"), b"new-env").unwrap();
+            // The packages move already happened (as preserve_root
+            // does before the swap): the RPMs sit in the staged copy.
+            fs::rename(&packages, staged_mount.join(".build.packages")).unwrap();
+            // Read-only staging: the backup rename (root to root)
+            // succeeds, but the install rename out of staging cannot
+            // proceed — while the move-back out of the staged mount
+            // still can.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            let err =
+                BuildContainer::swap_preserved_root(&root, &staging, &staged_mount).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(err.to_string().contains("previous root was restored"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(mount.join(".buildenv").is_file());
+            assert!(packages.join("foo-1.0-1.aarch64.rpm").is_file());
+            assert!(!root.join(".mount.bak").exists());
+        }
+
+        #[test]
+        fn swap_restores_a_privileged_shaped_root_on_install_failure() {
+            // Same install failure, privileged shape: the restored
+            // tree holds a dangling `.build.packages` symlink (its
+            // target moved into staging). The move-back drops the
+            // link first, so the staged directory lands as a real
+            // `.build.packages` with the RPMs.
+            let dir = TempDir::new();
+            let root = dir.path().join("root");
+            let mount = root.join(".mount");
+            let packages = mount.join(".build.packages");
+            let topdir = mount.join("topdir");
+            fs::create_dir_all(topdir.join("RPMS")).unwrap();
+            fs::write(topdir.join("RPMS").join("foo-1.0-1.aarch64.rpm"), b"rpm").unwrap();
+            fs::write(mount.join(".buildenv"), b"env").unwrap();
+            std::os::unix::fs::symlink("topdir", &packages).unwrap();
+            let staging = root.join(".mount.staging");
+            let staged_mount = staging.join(".mount");
+            fs::create_dir_all(&staged_mount).unwrap();
+            fs::write(staged_mount.join(".buildenv"), b"new-env").unwrap();
+            // The packages move already happened (as preserve_root
+            // does before the swap): the resolved topdir sits in the
+            // staged copy, the link in the old tree dangles.
+            fs::rename(&topdir, staged_mount.join(".build.packages")).unwrap();
+            assert!(packages.is_symlink());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            let err =
+                BuildContainer::swap_preserved_root(&root, &staging, &staged_mount).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(err.to_string().contains("previous root was restored"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(mount.join(".buildenv").is_file());
+            assert!(packages.is_dir());
+            assert!(!packages.is_symlink());
+            assert!(packages
+                .join("RPMS")
+                .join("foo-1.0-1.aarch64.rpm")
+                .is_file());
+            assert!(!root.join(".mount.bak").exists());
+        }
+
+        #[test]
+        fn swap_restores_a_stale_backup_without_a_live_mount() {
+            // A crash between the backup-rename and the install
+            // leaves the only tree in `.mount.bak` with no live
+            // `.mount`: the next swap puts it back instead of
+            // deleting it, then swaps the staged copy in as usual.
+            let dir = TempDir::new();
+            let root = dir.path().join("root");
+            let mount = root.join(".mount");
+            let backup = root.join(".mount.bak");
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join(".buildenv"), b"env").unwrap();
+            let staging = root.join(".mount.staging");
+            let staged_mount = staging.join(".mount");
+            fs::create_dir_all(&staged_mount).unwrap();
+            fs::write(staged_mount.join(".buildenv"), b"new-env").unwrap();
+            BuildContainer::swap_preserved_root(&root, &staging, &staged_mount).unwrap();
+            assert_eq!(
+                fs::read_to_string(mount.join(".buildenv")).unwrap(),
+                "new-env"
+            );
+            assert!(!backup.exists());
+        }
+
+        #[test]
+        fn swap_drops_a_stale_backup_with_a_live_mount() {
+            // With a live `.mount`, a stale backup is a crashed
+            // earlier swap and the live tree is authoritative: the
+            // backup is dropped and the swap installs the staged copy.
+            let dir = TempDir::new();
+            let root = dir.path().join("root");
+            let mount = root.join(".mount");
+            let backup = root.join(".mount.bak");
+            fs::create_dir_all(&mount).unwrap();
+            fs::write(mount.join(".buildenv"), b"old-env").unwrap();
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join(".buildenv"), b"stale-env").unwrap();
+            let staging = root.join(".mount.staging");
+            let staged_mount = staging.join(".mount");
+            fs::create_dir_all(&staged_mount).unwrap();
+            fs::write(staged_mount.join(".buildenv"), b"new-env").unwrap();
+            BuildContainer::swap_preserved_root(&root, &staging, &staged_mount).unwrap();
+            assert_eq!(
+                fs::read_to_string(mount.join(".buildenv")).unwrap(),
+                "new-env"
+            );
+            assert!(!backup.exists());
+        }
+
+        #[test]
+        fn preserve_failure_is_debug_output_not_a_build_failure() {
+            // A preserve failure is debug output, not a build
+            // failure: the build still lands green, the record
+            // carries no preserved bytes, and the debug channel
+            // names the failure.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    tar_fails: true,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            assert!(record.preserved_root_bytes.is_none());
+            let lines = lines.lock().expect("debug lines readable");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("cannot preserve build root")),
+                "no preserve-failure debug line:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        #[test]
+        fn preserve_moves_the_resolved_packages_dir_for_a_privileged_shaped_root() {
+            // A root previously built in the privileged shape keeps
+            // the engine's `.build.packages` -> `topdir` symlink:
+            // the preserve must move the resolved directory, not the
+            // symlink — renaming the link would strand the RPMs in
+            // the old tree the swap then deletes.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let root_path = record.root_path.clone();
+            let rpm = format!("foo-1.0-1.{}.rpm", host_arch());
+            let mount = root_path.join(".mount");
+            let packages = mount.join(".build.packages");
+            let topdir = mount.join("topdir");
+            fs::create_dir_all(topdir.join("RPMS")).unwrap();
+            fs::rename(packages.join(&rpm), topdir.join("RPMS").join(&rpm)).unwrap();
+            fs::remove_dir_all(&packages).unwrap();
+            std::os::unix::fs::symlink("topdir", &packages).unwrap();
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            assert_eq!(record.root_path, root_path);
+            assert!(record.preserved_root_bytes.is_some());
+            let packages = record.root_path.join(".mount").join(".build.packages");
+            assert!(packages.is_dir());
+            assert!(!packages.is_symlink());
+            assert!(packages.join(&rpm).is_file());
+            // The pre-existing RPM moved out of topdir/RPMS with
+            // the resolved directory, not just the freshly synced
+            // one at the top of `.build.packages`.
+            assert!(packages.join("RPMS").join(&rpm).is_file());
+            assert!(!record.root_path.join(".mount.bak").exists());
+        }
+
+        #[test]
+        fn preserve_refuses_a_packages_link_escaping_the_root() {
+            // A `.build.packages` symlink whose target escapes the
+            // root is a mixed-shape root the swap must refuse, not
+            // relocate: the build still lands green with no
+            // preserved bytes, and the debug channel names the
+            // refusal.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let root_path = record.root_path.clone();
+            let mount = root_path.join(".mount");
+            let packages = mount.join(".build.packages");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::remove_dir_all(&packages).unwrap();
+            std::os::unix::fs::symlink(&outside, &packages).unwrap();
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            assert_eq!(record.root_path, root_path);
+            assert!(record.preserved_root_bytes.is_none());
+            let lines = lines.lock().expect("debug lines readable");
+            assert!(
+                lines.iter().any(|line| line.contains("refusing the swap")),
+                "no refuse-the-swap debug line:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        #[test]
         fn build_shell_refuses_a_missing_spec_up_front() {
             // A missing spec fails before the root is even looked
             // at: no marker check, no container start — the spec is
             // an input, and a missing input is invalid input.
+
             let dir = TempDir::new();
             let (podman, _, _) = stub_podman(dir.path(), true);
             let setup = Setup::new();
@@ -14131,7 +15029,6 @@ exit 0
         }
 
         #[test]
-
         fn shell_refuses_a_root_without_a_build() {
             // A marker-only root has no rpmlist/buildconfig for
             // the shell to pass: the shell refuses rather than
@@ -15109,6 +16006,34 @@ exit 0
             .unwrap_err();
             assert_eq!(attempts.get(), 3);
             assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        }
+
+        #[test]
+        fn tar_pipe_tolerates_consumer_exiting_on_success() {
+            // A consumer that exits 0 without draining the stream
+            // strands the copy thread with a broken pipe: GNU tar
+            // does exactly this on Linux, exiting after the
+            // end-of-archive marker without reading the trailing
+            // padding, while both children exit 0 — the Mac's bsdtar
+            // drains the stream, so the preserve never saw it there.
+            // `head` stands in for that early exit: the pipe reports
+            // success when the consumer's exit is its verdict. The
+            // producer delivers its tail late, so the consumer is
+            // long gone when the copy thread writes it — and the
+            // producer still exits 0, the shape the preserve hits
+            // at the tail of a real root. The exact count assumes
+            // the producer's first chunk lands whole.
+            let mut create = Command::new("/bin/sh");
+            create.args([
+                "-c",
+                "head -c 8192 /dev/zero; sleep 0.2; head -c 1808 /dev/zero",
+            ]);
+            let mut extract = Command::new("/usr/bin/head");
+            extract.args(["-c", "100"]);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let bytes = run_tar_pipe(&mut create, &mut extract, deadline)
+                .expect("a successful consumer is a successful pipe");
+            assert_eq!(bytes, 8192);
         }
 
         #[test]
