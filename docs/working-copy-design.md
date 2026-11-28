@@ -101,8 +101,8 @@ the old path is absent from the file list and the server deletes it.
 vs git flow via the Gitea ops surface) behind the same operation; the
 agent's call is the same. On a git-backed checkout, `commit` pushes
 with the git binary through the working-copy `Git` wrapper, takes the
-pushed head SHA, and polls the OBS side (`_scmsync.obsinfo` `commit:`)
-until the synced commit matches, bounded 60 s, then reports — except on
+pushed head SHA, and polls the synced commit (`scmsync_commit`)
+until it matches the pushed head, bounded 60 s, then reports — except on
 a pull-request checkout, which has no OBS side to sync: the commit
 returns once the push lands, without polling. The gate is the
 pull-request identity, not the scmsync URL: a checkout recorded before
