@@ -2518,7 +2518,8 @@ fn action_text(action: &RequestAction) -> String {
             acceptinfo,
         } => {
             let mut line = format!(
-                "maintenance_incident {source_project}/{source_package} -> {}",
+                "maintenance_incident {} -> {}",
+                target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
             if let Some(update) = sourceupdate {
@@ -2542,7 +2543,8 @@ fn action_text(action: &RequestAction) -> String {
             acceptinfo,
         } => {
             let mut line = format!(
-                "maintenance_release {source_project}/{source_package} -> {}",
+                "maintenance_release {} -> {}",
+                target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
             if let Some(update) = sourceupdate {
@@ -2566,7 +2568,8 @@ fn action_text(action: &RequestAction) -> String {
             acceptinfo,
         } => {
             let mut line = format!(
-                "release {source_project}/{source_package} -> {}",
+                "release {} -> {}",
+                target_text(Some(source_project), source_package.as_deref()),
                 target_text(Some(target_project), target_package.as_deref())
             );
             if let Some(update) = sourceupdate {
@@ -2633,13 +2636,36 @@ fn action_summary(action: &RequestAction) -> String {
         RequestAction::ChangeDevel { source_package, .. } => {
             format!("change_devel {source_package}")
         }
-        RequestAction::MaintenanceIncident { source_package, .. } => {
-            format!("maintenance_incident {source_package}")
+        RequestAction::MaintenanceIncident {
+            source_project,
+            source_package,
+            ..
+        } => {
+            format!(
+                "maintenance_incident {}",
+                source_package.as_deref().unwrap_or(source_project)
+            )
         }
-        RequestAction::MaintenanceRelease { source_package, .. } => {
-            format!("maintenance_release {source_package}")
+        RequestAction::MaintenanceRelease {
+            source_project,
+            source_package,
+            ..
+        } => {
+            format!(
+                "maintenance_release {}",
+                source_package.as_deref().unwrap_or(source_project)
+            )
         }
-        RequestAction::Release { source_package, .. } => format!("release {source_package}"),
+        RequestAction::Release {
+            source_project,
+            source_package,
+            ..
+        } => {
+            format!(
+                "release {}",
+                source_package.as_deref().unwrap_or(source_project)
+            )
+        }
     }
 }
 
@@ -3162,6 +3188,37 @@ mod tests {
                 "text missing {expected:?}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn project_only_maintenance_incident_renders_null_source_package() {
+        // A maintenance incident over a whole project names no
+        // source package (request 107538, live): the JSON carries
+        // a null source_package, and the text shows the project
+        // alone, so both formats agree on the missing package.
+        let xml = r#"<request creator="creator" id="107538">
+  <action type="maintenance_incident">
+    <source project="home:adrianSuSE:branches:OBS_Maintained:build" />
+    <target project="openSUSE:Maintenance" />
+    <options>
+      <sourceupdate>cleanup</sourceupdate>
+    </options>
+  </action>
+  <state name="new" when="2010-12-27T01:36:29" who="creator" />
+</request>"#;
+        let request = parse_request(xml).expect("project-only incident parses");
+        let payload = request_json(&request);
+        assert_eq!(payload["actions"][0]["type"], "maintenance_incident");
+        assert!(
+            payload["actions"][0]["source_package"].is_null(),
+            "source_package must be null for a project-only source: {}",
+            payload["actions"][0]
+        );
+        let text = render_request_text(&request);
+        assert!(
+            text.contains("action 1: maintenance_incident home:adrianSuSE:branches:OBS_Maintained:build -> openSUSE:Maintenance (cleanup)"),
+            "text must show the project alone: {text}"
+        );
     }
 
     #[test]
