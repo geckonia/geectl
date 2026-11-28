@@ -78,14 +78,14 @@
 //! A trailing `\` joins a line with the next before parsing, the
 //! way obs-build joins `%define` values and multi-line conditions.
 
-use super::build_url;
 use super::parse_status_ok;
-use super::valid_obs_name;
 use super::DryRun;
 use super::ObsClient;
 use super::Owner;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs_name::valid_obs_name;
+use crate::url::build_url;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;

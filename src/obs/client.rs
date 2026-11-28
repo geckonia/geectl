@@ -127,7 +127,6 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::auth::Credentials;
-    use crate::obs::common::is_bare_authority;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
 
     #[test]
@@ -194,36 +193,5 @@ mod tests {
         let url = client.search_url("foo").unwrap();
         assert!(url.starts_with("https://api.opensuse.org/search/request?match="));
         assert!(!url.contains("/evil"));
-    }
-
-    #[test]
-    fn bare_authority_rejects_whitespace_and_empty_host() {
-        assert!(is_bare_authority("api.opensuse.org"));
-        assert!(is_bare_authority("127.0.0.1:3000"));
-        assert!(is_bare_authority("[::1]:3000"));
-        assert!(is_bare_authority("[::1]"));
-        assert!(is_bare_authority("[::1]:8080"));
-        // Whitespace anywhere in the authority is not a host.
-        assert!(!is_bare_authority("api.opensuse.org "));
-        assert!(!is_bare_authority("api .opensuse.org"));
-        assert!(!is_bare_authority("api\t.opensuse.org"));
-        // An empty host: a bare port, or empty brackets.
-        assert!(!is_bare_authority(":3000"));
-        assert!(!is_bare_authority("[]"));
-        assert!(!is_bare_authority("[]:3000"));
-        // An unterminated or spoofed bracketed host is not a host.
-        assert!(!is_bare_authority("["));
-        assert!(!is_bare_authority("[::1"));
-        assert!(!is_bare_authority("[::1]evil.com"));
-        assert!(!is_bare_authority(""));
-        // A port, when present, is a decimal port number.
-        assert!(is_bare_authority("api.opensuse.org:443"));
-        assert!(is_bare_authority("api.opensuse.org:65535"));
-        // An empty port means the default port: accepted, as before.
-        assert!(is_bare_authority("api.opensuse.org:"));
-        assert!(!is_bare_authority("api.opensuse.org:abc"));
-        assert!(!is_bare_authority("api.opensuse.org:80x"));
-        assert!(!is_bare_authority("api.opensuse.org:99999"));
-        assert!(!is_bare_authority("[::1]:abc"));
     }
 }

@@ -65,7 +65,8 @@ use crate::auth::{Credentials, EnvObsAuth};
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
-use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::gitea::GiteaClient;
+use crate::http::{Timeout, UreqClient};
 use crate::obs::payload::change_devel_remediation;
 use crate::obs::request::validate_supersede_ids;
 use crate::obs::{
@@ -1279,22 +1280,18 @@ fn file_request(
         payload = payload.without_cleanup();
     }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    // The freshness check's Gitea client resolves lazily, live-only,
-    // after the source meta says `<scmsync>`: a dry-run plan reads
-    // nothing, so no client is wired there; live, the filing path
-    // resolves the client itself, so a malformed `gitea_url` /
-    // instance config never fails an OBS-native filing that never
-    // reaches Gitea.
+    // The freshness check's expected head resolves lazily,
+    // live-only, after the source meta says `<scmsync>`: a dry-run
+    // plan reads nothing, so no resolver is wired there; live, the
+    // filing path resolves the head through the resolver, so a
+    // malformed `gitea_url` / instance config never fails an
+    // OBS-native filing that never reaches Gitea.
     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let gitea_http = if live {
-        Some(&gitea_http as &dyn HttpClient)
-    } else {
-        None
-    };
+    let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
     with_client(debug, live, instance, |client| {
         let filing = SrFiling::new(client, &dry_run)
             .with_debug(debug.clone())
-            .with_gitea_http(gitea_http);
+            .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
         let filed_request = match supersede {
             Some(old_id) => filing.refile(&payload, old_id)?,
             None => filing.file(&payload)?,

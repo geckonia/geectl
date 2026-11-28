@@ -47,7 +47,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, validate_gitea_base, GiteaClient, GiteaMergeMethod,
 };
-use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::http::{Timeout, UreqClient};
 use crate::local_build::LocalBuild;
 use crate::obs::{
     AcceptCleanupOutcome, DryRun, ObsClient, RequestAction, RequestState, ReviewTarget,
@@ -961,23 +961,19 @@ fn submit(
             // target is rebuilt inside `submit_from_checkout`;
             // this call only validates.
             let _ = crate::pull_request::obs_submit_target(&wc, &filing)?;
-            // The freshness check's Gitea client resolves lazily,
+            // The freshness check's expected head resolves lazily,
             // live-only, after the source meta says `<scmsync>`: a
-            // dry-run plan reads nothing, so no client is wired
-            // there; live, the filing path resolves the client
-            // itself, so a malformed `gitea_url` / instance config
-            // never fails an OBS-native filing that never reaches
-            // Gitea.
+            // dry-run plan reads nothing, so no resolver is wired
+            // there; live, the filing path resolves the head through
+            // the resolver, so a malformed `gitea_url` / instance
+            // config never fails an OBS-native filing that never
+            // reaches Gitea.
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let gitea_http = if live {
-                Some(&gitea_http as &dyn HttpClient)
-            } else {
-                None
-            };
+            let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
             with_obs(debug, live, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
-                    .with_gitea_http(gitea_http);
+                    .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
                 let outcome = client.submit_from_checkout(&wc, &filing, None, &dry_run)?;
                 record_submitted_request(&wc.root, &outcome.submitted);
                 Ok((

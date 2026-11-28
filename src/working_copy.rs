@@ -37,11 +37,12 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient};
 use crate::local_build::LocalBuild;
 use crate::obs::{
-    build_url, valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing,
-    DryRun, ObsClient, RevisionSpec, ServiceCode,
+    valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing, DryRun,
+    ObsClient, RevisionSpec, ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::pull_request::{PullRequestRef, SubmittedProvenance};
+use crate::url::build_url;
 use crate::xml::XmlDoc;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};

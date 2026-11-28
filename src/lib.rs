@@ -60,6 +60,7 @@
 //!   (Task Scheduler).
 
 pub mod auth;
+pub mod branch_marker;
 pub mod changelog;
 pub mod checkout_record;
 pub mod cli;
@@ -86,6 +87,7 @@ pub mod local_build;
 pub mod maintenance;
 pub mod meta;
 pub mod obs;
+pub mod obs_name;
 pub mod oscrc;
 pub mod path_encoding;
 pub mod periodic;
