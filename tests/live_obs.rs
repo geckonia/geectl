@@ -4254,6 +4254,76 @@ fn live_create_package_with_scmsync() {
     assert!(meta.contains("<scmsync>https://mygitea1.com#main</scmsync>"));
 }
 
+/// The public `_scmsync.obsinfo` read against a real server: the
+/// live instance has no Factory, so a scratch project stands in
+/// for a Factory package. The obsinfo file is uploaded (the sync
+/// bridge never runs on the throwaway instance), then the public
+/// read returns its bytes, the scmsync read composes
+/// `url#revision` from them, a malformed file fails closed, and
+/// a package with no obsinfo at all reads as not git-backed.
+#[test]
+fn live_scmsync_obsinfo_public_shape_and_malformed() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let authed = live_client_authed(&base);
+    let public = live_client(&base);
+    let package = live_package();
+    let project = create_source_branch(&authed, &package);
+    // No obsinfo yet: not git-backed, not an error.
+    assert_eq!(
+        authed
+            .package_scmsync(None, &project, &package)
+            .expect("read the scmsync of a package with no obsinfo on the live instance"),
+        None
+    );
+    let sha = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
+    let repo = format!("https://live.example-{}/repo", unique_suffix());
+    let body = format!("mtime: 1774534342\ncommit: {sha}\nurl: {repo}\nrevision: {sha}\n");
+    authed
+        .upload_file(
+            &project,
+            &package,
+            "_scmsync.obsinfo",
+            &body,
+            &DryRun::new(false),
+        )
+        .expect("upload the obsinfo on the live instance");
+    // The public route returns the file's bytes, credential-free.
+    assert_eq!(
+        public
+            .cat(&project, &package, "_scmsync.obsinfo", None)
+            .expect("read the obsinfo back on the public route"),
+        body
+    );
+    assert_eq!(
+        authed
+            .package_scmsync(None, &project, &package)
+            .expect("read the scmsync from the uploaded obsinfo"),
+        Some(format!("{repo}#{sha}"))
+    );
+    // A present file without a usable url/revision is a server
+    // error, never "not git-backed".
+    authed
+        .upload_file(
+            &project,
+            &package,
+            "_scmsync.obsinfo",
+            &format!("mtime: 1774534342\nurl: {repo}\n"),
+            &DryRun::new(false),
+        )
+        .expect("overwrite the obsinfo with a malformed one on the live instance");
+    let err = authed
+        .package_scmsync(None, &project, &package)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ServerError);
+    assert!(
+        err.to_string()
+            .contains("without a usable url and revision"),
+        "refusal names the malformed record: {err}"
+    );
+}
+
 /// Creating the same package again with a different scmsync is
 /// refused without force, and the first scmsync stays in place.
 #[test]

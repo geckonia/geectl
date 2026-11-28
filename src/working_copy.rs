@@ -37,15 +37,19 @@ use crate::error::{ErrorKind, GeectlError};
 #[cfg(test)]
 use crate::git_runner::classify_git_failure;
 use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
-use crate::gitea::{validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient};
+use crate::gitea::{
+    looks_like_commit_sha, scmsync_tracking_branch, validate_git_branch_name_for_clone,
+    validate_gitea_name, GiteaClient,
+};
 use crate::local_build::LocalBuild;
+use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
     valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing, DryRun,
     ObsClient, RevisionSpec, ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::pull_request::{PullRequestRef, SubmittedProvenance};
-use crate::url::build_url;
+use crate::url::{build_url, normalize_repo_url};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
@@ -1783,10 +1787,19 @@ pub fn checkout(
     // cleanup below) outside `dir`.
     let target = checkout_target(dir, project, package)?;
     refuse_existing_checkout_target(client, &target)?;
-    // The public route omits `<scmsync>`; the scmsync read needs the authenticated twin.
-    let meta = client.package_meta_authenticated(project, package)?;
+    // The public route omits `<scmsync>`; the scmsync read takes the authenticated twin when credentials exist, meta and obsinfo alike. Factory packages carry no `<scmsync>` in meta even then, so the `_scmsync.obsinfo` fallback decides git-backed for them — and a hidden package's obsinfo 404s on the public route, so the fallback must take the authenticated route too or the package misdetects as OBS-native. The public read keeps checkout credential-free when no credentials are present.
+    let meta = if client.has_auth() {
+        client.package_meta_authenticated(project, package)?
+    } else {
+        client.package_meta(project, package)?
+    };
+    let scmsync = if client.has_auth() {
+        client.package_scmsync(meta.scmsync, project, package)?
+    } else {
+        client.package_scmsync_public(meta.scmsync, project, package)?
+    };
     if let Some(spec) = rev {
-        match (spec, &meta.scmsync) {
+        match (spec, &scmsync) {
             (RevisionSpec::Sha(_), None) => {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
@@ -1810,7 +1823,7 @@ pub fn checkout(
         // files the checkout would download, or the repository it
         // would clone. The --rev refusal above fires before any
         // plan line, the same as in live mode.
-        match &meta.scmsync {
+        match &scmsync {
             Some(url) => {
                 // A SHA pin names the commit the fresh clone
                 // resets to; the plan clones nothing, so the pin
@@ -1842,7 +1855,7 @@ pub fn checkout(
         Some(RevisionSpec::Sha(sha)) => Some(sha.as_str()),
         _ => None,
     };
-    let checked_out = match meta.scmsync {
+    let checked_out = match scmsync {
         Some(url) => checkout_git(client, project, package, &url, dir, gitea_auth, pin),
         None => checkout_obs(client, project, package, rev, dir),
     };
@@ -2326,10 +2339,121 @@ fn clone_git(
     Ok(head)
 }
 
+/// The commit SHA a checkout is pinned to, when its scmsync URL
+/// fragment is a commit SHA: the checkout sits on a detached HEAD
+/// with no branch to push to or update from. `None` for a branch
+/// checkout, or one with no fragment at all.
+fn scmsync_pinned_sha(wc: &WorkingCopy) -> Option<&str> {
+    let url = wc.scmsync_url.as_deref()?;
+    let (_, fragment) = split_scmsync_url(url);
+    fragment.filter(|fragment| looks_like_commit_sha(fragment))
+}
+
+/// Re-point a pinned checkout's recorded scmsync URL at `target`:
+/// the URL names the commit the checkout holds, so an update — or
+/// the resolve that finishes one — that moves the base re-points
+/// it. A no-op for a branch checkout.
+fn repoint_pinned_scmsync_url(wc: &mut WorkingCopy, target: &str) -> Result<(), GeectlError> {
+    if scmsync_pinned_sha(wc).is_some() {
+        let url = wc.scmsync_url.clone().unwrap_or_default();
+        let (clone_url, _) = split_scmsync_url(&url);
+        let new_url = format!("{clone_url}#{target}");
+        git_config_set(&wc.root, "scmsync-url", &new_url)?;
+        wc.scmsync_url = Some(new_url);
+    }
+    Ok(())
+}
+
+/// Whether two repo URLs name the same repository: equal
+/// after the parser's normalisation (scheme prefix, userinfo,
+/// default port, `?...` query, `#fragment`, trailing `.git`), so a
+/// re-spelled origin still matches.
+fn same_repo_url(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (normalize_repo_url(left), normalize_repo_url(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// The revision a pinned checkout updates to: the package's
+/// `_scmsync.obsinfo` revision, re-read from the obsinfo — the
+/// authenticated route when credentials exist, the public route
+/// when they do not (a hidden package's obsinfo 404s on the
+/// public route). The sync may have landed a newer commit since
+/// the checkout. Refuses when the package
+/// no longer carries a usable obsinfo, or no longer pins a
+/// commit. The obsinfo URL must still name the repo the
+/// checkout was cloned from, and a SHA revision must agree
+/// with the obsinfo `commit:` line: a re-pointed package, or
+/// a revision the sync has not landed, is refused instead of
+/// rebasing onto a foreign or unlanded commit.
+fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, GeectlError> {
+    // A hidden package's obsinfo 404s on the public route, so the
+    // pinned update takes the authenticated read when credentials
+    // exist, like the checkout does — otherwise a hidden checkout
+    // could never update. Without credentials the public read
+    // stays, so credential-free updates are unchanged.
+    let Some((url, Some(body))) = (if client.has_auth() {
+        client.package_scmsync_with_obsinfo(None, &wc.project, &wc.package)?
+    } else {
+        client
+            .scmsync_url_from_obsinfo_public(&wc.project, &wc.package)?
+            .map(|(url, body)| (url, Some(body)))
+    }) else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot update {}/{}: the package no longer carries a usable _scmsync.obsinfo, so the pinned checkout has no revision to update to; check the package out again",
+                wc.project, wc.package
+            ),
+        ));
+    };
+    let (obsinfo_url, revision) = split_scmsync_url(&url);
+    let Some(revision) = revision.filter(|revision| looks_like_commit_sha(revision)) else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot update {}/{}: the package's _scmsync.obsinfo no longer pins a commit, so the pinned checkout has no revision to update to; check the package out again",
+                wc.project, wc.package
+            ),
+        ));
+    };
+    // The package may have been re-pointed at another repo since
+    // the checkout: the update must not rebase onto its commits.
+    let (recorded_clone, _) = split_scmsync_url(wc.scmsync_url.as_deref().unwrap_or(""));
+    if !same_repo_url(obsinfo_url, recorded_clone) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot update {}/{}: the package's _scmsync.obsinfo now names {obsinfo_url}, not the checkout's origin {recorded_clone}; check the package out again",
+                wc.project, wc.package
+            ),
+        ));
+    }
+    // The revision must agree with the synced commit: a SHA the
+    // sync has not landed yet is refused instead of rebased onto.
+    match parse_obsinfo_commit(&body) {
+        Some(commit) if commit == revision => Ok(revision.to_string()),
+        _ => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot update {}/{}: the package's _scmsync.obsinfo revision {revision} does not match its synced commit; check the package out again",
+                wc.project, wc.package
+            ),
+        )),
+    }
+}
+
 /// The git-backed checkout: clone the scmsync repository. The
-/// clone's HEAD is the base. The scmsync URL and the branch its
-/// fragment names are recorded, so the checkout remembers which
-/// branch it tracks.
+/// clone's HEAD is the base. The scmsync URL and the branch it
+/// tracks are recorded, so the checkout remembers which branch
+/// it tracks. A fragment shaped like a commit SHA pins a commit
+/// instead of naming a branch: the clone takes the branch the
+/// `trackingbranch` query names (the default branch when the URL
+/// carries none) and the SHA is checked out afterwards.
 fn checkout_git(
     client: &ObsClient,
     project: &str,
@@ -2345,7 +2469,42 @@ fn checkout_git(
     // the fragment part of the path, and the clone fails. Strip it
     // and check the branch out with `--branch` instead.
     let (clone_url, branch) = split_scmsync_url(url);
-    let mut head = clone_git("scmsync URL", clone_url, branch, &target, dir, gitea_auth)?;
+    // The `?...` query names the tracked branch, not the
+    // repository: git does not understand it either, so it is
+    // stripped from the clone URL the same way the fragment is.
+    // The recorded scmsync URL keeps the full original URL.
+    let clone_url = clone_url
+        .split_once('?')
+        .map(|(before, _)| before)
+        .unwrap_or(clone_url);
+    // A fragment shaped like a commit SHA pins a commit instead
+    // of naming a branch: `git clone --branch <sha>` fails, so
+    // the SHA is checked out after the clone. The query's
+    // `trackingbranch` still names the branch the pin tracks, so
+    // the clone takes that branch and the checkout records it:
+    // the branch the parse defines as tracked, so the local
+    // branch exists. Pinned updates follow the obsinfo revision
+    // regardless of the recorded branch.
+    let pinned_sha = branch.filter(|branch| looks_like_commit_sha(branch));
+    let tracking_branch = scmsync_tracking_branch(url);
+    let tracked_branch = match branch {
+        Some(fragment) if looks_like_commit_sha(fragment) => tracking_branch.as_deref(),
+        Some(fragment) if !fragment.is_empty() => Some(fragment),
+        // No fragment (or an empty one): the query still names
+        // the tracked branch, the way the parse defines it —
+        // otherwise a query-only URL would clone the repo
+        // default and record no branch, while the forward path
+        // says the package tracks the query's branch.
+        _ => tracking_branch.as_deref(),
+    };
+    let mut head = clone_git(
+        "scmsync URL",
+        clone_url,
+        tracked_branch,
+        &target,
+        dir,
+        gitea_auth,
+    )?;
     if let Some(sha) = pin {
         // A fresh clone has no local work to rebase: the branch
         // moves to the pin, keeping its upstream tracking, so a
@@ -2353,6 +2512,11 @@ fn checkout_git(
         refuse_when_pin_not_ancestor(&target, sha, &head)?;
         git(&target, "reset", &["--hard", sha], &[])?;
         head = sha.to_string();
+    } else if let Some(sha) = pinned_sha {
+        git(&target, "checkout", &[sha], &[])?;
+        head = git(&target, "rev-parse", &["HEAD"], &[])?
+            .trim()
+            .to_string();
     }
     let mtimes = write_record(
         &target,
@@ -2361,7 +2525,7 @@ fn checkout_git(
         package,
         &Base::Git { head: head.clone() },
         Some(url),
-        branch.filter(|branch| !branch.is_empty()),
+        tracked_branch,
     )?;
     Ok(WorkingCopy {
         root: target,
@@ -2372,9 +2536,7 @@ fn checkout_git(
         base: Base::Git { head },
         mtimes,
         scmsync_url: Some(url.to_string()),
-        scmsync_branch: branch
-            .filter(|branch| !branch.is_empty())
-            .map(str::to_string),
+        scmsync_branch: tracked_branch.map(str::to_string),
         pr_ref: None,
         pr_head_repo: None,
         pr_head_branch: None,
@@ -4629,6 +4791,9 @@ fn record_commit_plan(
             Ok(())
         }
         Backend::Git => {
+            // The pinned refusal live commit_git runs first: the
+            // plan refuses a commit the live path would refuse.
+            refuse_pinned(wc, "commit", "commit there")?;
             // The plan refuses a commit the live path would
             // refuse: a staged `_link` is honoured nowhere on the
             // git path (see `refuse_git_link`).
@@ -4966,6 +5131,22 @@ fn commit_obs(
     })
 }
 
+/// Refuse an action on a checkout pinned to a commit: it sits
+/// on a detached HEAD with no branch to push to, so a commit
+/// would strand a local commit the push cannot send, and a
+/// submit would have no pushed head to back it.
+fn refuse_pinned(wc: &WorkingCopy, verb: &str, then: &str) -> Result<(), GeectlError> {
+    if let Some(sha) = scmsync_pinned_sha(wc) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to {verb} from a checkout pinned to commit {sha}: the checkout sits on a detached HEAD with no branch to push to; check out a branch first (for example the repository's default branch), {then}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The git-backed commit: commit staged changes, push, and — for
 /// a checkout with a scmsync URL recorded — poll the OBS side
 /// until the synced commit matches the pushed head. A checkout
@@ -4989,6 +5170,10 @@ fn commit_git(
     // The client must be the checkout's own instance before any
     // other check reads the server.
     wc.check_apiurl(&client.base)?;
+    // A pinned checkout has no branch to push to: refuse before
+    // any staging or commit exists, so a failed push never
+    // strands a local commit on a detached HEAD.
+    refuse_pinned(wc, "commit", "commit there")?;
     refuse_git_link(wc)?;
     let auth = gitea_auth.ok_or_else(|| {
         GeectlError::new(
@@ -5480,7 +5665,7 @@ pub fn update(
     }
     match wc.backend {
         Backend::Obs => update_obs(wc, client, rev).map(Some),
-        Backend::Git => update_git(wc, rev, gitea_auth).map(Some),
+        Backend::Git => update_git(wc, client, rev, gitea_auth).map(Some),
     }
 }
 
@@ -5607,6 +5792,15 @@ fn record_update_plan(
                 None => None,
             };
             refuse_on_rebase(wc)?;
+            // A pinned checkout has no upstream head: the plan
+            // names the obsinfo revision it would rebase onto.
+            if scmsync_pinned_sha(wc).is_some() {
+                let revision = pinned_update_target(wc, client)?;
+                dry_run.note(&format!(
+                    "would fetch origin and rebase onto the obsinfo revision {revision}"
+                ));
+                return Ok(());
+            }
             match pin {
                 Some(sha) => {
                     dry_run.note(&format!("would fetch origin and rebase onto {sha}"));
@@ -5836,6 +6030,10 @@ pub fn refuse_not_submittable_git(
     target: Option<&GitTargetVerification<'_>>,
     dry_run: &DryRun,
 ) -> Result<(), GeectlError> {
+    // A pinned checkout has no branch to push to: refuse before
+    // any fetch or verification, so the submission fails early
+    // instead of late on a missing pushed head.
+    refuse_pinned(wc, "submit", "commit there, and submit again")?;
     // A `_link` is honoured nowhere on the git path: refuse before
     // the target verification and the fetch, so this function spends
     // no further server read on a filing that can never land (see
@@ -6113,6 +6311,7 @@ fn update_obs(
 /// head, or onto the pinned SHA when `--rev` names one.
 fn update_git(
     wc: &mut WorkingCopy,
+    client: &ObsClient,
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<UpdateReport, GeectlError> {
@@ -6136,14 +6335,19 @@ fn update_git(
         None => Vec::new(),
     };
     git_network(&wc.root, "fetch", &["origin"], &env)?;
-    let upstream = match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-        Ok(sha) => sha.trim().to_string(),
-        Err(_) => {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the working copy has no upstream branch to update from",
-            ));
-        }
+    // A pinned checkout has no upstream branch: the OBS sync's
+    // revision is the target instead.
+    let upstream = match scmsync_pinned_sha(wc) {
+        Some(_) => pinned_update_target(wc, client)?,
+        None => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+            Ok(sha) => sha.trim().to_string(),
+            Err(_) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the working copy has no upstream branch to update from",
+                ));
+            }
+        },
     };
     // A pin rebase targets the pinned commit, not the upstream
     // head — but only when the upstream already has it.
@@ -6167,6 +6371,7 @@ fn update_git(
     match outcome.conflicts {
         None => {
             git_config_set(&wc.root, "base-rev", &target)?;
+            repoint_pinned_scmsync_url(wc, &target)?;
             refresh_mtimes(wc)?;
             let report = UpdateReport {
                 updated: true,
@@ -6836,6 +7041,7 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
             }
             Backend::Git => {
                 git_config_set(&wc.root, "base-rev", &target)?;
+                repoint_pinned_scmsync_url(wc, &target)?;
                 wc.base = Base::Git { head: target };
             }
         }
@@ -7151,6 +7357,43 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                &listing_rev1(),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                b"Name: foo\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                b"",
+            )
+    }
+
+    /// The credential-free twin of [`checkout_http`]: the meta read is the public one, so a checkout without OBS credentials still detects an OBS-native package.
+    fn checkout_http_public() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing_rev1(),
@@ -7206,6 +7449,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing("1", SRCMD5_1, "b256e7fa23f105539085c7c895557c41"),
@@ -7257,6 +7508,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -7327,6 +7586,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing_rev1(),
@@ -7342,6 +7609,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/bar/_meta",
                 "<package name=\"bar\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/bar/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/bar/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/bar",
@@ -7713,6 +7988,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &foo_rev1,
@@ -7757,6 +8034,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &foo_rev1,
@@ -7788,6 +8067,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &foo_rev1,
@@ -7827,6 +8108,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &foo_rev1,
@@ -7856,6 +8145,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -7894,6 +8191,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &foo_rev1,
@@ -7934,6 +8233,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -8470,6 +8777,14 @@ mod tests {
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
@@ -8541,6 +8856,14 @@ mod tests {
             .with_get(
                 &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_history",
@@ -8749,6 +9072,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
                 &format!(
@@ -8792,6 +9117,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
                 &format!(
@@ -8851,6 +9178,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
                 &format!(
@@ -8893,6 +9222,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
                 &format!(
@@ -8966,6 +9297,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
@@ -9102,6 +9441,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing,
@@ -9139,6 +9486,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -9178,6 +9533,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -9235,6 +9598,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &format!("<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\"></directory>"),
@@ -9838,6 +10203,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing_failed,
@@ -9916,6 +10283,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_sequence(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &[&listing, &listing, &listing],
@@ -9980,6 +10349,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get_sequence(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -10148,6 +10525,14 @@ mod tests {
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
@@ -10195,6 +10580,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
@@ -11481,6 +11874,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing_rev1(),
@@ -12236,6 +12637,254 @@ mod tests {
     }
 
     #[test]
+    fn checkout_git_clones_from_obsinfo_when_meta_has_no_scmsync() {
+        // A Factory package carries no `<scmsync>` in meta, but
+        // its `_scmsync.obsinfo` names the repo and branch: the
+        // fallback detects it as git-backed and the checkout
+        // clones that branch.
+        let dir = TempDirGuard::new("git-checkout-obsinfo");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: main\n",
+                    origin.url
+                ),
+            );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        let expected_url = format!("{}#main", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+    }
+
+    #[test]
+    fn checkout_git_reads_a_hidden_packages_obsinfo_on_the_authed_route() {
+        // A hidden package carries no `<scmsync>` in meta and its
+        // obsinfo 404s on the public route: with credentials the
+        // checkout must read the authenticated obsinfo, or the
+        // package misdetects as OBS-native.
+        let dir = TempDirGuard::new("git-checkout-obsinfo-hidden");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: main\n",
+                    origin.url
+                ),
+            );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        let expected_url = format!("{}#main", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn checkout_git_checks_out_a_sha_revision_from_obsinfo() {
+        // The live libstrophe shape: the obsinfo `revision` is a
+        // commit SHA, not a branch. A second branch, `other`,
+        // becomes the origin's default, so the clone must still
+        // check out the pinned SHA, not the default — and no
+        // branch is tracked for the pinned checkout.
+        let dir = TempDirGuard::new("git-checkout-obsinfo-sha");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        let expected_url = format!("{}#{main_head}", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch, None);
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+    }
+
+    #[test]
+    fn checkout_git_tracks_the_trackingbranch_of_a_sha_pin() {
+        // The live meta shape: the fragment pins a commit SHA and
+        // the `trackingbranch` query names the branch it tracks.
+        // The clone strips the query, takes the tracked branch
+        // and checks the SHA out, and the checkout records the
+        // branch the parse defines as tracked — pinned updates
+        // follow the obsinfo revision regardless of it.
+        let dir = TempDirGuard::new("git-checkout-pin-tracking");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                origin.url
+            ),
+        );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        // The recorded URL keeps the full original URL, query and
+        // fragment included.
+        let expected_url = format!("{}?trackingbranch=main#{main_head}", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+    }
+
+    #[test]
+    fn checkout_git_tracks_the_trackingbranch_without_a_fragment() {
+        // A query-only scmsync URL names the tracked branch with
+        // no fragment at all: the checkout clones that branch and
+        // records it, the way the parse defines the branch — the
+        // fragment is not the only place a branch is named.
+        let dir = TempDirGuard::new("git-checkout-tracking-no-frag");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main</scmsync></package>",
+                origin.url
+            ),
+        );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        let expected_url = format!("{}?trackingbranch=main", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+    }
+
+    #[test]
+    fn checkout_git_tracks_the_trackingbranch_with_an_empty_fragment() {
+        // An empty fragment names no branch, so the query's
+        // tracking branch is the tracked branch here too.
+        let dir = TempDirGuard::new("git-checkout-tracking-empty-frag");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#</scmsync></package>",
+                origin.url
+            ),
+        );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        let expected_url = format!("{}?trackingbranch=main#", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+    }
+
+    #[test]
+    fn checkout_git_refuses_a_malformed_obsinfo() {
+        // The meta carries no `<scmsync>` and the obsinfo is
+        // present but unusable (no revision): the checkout fails
+        // closed instead of checking the package out OBS-native
+        // and skipping the git-backed checks.
+        let dir = TempDirGuard::new("git-checkout-obsinfo-malformed");
+        let origin = git_origin(&dir.path);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {}\nurl: {}\n",
+                    origin.head, origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("without a usable url and revision"),
+            "refusal names the malformed record: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
     fn checkout_git_clones_with_an_empty_fragment() {
         let dir = TempDirGuard::new("git-checkout-empty-frag");
         let origin = git_origin(&dir.path);
@@ -12893,16 +13542,13 @@ mod tests {
     }
 
     #[test]
-    fn checkout_refuses_without_obs_credentials_in_live_and_dry_run() {
-        // Checkout needs OBS credentials for the meta read in both modes; without them it fails before any request.
+    fn checkout_reads_the_public_route_without_obs_credentials() {
+        // Without OBS credentials checkout reads the meta and the obsinfo fallback on the public route, in live and dry-run mode alike: the credential-free checkout still detects an OBS-native package.
         for dry_run in [false, true] {
             let dir = TempDirGuard::new("checkout-no-credentials");
-            let http = FakeHttp::new().with_get(
-                "https://api.opensuse.org/source/home:alice/foo/_meta",
-                "<package name=\"foo\" project=\"home:alice\"></package>",
-            );
+            let http = checkout_http_public();
             let client = ObsClient::new(&http);
-            let err = checkout(
+            let checked_out = checkout(
                 &client,
                 "home:alice",
                 "foo",
@@ -12911,10 +13557,26 @@ mod tests {
                 None,
                 &DryRun::new(dry_run),
             )
-            .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ConfigError);
-            assert!(err.context.contains("GEECTL_OBS_USERNAME"));
-            assert!(http.get_calls().is_empty());
+            .unwrap();
+            if dry_run {
+                assert!(checked_out.is_none());
+            } else {
+                let wc = checked_out.unwrap();
+                assert_eq!(wc.backend, Backend::Obs);
+            }
+            // The meta came from the public route, with no auth — never from the authenticated endpoint.
+            assert!(http.get_calls().contains(&(
+                "https://api.opensuse.org/public/source/home:alice/foo/_meta".to_string(),
+                false
+            )));
+            assert!(
+                !http
+                    .get_calls()
+                    .iter()
+                    .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo/_meta"),
+                "the credential-free checkout must not use the authenticated route: {:?}",
+                http.get_calls()
+            );
         }
     }
 
@@ -13066,6 +13728,79 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_git(), Some(head.as_str()));
+        assert_eq!(report.landed.as_obs(), None);
+        assert_eq!(open(&wc.root).unwrap().base.as_git(), Some(head.as_str()));
+        // The push landed in the origin.
+        let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, head);
+    }
+
+    #[test]
+    fn commit_git_polls_the_sync_on_the_authed_route_for_a_hidden_package() {
+        // A hidden package's obsinfo 404s on the public route: the
+        // poll must read the authenticated route, or the commit
+        // would burn the full timeout even though the push landed.
+        // The checkout fixture mirrors the hidden-checkout one
+        // (public obsinfo 404, authed obsinfo carrying the repo);
+        // the poll stub then overwrites the authed body with the
+        // pushed head.
+        let dir = TempDirGuard::new("git-commit-hidden");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: main\n",
+                    origin.url
+                ),
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        // The OBS side already synced the pushed head: the poll
+        // finds it on the first read — on the authenticated route,
+        // since the public one 404s.
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let report = commit(
@@ -13160,6 +13895,10 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let old_base = wc.base.display().to_string();
@@ -13243,6 +13982,10 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {expected}\nurl: https://example.com/foo\n"),
         );
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {expected}\nurl: https://example.com/foo\n"),
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let report = commit(
@@ -13274,6 +14017,81 @@ mod tests {
     }
 
     #[test]
+    fn commit_git_refuses_a_pinned_checkout_before_any_local_commit() {
+        // The libstrophe shape: the checkout is pinned to the
+        // obsinfo revision, on a detached HEAD with no branch to
+        // push to. The commit refuses before any staging or local
+        // commit exists, so nothing is stranded.
+        let dir = TempDirGuard::new("git-commit-pinned");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        // A second branch, `other`, becomes the origin's default,
+        // so the checkout is pinned to the main commit, not the
+        // default.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        write_file(&wc.root, "foo.spec", "Name: staged\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("pinned to commit"),
+            "refusal names the pinned state: {err}"
+        );
+        // No local commit was created: HEAD is still the base.
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head, main_head);
+        let _ = origin;
+    }
+
+    #[test]
     fn commit_git_skips_the_outdated_check_without_an_upstream() {
         let dir = TempDirGuard::new("git-no-upstream");
         let origin = git_origin(&dir.path);
@@ -13292,6 +14110,10 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
         let http = http.with_get(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
@@ -13378,6 +14200,353 @@ mod tests {
     }
 
     #[test]
+    fn update_git_rebases_a_pinned_checkout_onto_the_new_obsinfo_revision() {
+        // The libstrophe shape: the checkout is pinned to the
+        // obsinfo revision, on a detached HEAD with no upstream
+        // branch. The update re-reads the obsinfo revision and
+        // rebases onto it; the recorded scmsync URL follows.
+        let dir = TempDirGuard::new("git-update-pinned");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        // A second branch, `other`, becomes the origin's default,
+        // so the checkout is pinned to the main commit, not the
+        // default.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        // The remote moves: a new commit on main.
+        git_ok(&work, &["checkout", "--quiet", "main"]);
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let obsinfo_at = |revision: &str| {
+            format!(
+                "mtime: 1774534342\ncommit: {revision}\nurl: {}\nrevision: {revision}\n",
+                origin.url
+            )
+        };
+        let first = obsinfo_at(&main_head);
+        let second = obsinfo_at(&new_head);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[&first, &second],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(wc.scmsync_branch, None);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        assert!(report.conflicts.is_empty());
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.base.as_git(), Some(new_head.as_str()));
+        assert_eq!(
+            reopened.scmsync_url.as_deref(),
+            Some(format!("{}#{new_head}", origin.url).as_str())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_rebases_a_pinned_checkout_whose_recorded_url_carries_a_query() {
+        // The recorded scmsync URL carries `?trackingbranch=main`
+        // (the live meta shape): the pinned update still
+        // recognises the obsinfo's plain repo URL as the same
+        // origin — the query names the tracked branch, not the
+        // repository -- and rebases onto the new revision,
+        // keeping the query on the re-pointed URL.
+        let dir = TempDirGuard::new("git-update-pinned-query");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        // A second branch, `other`, becomes the origin's default,
+        // so the checkout is pinned to the main commit, not the
+        // default.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        // The remote moves: a new commit on main.
+        git_ok(&work, &["checkout", "--quiet", "main"]);
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {new_head}\nurl: {}\nrevision: {new_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {new_head}\nurl: {}\nrevision: {new_head}\n",
+                    origin.url
+                ),
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        assert!(report.conflicts.is_empty());
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.base.as_git(), Some(new_head.as_str()));
+        assert_eq!(
+            reopened.scmsync_url.as_deref(),
+            Some(format!("{}?trackingbranch=main#{new_head}", origin.url).as_str())
+        );
+        assert_eq!(reopened.scmsync_branch.as_deref(), Some("main"));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pinned_checkout_without_a_usable_obsinfo() {
+        // The checkout is pinned, but the package's obsinfo is
+        // gone: the update refuses up front instead of failing
+        // on the missing upstream branch, and the base is
+        // untouched.
+        let dir = TempDirGuard::new("git-update-pinned-gone");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        // The update re-reads the obsinfo and finds it absent.
+        let update_http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("no longer carries a usable _scmsync.obsinfo"),
+            "refusal names the missing obsinfo: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pinned_checkout_whose_obsinfo_no_longer_pins_a_commit() {
+        // The checkout is pinned, but the package's obsinfo now
+        // names a branch instead of a commit: the update refuses
+        // up front instead of rebasing onto a branch head it
+        // never tracked, and the base is untouched.
+        let dir = TempDirGuard::new("git-update-pinned-branch");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[
+                    &format!(
+                        "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                        origin.url
+                    ),
+                    &format!(
+                        "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: main\n",
+                        origin.url
+                    ),
+                ],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("no longer pins a commit"),
+            "refusal names the branch revision: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pinned_checkout_with_a_malformed_obsinfo() {
+        // The obsinfo is present on the re-read but unusable (no
+        // revision): the fail-closed read errors instead of the
+        // update treating the package as plain, and the base is
+        // untouched.
+        let dir = TempDirGuard::new("git-update-pinned-malformed");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[
+                    &format!(
+                        "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                        origin.url
+                    ),
+                    "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\n",
+                ],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("without a usable url and revision"),
+            "refusal names the malformed record: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pinned_checkout_whose_obsinfo_names_another_repo() {
+        // The obsinfo now names a different repo: the update
+        // refuses instead of rebasing onto foreign commits, and
+        // the base is untouched.
+        let dir = TempDirGuard::new("git-update-pinned-repointed");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[&format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ), &format!(
+                        "mtime: 1774534342\ncommit: {main_head}\nurl: https://src.opensuse.org/xmpp/other\nrevision: {main_head}\n"
+                    ),],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not the checkout's origin"),
+            "refusal names the re-pointed origin: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pinned_checkout_whose_obsinfo_revision_disagrees_with_its_commit() {
+        // The obsinfo revision is a SHA the sync has not landed:
+        // its `commit:` line still names the old head. The update
+        // refuses instead of rebasing onto an unlanded commit,
+        // and the base is untouched.
+        let dir = TempDirGuard::new("git-update-pinned-unlanded");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[&format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ), &format!(
+                        "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: abcdef1234567890abcdef1234567890abcdef12\n",
+                        origin.url
+                    ),],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("does not match its synced commit"),
+            "refusal names the revision/commit disagreement: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
     fn update_git_stops_on_a_conflict() {
         let dir = TempDirGuard::new("git-update-conflict");
         let origin = git_origin(&dir.path);
@@ -13456,6 +14625,91 @@ mod tests {
             .map(|entry| (entry.path, entry.code))
             .collect();
         assert_eq!(found, vec![("foo.spec".to_string(), StatusCode::Modified)]);
+        let _ = origin;
+    }
+
+    #[test]
+    fn resolve_repoints_the_scmsync_url_on_a_pinned_checkout() {
+        // The libstrophe shape on the conflict path: a pinned
+        // checkout whose update stopped on a conflict, then the
+        // resolve finishes the rebase. The record adopts the new
+        // base and re-points the scmsync URL at it, so the URL
+        // still names the commit the checkout holds.
+        let dir = TempDirGuard::new("git-resolve-pinned");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        // A second branch, `other`, becomes the origin's default,
+        // so the checkout is pinned to the main commit, not the
+        // default.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        // The remote moves on the same line the local commit
+        // changed, and the obsinfo revision moves with it: the
+        // rebase stops with the conflict.
+        git_ok(&work, &["checkout", "--quiet", "main"]);
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let obsinfo_at = |revision: &str| {
+            format!(
+                "mtime: 1774534342\ncommit: {revision}\nurl: {}\nrevision: {revision}\n",
+                origin.url
+            )
+        };
+        let first = obsinfo_at(&main_head);
+        let second = obsinfo_at(&new_head);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[&first, &second],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
+        assert!(rebase_in_progress(&wc).unwrap());
+        write_file(&wc.root, "foo.spec", "Name: resolved\n");
+        let resolved = resolve(&mut wc, &DryRun::new(false)).unwrap().unwrap();
+        assert_eq!(resolved, vec!["foo.spec".to_string()]);
+        assert!(!rebase_in_progress(&wc).unwrap());
+        // The record adopted the new base and re-pointed the
+        // scmsync URL at it, on disk and in this checkout.
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened.base.as_git(), Some(new_head.as_str()));
+        assert_eq!(
+            reopened.scmsync_url.as_deref(),
+            Some(format!("{}#{new_head}", origin.url).as_str())
+        );
+        assert_eq!(wc.base.as_git(), Some(new_head.as_str()));
+        assert_eq!(wc.scmsync_url, reopened.scmsync_url);
         let _ = origin;
     }
 
@@ -13840,6 +15094,8 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &foo_rev1,
@@ -14448,6 +15704,66 @@ mod tests {
     }
 
     #[test]
+    fn update_dry_run_names_the_obsinfo_revision_for_a_pinned_checkout() {
+        // The plan for a pinned checkout names the obsinfo
+        // revision it would rebase onto: a pinned checkout has
+        // no upstream head to name.
+        let dir = TempDirGuard::new("git-update-dry-run-pinned");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        // The remote moves, and the obsinfo revision moves with
+        // it: the plan names the new revision.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let obsinfo_at = |revision: &str| {
+            format!(
+                "mtime: 1774534342\ncommit: {revision}\nurl: {}\nrevision: {revision}\n",
+                origin.url
+            )
+        };
+        let first = obsinfo_at(&main_head);
+        let second = obsinfo_at(&new_head);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[&first, &second],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update(&mut wc, &client, None, None, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter().any(|line| line.contains(&format!(
+                "would fetch origin and rebase onto the obsinfo revision {new_head}"
+            ))),
+            "plan: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("upstream head")),
+            "plan: {plan:?}"
+        );
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(main_head.as_str())
+        );
+        let _ = origin;
+    }
+
+    #[test]
     fn update_dry_run_lists_the_files_it_would_change() {
         let http = checkout_http().with_get(
             "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
@@ -14757,6 +16073,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
@@ -15133,6 +16457,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
                 &listing,
@@ -15329,6 +16661,10 @@ mod tests {
         .unwrap()
         .trim()
         .to_string();
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {expected}\nurl: https://example.com/foo\n"),
+        );
         let http = http.with_get(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {expected}\nurl: https://example.com/foo\n"),
@@ -15681,6 +17017,10 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let report = commit(
@@ -15733,6 +17073,10 @@ mod tests {
             .to_string();
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
         let http = http.with_get(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
@@ -15922,6 +17266,10 @@ mod tests {
             .to_string();
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
+        let http = http.with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+        );
         let http = http.with_get(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
@@ -17319,6 +18667,45 @@ mod tests {
         let http = git_checkout_http(&origin.url);
         let wc = do_git_checkout(&http, &dir);
         assert!(refuse_not_submittable_git(&wc, None, None, &DryRun::new(true)).is_ok());
+        let _ = origin;
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_pinned_checkout() {
+        // A checkout pinned to a commit has no branch to push
+        // to: the submit gate refuses it before any fetch, so
+        // the submission fails early instead of late on a
+        // missing pushed head.
+        let dir = TempDirGuard::new("git-submit-pinned");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let err = refuse_not_submittable_git(&wc, None, None, &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("pinned to commit"),
+            "refusal names the pinned state: {err}"
+        );
         let _ = origin;
     }
 

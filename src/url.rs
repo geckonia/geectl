@@ -391,6 +391,22 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
     // instance the URL names, so both are stripped before the
     // authority is compared — the same strip the parse applies.
     let authority = normalize_authority(authority, scheme);
+    // A `?trackingbranch=...` query names the tracked branch, not
+    // the repository: it must not change which repo the URL names,
+    // so it is stripped before the path is compared — a meta URL
+    // carrying the query and an obsinfo URL without it name the
+    // same repo.
+    let path = path
+        .split_once('?')
+        .map(|(before, _)| before)
+        .unwrap_or(path);
+    // A `#fragment` names a branch (or a pin), not the
+    // repository, so it is stripped the same way — a repo URL
+    // carrying one still names the same repo.
+    let path = path
+        .split_once('#')
+        .map(|(before, _)| before)
+        .unwrap_or(path);
     // Strip a trailing `.git` from the path, like the server, and
     // trailing slashes, which the parse ignores when it splits the
     // path into segments.

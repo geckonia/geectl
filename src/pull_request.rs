@@ -2733,17 +2733,27 @@ fn obs_ready(obs: &ObsClient) -> bool {
 
 /// Resolve the OBS package synced from a Gitea repo and branch:
 /// search OBS packages by the scmsync repo URL, then verify each
-/// hit against its own `_meta` scmsync — the search is a prefix
-/// match, so a repo name that prefixes another matches both, and
-/// only a hit whose parsed scmsync names this repo and branch is
-/// the package. A hit with no branch named tracks the repo's
-/// default branch; a hit whose fragment pins a commit still
-/// tracks the branch its `trackingbranch` names. No hit is `None`
-/// (nothing to forward); more than one distinct package is an
-/// error — the forward must not guess which one the merge
-/// targeted. A hit whose scmsync does not parse is skipped, not
-/// an error: it cannot be verified as this repo, and the search
-/// prefix alone does not prove it is.
+/// hit against its own scmsync — the search is a prefix match, so
+/// a repo name that prefixes another matches both, and only a hit
+/// whose parsed scmsync names this repo and branch is the package.
+/// A second search by package name discovers Factory packages,
+/// whose meta carries no `<scmsync>` for the prefix search to
+/// see; a hit the prefix search already found is verified once,
+/// not twice. The scmsync read falls back to the package's
+/// `_scmsync.obsinfo` when the meta carries none, so a Factory
+/// package still verifies. The name arm searches by package name
+/// alone, so its hits verify by owner/repo only — the same
+/// owner/repo on another Gitea host would match and forward to
+/// the wrong project, so the host must match the repo URL's host
+/// too. A hit with no branch named tracks the repo's default
+/// branch; a hit whose fragment pins a commit still tracks the
+/// branch its `trackingbranch` names, or the default branch when
+/// no tracking branch is named. No hit is `None` (nothing to
+/// forward); more than one distinct package is an error — the
+/// forward must not guess which one the merge targeted. A hit
+/// whose scmsync does not parse is skipped, not an error: it
+/// cannot be verified as this repo, and the search prefix alone
+/// does not prove it is.
 fn resolve_forward_package(
     obs: &ObsClient,
     repo_url: &str,
@@ -2752,17 +2762,44 @@ fn resolve_forward_package(
     branch: &str,
     default_branch: &str,
 ) -> Result<Option<(String, String)>, GeectlError> {
-    let candidates = obs.search_packages_by_scmsync(repo_url)?;
+    // The expected host is parsed before any search: a repo URL
+    // that does not parse as owner/repo fails fast, with no
+    // wasted reads — and the authority check below then applies
+    // to every candidate both arms find.
+    let expected_authority = parse_scmsync_url(repo_url)?.authority;
+    let mut candidates = obs.search_packages_by_scmsync(repo_url)?;
+    // The name arm discovers Factory packages, whose meta carries
+    // no `<scmsync>` for the prefix search to see; a hit the
+    // prefix search already found is verified once, not twice.
+    for found in obs.search_packages_by_name(repo)? {
+        if !candidates
+            .iter()
+            .any(|hit| hit.project == found.project && hit.name == found.name)
+        {
+            candidates.push(found);
+        }
+    }
+    // The name arm searches by package name alone, so its hits
+    // verify by owner/repo only — unlike the prefix arm, whose
+    // search term names the host. The same owner/repo on another
+    // Gitea host (or a test instance) would match and forward to
+    // the wrong project, so the host must match the PR's repo
+    // host too, normalized the way the parse normalizes it.
     let mut matched: Vec<(String, String)> = Vec::new();
     for candidate in &candidates {
         let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
-        let Some(scmsync) = &meta.scmsync else {
+        let Some(scmsync) =
+            obs.package_scmsync(meta.scmsync, &candidate.project, &candidate.name)?
+        else {
             continue;
         };
-        let Ok(parsed) = parse_scmsync_url(scmsync) else {
+        let Ok(parsed) = parse_scmsync_url(&scmsync) else {
             continue;
         };
         if parsed.owner != owner || parsed.repo != repo {
+            continue;
+        }
+        if parsed.authority != expected_authority {
             continue;
         }
         if !scmsync_branch_matches(&parsed, branch, default_branch) {
@@ -2803,14 +2840,17 @@ fn is_commit_pin(value: &str) -> bool {
 /// Whether a parsed scmsync URL tracks `branch`: the fragment
 /// wins — when it names a branch, only that branch matches, and
 /// the tracking branch does not. When the fragment pins a commit
-/// instead, it names no branch at all: only the tracking branch
-/// matches. With neither a fragment nor a tracking branch, the
-/// package tracks the repo's default branch.
+/// instead, it names no branch at all: the tracking branch
+/// matches when one is named, else the repo's default branch —
+/// the sync follows the default branch when no branch is named
+/// anywhere, pinned or not. With neither a fragment nor a
+/// tracking branch, the package tracks the repo's default branch.
 fn scmsync_branch_matches(parsed: &ScmsyncUrl, branch: &str, default_branch: &str) -> bool {
     match &parsed.branch {
-        Some(fragment) if is_commit_pin(fragment) => {
-            parsed.tracking_branch.as_deref() == Some(branch)
-        }
+        Some(fragment) if is_commit_pin(fragment) => match &parsed.tracking_branch {
+            Some(tracked) => tracked.as_str() == branch,
+            None => branch == default_branch,
+        },
         Some(fragment) => fragment.as_str() == branch,
         None => branch == default_branch,
     }
@@ -7267,6 +7307,15 @@ please fix this</comment></comments>"#,
         .expect("fixture scmsync parses");
         assert!(scmsync_branch_matches(&pinned, "factory", "factory"));
         assert!(!scmsync_branch_matches(&pinned, "main", "factory"));
+        // A pin with no tracking branch — the `_scmsync.obsinfo`
+        // shape, which carries no tracking-branch field — tracks
+        // the repo's default branch, like a URL with no fragment.
+        let pinned_bare = parse_scmsync_url(
+            "http://127.0.0.1:9/xmpp/libstrophe#345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2",
+        )
+        .expect("fixture scmsync parses");
+        assert!(scmsync_branch_matches(&pinned_bare, "main", "main"));
+        assert!(!scmsync_branch_matches(&pinned_bare, "factory", "main"));
         let fragment_names_a_branch =
             parse_scmsync_url("http://127.0.0.1:9/pool/systemd?trackingbranch=factory#main")
                 .expect("fixture scmsync parses");
@@ -7290,6 +7339,145 @@ please fix this</comment></comments>"#,
             parse_scmsync_url("http://127.0.0.1:9/pool/systemd").expect("fixture scmsync parses");
         assert!(scmsync_branch_matches(&bare, "factory", "factory"));
         assert!(!scmsync_branch_matches(&bare, "main", "factory"));
+    }
+
+    #[test]
+    fn resolve_forward_package_discovers_a_factory_package_by_name() {
+        // The live libstrophe shape: `openSUSE:Factory/libstrophe`
+        // carries no `<scmsync>` in meta, so the scmsync-prefix
+        // search answers empty — the name arm finds it, and the
+        // obsinfo fallback verifies repo and branch.
+        const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {SHA}\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: main\n"
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+            )
+            .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
+        );
+        // Both searches ran: the prefix search alone would have
+        // resolved nothing.
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("match=starts-with%28scmsync")),
+            "prefix search ran: {:?}",
+            http.get_calls()
+        );
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("match=%40name%3D")),
+            "name search ran: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_refuses_the_same_repo_on_another_host() {
+        // The name arm verifies owner/repo only, so a Factory
+        // package synced from the same owner/repo on another
+        // Gitea host would match it — the host must match the
+        // PR's repo host too, or the forward would land against
+        // the wrong project's package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\nurl: https://code.opensuse.org/xmpp/libstrophe\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_deduplicates_a_hit_found_by_both_searches() {
+        // A devel package whose meta carries `<scmsync>` is found
+        // by both arms: it is verified once and resolves, not
+        // refused as ambiguous with itself.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fpool%2Fsystemd%27%29",
+                "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27systemd%27",
+                "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:systemd/systemd/_meta",
+                "<package name=\"systemd\" project=\"devel:systemd\"><scmsync>https://src.opensuse.org/pool/systemd#factory</scmsync></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/pool/systemd",
+                "pool",
+                "systemd",
+                "factory",
+                "factory",
+            )
+            .unwrap(),
+            Some(("devel:systemd".to_string(), "systemd".to_string()))
+        );
+        // The meta was read once, not once per search arm.
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url.ends_with("/_meta"))
+                .count(),
+            1,
+            "meta reads: {:?}",
+            http.get_calls()
+        );
     }
 
     #[test]
