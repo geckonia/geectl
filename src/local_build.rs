@@ -4625,16 +4625,15 @@ impl BuildContainer {
         deadline: std::time::Instant,
     ) -> Result<Self, GeectlError> {
         // The mounts carry the cache dir (the root, the pkg cache,
-        // the sccache store) and the workdir (the source dir for a
-        // build, the root itself for a shell), all at their host
-        // paths, so every argv path the engine takes resolves
-        // inside the container exactly as on the host. The
-        // privileged shape also mounts the root when it sits
-        // outside the cache dir (a custom `--root`): the engine
-        // builds in the host root, which persists. The rootless
-        // shape mounts no root: the engine builds in the
-        // in-container root (see `engine_root`), and the results
-        // are copied out to the host root.
+        // the sccache store) and the workdir (the source dir, for a
+        // build and for a shell), all at their host paths, so every
+        // argv path the engine takes resolves inside the container
+        // exactly as on the host. The privileged shape also mounts
+        // the root when it sits outside the cache dir (a custom
+        // `--root`): the engine builds in the host root, which
+        // persists. The rootless shape mounts no root: the engine
+        // builds in the in-container root (see `engine_root`), and
+        // the results are copied out to the host root.
         check_mount_source(&vertical.cache_dir)?;
         check_mount_source(workdir)?;
         let podman = which(&vertical.podman).ok_or_else(|| {
@@ -4821,6 +4820,60 @@ impl BuildContainer {
             .args(argv);
         let what = argv.first().map(String::as_str).unwrap_or("");
         self.run_podman(&mut cmd, deadline, what)
+    }
+
+    /// Run `argv` in the container with `stdin_bytes` fed to its
+    /// stdin, bounded by the deadline. `podman exec -i` keeps
+    /// stdin open: without it the exec'd process reads EOF at
+    /// once. A timeout kills the container, like `exec`.
+    fn exec_with_stdin(
+        &self,
+        argv: &[String],
+        stdin_bytes: &[u8],
+        deadline: std::time::Instant,
+    ) -> Result<std::process::Output, GeectlError> {
+        let mut cmd = Command::new(&self.podman);
+        cmd.arg("exec")
+            .arg("-i")
+            .arg("-w")
+            .arg(&self.workdir)
+            .arg(&self.name)
+            .args(argv);
+        let what = argv.first().map(String::as_str).unwrap_or("");
+        self.run_podman_with_stdin(&mut cmd, stdin_bytes, deadline, what)
+    }
+
+    /// The `run_podman` shape for a command with stdin: a timeout
+    /// kills the container and reports `BuildTimeout`, any other
+    /// spawn failure is an internal error.
+    fn run_podman_with_stdin(
+        &self,
+        cmd: &mut Command,
+        stdin_bytes: &[u8],
+        deadline: std::time::Instant,
+        what: &str,
+    ) -> Result<std::process::Output, GeectlError> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(GeectlError::new(
+                ErrorKind::BuildTimeout,
+                "build container budget exhausted before the command started",
+            ));
+        }
+        run_with_stdin(cmd, stdin_bytes, remaining).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                self.kill();
+                GeectlError::new(
+                    ErrorKind::BuildTimeout,
+                    format!("build container command timed out: {what}"),
+                )
+            } else {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot run a command in the build container: {e}"),
+                )
+            }
+        })
     }
 
     /// Copy a host path into the container (`podman cp`), bounded
@@ -5093,6 +5146,42 @@ fn run_engine_in_container(
     }
 }
 
+/// Run the engine in the container with `stdin_bytes` fed to its
+/// stdin, mirroring `run_engine_in_container`: a timeout is data
+/// (`timed_out`), any other error fails the caller.
+fn run_engine_in_container_with_stdin(
+    container: &BuildContainer,
+    argv: &[String],
+    stdin_bytes: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(EngineOutcome, Vec<u8>, Vec<u8>), GeectlError> {
+    if argv.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "cannot run the build engine: empty argv",
+        ));
+    }
+    match container.exec_with_stdin(argv, stdin_bytes, deadline) {
+        Ok(output) => Ok((
+            EngineOutcome {
+                exit_code: output.status.code().unwrap_or(-1),
+                timed_out: false,
+            },
+            output.stdout,
+            output.stderr,
+        )),
+        Err(e) if e.kind() == ErrorKind::BuildTimeout => Ok((
+            EngineOutcome {
+                exit_code: -1,
+                timed_out: true,
+            },
+            Vec::new(),
+            Vec::new(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Spawn attempts, at most: a momentary fork failure clears in
 /// milliseconds, so a short backoff is enough.
 const SPAWN_RETRY_ATTEMPTS: u32 = 3;
@@ -5221,6 +5310,71 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<std
                     let _ = child.wait();
                     drop(stdout_drain);
                     drop(stderr_drain);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Run a one-shot command with a deadline, feeding `stdin_bytes`
+/// to its stdin and capturing stdout/stderr (capped). The stdin
+/// writer runs on its own thread: the child may block writing
+/// stdout while geectl blocks writing stdin, so the two streams
+/// must move concurrently. On expiry the child is killed and
+/// `TimedOut` is returned. This is for the shell engine run: the
+/// engine execs `--shell-cmd` as one program name (no shell, no
+/// word-splitting — see `build_shell`), so the fragments travel
+/// through stdin to `/bin/sh` instead of in the argv.
+fn run_with_stdin(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut child = spawn_with_retry(|| {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    })?;
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let stdin_data = stdin_bytes.to_vec();
+    let stdin_writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin.take() {
+            use std::io::Write;
+            // Dropping stdin closes it: the reader sees EOF after
+            // the bytes. A write failure is the child exiting
+            // early; the output still decides the result.
+            let _ = stdin.write_all(&stdin_data);
+        }
+    });
+    let stdout_drain = spawn_drain(stdout.take());
+    let stderr_drain = spawn_drain(stderr.take());
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = stdin_writer.join();
+                return Ok(std::process::Output {
+                    status,
+                    stdout: take_drain(stdout_drain),
+                    stderr: take_drain(stderr_drain),
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdout_drain);
+                    drop(stderr_drain);
+                    let _ = stdin_writer.join();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("command timed out after {}s", timeout.as_secs()),
@@ -5597,7 +5751,27 @@ fn find_spec(source_dir: &Path) -> Result<PathBuf, GeectlError> {
         }
     }
     match specs.len() {
-        1 => Ok(specs.pop().unwrap()),
+        1 => {
+            let spec = specs.pop().unwrap();
+            // A spec file name starting with `-` would parse as an
+            // engine flag where the spec rides as the trailing
+            // positional (`build` and `build-shell` both pass it
+            // there): refuse it here, the one place every build
+            // spec enters, rather than at each call site.
+            let name = spec
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with('-') {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "spec file name {name} starts with '-'; it would parse as an engine flag — rename it"
+                    ),
+                ));
+            }
+            Ok(spec)
+        }
         0 => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("no .spec file in source directory {}", source_dir.display()),
@@ -7017,30 +7191,89 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// The shell's inputs from a root: the rpmlist and buildconfig
+    /// paths. Refuses a root whose build never got that far (no
+    /// rpmlist or buildconfig), a root with no preserved system tree
+    /// (no `.mount/.buildenv` — the build left nothing to enter),
+    /// and a root carrying the engine's `not-ready` flag (an
+    /// incomplete setup, not a root to enter). All four are invalid
+    /// input: the root is not a shellable root, and the shell
+    /// refuses before any container starts.
+    fn shell_root_inputs(&self, root: &Path) -> Result<(PathBuf, PathBuf), GeectlError> {
+        let rpmlist_path = root.join(RPMLIST);
+        let buildconfig_path = root.join(BUILDCONFIG);
+        for path in [&rpmlist_path, &buildconfig_path] {
+            if !path.exists() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "no {} in build root {}; build the package first",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        root.display()
+                    ),
+                ));
+            }
+        }
+        if !root.join(".mount").join(".buildenv").exists() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "no preserved build root at {}; the last build left no system tree to enter; rebuild the package",
+                    root.display()
+                ),
+            ));
+        }
+        if root.join(".mount").join("not-ready").exists() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "build root at {} is in an incomplete state (a previous setup never finished); rebuild the package",
+                    root.display()
+                ),
+            ));
+        }
+        Ok((rpmlist_path, buildconfig_path))
+    }
+
     /// Open a shell in the build container for a built root: the
     /// engine's `--shell-cmd` path with the given commands joined by
     /// ` && `. The commands are shell fragments executed inside the
-    /// build container, not on the host: they are joined into one
-    /// `--shell-cmd` string and the engine runs it in the container.
-    /// The root must exist and carry a marker; a missing
-    /// root is `NotAGeectlBuildRoot`. The shell is scripted only: a
+    /// build container, not on the host. The shell is scripted only: a
     /// command array, no TTY, a bounded timeout, stdout/stderr
     /// captured as data in the result — never attached, never
     /// unbounded. An empty command list is invalid input (no
-    /// interactive fallback). The argv is the build's shape minus
-    /// `--logfile`: `--rpmlist`/`--dist`/`--arch` are passed exactly
-    /// as the existing tool passes them for a `--shell-cmd` run
-    /// (they come from the root, which the build wrote). `--logfile`
-    /// is dropped on purpose: passing it would overwrite the last
-    /// build's log that `build-log` reads; the output rides in the
-    /// result instead. The `--shell-cmd` value never reaches `--debug`:
-    /// the fragments are free-form stdin and may carry a pasted secret,
-    /// so the debug line shows `[redacted]` in its place. The spec itself
-    /// is not passed: it lives in
-    /// the source dir, not the root, and the shell enters the
-    /// preserved root whose rpmlist/dist carry the resolved inputs.
-    // Seven arguments: the build-root coordinates plus the command
-    // array and the timeout.
+    /// interactive fallback). The root must exist and carry a marker
+    /// plus a preserved system tree (`.mount/.buildenv`): a root
+    /// whose build never preserved one has no shell to open, and a
+    /// root carrying the engine's `not-ready` flag is an incomplete
+    /// setup, not a root to enter — both refuse before any container
+    /// starts. The argv is the build's shape minus `--logfile`:
+    /// `--rpmlist`/`--dist`/`--arch` are passed exactly as the
+    /// existing tool passes them for a `--shell-cmd` run (they come
+    /// from the root, which the build wrote). `--logfile` is dropped
+    /// on purpose: passing it would overwrite the last build's log
+    /// that `build-log` reads; the output rides in the result
+    /// instead. The spec is passed as the recipe positional: the
+    /// engine finds no recipe in the root (it holds the built tree,
+    /// not the sources), so without it the run fails with `no recipe
+    /// files found`. The container runs rootless with the source dir
+    /// as its workdir, so the spec path resolves inside it. The
+    /// engine's scripts are patched for the rootless mounts, like
+    /// the build. The preserved root is copied into a fresh
+    /// in-container root before the engine runs: the host root sits
+    /// on a bind the engine cannot mount on (virtiofs on macOS
+    /// refuses the engine's mounts outright), so the engine enters
+    /// the copy, never the host root. The copy is discarded with the
+    /// container: the engine enters a copy, not the preserved root. The
+    /// fragments travel through stdin to `/bin/sh`, not in the
+    /// argv: the engine execs `--shell-cmd` as one program name (no
+    /// shell, no word-splitting), so a fragment string in the argv
+    /// would fail as a missing program. The `--shell-cmd` value
+    /// never reaches `--debug`: the fragments are free-form stdin
+    /// and may carry a pasted secret, so the debug line shows
+    /// `[redacted]` in its place.
+    // Eight arguments: the build-root coordinates plus the spec,
+    // the command array, and the timeout.
     #[allow(clippy::too_many_arguments)]
     pub fn build_shell(
         &self,
@@ -7049,6 +7282,7 @@ impl<'a> LocalBuild<'a> {
         repo: &str,
         arch: &str,
         flavor: &Option<String>,
+        spec: &Path,
         commands: &[String],
         timeout_secs: u64,
     ) -> Result<ShellResult, GeectlError> {
@@ -7066,6 +7300,24 @@ impl<'a> LocalBuild<'a> {
                 "build-shell timeout must be greater than 0 seconds",
             ));
         }
+        // The spec is an input, not a root artifact: resolve it to
+        // an absolute path first — a relative spec would resolve
+        // against the caller's cwd, not the source dir — and check
+        // it exists before the container starts. A missing spec
+        // fails here, not after start, install, patch and copy.
+        let spec = std::path::absolute(spec).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("cannot resolve spec path {}: {e}", spec.display()),
+            )
+        })?;
+        let spec = spec.as_path();
+        if !spec.is_file() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("spec file {} does not exist", spec.display()),
+            ));
+        }
         let root = self.root_path(project, package, repo, arch, flavor);
         let marker_path = root.join(ROOT_MARKER);
         if !marker_path.exists() {
@@ -7077,22 +7329,10 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
-        // The shell needs the build's rpmlist and buildconfig: a
-        // root whose build never got that far has no shell to open.
-        let rpmlist_path = root.join(RPMLIST);
-        let buildconfig_path = root.join(BUILDCONFIG);
-        for path in [&rpmlist_path, &buildconfig_path] {
-            if !path.exists() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "no {} in build root {}; build the package first",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
-                        root.display()
-                    ),
-                ));
-            }
-        }
+        // The shell needs the build's rpmlist and buildconfig, and
+        // a preserved system tree: a root whose build never got
+        // that far has no shell to open.
+        let (rpmlist_path, buildconfig_path) = self.shell_root_inputs(&root)?;
         let _lock = self.acquire_root_lock(&root, package)?;
         // The marker and the shell's inputs were checked before the
         // lock; re-check after it, mirroring `build_wipe`: an
@@ -7109,47 +7349,78 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
-        for path in [&rpmlist_path, &buildconfig_path] {
-            if !path.exists() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "no {} in build root {}; build the package first",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
-                        root.display()
-                    ),
-                ));
-            }
-        }
+        self.shell_root_inputs(&root)?;
         let shell_cmd = commands.join(" && ");
+        // The engine execs `--shell-cmd` as one program name (no
+        // shell, no word-splitting), so the fragments cannot ride
+        // in the argv: they travel through stdin to `/bin/sh`, and
+        // the recipe positional is the spec, from the source dir
+        // (the container's workdir, so it resolves).
+        let Some(source_dir) = spec.parent() else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("cannot resolve the source directory of {}", spec.display()),
+            ));
+        };
+        let engine_root = BuildContainer::engine_root(false, &root);
         let argv = [
             "build".to_string(),
-            format!("--root={}", root.join(".mount").display()),
+            format!("--root={}", engine_root.join(".mount").display()),
             format!("--rpmlist={}", rpmlist_path.display()),
             format!("--dist={}", buildconfig_path.display()),
             format!("--arch={arch}"),
             "--shell-cmd".to_string(),
-            shell_cmd,
+            "/bin/sh".to_string(),
+            spec.to_string_lossy().to_string(),
         ];
-        // The shell fragments are free-form stdin: a pasted secret
-        // in one would land in the debug line verbatim, so the
-        // `--shell-cmd` value never reaches the channel. The real
-        // argv still carries the fragments to the engine.
+        // The fragments are free-form stdin: a pasted secret in
+        // one would land in the debug line verbatim, so the
+        // `--shell-cmd` value never reaches the channel — and the
+        // fragments never reach the argv at all (they ride stdin).
+        // The argv ends with `--shell-cmd`, `/bin/sh`, and the
+        // spec, so the redacted line drops the last three.
         self.debug.emit(&format!(
-            "local-build shell: {} --shell-cmd [redacted]",
-            argv[..argv.len() - 2].join(" ")
+            "local-build shell: {} --shell-cmd [redacted] {}",
+            argv[..argv.len() - 3].join(" "),
+            spec.display()
         ));
         // The shell runs in a build container, like the engine:
-        // the container starts here, installs the engine, and
-        // stops on drop. The shell works on the preserved root,
-        // so the container's workdir is the root itself — and so
-        // the shell always uses the privileged shape: the rootless
-        // shape discards its root with the container, and there
-        // is no preserved root to enter.
+        // the container starts here, installs and patches the
+        // engine, and stops on drop. The shell always uses the
+        // rootless shape: the preserved host root is copied into a
+        // fresh in-container root, and the engine enters the copy.
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-        let container = BuildContainer::start(self, &root, &root, true, deadline)?;
+        let container = BuildContainer::start(self, source_dir, &root, false, deadline)?;
         container.install_engine(deadline)?;
-        let (outcome, stdout, stderr) = run_engine_in_container(&container, &argv, deadline)?;
+        container.patch_engine(&engine_root, deadline)?;
+        container.copy_into(&root.join(".mount"), &engine_root.join(".mount"), deadline)?;
+        // The synced `.build.packages` is a real directory of RPM
+        // copies; the engine recreates it as the symlink to the
+        // topdir (`rm -f` will not remove a directory, and `ln -s`
+        // would then link inside it). Drop it so the engine's own
+        // link lands cleanly.
+        let packages = engine_root.join(".mount").join(".build.packages");
+        let output = container.exec(
+            &[
+                "rm".to_string(),
+                "-rf".to_string(),
+                packages.to_string_lossy().to_string(),
+            ],
+            deadline,
+        )?;
+        if !output.status.success() {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "cannot drop the synced .build.packages from the shell root {}: {}",
+                    packages.display(),
+                    last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
+                ),
+            ));
+        }
+        let stdin = format!("{shell_cmd}\n");
+        let (outcome, stdout, stderr) =
+            run_engine_in_container_with_stdin(&container, &argv, stdin.as_bytes(), deadline)?;
         if outcome.timed_out {
             // The timeout kills the build container by name, so
             // nothing the shell started keeps running after it.
@@ -7272,6 +7543,7 @@ impl<'a> LocalBuild<'a> {
             repo,
             arch,
             flavor,
+            &spec,
             commands,
             timeout_secs,
         )?;
@@ -9192,6 +9464,21 @@ mod tests {
     }
 
     #[test]
+    fn find_spec_refuses_a_leading_dash_name() {
+        // A spec file name starting with `-` would parse as an
+        // engine flag where the spec rides as the trailing
+        // positional: refuse it at the one place every build spec
+        // enters.
+        let dir = TempDir::new();
+        let source = dir.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("-foo.spec"), "").unwrap();
+        let err = find_spec(&source).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("starts with '-'"));
+    }
+
+    #[test]
     fn multibuild_flavors_parses_packages() {
         let dir = TempDir::new();
         let source = write_source(dir.path(), "foo.spec");
@@ -10408,13 +10695,15 @@ if [ "$1" = "cp" ]; then
     /usr/lib/build/build|/usr/lib/build/init_buildsystem) exit 0 ;;
   esac
   mkdir -p "$(dirname "$dst")"
-  cp "$src" "$dst"
+  cp -r "$src" "$dst"
   exit $?
 fi
 if [ "$1" = "exec" ]; then
   shift 1
+  if [ "$1" = "-i" ]; then shift 1; fi
   if [ "$1" = "-w" ]; then shift 2; fi
   shift 1
+  if [ "$1" = "tar" ]; then shift 1; tar "$@"; exit $?; fi
   if [ "$1" = "zypper" ]; then {install_line}; fi
   if [ "$1" = "rpm" ]; then {version_line}; exit 0; fi
   if [ "$1" = "build" ]; then
@@ -10434,7 +10723,7 @@ if [ "$1" = "exec" ]; then
       if [ "$prev" = "--shell-cmd" ]; then shell_cmd="$arg"; fi
       prev="$arg"
     done
-    if [ -n "$shell_cmd" ]; then echo "shell output: $shell_cmd"; echo "shell error: $shell_cmd" >&2; exit {shell_exit}; fi
+    if [ -n "$shell_cmd" ]; then cmd=$(cat); echo "shell output: $cmd"; echo "shell error: $cmd" >&2; exit {shell_exit}; fi
     if [ -n "$spec" ]; then
       pkg=$(basename "$spec" .spec)
       # The real engine links `.build.packages` to the topdir
@@ -10447,6 +10736,7 @@ if [ "$1" = "exec" ]; then
       # A completed init leaves these behind: the image gate reads them.
       mkdir -p "$root/installed-pkg" "$root/.build"
       touch "$root/.build/init_buildsystem.data"
+      touch "$root/.buildenv"
       if [ -n "$logfile" ]; then if {finish_line}; then printf 'build log\\nfinished "build %s.spec"\\n' "$pkg" > "$logfile"; else printf 'build log\\nno finished line\\n' > "$logfile"; fi; fi
     fi
     exit 0
@@ -12472,7 +12762,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
             req.timeout_secs = 0;
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -12491,6 +12781,7 @@ exit 0
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &["echo hi".to_string()],
                     0,
                 )
@@ -13150,7 +13441,7 @@ exit 0
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
 
             // Unknown roots refuse before any build.
             let err = vertical
@@ -13160,6 +13451,7 @@ exit 0
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &["echo hi".to_string()],
                     60,
                 )
@@ -13198,6 +13490,7 @@ exit 0
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &[],
                     60,
                 )
@@ -13214,6 +13507,7 @@ exit 0
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &["echo hi".to_string()],
                     60,
                 )
@@ -13225,7 +13519,8 @@ exit 0
             // line — the last — must be free of it.
             let argv = fs::read_to_string(&argv_log).unwrap();
             let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd echo hi"));
+            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
+            assert!(shell_argv.contains("foo.spec"));
             assert!(!shell_argv.contains("--logfile="));
             // The shell passes the build's argv shape: the rpmlist,
             // the buildconfig and the arch from the root, exactly as
@@ -13633,16 +13928,17 @@ exit 0
 
         #[test]
         fn build_shell_joins_commands_into_one_shell_fragment() {
-            // Two commands reach the engine as one `--shell-cmd`
-            // string joined by ` && `: a shell fragment for the
-            // container, not two host commands.
+            // Two commands reach the engine as one stdin line joined
+            // by ` && `: a shell fragment for the container, not two
+            // host commands. The argv carries `--shell-cmd /bin/sh`
+            // and the spec as the recipe positional.
             let dir = TempDir::new();
             let (podman, _, argv_log) = stub_podman(dir.path(), true);
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
             vertical.build(&req).unwrap();
             let shell = vertical
                 .build_shell(
@@ -13651,6 +13947,7 @@ exit 0
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &["echo a".to_string(), "echo b".to_string()],
                     60,
                 )
@@ -13659,7 +13956,8 @@ exit 0
             assert!(shell.stdout.contains("shell output: echo a && echo b"));
             let argv = fs::read_to_string(&argv_log).unwrap();
             let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd echo a && echo b"));
+            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
+            assert!(shell_argv.contains("foo.spec"));
         }
 
         #[test]
@@ -13667,8 +13965,8 @@ exit 0
             // The fragments are free-form stdin: a pasted secret in
             // one must never reach `--debug`, so the debug line shows
             // `[redacted]` where the `--shell-cmd` value would sit —
-            // while the real argv still carries the fragments to
-            // the engine.
+            // while the fragments still reach the engine, through
+            // stdin rather than the argv.
             let dir = TempDir::new();
             let (podman, _, argv_log) = stub_podman(dir.path(), true);
             let setup = Setup::new();
@@ -13676,15 +13974,16 @@ exit 0
             let (debug, lines) = Debug::captured(true, false);
             let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
             let source = write_source(dir.path(), "foo.spec");
-            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
             vertical.build(&req).unwrap();
-            vertical
+            let shell = vertical
                 .build_shell(
                     "testproject",
                     "foo",
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &["echo hunter2-fake".to_string()],
                     60,
                 )
@@ -13699,22 +13998,22 @@ exit 0
                 "debug leaks the fragment:\n{shell_line}"
             );
             assert!(shell_line.contains("--shell-cmd [redacted]"));
-            // The engine still got the real fragment.
+            // The fragment still reached the engine, through stdin.
+            assert!(shell.stdout.contains("shell output: echo hunter2-fake"));
             let argv = fs::read_to_string(&argv_log).unwrap();
-            assert!(argv
-                .lines()
-                .last()
-                .unwrap()
-                .contains("--shell-cmd echo hunter2-fake"));
+            let shell_argv = argv.lines().last().unwrap();
+            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
+            assert!(shell_argv.contains("foo.spec"));
+            assert!(!shell_argv.contains("hunter2-fake"));
         }
 
         #[test]
         fn chroot_live_round_trip_after_build() {
             // The shell runs the stdin commands in the preserved
-            // root: two commands reach the engine as one
-            // `--shell-cmd` string, the output rides in the
-            // result, and the build log still reads the build's
-            // `finished` line (no `--logfile` on the shell run).
+            // root: two commands reach the engine as one stdin line,
+            // the output rides in the result, and the build log
+            // still reads the build's `finished` line (no `--logfile`
+            // on the shell run).
             let dir = TempDir::new();
             let (podman, _, argv_log) = stub_podman(dir.path(), true);
             let setup = Setup::new();
@@ -13747,7 +14046,8 @@ exit 0
             assert!(result.stdout.contains("shell output: echo hi && rpm -qa"));
             let argv = fs::read_to_string(&argv_log).unwrap();
             let shell_argv = argv.lines().last().unwrap();
-            assert!(shell_argv.contains("--shell-cmd echo hi && rpm -qa"));
+            assert!(shell_argv.contains("--shell-cmd /bin/sh"));
+            assert!(shell_argv.contains("foo.spec"));
             assert!(!shell_argv.contains("--logfile="));
             let log = vertical
                 .build_log(
@@ -13804,6 +14104,34 @@ exit 0
         }
 
         #[test]
+        fn build_shell_refuses_a_missing_spec_up_front() {
+            // A missing spec fails before the root is even looked
+            // at: no marker check, no container start — the spec is
+            // an input, and a missing input is invalid input.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let err = vertical
+                .build_shell(
+                    "testproject",
+                    "foo",
+                    "standard",
+                    host_arch(),
+                    &None,
+                    &source.join("missing.spec"),
+                    &["echo hi".to_string()],
+                    60,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("does not exist"));
+        }
+
+        #[test]
+
         fn shell_refuses_a_root_without_a_build() {
             // A marker-only root has no rpmlist/buildconfig for
             // the shell to pass: the shell refuses rather than
@@ -13813,6 +14141,7 @@ exit 0
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
             let root = dir
                 .path()
                 .join("cache")
@@ -13845,6 +14174,7 @@ exit 0
                     "standard",
                     host_arch(),
                     &None,
+                    &source.join("foo.spec"),
                     &["echo hi".to_string()],
                     60,
                 )
