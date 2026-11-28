@@ -170,23 +170,6 @@ pub fn install() {
     });
 }
 
-/// The path + query of `url`, with any userinfo stripped (a URL with
-/// embedded credentials must never reach a debug line). A URL with
-/// no path yields `/`. The scheme and authority are dropped: the
-/// host already appears in the startup config line, and the path is
-/// the diagnostic.
-pub fn url_path(url: &str) -> String {
-    let safe = crate::http::sanitize_url_for_error(url);
-    let after_scheme = match safe.find("://") {
-        Some(pos) => &safe[pos + 3..],
-        None => return safe,
-    };
-    match after_scheme.find('/') {
-        Some(pos) => after_scheme[pos..].to_string(),
-        None => "/".to_string(),
-    }
-}
-
 /// The host of `url`: the authority with any userinfo and any port
 /// stripped, brackets stripped from an IPv6 literal. Empty when the
 /// URL has no usable host. Only a host is ever printed — never a
@@ -212,51 +195,12 @@ pub fn url_host(url: &str) -> &str {
     }
 }
 
-/// True when `name` (an attribute, JSON key, element, or bare
-/// `name: value` name, case-insensitive) looks credential-bearing:
-/// it contains `user`, `password`, `passwd`, `pwd`, `token`,
-/// `secret`, `sessionid`, `apikey`, `authorization`, `accesskey`,
-/// or `privatekey` (with `-`, `_`, `.`, and spaces ignored, so
-/// `api_key`, `api.key`, `api key`, and `auth-token` all match). The match is
-/// `contains`, not equality: `secret_key`, `password_hash`, and
-/// `token_value` are credentials too. Over-matching only redacts
-/// more, which is the safe direction. Bare `auth` is deliberately
-/// not a stem: it would redact every `<author>` name. The match is
-/// on the name only; the value is never inspected.
-/// The name with case, separators, and quoting dropped, so
-/// `api_key`, `api.key`, `api key`, and `auth-token` all compare the same.
-fn normalize_name(name: &str) -> String {
-    name.to_ascii_lowercase()
-        .chars()
-        .filter(|c| *c != '-' && *c != '_' && *c != ' ' && *c != '"' && *c != '\\' && *c != '.')
-        .collect()
-}
-
 /// True when `name` is the `Authorization` header (any case or
 /// separator spelling): its value is `scheme credentials`, so the
 /// whole rest of the line is the credential, not just the first
 /// whitespace-separated token.
 fn is_authorization_name(name: &str) -> bool {
-    normalize_name(name).contains("authorization")
-}
-
-pub(crate) fn is_credential_name(name: &str) -> bool {
-    let normalized = normalize_name(name);
-    [
-        "user",
-        "password",
-        "passwd",
-        "pwd",
-        "token",
-        "secret",
-        "sessionid",
-        "apikey",
-        "authorization",
-        "accesskey",
-        "privatekey",
-    ]
-    .iter()
-    .any(|candidate| normalized.contains(candidate))
+    crate::url::normalize_name(name).contains("authorization")
 }
 
 /// The marker a credential value is replaced with. The name, the
@@ -381,7 +325,7 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
         name = local;
         pos = local_end;
     }
-    let tag_is_credential = is_credential_name(name);
+    let tag_is_credential = crate::url::is_credential_name(name);
     // A tag carrying attributes is left alone — unless one of them
     // is a `name` attribute whose value is a credential name: the
     // element text is then the credential's value.
@@ -427,7 +371,9 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
         }
         let close = scan_quoted(body, pos, bytes[pos])?;
         has_attributes = true;
-        if attr_name.eq_ignore_ascii_case("name") && is_credential_name(&body[pos + 1..close]) {
+        if attr_name.eq_ignore_ascii_case("name")
+            && crate::url::is_credential_name(&body[pos + 1..close])
+        {
             named_credential = true;
         }
         pos = close + 1;
@@ -442,7 +388,7 @@ fn credential_element_text(body: &str, i: usize) -> Option<(usize, usize)> {
 fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usize)> {
     let close = scan_quoted(body, i, quote)?;
     let name = &body[i + 1..close];
-    if !is_credential_name(name) {
+    if !crate::url::is_credential_name(name) {
         return None;
     }
     assignment_value(body, close + 1, is_authorization_name(name))
@@ -499,7 +445,7 @@ pub fn redact_body(body: &str) -> String {
         }
         if bytes[i].is_ascii_alphabetic() {
             if let Some((after_name, name)) = read_name(body, i) {
-                if is_credential_name(name) {
+                if crate::url::is_credential_name(name) {
                     if let Some((value_start, value_end)) =
                         assignment_value(body, after_name, is_authorization_name(name))
                     {
@@ -1024,19 +970,6 @@ Host: api.opensuse.org";
         );
         let preview = format_body_preview(&body);
         assert!(preview.contains(&format!("[truncated, {} bytes total]", body.len())));
-    }
-
-    #[test]
-    fn url_path_strips_scheme_authority_and_userinfo() {
-        assert_eq!(
-            url_path("https://api.opensuse.org/source/foo/bar?rev=1"),
-            "/source/foo/bar?rev=1"
-        );
-        assert_eq!(
-            url_path("https://user:secret@example.com/source/foo"),
-            "/source/foo"
-        );
-        assert_eq!(url_path("https://api.opensuse.org"), "/");
     }
 
     #[test]

@@ -83,7 +83,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use geectl::auth::Credentials;
 use geectl::config::Config;
 use geectl::error::{ErrorKind, GeectlError};
-use geectl::http::{sanitize_url_for_error, HttpClient, Timeout, UreqClient};
+use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
     AddRolePayload, AggregateOptions, BranchOptions, BuildLogQuery, ChangeDevelPayload,
     CopyOptions, CopyProjectOptions, CreatePackageOptions, DeletePackageOptions, DeletePayload,
@@ -97,6 +97,7 @@ use geectl::obs::{
 use geectl::pull_request::{
     OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus, SubmitTarget,
 };
+use geectl::url::sanitize_url_for_error;
 use geectl::working_copy;
 
 /// A temp dir under the system temp dir, removed on drop. The name

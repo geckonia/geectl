@@ -54,7 +54,7 @@ use geectl::obs::{
 /// the authority or a `:port`, so `http://[::1]evil.com` is not
 /// loopback. The hostname comparison is case-insensitive (DNS), so
 /// `LOCALHOST` is loopback. The userinfo handling follows
-/// `sanitize_url_for_error` (src/http.rs).
+/// `sanitize_url_for_error` (src/url.rs).
 fn is_loopback_url(url: &str) -> bool {
     let after_scheme = url.strip_prefix("http://").unwrap_or("");
     let authority_end = after_scheme
@@ -83,7 +83,7 @@ fn is_loopback_url(url: &str) -> bool {
 }
 
 /// Strip userinfo (username and password) from a URL for error
-/// messages, mirroring `sanitize_url_for_error` in `src/http.rs`.
+/// messages, mirroring `sanitize_url_for_error` in `src/url.rs`.
 /// A password may itself contain `@`, so the strip is at the LAST
 /// `@` in the authority; an `@` in the path, query, or fragment is
 /// data, not a credential separator, and is left alone.

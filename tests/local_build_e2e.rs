@@ -17,9 +17,10 @@
 
 use geectl::auth::Credentials;
 use geectl::debug::Debug;
-use geectl::http::{is_loopback_url, sanitize_url_for_error, Timeout, UreqClient};
+use geectl::http::{is_loopback_url, Timeout, UreqClient};
 use geectl::local_build::{BuildRequest, LocalBuild};
 use geectl::obs::ObsClient;
+use geectl::url::sanitize_url_for_error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
