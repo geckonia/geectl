@@ -1698,10 +1698,9 @@ impl<'a> PullRequestClient<'a> {
                     obs.forward_request(&id.to_string(), options.forward_message, dry_run)
                         .map(MergeForwardOutcome::Obs)
                         .map_err(|err| {
-                            GeectlError::new(
-                                err.kind(),
-                                format!("merged request {id}, but the forward failed: {err}"),
-                            )
+                            let message =
+                                format!("merged request {id}, but the forward failed: {err}");
+                            err.with_context(message)
                         })?
                 };
                 Ok(MergeOutcome {
@@ -1769,10 +1768,9 @@ impl<'a> PullRequestClient<'a> {
                     self.forward_gitea(owner, repo, *number, options.forward_message)
                         .map(MergeForwardOutcome::Gitea)
                         .map_err(|err| {
-                            GeectlError::new(
-                                err.kind(),
-                                format!("merged {reference}, but the forward failed: {err}"),
-                            )
+                            let message =
+                                format!("merged {reference}, but the forward failed: {err}");
+                            err.with_context(message)
                         })?
                 };
                 Ok(MergeOutcome {
