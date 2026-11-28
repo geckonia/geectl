@@ -132,10 +132,11 @@ Consequences:
 ### Worked examples (shape only)
 
 Per-command fields are the command author's decision, following the
-shape rules above. Six examples pin the shape:
+shape rules above. Seven examples pin the shape:
 
 **`request show <id>`** (single object, `key: value`): `id: 1234567`, `state: new`, `creator: ...`, `created: ...`, then one line per action (`action 1: submit openSUSE:Factory/foo rev 42 -> openSUSE:Factory`), one line per review (`review 1: by group:factory-staging state accepted`).
 **`request search` / `search_requests`** (list, table): header `ID STATE CREATOR ACTIONS`, one row per request, the actions column a compact inline form (`submit foo`). `request list` renders the same table under a `list` header; `--since` bounds by history or last-update date, `--limit` caps the rows.
+**`pull-request search`** (list, table): one header line echoing the coordinates (`search backend=gitea (2 pull requests)`), then the table `REFERENCE STATE AUTHOR SOURCE TARGET` (plus `ACTIONS` when some row carries more than one action), one row per pull request. With no hits the text prints `no pull requests` under the header. Skipped read-backs are diagnostics, not rows: one `skipped: <reference>: <error>` line per skipped item goes to stderr, never to stdout, and the JSON payload carries them under `skipped_items` (with the skipped arms under `skipped`).
 **`list_files`** (list, table): header `NAME SIZE MTIME`, one row per file. The md5 is JSON-only: it is a verification value.
 **`cat <package> <file>`** (content): the file verbatim.
 **`download <package> <file> --output <path>`** (single object + confirmation): header `project: … package: … file: …`, then `downloaded <file> (<n> bytes) to <path>` — the file content goes to `--output`, and the text rendering carries the confirmation line. (test `remote_download_text_mode_renders_the_confirmation_line`)

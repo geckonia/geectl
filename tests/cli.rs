@@ -7619,9 +7619,30 @@ fn pull_request_search_with_no_credentials_fails_with_config_error() {
 fn pull_request_search_with_only_a_gitea_token_runs_the_gitea_arm() {
     // Only the Gitea token is configured: the OBS arm is
     // skipped and the search returns the Gitea pull requests,
-    // with the skipped arm named in the payload.
-    let gitea_addr = serve_once(
-        r#"[{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}]"#,
+    // with the skipped arm named in the payload. The global
+    // search reads each surviving pull request back, so the
+    // fixture serves the search and the read-back on their own
+    // routes — a one-shot server cannot answer both.
+    let (gitea_addr, _rx) = serve_routes_queued(
+        "application/json",
+        &[
+            (
+                "GET",
+                "/api/v1/repos/issues/search",
+                &[(
+                    200,
+                    r#"[{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}]"#,
+                )],
+            ),
+            (
+                "GET",
+                "/api/v1/repos/openSUSE/geectl/pulls/122",
+                &[(
+                    200,
+                    r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#,
+                )],
+            ),
+        ],
     );
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
