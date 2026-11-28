@@ -3249,7 +3249,7 @@ _arguments "${_arguments_options[@]}" : \
 '--description=[The request description\: one headline, then \`- \` lines for staging, needs, and rebuilds. OBS only; required there. Values starting with \`-\` are taken literally\: a description may open with a \`- \` bullet]:DESCRIPTION:_default' \
 '--changes-entry=[The one \`.changes\` entry for this submission. It must name every CVE passed with \`--cve\`. OBS only; required there. Values starting with \`-\` are taken literally\: a \`.changes\` entry starts with \`- \`]:CHANGES_ENTRY:_default' \
 '*--cve=[A CVE this submission claims to fix. Repeatable; each one must be named in \`--changes-entry\`. OBS only]:CVE:_default' \
-'--repo=[The repo to open the pull request in (\`owner/repo\`). Gitea only; the parent of the checkout'\''s origin remote (the fork'\''s parent, never the fork) when unset]:REPO:_default' \
+'--repo=[The repo to open the pull request in (\`owner/repo\`). Gitea only; the parent of the checkout'\''s origin remote (the fork'\''s parent, never the fork) when unset. When the checkout'\''s origin is the target repo itself, the head comes from the checkout'\''s \`fork\` remote, which must name a fork of the target]:REPO:_default' \
 '--head=[The branch the change comes from. Gitea only; the checkout'\''s current branch when unset]:HEAD:_default' \
 '--base=[The branch the pull request targets. Gitea only; the branch the checkout tracks (its scmsync branch) when unset, else the target repo'\''s default branch. The \`factory\` branch does not take pull requests]:BASE:_default' \
 '--title=[The pull request title. Gitea only; required there. Values starting with \`-\` are taken literally]:TITLE:_default' \

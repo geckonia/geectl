@@ -222,17 +222,64 @@ impl WorkingCopy {
 /// missing, unparsable, or foreign. (A broken configured URL is
 /// `ConfigError`; a git failure surfaces its own kind.)
 pub fn origin_repo(wc: &WorkingCopy, instance_url: &str) -> Result<(String, String), GeectlError> {
-    let (success, stdout, stderr) = git_status(
-        &wc.root,
-        "config",
-        &["--local", "--get", "remote.origin.url"],
-        &[],
-    )?;
+    named_remote_repo(
+        wc,
+        instance_url,
+        "origin",
+        "pass --repo",
+        "pass --repo to name the repo on the configured instance",
+    )
+}
+
+/// The `owner/repo` the checkout's `fork` remote points at, for
+/// the Gitea arm of filing from a checkout whose origin is the
+/// target repo itself: the head lives on the fork, so the fork
+/// remote names the repo the head comes from. The remote is an
+/// `http(s)://` URL — or an SSH remote, scp-like
+/// (`git@host:owner/repo`) or `ssh://` — with the owner and repo
+/// as its last two path segments (a trailing `.git` is stripped),
+/// and its host must be the configured Gitea instance's host, like
+/// the origin's. Every failure about the remote itself is
+/// `InvalidInput`: the remedy is always the fork — push the head
+/// to a fork of the target first — whether the remote is missing,
+/// unparsable, or foreign. (A broken configured URL is
+/// `ConfigError`; a git failure surfaces its own kind.)
+pub fn fork_repo(wc: &WorkingCopy, instance_url: &str) -> Result<(String, String), GeectlError> {
+    named_remote_repo(
+        wc,
+        instance_url,
+        "fork",
+        "push the head to a fork of the target first",
+        "push the head to a fork of the target first",
+    )
+}
+
+/// The `owner/repo` a named remote points at: the shared read
+/// behind `origin_repo` and `fork_repo`. The remote is an
+/// `http(s)://` URL — or an SSH remote, scp-like
+/// (`git@host:owner/repo`) or `ssh://` — with the owner and repo
+/// as its last two path segments (a trailing `.git` is stripped),
+/// and its host must be the configured Gitea instance's host.
+/// `short_remedy` is the phrase a missing, unparsable, or
+/// host-less failure ends with; `long_remedy` the one a
+/// foreign-host failure ends with. (A broken configured URL is
+/// `ConfigError`; a
+/// git failure surfaces its own kind.)
+fn named_remote_repo(
+    wc: &WorkingCopy,
+    instance_url: &str,
+    remote: &str,
+    short_remedy: &str,
+    long_remedy: &str,
+) -> Result<(String, String), GeectlError> {
+    let key = format!("remote.{remote}.url");
+    let (success, stdout, stderr) =
+        git_status(&wc.root, "config", &["--local", "--get", key.as_str()], &[])?;
     if !success {
         if stderr.trim().is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
-                "the checkout has no origin remote: pass --repo",
+                format!("the checkout has no {remote} remote: {short_remedy}"),
             ));
         }
         return Err(git_error("config", stderr.as_bytes()));
@@ -242,10 +289,10 @@ pub fn origin_repo(wc: &WorkingCopy, instance_url: &str) -> Result<(String, Stri
     // URL can embed credentials (`https://user:token@host/...`), and
     // those must never land in stderr or a pasted log.
     let display = strip_url_userinfo(url);
-    let origin_host = url_host(url).ok_or_else(|| {
+    let remote_host = url_host(url).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("cannot read a host from the origin remote {display:?}: pass --repo"),
+            format!("cannot read a host from the {remote} remote {display:?}: {short_remedy}"),
         )
     })?;
     let instance_host = url_host(instance_url).ok_or_else(|| {
@@ -257,26 +304,26 @@ pub fn origin_repo(wc: &WorkingCopy, instance_url: &str) -> Result<(String, Stri
     // An SSH remote names its host without a scheme the API client
     // would use — the fetch runs over SSH, so only the host must
     // match the instance, not its scheme or port. An `http(s)://`
-    // origin keeps the scheme-sensitive key: the fetch's token
-    // header is scoped to the instance URL, so an `http://` origin
+    // remote keeps the scheme-sensitive key: the fetch's token
+    // header is scoped to the instance URL, so an `http://` remote
     // against an `https://` instance must not pass.
-    let same_host = if origin_host.starts_with("ssh://") {
-        bare_host(&origin_host) == bare_host(&instance_host)
+    let same_host = if remote_host.starts_with("ssh://") {
+        bare_host(&remote_host) == bare_host(&instance_host)
     } else {
-        origin_host == instance_host
+        remote_host == instance_host
     };
     if !same_host {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "the origin remote {display:?} points at {origin_host}, not the configured Gitea instance {instance_host}: pass --repo to name the repo on the configured instance"
+                "the {remote} remote {display:?} points at {remote_host}, not the configured Gitea instance {instance_host}: {long_remedy}"
             ),
         ));
     }
     let (owner, repo) = parse_origin_repo(url).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("cannot read owner/repo from the origin remote {display:?}: pass --repo"),
+            format!("cannot read owner/repo from the {remote} remote {display:?}: {short_remedy}"),
         )
     })?;
     // The names come from the remote, not the flags: a malformed
@@ -5867,12 +5914,14 @@ fn explicit_origin_error(err: GeectlError) -> GeectlError {
 /// Verify the filed target before filing: the target repo is the
 /// parent of the checkout's origin — a pull request goes to the
 /// parent repo, never to the fork — and the base branch exists on
-/// the target. A target that is not the parent, and a base the
-/// target does not carry, are `InvalidInput`: the remedy is a
-/// `--repo`/`--base` the target actually names — except when the
-/// target was explicit: `--repo` was already passed, so the remedy
-/// there names the parent rule instead, and a parentless origin
-/// names branching first.
+/// the target. When the origin is the target repo itself, the head
+/// lives on the checkout's `fork` remote, so the fork is the repo
+/// whose parent must be the target instead. A target that is not
+/// the parent, and a base the target does not carry, are
+/// `InvalidInput`: the remedy is a `--repo`/`--base` the target
+/// actually names — except when the target was explicit: `--repo`
+/// was already passed, so the remedy there names the parent rule
+/// instead, and a parentless origin names branching first.
 fn verify_git_submit_target(
     wc: &WorkingCopy,
     target: &GitTargetVerification,
@@ -5884,32 +5933,42 @@ fn verify_git_submit_target(
             err
         }
     })?;
-    let origin = target.client.repo_get(&origin_owner, &origin_repo)?;
     let expected = format!("{}/{}", target.owner, target.repo);
-    let parent = origin.parent.as_ref().ok_or_else(|| {
-        if target.repo_explicit {
-            GeectlError::new(
+    // The origin is the target repo itself: the checkout files
+    // from the target, not from a fork of it, so the fork remote
+    // names the repo the head comes from — and the fork, not the
+    // origin, is the repo whose parent must be the target.
+    if origin_owner.eq_ignore_ascii_case(target.owner)
+        && origin_repo.eq_ignore_ascii_case(target.repo)
+    {
+        verify_git_submit_fork(wc, target, &expected)?;
+    } else {
+        let origin = target.client.repo_get(&origin_owner, &origin_repo)?;
+        let parent = origin.parent.as_ref().ok_or_else(|| {
+            if target.repo_explicit {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the checkout's origin {origin_owner}/{origin_repo} is not a fork on this instance: it has no parent to file into — branch the checkout from the target repo first"
+                    ),
+                )
+            } else {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the checkout's origin {origin_owner}/{origin_repo} is not a fork on this instance: pass --repo to name the repo the pull request goes to"
+                    ),
+                )
+            }
+        })?;
+        if !parent.full_name.eq_ignore_ascii_case(&expected) {
+            return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "the checkout's origin {origin_owner}/{origin_repo} is not a fork on this instance: it has no parent to file into — branch the checkout from the target repo first"
+                    "refusing to file into {expected}: it is not the parent of the checkout's origin {origin_owner}/{origin_repo} — a pull request goes to the parent repo, never the fork"
                 ),
-            )
-        } else {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "the checkout's origin {origin_owner}/{origin_repo} is not a fork on this instance: pass --repo to name the repo the pull request goes to"
-                ),
-            )
+            ));
         }
-    })?;
-    if !parent.full_name.eq_ignore_ascii_case(&expected) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "refusing to file into {expected}: it is not the parent of the checkout's origin {origin_owner}/{origin_repo} — a pull request goes to the parent repo, never the fork"
-            ),
-        ));
     }
     match target
         .client
@@ -5927,10 +5986,45 @@ fn verify_git_submit_target(
     }
 }
 
+/// Verify the fork behind a checkout whose origin is the target
+/// repo itself: the head comes from the checkout's `fork` remote,
+/// and the fork must be a fork of the target — its parent is the
+/// target. A missing fork remote, a fork that is not a fork at
+/// all, and a fork of another repo are all `InvalidInput`: the
+/// remedy is the fork, never `--repo` — the target was already
+/// named.
+fn verify_git_submit_fork(
+    wc: &WorkingCopy,
+    target: &GitTargetVerification,
+    expected: &str,
+) -> Result<(), GeectlError> {
+    let (fork_owner, fork_repo) = fork_repo(wc, target.instance_url)?;
+    let fork = target.client.repo_get(&fork_owner, &fork_repo)?;
+    let parent = fork.parent.as_ref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the checkout's fork {fork_owner}/{fork_repo} is not a fork on this instance: it has no parent to file into — push the head to a fork of {expected} first"
+            ),
+        )
+    })?;
+    if !parent.full_name.eq_ignore_ascii_case(expected) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to file into {expected}: it is not the parent of the checkout's fork {fork_owner}/{fork_repo} — a pull request goes to the parent repo, never the fork"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse to file from a git-backed checkout that is not ready:
 /// the filed target is verified first (when one is given) — the
-/// target repo is the parent of the checkout's origin and the base
-/// exists on the target — then a remote ahead of the checkout,
+/// target repo is the parent of the checkout's origin — or, when the
+/// origin is the target repo itself, the parent of the checkout's
+/// `fork` remote — and the base exists on the target — then a remote
+/// ahead of the checkout,
 /// conflicts, or changes against the base. The order after the
 /// verification mirrors `commit_git`: the remote check first, then
 /// conflicts, then the uncommitted check. Live, the remote is fetched first, so the
@@ -15688,6 +15782,56 @@ mod tests {
         open(&dir.path).unwrap()
     }
 
+    /// A git-backed checkout whose origin is the target repo
+    /// itself, with a `fork` remote on the configured instance
+    /// when asked: the pool shape — the checkout files from the
+    /// target, and the head lives on the fork. The live fetch
+    /// never runs in these tests — the dry-run plan skips it —
+    /// so neither remote need be reachable.
+    fn git_pool_checkout(dir: &TempDirGuard, with_fork: bool) -> WorkingCopy {
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(&dir.path, &["commit", "--quiet", "-m", "initial"]);
+        let head = git(&dir.path, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/pool/foo",
+            ],
+        );
+        if with_fork {
+            git_ok(
+                &dir.path,
+                &[
+                    "config",
+                    "--local",
+                    "remote.fork.url",
+                    "https://src.opensuse.org/scarabeus_iv/foo",
+                ],
+            );
+        }
+        write_record(
+            &dir.path,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            Backend::Git,
+            &head,
+            "",
+            None,
+            None,
+        )
+        .unwrap();
+        open(&dir.path).unwrap()
+    }
+
     /// A checkout recorded without scmsync keys opens with
     /// neither: the record stays backward compatible.
     #[test]
@@ -15869,6 +16013,111 @@ mod tests {
     }
 
     #[test]
+    fn refuse_not_submittable_git_accepts_a_pool_checkout_with_a_fork_of_the_target() {
+        let dir = TempDirGuard::new("submit-git-pool");
+        let wc = git_pool_checkout(&dir, true);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+                &submit_repo_json("scarabeus_iv", "foo", Some(("pool", "foo"))),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/foo/branches/main",
+                &submit_branch_json("main"),
+            );
+        let gitea = gitea_client(&http);
+        let target = GitTargetVerification {
+            client: &gitea,
+            instance_url: "https://src.opensuse.org",
+            owner: "pool",
+            repo: "foo",
+            base: "main",
+            repo_explicit: true,
+        };
+        assert!(refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).is_ok());
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_pool_checkout_without_a_fork_remote() {
+        let dir = TempDirGuard::new("submit-git-pool-no-fork");
+        let wc = git_pool_checkout(&dir, false);
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let target = GitTargetVerification {
+            client: &gitea,
+            instance_url: "https://src.opensuse.org",
+            owner: "pool",
+            repo: "foo",
+            base: "main",
+            repo_explicit: true,
+        };
+        let err =
+            refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("has no fork remote"), "err: {err}");
+        assert!(
+            err.to_string()
+                .contains("push the head to a fork of the target first"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_pool_checkout_whose_fork_is_not_a_fork() {
+        let dir = TempDirGuard::new("submit-git-pool-fork-no-parent");
+        let wc = git_pool_checkout(&dir, true);
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+            &submit_repo_json("scarabeus_iv", "foo", None),
+        );
+        let gitea = gitea_client(&http);
+        let target = GitTargetVerification {
+            client: &gitea,
+            instance_url: "https://src.opensuse.org",
+            owner: "pool",
+            repo: "foo",
+            base: "main",
+            repo_explicit: true,
+        };
+        let err =
+            refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a fork"), "err: {err}");
+        assert!(
+            err.to_string()
+                .contains("push the head to a fork of pool/foo first"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_refuses_a_pool_checkout_whose_fork_is_of_another_repo() {
+        let dir = TempDirGuard::new("submit-git-pool-fork-wrong-parent");
+        let wc = git_pool_checkout(&dir, true);
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+            &submit_repo_json("scarabeus_iv", "foo", Some(("other", "foo"))),
+        );
+        let gitea = gitea_client(&http);
+        let target = GitTargetVerification {
+            client: &gitea,
+            instance_url: "https://src.opensuse.org",
+            owner: "pool",
+            repo: "foo",
+            base: "main",
+            repo_explicit: true,
+        };
+        let err =
+            refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not the parent"), "err: {err}");
+        assert!(
+            err.to_string().contains("checkout's fork scarabeus_iv/foo"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
     fn refuse_not_submittable_git_refuses_a_base_missing_on_the_target() {
         let dir = TempDirGuard::new("submit-git-no-base");
         let wc = git_submit_checkout(&dir);
@@ -16014,6 +16263,65 @@ mod tests {
         let err = origin_repo(&wc, "https://src.opensuse.org").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("has no origin remote"));
+    }
+
+    #[test]
+    fn fork_repo_reads_the_checkout() {
+        let dir = TempDirGuard::new("submit-fork");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.fork.url",
+                "https://src.opensuse.org/scarabeus_iv/foo",
+            ],
+        );
+        assert_eq!(
+            fork_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("scarabeus_iv".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn fork_repo_refuses_a_missing_fork() {
+        let dir = TempDirGuard::new("submit-fork-missing");
+        let wc = git_submit_checkout(&dir);
+        let err = fork_repo(&wc, "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("has no fork remote"), "err: {err}");
+        assert!(
+            err.to_string()
+                .contains("push the head to a fork of the target first"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn fork_repo_refuses_a_foreign_host() {
+        let dir = TempDirGuard::new("submit-fork-foreign");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.fork.url",
+                "https://example.com/scarabeus_iv/foo",
+            ],
+        );
+        let err = fork_repo(&wc, "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("not the configured Gitea instance"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("push the head to a fork of the target first"),
+            "message: {message}"
+        );
     }
 
     #[test]

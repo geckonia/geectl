@@ -426,8 +426,9 @@ size-capped and credential-redacted.
 
 Filing a submit request from a git-backed package verifies the target and
 the checkout state: the target repo is the parent of the checkout's origin
-and the base exists on the target, then the remote-ahead, conflict, and
-uncommitted checks run. The `commit` dispatch on a git-backed checkout
+— or, when the origin is the target repo itself, the parent of the
+checkout's `fork` remote — and the base exists on the target, then the
+remote-ahead, conflict, and uncommitted checks run. The `commit` dispatch on a git-backed checkout
 polls the OBS side (`_scmsync.obsinfo` `commit:`) until the synced commit
 matches the pushed head, bounded at 60 seconds. The `_scmsync.obsinfo`
 parse rules cover the `commit:` field the poll compares against.
