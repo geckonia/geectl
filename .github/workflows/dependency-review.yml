@@ -28,18 +28,15 @@ jobs:
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
-          # The project is Apache-2.0; deny licences that cannot be
-          # linked into it. The allow-list in deny.toml is the
-          # compile-time floor; this guards the PR-time graph.
-          deny-licenses: GPL-2.0-only, GPL-2.0-or-later, GPL-3.0-only, GPL-3.0-or-later, AGPL-1.0-only, AGPL-3.0-only, AGPL-3.0-or-later, LGPL-2.0-only, LGPL-2.1-only, LGPL-3.0-only, LGPL-2.0-or-later, LGPL-2.1-or-later, LGPL-3.0-or-later, SSPL-1.0, CC-BY-NC-4.0, CC-BY-NC-SA-4.0
+          # The project is Apache-2.0; only licences that can be linked
+          # into it are allowed. The allow list mirrors deny.toml
+          # (the compile-time floor); this guards the PR-time graph.
+          allow-licenses: 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib
           # Swatinem/rust-cache is a CI-only action (not code linked into
-          # the binary); its LGPL-3.0 license does not affect the
-          # Apache-2.0 project, so it is allowlisted here. The deny list
-          # above is unchanged.
+          # the binary); its LGPL-3.0-only license is not in the allow
+          # list above, so it is allowlisted here per package.
           # r-efi 6.0.0 arrives via getrandom 0.4.3 and is licensed
           # `MIT OR Apache-2.0 OR LGPL-2.1-or-later`: usable under MIT
-          # or Apache-2.0, both allowed, but the action flags it because
-          # one disjunct (LGPL-2.1-or-later) is in the deny list above.
-          # `cargo deny` is green on the same head, so this allowlist
-          # entry is the only change needed.
+          # or Apache-2.0, both in the allow list above, so it passes;
+          # its allowlist entry is belt-and-braces.
           allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/r-efi'
