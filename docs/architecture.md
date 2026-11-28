@@ -260,7 +260,13 @@ request validates the forward before merging, then merges and
 forwards afterwards: the target package is resolved from the
 pull request's base repo and branch through its scmsync record,
 and the same hop — linkinfo, recorded devel, maintenance
-incident — files the forward from that package. A preflight
+incident — files the forward from that package. The resolution
+runs two package searches per pull request (a scmsync-prefix
+search and an exact-name search), then one meta read per
+candidate package (plus one obsinfo read when its meta carries
+no scmsync); a package whose name differs
+from its repo name is found by neither search when its meta
+carries no scmsync, so it resolves to nothing-to-forward. A preflight
 failure — a missing OBS credential, an ambiguous or
 unforwardable package, a refused hop — fails with the pull
 request still open. A refusal after the merge reports the
@@ -295,7 +301,12 @@ operations, and they are one operation each whether the package is
 OBS-native or git-backed: a link points at the package whatever its
 backend, and a git-backed package is created the same way as a plain
 one, by naming its repository and branch in `scmsync`
-(`ObsClient::create_package_with_options`). `ObsClient::branch_package` branches a
+(`ObsClient::create_package_with_options`). Branching a git-backed
+package reads the resolved source's scmsync first (the devel
+package's meta when one is registered, unless the branch skips
+the devel project, else the source package's meta; falling back
+to one `_scmsync.obsinfo` read when the meta carries none), so
+the branch names the same repository and branch. `ObsClient::branch_package` branches a
 package (`POST /source/<project>/<package>?cmd=branch`, with the
 nodevelproject and new-package behaviours); `ObsClient::copy_package`
 and `ObsClient::copy_project` copy a package or a whole project
@@ -350,7 +361,13 @@ revision against the previous one (revision 1 has nothing to diff
 against) with per-file unified diffs. `search_packages` and
 `search_projects` match a substring against name, title, and
 description — the search is a substring match — and the term is
-non-empty and `'`-free.
+non-empty and `'`-free. `search_packages_by_scmsync` matches a
+scmsync URL prefix and `search_packages_by_name` matches a
+package name exactly — the two arms the pull-request forward
+resolves a repo with — and `package_scmsync` reads the package's
+scmsync URL from its meta, falling back to its `_scmsync.obsinfo`
+when the meta carries none (the public twin reads the public
+route).
 `owners`, `owners_for_binary`, and `owners_for_package` read the owner
 search, `maintainers` filters it to role `maintainer`, and `whois`
 reads a person. The credentialed reads require credentials, and an
