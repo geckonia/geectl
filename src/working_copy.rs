@@ -36,7 +36,6 @@ use crate::config::{Config, Identity};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient};
 use crate::local_build::LocalBuild;
-use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
     build_url, valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing,
     DryRun, ObsClient, RevisionSpec, ServiceCode,
@@ -5395,26 +5394,47 @@ fn commit_git(
     // to sync: the push landing is the commit, and there is
     // nothing to poll. Any other git-backed checkout is
     // OBS/scmsync-backed, so the OBS side picks the push up
-    // through scmsync: poll `_scmsync.obsinfo` until its
-    // `commit:` matches the pushed head, bounded: a sync that
-    // never arrives is a timeout, not a successful commit. A read
-    // that fails (a 401 or 404 while the sync is pending) is kept,
-    // not swallowed: the timeout names the last failure instead
-    // of hiding it. The gate is the pull-request identity, not
-    // the scmsync URL: a checkout recorded before `scmsync-url`
-    // existed is still OBS/scmsync-backed, and skipping its poll
-    // would report success without verifying synchronization.
+    // through scmsync: poll the synced commit until it matches
+    // the pushed head, bounded: a sync that never arrives is a
+    // timeout, not a successful commit. A read that fails (a 401
+    // or 404 while the sync is pending) is kept, not swallowed:
+    // the timeout names the last failure instead of hiding it.
+    // The gate is the pull-request identity, not the scmsync
+    // URL: a checkout recorded before `scmsync-url` existed is
+    // still OBS/scmsync-backed, and skipping its poll would
+    // report success without verifying synchronization.
     if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
         let deadline = Instant::now() + POLL_TIMEOUT;
         let mut last_err: Option<String>;
         loop {
-            match client.cat(&wc.project, &wc.package, "_scmsync.obsinfo", None) {
-                Ok(body) => {
+            match client.scmsync_commit(&wc.project, &wc.package) {
+                Ok(synced) => {
                     // A successful read clears the last error: a stale
                     // one would otherwise name a read that recovered.
                     last_err = None;
-                    if parse_obsinfo_commit(&body).as_deref() == Some(head.as_str()) {
+                    if synced.as_deref() == Some(head.as_str()) {
                         break;
+                    }
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+            if Instant::now() >= deadline {
+                return Err(GeectlError::new(
+                    ErrorKind::Timeout,
+                    match last_err {
+                        Some(last) => format!(
+                            "the OBS side did not sync the pushed head within 60 seconds; the last sync read failed: {last}"
+                        ),
+                        None => {
+                            "the OBS side did not sync the pushed head within 60 seconds"
+                                .to_string()
+                        }
+                    },
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
                     }
                 }
                 Err(e) => last_err = Some(e.to_string()),
@@ -13205,7 +13225,7 @@ mod tests {
             "<link project=\"home:alice\" package=\"bar\"/>\n",
         );
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13292,7 +13312,7 @@ mod tests {
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13336,7 +13356,7 @@ mod tests {
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13386,7 +13406,7 @@ mod tests {
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13491,7 +13511,7 @@ mod tests {
         .trim()
         .to_string();
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {expected}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13544,7 +13564,7 @@ mod tests {
             .trim()
             .to_string();
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -15581,7 +15601,7 @@ mod tests {
         .trim()
         .to_string();
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {expected}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -15929,7 +15949,7 @@ mod tests {
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -15985,7 +16005,7 @@ mod tests {
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16174,7 +16194,7 @@ mod tests {
         // The OBS side already synced the pushed head: the poll
         // finds it on the first read.
         let http = http.with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
