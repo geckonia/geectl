@@ -94,7 +94,7 @@ fn gitea_url() -> Option<String> {
     assert!(
         is_loopback_url(&url),
         "GEECTL_GITEA_URL must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
-        geectl::http::sanitize_url_for_error(&url)
+        geectl::url::sanitize_url_for_error(&url)
     );
     Some(url)
 }

@@ -3865,7 +3865,7 @@ impl<'a> LocalBuild<'a> {
                         Err(e) => {
                             self.debug.emit(&format!(
                                 "local-build: mirror download of {filename} from {} failed ({e}); falling back to the API",
-                                crate::http::sanitize_url_for_error(&url),
+                                crate::url::sanitize_url_for_error(&url),
                             ));
                         }
                     }

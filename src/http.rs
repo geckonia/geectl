@@ -49,6 +49,7 @@
 use crate::auth::{validate_basic, validate_bearer_token, AuthProvider, Credentials};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
+use crate::url::{sanitize_url_for_error, url_path};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -1025,7 +1026,7 @@ impl UreqClient {
             return;
         }
         let total = RETRY_POLICY.max_retries + 1;
-        let path = crate::debug::url_path(url);
+        let path = url_path(url);
         // The last attempt has no retry after it, so its line must
         // not promise one: a caller that computed a backoff for a
         // failed final attempt still reports a plain attempt line.
@@ -1047,7 +1048,7 @@ impl UreqClient {
         if !self.debug.enabled() {
             return;
         }
-        let path = crate::debug::url_path(url);
+        let path = url_path(url);
         self.debug.emit(&format!(
             "http: {method} {path} -> {outcome} in {duration:?} (attempt 1/1)"
         ));
@@ -1058,7 +1059,7 @@ impl UreqClient {
         if !self.debug.enabled() {
             return;
         }
-        let path = crate::debug::url_path(url);
+        let path = url_path(url);
         self.debug.emit(&format!(
             "http: {method} {path} failed after {attempts} attempts (last: {last})"
         ));
@@ -1072,7 +1073,7 @@ impl UreqClient {
         if !self.debug.bodies_enabled() {
             return;
         }
-        let path = crate::debug::url_path(url);
+        let path = url_path(url);
         let preview = crate::debug::format_body_preview(body);
         self.debug.emit(&format!(
             "http: {method} {path} {direction} body ({} bytes): {preview}",
@@ -1089,7 +1090,7 @@ impl UreqClient {
         if !self.debug.bodies_enabled() {
             return;
         }
-        let path = crate::debug::url_path(url);
+        let path = url_path(url);
         self.debug.emit(&format!(
             "http: {method} {path} response body ({len} bytes): <binary body, {len} bytes>"
         ));
@@ -1140,7 +1141,7 @@ impl UreqClient {
             Credentials::Basic { .. } | Credentials::Bearer { .. } => "authenticated",
             Credentials::SshKey { .. } => return,
         };
-        let path = crate::debug::url_path(url);
+        let path = url_path(url);
         let mut segments = path.split('/').filter(|s| !s.is_empty());
         let route = match (segments.next(), segments.next()) {
             (Some("public"), Some(second)) => format!("/public/{second}"),
@@ -1588,7 +1589,7 @@ impl UreqClient {
             if this.debug.bodies_enabled() {
                 this.debug.emit(&format!(
                     "http: PUT {} request body ({} bytes): <binary, not shown>",
-                    crate::debug::url_path(url),
+                    url_path(url),
                     body.len()
                 ));
             }
@@ -1701,71 +1702,6 @@ impl UreqClient {
             }
         }
     }
-}
-
-/// Strip any userinfo (`user:pass@`) from a URL before it is used in an
-/// error context, and redact the values of credential-named query
-/// parameters (`scm_token`, `token`, ...). A URL with embedded
-/// credentials must never leak into an error message, a log, or
-/// stdout — the context names the resource, not the credential.
-///
-/// Public so the live-test harness strips userinfo the same way before
-/// printing a URL.
-pub fn sanitize_url_for_error(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let after_scheme = scheme_end + 3;
-    let rest = &url[after_scheme..];
-    // The authority ends at the first `/`, `?`, or `#`. Userinfo only
-    // exists inside the authority; an `@` in the path, query, or
-    // fragment is data, not a credential separator, and must be left
-    // alone (stripping at it would misname the resource).
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    // Userinfo ends at the LAST `@` in the authority (RFC 3986): a
-    // password may itself contain `@` (e.g. user:p@ss@host), so
-    // stripping at the first `@` would leave part of the password in
-    // the sanitized URL.
-    let stripped = match rest[..authority_end].rfind('@') {
-        Some(at) => {
-            let mut out = String::with_capacity(url.len());
-            out.push_str(&url[..after_scheme]);
-            out.push_str(&rest[at + 1..]);
-            out
-        }
-        None => url.to_string(),
-    };
-    redact_credential_query_values(&stripped)
-}
-
-/// Redact the values of credential-named query parameters: the query
-/// is part of the URL the debug channel and error messages print, so
-/// a secret carried as a query value (the create-token `scm_token`)
-/// must read `[redacted]` there, never the value. Non-credential
-/// parameters pass through unchanged.
-fn redact_credential_query_values(url: &str) -> String {
-    let Some(query_start) = url.find('?') else {
-        return url.to_string();
-    };
-    let (head, query) = url.split_at(query_start + 1);
-    let query_end = query.find('#').unwrap_or(query.len());
-    let (query, tail) = query.split_at(query_end);
-    let mut out = String::with_capacity(url.len());
-    out.push_str(head);
-    for (index, pair) in query.split('&').enumerate() {
-        if index > 0 {
-            out.push('&');
-        }
-        match pair.split_once('=') {
-            Some((name, _)) if crate::debug::is_credential_name(name) => {
-                out.push_str(name);
-                out.push_str("=[redacted]");
-            }
-            _ => out.push_str(pair),
-        }
-    }
-    out.push_str(tail);
-    out
 }
 
 /// Split a URL into (scheme, authority, path): the authority is
@@ -2529,81 +2465,6 @@ mod tests {
         };
         assert!(UreqClient::new(bad).is_err());
         assert!(UreqClient::with_auth(Timeout::default(), None).is_ok());
-    }
-
-    #[test]
-    fn userinfo_is_stripped_from_error_urls() {
-        // A URL with embedded credentials must never reach an error message.
-        assert_eq!(
-            sanitize_url_for_error("https://user:secret@example.com/path"),
-            "https://example.com/path"
-        );
-        assert_eq!(
-            sanitize_url_for_error("https://example.com/path"),
-            "https://example.com/path"
-        );
-        assert_eq!(
-            sanitize_url_for_error("https://user@example.com/"),
-            "https://example.com/"
-        );
-    }
-
-    #[test]
-    fn at_sign_in_password_is_stripped_with_last_at() {
-        // RFC 3986: userinfo ends at the LAST `@` in the authority — a
-        // password may itself contain `@`. Stripping at the first `@`
-        // would leave part of the password in the sanitized URL.
-        assert_eq!(
-            sanitize_url_for_error("https://user:p@ss@example.com/path"),
-            "https://example.com/path"
-        );
-    }
-
-    #[test]
-    fn at_sign_outside_the_authority_is_left_alone() {
-        // An `@` in the path, query, or fragment is data, not a
-        // credential separator. Stripping at it would misname the
-        // resource (and hide the real path from the error).
-        assert_eq!(
-            sanitize_url_for_error("https://example.com/path@x"),
-            "https://example.com/path@x"
-        );
-        assert_eq!(
-            sanitize_url_for_error("https://example.com/search?q=a@b"),
-            "https://example.com/search?q=a@b"
-        );
-        assert_eq!(
-            sanitize_url_for_error("https://example.com/path#frag@x"),
-            "https://example.com/path#frag@x"
-        );
-        // Only the authority userinfo is stripped; the query `@` stays.
-        assert_eq!(
-            sanitize_url_for_error("https://user:secret@example.com/path?x=@y"),
-            "https://example.com/path?x=@y"
-        );
-    }
-
-    #[test]
-    fn credential_query_values_are_redacted() {
-        // A secret carried as a query value (the create-token
-        // `scm_token`) must read `[redacted]` in the sanitized URL
-        // the debug channel and error messages print — never the
-        // value. Non-credential parameters pass through unchanged,
-        // and redaction is by parameter name, never by value.
-        assert_eq!(
-            sanitize_url_for_error("https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=ghp_scm_pat"),
-            "https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=[redacted]"
-        );
-        assert_eq!(
-            sanitize_url_for_error(
-                "https://user:secret@example.com/path?scm_token=ghp_scm_pat&x=1"
-            ),
-            "https://example.com/path?scm_token=[redacted]&x=1"
-        );
-        assert_eq!(
-            sanitize_url_for_error("https://example.com/search?q=token"),
-            "https://example.com/search?q=token"
-        );
     }
 
     #[test]

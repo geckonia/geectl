@@ -130,6 +130,127 @@ impl UrlBuilder {
     }
 }
 
+/// Strip any userinfo (`user:pass@`) from a URL before it is used in an
+/// error context, and redact the values of credential-named query
+/// parameters (`scm_token`, `token`, ...). A URL with embedded
+/// credentials must never leak into an error message, a log, or
+/// stdout — the context names the resource, not the credential.
+///
+/// Public so the live-test harness strips userinfo the same way before
+/// printing a URL.
+pub fn sanitize_url_for_error(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let after_scheme = scheme_end + 3;
+    let rest = &url[after_scheme..];
+    // The authority ends at the first `/`, `?`, or `#`. Userinfo only
+    // exists inside the authority; an `@` in the path, query, or
+    // fragment is data, not a credential separator, and must be left
+    // alone (stripping at it would misname the resource).
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // Userinfo ends at the LAST `@` in the authority (RFC 3986): a
+    // password may itself contain `@` (e.g. user:p@ss@host), so
+    // stripping at the first `@` would leave part of the password in
+    // the sanitized URL.
+    let stripped = match rest[..authority_end].rfind('@') {
+        Some(at) => {
+            let mut out = String::with_capacity(url.len());
+            out.push_str(&url[..after_scheme]);
+            out.push_str(&rest[at + 1..]);
+            out
+        }
+        None => url.to_string(),
+    };
+    redact_credential_query_values(&stripped)
+}
+
+/// Redact the values of credential-named query parameters: the query
+/// is part of the URL the debug channel and error messages print, so
+/// a secret carried as a query value (the create-token `scm_token`)
+/// must read `[redacted]` there, never the value. Non-credential
+/// parameters pass through unchanged.
+fn redact_credential_query_values(url: &str) -> String {
+    let Some(query_start) = url.find('?') else {
+        return url.to_string();
+    };
+    let (head, query) = url.split_at(query_start + 1);
+    let query_end = query.find('#').unwrap_or(query.len());
+    let (query, tail) = query.split_at(query_end);
+    let mut out = String::with_capacity(url.len());
+    out.push_str(head);
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            out.push('&');
+        }
+        match pair.split_once('=') {
+            Some((name, _)) if is_credential_name(name) => {
+                out.push_str(name);
+                out.push_str("=[redacted]");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out.push_str(tail);
+    out
+}
+
+/// The path + query of `url`, with any userinfo stripped (a URL with
+/// embedded credentials must never reach a debug line). A URL with
+/// no path yields `/`. The scheme and authority are dropped: the
+/// host already appears in the startup config line, and the path is
+/// the diagnostic.
+pub fn url_path(url: &str) -> String {
+    let safe = sanitize_url_for_error(url);
+    let after_scheme = match safe.find("://") {
+        Some(pos) => &safe[pos + 3..],
+        None => return safe,
+    };
+    match after_scheme.find('/') {
+        Some(pos) => after_scheme[pos..].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+/// The name with case, separators, and quoting dropped, so
+/// `api_key`, `api.key`, `api key`, and `auth-token` all compare the same.
+pub(crate) fn normalize_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_' && *c != ' ' && *c != '"' && *c != '\\' && *c != '.')
+        .collect()
+}
+
+/// True when `name` (an attribute, JSON key, element, or bare
+/// `name: value` name, case-insensitive) looks credential-bearing:
+/// it contains `user`, `password`, `passwd`, `pwd`, `token`,
+/// `secret`, `sessionid`, `apikey`, `authorization`, `accesskey`,
+/// or `privatekey` (with `-`, `_`, `.`, and spaces ignored, so
+/// `api_key`, `api.key`, `api key`, and `auth-token` all match). The match is
+/// `contains`, not equality: `secret_key`, `password_hash`, and
+/// `token_value` are credentials too. Over-matching only redacts
+/// more, which is the safe direction. Bare `auth` is deliberately
+/// not a stem: it would redact every `<author>` name. The match is
+/// on the name only; the value is never inspected.
+pub(crate) fn is_credential_name(name: &str) -> bool {
+    let normalized = normalize_name(name);
+    [
+        "user",
+        "password",
+        "passwd",
+        "pwd",
+        "token",
+        "secret",
+        "sessionid",
+        "apikey",
+        "authorization",
+        "accesskey",
+        "privatekey",
+    ]
+    .iter()
+    .any(|candidate| normalized.contains(candidate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +382,93 @@ mod tests {
             .query("flag", "0")
             .build();
         assert_eq!(url, "https://example.com/search?int=1&flag=0");
+    }
+
+    #[test]
+    fn userinfo_is_stripped_from_error_urls() {
+        // A URL with embedded credentials must never reach an error message.
+        assert_eq!(
+            sanitize_url_for_error("https://user:secret@example.com/path"),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/path"),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://user@example.com/"),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn at_sign_in_password_is_stripped_with_last_at() {
+        // RFC 3986: userinfo ends at the LAST `@` in the authority — a
+        // password may itself contain `@`. Stripping at the first `@`
+        // would leave part of the password in the sanitized URL.
+        assert_eq!(
+            sanitize_url_for_error("https://user:p@ss@example.com/path"),
+            "https://example.com/path"
+        );
+    }
+
+    #[test]
+    fn at_sign_outside_the_authority_is_left_alone() {
+        // An `@` in the path, query, or fragment is data, not a
+        // credential separator. Stripping at it would misname the
+        // resource (and hide the real path from the error).
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/path@x"),
+            "https://example.com/path@x"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/search?q=a@b"),
+            "https://example.com/search?q=a@b"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/path#frag@x"),
+            "https://example.com/path#frag@x"
+        );
+        // Only the authority userinfo is stripped; the query `@` stays.
+        assert_eq!(
+            sanitize_url_for_error("https://user:secret@example.com/path?x=@y"),
+            "https://example.com/path?x=@y"
+        );
+    }
+
+    #[test]
+    fn credential_query_values_are_redacted() {
+        // A secret carried as a query value (the create-token
+        // `scm_token`) must read `[redacted]` in the sanitized URL
+        // the debug channel and error messages print — never the
+        // value. Non-credential parameters pass through unchanged,
+        // and redaction is by parameter name, never by value.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=ghp_scm_pat"),
+            "https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=workflow&scm_token=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://user:secret@example.com/path?scm_token=ghp_scm_pat&x=1"
+            ),
+            "https://example.com/path?scm_token=[redacted]&x=1"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/search?q=token"),
+            "https://example.com/search?q=token"
+        );
+    }
+
+    #[test]
+    fn url_path_strips_scheme_authority_and_userinfo() {
+        assert_eq!(
+            url_path("https://api.opensuse.org/source/foo/bar?rev=1"),
+            "/source/foo/bar?rev=1"
+        );
+        assert_eq!(
+            url_path("https://user:secret@example.com/source/foo"),
+            "/source/foo"
+        );
+        assert_eq!(url_path("https://api.opensuse.org"), "/");
     }
 }
