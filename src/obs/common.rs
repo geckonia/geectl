@@ -419,23 +419,10 @@ pub(crate) fn parse_submit_request_ids(body: &str) -> Option<Vec<String>> {
 }
 
 /// The ids of the submit requests in a search-response collection
-/// created by `creator`: the creator-filtered form of
-/// [`parse_submit_request_ids`]. A request carrying no `creator`
-/// attribute cannot be attributed to anyone, so it is not a match —
-/// the caller never supersedes a request it cannot attribute to the
-/// authenticated user.
-pub(crate) fn parse_submit_request_ids_for_creator(
-    body: &str,
-    creator: &str,
-) -> Option<Vec<String>> {
-    parse_request_ids_for_action(body, "submit", ActionShape::Any, Some(creator))
-}
-
-/// The ids of the submit requests in a search-response collection
 /// created by `creator` for one forward hop — one action whose
 /// `<source>` names `source_project`/`source_package` and whose
 /// `<target>` names `target_project`/`target_package`. The
-/// hop-scoped form of [`parse_submit_request_ids_for_creator`]:
+/// hop-scoped form of [`parse_submit_request_ids`]:
 /// the search already scopes to one action, and the parser
 /// re-checks it here, so a multi-action request that spreads the
 /// hop across actions never counts. A request carrying no
@@ -1324,31 +1311,6 @@ mod tests {
                 "<collection matches=\"1\"><request id=\"2\"><action foo=\"x\" type='submit' /></request></collection>"
             ),
             Some(vec!["2".to_string()])
-        );
-    }
-
-    #[test]
-    fn parse_submit_request_ids_for_creator_keeps_only_own_requests() {
-        // The creator filter reads the request tag's creator: a
-        // submit action from the named creator counts, a submit
-        // action from anyone else does not, and a request carrying
-        // no creator cannot be attributed to anyone.
-        let body = "<collection matches=\"4\"><request id=\"1\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"a\" package=\"foo\" /><target project=\"b\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"someone_else\"><action type=\"submit\"><source project=\"a\" package=\"foo\" /><target project=\"b\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"3\"><action type=\"submit\"><source project=\"a\" package=\"foo\" /><target project=\"b\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"4\" creator=\"scarabeus_iv\"><action type=\"delete\"><target project=\"b\" package=\"foo\" /></action><state name=\"new\" /></request></collection>";
-        assert_eq!(
-            parse_submit_request_ids_for_creator(body, "scarabeus_iv"),
-            Some(vec!["1".to_string()])
-        );
-        // Only other creators still parses: the answer is an empty
-        // list, not an error — that is "no open submit request from
-        // this user".
-        assert_eq!(
-            parse_submit_request_ids_for_creator(body, "nobody_here"),
-            Some(vec![])
-        );
-        // A malformed body is still an error, never an empty list.
-        assert_eq!(
-            parse_submit_request_ids_for_creator("not a collection", "scarabeus_iv"),
-            None
         );
     }
 

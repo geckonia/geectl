@@ -333,7 +333,7 @@ pub enum RequestCommand {
         file: FileArgs,
     },
     /// File a submit request and supersede an old one with it, plus
-    /// every other open submit request for the package from the same
+    /// every other open submit request for the same hop from the same
     /// user: the new request is filed first, and only then is each
     /// open one superseded pointing at it.
     Refile {

@@ -9,6 +9,8 @@ use super::ActionTarget;
 use super::CveId;
 use super::DryRun;
 use super::ObsClient;
+use super::RequestAction;
+use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
@@ -1660,13 +1662,13 @@ impl NoRecordedDevel {
 /// The result of filing a submit request: the new request id, and
 /// the open submit requests it superseded, in the order they were
 /// superseded. Empty when nothing was open. The scope is the
-/// filing method's: [`SrFiling::file`] and
-/// [`SrFiling::file_forward`] supersede only the open requests
-/// for the payload's hop from the authenticated user, while
-/// [`SrFiling::refile`] supersedes the named old request plus
-/// every other open submit request for the package. When the
-/// Factory target recorded no devel project, the result also
-/// carries the change-devel coordinates.
+/// payload's hop for every filing method: [`SrFiling::file`],
+/// [`SrFiling::file_forward`], and [`SrFiling::refile`] supersede
+/// only the open requests for the payload's hop from the
+/// authenticated user — the named old request of a refile must be
+/// for the same target, or the refile is refused. When the Factory
+/// target recorded no devel project, the result also carries the
+/// change-devel coordinates.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FiledRequest {
     /// The new submit request id.
@@ -1814,7 +1816,7 @@ impl<'a> SrFiling<'a> {
             payload,
             &[],
             &[supersede_note],
-            Some((&payload.source_project, &payload.source_package)),
+            (&payload.source_project, &payload.source_package),
         )
     }
 
@@ -1838,13 +1840,19 @@ impl<'a> SrFiling<'a> {
             payload,
             &[],
             &[supersede_note],
-            Some((&payload.source_project, &payload.source_package)),
+            (&payload.source_project, &payload.source_package),
         )
     }
 
     /// File `payload` as a new submit request and supersede `old_id`
-    /// with it, plus every other open submit request for the package
-    /// from the authenticated user: the full refile flow. Returns the
+    /// with it, plus every other open submit request for the same hop
+    /// from the authenticated user: the full refile flow. The named
+    /// old request must be an open submit request for the payload's
+    /// target — the same target project and package in one action —
+    /// or the refile is refused before anything is filed, so a refile
+    /// can never supersede a request aimed at another target with
+    /// it. The source may differ: a refile from a re-branched source
+    /// supersedes the old request for the same target. Returns the
     /// filed request in live mode, or None in dry-run (nothing was
     /// filed or superseded).
     ///
@@ -1867,22 +1875,96 @@ impl<'a> SrFiling<'a> {
         let supersede_notes = vec![
             format!("would: supersede submit request {old} with the new request"),
             format!(
-                "would: supersede all other open submit requests targeting {} with the new request",
+                "would: supersede all other open submit requests from {}/{} to {}/{} with the new request",
+                payload.source_project,
+                payload.source_package,
+                payload.target_project,
                 payload.target_package
             ),
         ];
-        self.file_with_supersede(payload, &[old_id.to_string()], &supersede_notes, None)
+        self.file_with_supersede(
+            payload,
+            &[old_id.to_string()],
+            &supersede_notes,
+            (&payload.source_project, &payload.source_package),
+        )
     }
 
-    /// File `payload` and supersede every open submit request for
-    /// the package from the authenticated user, plus `extra` (the
-    /// named request a refile supersedes, which may be declined and
-    /// so absent from the open list), the named request first.
-    /// When `forward_source` is given — the source project and
-    /// package of a forward filing — the open-request search is
-    /// scoped to that hop: the forward filing supersedes an
-    /// earlier forward for the same hop, never an open request
-    /// for the same package aimed elsewhere.
+    /// Check the named request a refile supersedes names the
+    /// payload's target: it must be an open (`new` or `review`)
+    /// submit request with one submit action to the payload's
+    /// target. Anything else — another target, another action
+    /// type, a closed state — refuses the refile before anything
+    /// is filed, so a refile can never supersede a request aimed
+    /// at another target with it. The source may differ: a refile
+    /// from a re-branched source names the same target. Live-only:
+    /// the read runs after the dry-run branch, so a dry-run plan
+    /// lists the supersede without reading the old request.
+    fn validate_refile_old_id(&self, payload: &SrPayload, old_id: &str) -> Result<(), GeectlError> {
+        let request = self.obs.show_request(old_id)?;
+        let open = matches!(request.state.name, RequestState::New | RequestState::Review);
+        let names_target = request.actions.iter().any(|action| match action {
+            RequestAction::Submit {
+                target_project,
+                target_package,
+                ..
+            } => {
+                target_project.as_deref() == Some(payload.target_project.as_str())
+                    && target_package.as_deref() == Some(payload.target_package.as_str())
+            }
+            _ => false,
+        });
+        if open && names_target {
+            return Ok(());
+        }
+        let actual = match request.actions.iter().find_map(|action| match action {
+            RequestAction::Submit {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                ..
+            } => Some((
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+            )),
+            _ => None,
+        }) {
+            Some((source_project, source_package, target_project, target_package)) => {
+                match (target_project, target_package) {
+                    (Some(target_project), Some(target_package)) => {
+                        format!("{source_project}/{source_package} to {target_project}/{target_package}")
+                    }
+                    _ => format!("{source_project}/{source_package} with no target"),
+                }
+            }
+            None => "no submit action".to_string(),
+        };
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot supersede submit request {old_id} with a filing from {}/{} to {}/{}: request {old_id} is {} for {}",
+                payload.source_project,
+                payload.source_package,
+                payload.target_project,
+                payload.target_package,
+                request.state.name.as_str(),
+                actual,
+            ),
+        ))
+    }
+
+    /// File `payload` and supersede the open submit requests for
+    /// the payload's hop from the authenticated user, plus `extra`
+    /// (the named request a refile supersedes), the named request
+    /// first. The open-request search is scoped to the hop —
+    /// `hop_source` with the payload's target in one action — so a
+    /// filing supersedes an earlier request for the same hop, never
+    /// an open request for the same package aimed elsewhere. The
+    /// named requests are validated against the target before
+    /// anything is filed (see [`SrFiling::validate_refile_old_id`]).
     /// Returns the filed request in live mode, or None in dry-run.
     /// In dry-run nothing is filed: the plan records the supersede
     /// as `dry_run_supersede` lines against the package, not as ids.
@@ -1909,7 +1991,7 @@ impl<'a> SrFiling<'a> {
         payload: &SrPayload,
         extra: &[String],
         dry_run_supersede: &[String],
-        forward_source: Option<(&str, &str)>,
+        hop_source: (&str, &str),
     ) -> Result<Option<FiledRequest>, GeectlError> {
         // The payload is validated on the filing path, not only at
         // construction: the semantic checks run here as well as the
@@ -1999,19 +2081,15 @@ impl<'a> SrFiling<'a> {
         // available. The Factory check already ran above, on both
         // paths.
         self.check_source_freshness(payload)?;
-        let open = match forward_source {
-            Some((source_project, source_package)) => {
-                self.obs.open_own_target_request_ids_for_target(
-                    source_project,
-                    source_package,
-                    &payload.target_project,
-                    &payload.target_package,
-                )?
-            }
-            None => self
-                .obs
-                .open_own_target_request_ids(&payload.target_package)?,
-        };
+        for old_id in extra {
+            self.validate_refile_old_id(payload, old_id)?;
+        }
+        let open = self.obs.open_own_target_request_ids_for_target(
+            hop_source.0,
+            hop_source.1,
+            &payload.target_project,
+            &payload.target_package,
+        )?;
         let mut supersede: Vec<String> = extra.to_vec();
         for id in open {
             if !supersede.contains(&id) {
@@ -3979,7 +4057,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede submit request 1398492 with the new request".to_string(),
-                "[dry-run] would: supersede all other open submit requests targeting foo with the new request".to_string(),
+                "[dry-run] would: supersede all other open submit requests from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
     }
@@ -4802,14 +4880,25 @@ mod tests {
         assert!(http.post_calls().is_empty());
     }
 
+    /// The old request a refile supersedes, as the server renders
+    /// it: open, for the same hop as `payload()`.
+    const OLD_SAME_HOP_XML: &str = r#"<request creator="scarabeus_iv" id="1397357"><action type="submit"><source project="home:scarabeus_iv" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#;
+
     fn refile_http() -> FakeHttp {
-        // The canned responses for a live refile: the open-request
-        // search is empty, filing creates 1400001, superseding
-        // 1397357 with it succeeds.
+        // The canned responses for a live refile: the old request
+        // reads as an open same-hop submit, the hop-scoped
+        // open-request search is empty, filing creates 1400001,
+        // superseding 1397357 with it succeeds.
         let probe_http = FakeHttp::new();
         let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
-        let search_url = obs_probe.search_url("foo").unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                OLD_SAME_HOP_XML,
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
@@ -4835,10 +4924,15 @@ mod tests {
                 no_recorded_devel: None,
             })
         );
-        // Open-request search first, then the filing POST, then the
+        // The old-request read first, then the hop-scoped
+        // open-request search, then the filing POST, then the
         // supersede POST — file before supersede, so superseded_by
         // always names a request that exists.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(
+            http.get_calls()[0].0,
+            "https://api.opensuse.org/request/1397357?withhistory=1"
+        );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
@@ -4857,8 +4951,14 @@ mod tests {
         // supersedes.
         let probe_http = FakeHttp::new();
         let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
-        let search_url = obs_probe.search_url("foo").unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                OLD_SAME_HOP_XML,
+            )
             .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1397357\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -4886,15 +4986,21 @@ mod tests {
     }
 
     #[test]
-    fn refile_live_supersedes_all_open_srs() {
-        // Supersede-all: a second open request for the package no
+    fn refile_live_supersedes_all_same_hop_open_srs() {
+        // Same-hop supersede: a second open request for the hop no
         // longer blocks the filing — the refile files the new
         // request and supersedes the named old one plus the other
-        // open one, the named one first.
+        // open one for the hop, the named one first.
         let probe_http = FakeHttp::new();
         let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
-        let search_url = obs_probe.search_url("foo").unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                OLD_SAME_HOP_XML,
+            )
             .with_get(
                 &search_url,
                 "<collection matches=\"2\"><request id=\"1397357\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -4939,6 +5045,197 @@ mod tests {
     }
 
     #[test]
+    fn refile_live_leaves_other_hop_open_sr_alone() {
+        // Hop-scoped supersede: the open search returns a second
+        // open request for the same package aimed at another hop —
+        // the 1401488 shape, hardware to Factory — and the refile
+        // supersedes only the same-hop one. The parser drops the
+        // other-hop request even when the search returns it.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                OLD_SAME_HOP_XML,
+            )
+            .with_get(
+                &search_url,
+                "<collection matches=\"2\"><request id=\"1397357\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1401488\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"hardware\" package=\"foo\" /><target project=\"openSUSE:Factory\" package=\"foo\" /></action><state name=\"review\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.refile(&payload(), "1397357").unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec!["1397357".to_string()],
+                no_recorded_devel: None,
+            })
+        );
+        // Only the same-hop supersede was posted: the other-hop
+        // request stays open.
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    /// The 1401488 shape: open, but aimed at another target —
+    /// hardware to Factory — so a refile over it must refuse: the
+    /// target differs.
+    const OLD_OTHER_HOP_XML: &str = r#"<request creator="scarabeus_iv" id="1401488"><action type="submit"><source project="hardware" package="foo" /><target project="openSUSE:Factory" package="foo" /></action><state name="review" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#;
+
+    #[test]
+    fn refile_refuses_old_id_for_another_hop() {
+        // The live instance: filing home to hardware named the
+        // hardware-to-Factory request as the old one, and the
+        // package-wide supersede killed it. A refile over a
+        // request aimed at another target is refused before
+        // anything is filed — no filing POST, no search, no
+        // supersede.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1401488?withhistory=1",
+            OLD_OTHER_HOP_XML,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&payload(), "1401488").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1401488"), "error names the old id");
+        assert!(
+            err.context.contains("hardware") && err.context.contains("openSUSE:Factory"),
+            "error names the old request's hop: {}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    /// The live refile shape: open, for the same target as
+    /// `payload()`, but from another source — a re-branched source —
+    /// so a refile over it must succeed.
+    const OLD_OTHER_SOURCE_SAME_TARGET_XML: &str = r#"<request creator="scarabeus_iv" id="1397357"><action type="submit"><source project="home:scarabeus_iv:branches:home:scarabeus_iv:foo" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#;
+
+    #[test]
+    fn refile_live_allows_old_id_from_another_source_same_target() {
+        // The re-branch workflow: the first request was filed from
+        // one branch, the refile comes from a re-branched source for
+        // the same target. The named old request names the target,
+        // so the refile files the new request and supersedes it —
+        // the source may differ.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                OLD_OTHER_SOURCE_SAME_TARGET_XML,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.refile(&payload(), "1397357").unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec!["1397357".to_string()],
+                no_recorded_devel: None,
+            })
+        );
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    #[test]
+    fn refile_refuses_closed_old_id() {
+        // The named old request is for the target but already
+        // accepted: superseding it would fail after filing, so
+        // the refile refuses before anything is filed.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            r#"<request creator="scarabeus_iv" id="1397357"><action type="submit"><source project="home:scarabeus_iv" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="accepted" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&payload(), "1397357").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1397357"), "error names the old id");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_refuses_old_id_without_submit_action() {
+        // The named old request is open but carries no submit
+        // action — a delete request for the package — so it names
+        // no hop and the refile refuses before filing.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            r#"<request creator="scarabeus_iv" id="1397357"><action type="delete"><target project="devel:languages:python" package="foo" /></action><state name="new" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&payload(), "1397357").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no submit action"),
+            "error names the missing action: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_refuses_missing_old_id() {
+        // The named old request does not exist: the read fails
+        // with NotFound before anything is filed — no filing
+        // POST, no supersede.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            ErrorKind::NotFound,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&payload(), "1397357").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn refile_dry_run_returns_none_and_records_both_steps() {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -4962,7 +5259,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] would: supersede submit request 1397357 with the new request"
                     .to_string(),
-                "[dry-run] would: supersede all other open submit requests targeting foo with the new request"
+                "[dry-run] would: supersede all other open submit requests from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
             ]
         );
@@ -4975,8 +5272,14 @@ mod tests {
         // old request is still open and the new one unlinked.
         let probe_http = FakeHttp::new();
         let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
-        let search_url = obs_probe.search_url("foo").unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                OLD_SAME_HOP_XML,
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
