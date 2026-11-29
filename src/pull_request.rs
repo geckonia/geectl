@@ -847,11 +847,14 @@ pub enum SubmitTarget {
 }
 
 /// A filed submission: the handle, plus the handles it superseded.
-/// The OBS arm supersedes the open submit requests for the filed
-/// payload's hop from the authenticated user when it files, so the
-/// caller learns which requests died; the Gitea arm creates
-/// without superseding, so its list is empty. In dry-run there is
-/// no submission at all (`submit` returns `None`).
+/// The OBS arm files through [`SrFiling::file`], so it supersedes
+/// only the open submit requests for the filed payload's hop from
+/// the authenticated user when it files, and the caller learns
+/// which requests died; the named-plus-package-wide scope belongs
+/// to [`SrFiling::refile`], which returns a `FiledRequest`, not a
+/// `Submitted`. The Gitea arm creates without superseding, so its
+/// list is empty. In dry-run there is no submission at all
+/// (`submit` returns `None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submitted {
     /// The filed submission, by its backend-neutral handle.
@@ -2383,7 +2386,7 @@ impl<'a> PullRequestClient<'a> {
         dry_run: &DryRun,
     ) -> Result<Option<GiteaIssue>, GeectlError> {
         let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        let body = match comment.filter(|comment| !comment.is_empty()) {
+        let body = match comment.map(str::trim).filter(|comment| !comment.is_empty()) {
             Some(reason) => format!("{outcome}: {reason}"),
             None => format!("{outcome}."),
         };
@@ -6335,6 +6338,38 @@ please fix this</comment></comments>"#,
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
             ]
         );
+    }
+
+    #[test]
+    fn decline_gitea_whitespace_only_comment_posts_the_bare_outcome() {
+        // A comment of only whitespace says nothing: the close
+        // posts `Declined.` rather than `Declined: ` with
+        // trailing spaces.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments",
+                r#"{"id": 7, "user": {"login": "plusky"}, "body": "Declined.", "created_at": "2026-11-22T19:52:58Z"}"#,
+            )
+            .with_patch(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122",
+                &issue_json(122, "closed", false, "scarabeusiv"),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("closed", false),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let outcome = act_client(None, Some(&gitea))
+            .decline(&gitea_ref(), Some("   "), &DryRun::new(false))
+            .unwrap();
+        assert_eq!(outcome.status, Some(PullRequestStatus::Closed));
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].1, r#"{"body":"Declined."}"#);
     }
 
     #[test]
