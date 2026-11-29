@@ -1657,10 +1657,13 @@ impl NoRecordedDevel {
 }
 
 /// The result of filing a submit request: the new request id, and
-/// The result of filing a submit request: the new request id, and
-/// the open submit requests it superseded — the open requests for
-/// the payload's hop from the authenticated user, in the order they
-/// were superseded. Empty when nothing was open. When the
+/// the open submit requests it superseded, in the order they were
+/// superseded. Empty when nothing was open. The scope is the
+/// filing method's: [`SrFiling::file`] and
+/// [`SrFiling::file_forward`] supersede only the open requests
+/// for the payload's hop from the authenticated user, while
+/// [`SrFiling::refile`] supersedes the named old request plus
+/// every other open submit request for the package. When the
 /// Factory target recorded no devel project, the result also
 /// carries the change-devel coordinates.
 #[derive(Debug, PartialEq, Eq)]
