@@ -5,7 +5,6 @@ use super::parse_request_ids_for_action;
 use super::parse_search_matches;
 use super::parse_status_ok;
 use super::parse_submit_request_ids;
-use super::parse_submit_request_ids_for_creator;
 use super::parse_submit_request_ids_for_forward_hop;
 use super::payload::{change_devel_remediation, NoRecordedDevel};
 use super::remote::is_md5;
@@ -2996,12 +2995,8 @@ impl<'a> ObsClient<'a> {
 
     /// The ids of the open submit requests targeting `package` (state
     /// `new` or `review`): the id-returning form of the
-    /// [`ObsClient::has_open_sr`] search. A caller that needs to
-    /// exempt one request — [`SrFiling::refile`] exempting the request
-    /// it supersedes — uses this instead of the boolean, so the
-    /// exemption is decided on the ids the server actually returned.
-    /// Requires credentials; an unexpected response is an error,
-    /// never an empty list.
+    /// [`ObsClient::has_open_sr`] search. Requires credentials; an
+    /// unexpected response is an error, never an empty list.
     pub(crate) fn open_target_request_ids(
         &self,
         package: &str,
@@ -3022,40 +3017,11 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// The ids of the open submit requests targeting `package` (state
-    /// `new` or `review`) created by the authenticated user: the
-    /// supersede-all set for filing. The server lets anyone with
-    /// write permission in the target or the source project supersede
-    /// a request, so the creator filter is what keeps a filing from
-    /// superseding another user's request — the match is on the
-    /// request tag's `creator` attribute, and a request carrying no
-    /// creator is never attributed to anyone. Requires credentials; an
-    /// unexpected response is an error, never an empty list.
-    pub(crate) fn open_own_target_request_ids(
-        &self,
-        package: &str,
-    ) -> Result<Vec<String>, GeectlError> {
-        let Some(username) = self.credentials.username() else {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "checking for open submit requests requires an OBS username — an API token carries no username (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-            ));
-        };
-        let url = self.search_url(package)?;
-        let body = self.http.get_with(&url, &self.credentials)?;
-        parse_submit_request_ids_for_creator(&body, username).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unexpected OBS search response for package {package:?}"),
-            )
-        })
-    }
-
     /// The ids of the open submit requests for the same forward hop
     /// — from `source_project`/`source_package` to `target_project`/
     /// `target_package`, state `new` or `review`, created by the
-    /// authenticated user: the hop-scoped twin of
-    /// [`ObsClient::open_own_target_request_ids`]. A forward filing
+    /// authenticated user: the hop-scoped form of the open
+    /// submit-request search. A forward filing
     /// supersedes an earlier forward for the same hop, never an open
     /// request for the same package aimed elsewhere (a staging flow,
     /// another devel target, another source). The search scopes
@@ -6837,73 +6803,6 @@ mod tests {
             .open_requests_for_package("home:scarabeus_iv", "foo")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(http.get_calls().is_empty());
-    }
-
-    #[test]
-    fn open_own_target_request_ids_keeps_only_own_requests() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let url = client.search_url("foo").unwrap();
-        let http = FakeHttp::new().with_get(
-            &url,
-            "<collection matches=\"2\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
-        );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client.open_own_target_request_ids("foo").unwrap(),
-            vec!["1398492".to_string()]
-        );
-        assert_eq!(http.get_calls().len(), 1);
-        assert!(http.get_calls()[0].1);
-    }
-
-    #[test]
-    fn open_own_target_request_ids_empty_is_empty() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let url = client.search_url("foo").unwrap();
-        let http = FakeHttp::new().with_get(&url, "<collection matches=\"0\"></collection>");
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .open_own_target_request_ids("foo")
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn open_own_target_request_ids_unexpected_response_is_error() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let url = client.search_url("foo").unwrap();
-        let http = FakeHttp::new().with_get(&url, "<request id=\"1398492\" />");
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client.open_own_target_request_ids("foo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-    }
-
-    #[test]
-    fn open_own_target_request_ids_without_credentials_fails_closed() {
-        let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client.open_own_target_request_ids("foo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(http.get_calls().is_empty());
-    }
-
-    #[test]
-    fn open_own_target_request_ids_with_bearer_token_fails_closed() {
-        let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(
-            &http,
-            Credentials::Bearer {
-                token: "tok3n".to_string(),
-            },
-        )
-        .unwrap();
-        let err = client.open_own_target_request_ids("foo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.to_string().contains("OBS username"));
         assert!(http.get_calls().is_empty());
     }
 

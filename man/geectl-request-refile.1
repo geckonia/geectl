@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-request-refile 1  "geectl-request-refile 0.3.0" 
 .SH NAME
-geectl\-request\-refile \- File a submit request and supersede an old one with it, plus every other open submit request for the package from the same user: the new request is filed first, and only then is each open one superseded pointing at it
+geectl\-request\-refile \- File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH SYNOPSIS
 \fBgeectl request refile\fR [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-target\-project\fR> <\fB\-\-target\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
 .SH DESCRIPTION
-File a submit request and supersede an old one with it, plus every other open submit request for the package from the same user: the new request is filed first, and only then is each open one superseded pointing at it
+File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH OPTIONS
 .TP
 \fB\-\-source\-project\fR \fI<SOURCE_PROJECT>\fR

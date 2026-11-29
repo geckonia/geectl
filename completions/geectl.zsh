@@ -6545,7 +6545,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'change-review-state:Change the state of one review on a submit request\: accept it, decline it, or reopen it to new' \
 'add-comment:Comment on a submit request, optionally as a reply to another comment' \
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user' \
-'refile:File a submit request and supersede an old one with it, plus every other open submit request for the package from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
+'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
@@ -7867,7 +7867,7 @@ _geectl__subcmd__request_commands() {
 'change-review-state:Change the state of one review on a submit request\: accept it, decline it, or reopen it to new' \
 'add-comment:Comment on a submit request, optionally as a reply to another comment' \
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user' \
-'refile:File a submit request and supersede an old one with it, plus every other open submit request for the package from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
+'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
@@ -7956,7 +7956,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'change-review-state:Change the state of one review on a submit request\: accept it, decline it, or reopen it to new' \
 'add-comment:Comment on a submit request, optionally as a reply to another comment' \
 'file:File a submit request\: source package to a devel project, superseding the open submit requests for its hop — the same source and target — from the same user' \
-'refile:File a submit request and supersede an old one with it, plus every other open submit request for the package from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
+'refile:File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user\: the new request is filed first, and only then is each open one superseded pointing at it' \
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \

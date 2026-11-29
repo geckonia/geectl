@@ -197,7 +197,7 @@ branch dies by default: every payload carries
 `opt_sourceupdate="cleanup"`, so the new branch is deleted when its
 request is accepted. `SrFiling::refile` files the new request first
 and only then supersedes the old one with it, so `superseded_by`
-always names a request that exists. Branch deletion
+always names a request that exists. The refile supersedes only open requests for the payload's hop, and the named old request must itself be an open submit request for the same target — a refile over a request aimed at another target, or a closed request, is refused before anything is filed; the source may differ, so a refile from a re-branched source supersedes the old request for the same target. Branch deletion
 (`ObsClient::delete_package`) is a separate explicit call for the
 old branch — accept skips a superseded request, so
 server-side cleanup skips it — and the delete runs only when no

@@ -24,8 +24,11 @@
 //!   hop — the same source and target — from the authenticated
 //!   user. [`SrFiling::file`] files the new request first, then
 //!   supersedes each open one for that hop with it; the supersede
-//!   is unconditional within the hop. The open-request check is
-//!   also available on its own as [`ObsClient::has_open_sr`].
+//!   is unconditional within the hop. [`SrFiling::refile`]
+//!   supersedes the named old request plus the other open ones for
+//!   the hop, and refuses when the named request is for another
+//!   hop. The open-request check is also available on its own as
+//!   [`ObsClient::has_open_sr`].
 //! - The SR description follows the guide's message format: one
 //!   headline (at most 160 characters of prose), then `- ` lines for
 //!   staging, needs, and rebuilds. The library validates the
@@ -169,7 +172,6 @@ pub(crate) use self::common::parse_status_code;
 pub(crate) use self::common::parse_status_invoked;
 pub(crate) use self::common::parse_status_ok;
 pub(crate) use self::common::parse_submit_request_ids;
-pub(crate) use self::common::parse_submit_request_ids_for_creator;
 pub(crate) use self::common::parse_submit_request_ids_for_forward_hop;
 pub(crate) use self::common::quoted_attr_value;
 pub(crate) use self::common::request_block_matches_action;
