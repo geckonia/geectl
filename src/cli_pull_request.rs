@@ -970,7 +970,8 @@ fn submit(
             // never fails an OBS-native filing that never reaches
             // Gitea.
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
+            let resolve_scm_head =
+                GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
             with_obs(debug, live, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())

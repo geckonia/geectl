@@ -2018,6 +2018,24 @@ impl EnvGiteaAuth {
         )
     }
 
+    /// Gitea credentials for one call, from the one mode-independent
+    /// resolver (see [`resolve_for_call`]). With `--instance`,
+    /// strictly the flagged alias's own variables; without it, the
+    /// per-URL resolution for the call's URL. The alias variables
+    /// for the matching alias are snapshotted alongside the plain
+    /// ones, so resolution sees one consistent view of the
+    /// environment.
+    pub fn credentials_for_call(
+        url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<Credentials, GeectlError> {
+        match instance {
+            Some(alias) => Self::credentials_for_instance(alias, instances),
+            None => Self::credentials_for_url(url, url, instances),
+        }
+    }
+
     /// Gitea credentials strictly for one named instance from the
     /// process environment — the `--instance` path. See
     /// [`resolve_gitea_for_instance`]: only the alias's own variables
