@@ -115,10 +115,12 @@ pub struct ResultsQuery {
 /// Build states that are still in flight: a cell or a package in one
 /// of these states — or a cell marked dirty — means the build has not
 /// settled yet. The set is exactly the waiting set the reference
-/// client's `--watch` loop polls on.
-const WAITING_BUILD_CODES: [&str; 6] = [
+/// client's `--watch` loop polls on. A `scheduling` cell still
+/// carries the previous build's statuses, so it counts as waiting.
+const WAITING_BUILD_CODES: [&str; 7] = [
     "blocked",
     "scheduled",
+    "scheduling",
     "dispatching",
     "building",
     "signing",
@@ -4555,6 +4557,12 @@ mod tests {
         let mut scheduled = settled.clone();
         scheduled.results[0].code = "scheduled".to_string();
         assert!(!results_settled(&scheduled, None, None, &[]));
+        let mut scheduling = settled.clone();
+        scheduling.results[0].statuses[0].code = "scheduling".to_string();
+        assert!(!results_settled(&scheduling, None, None, &[]));
+        let mut scheduling_result = settled.clone();
+        scheduling_result.results[0].code = "scheduling".to_string();
+        assert!(!results_settled(&scheduling_result, None, None, &[]));
     }
 
     #[test]
