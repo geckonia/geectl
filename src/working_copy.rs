@@ -26,6 +26,7 @@
 //! repo-local identity `geectl` / `geectl@localhost`, never a real
 //! person's identity.
 
+use crate::auth::Credentials;
 use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::validate::{validate, PackageSnapshot, ValidateOptions};
 use crate::checkout_record::{
@@ -48,7 +49,9 @@ use crate::obs::{
     ObsClient, RevisionSpec, ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
-use crate::pull_request::{PullRequestRef, SubmittedProvenance};
+use crate::pull_request::{
+    PullRequestClient, PullRequestRef, PullRequestStatus, SubmittedProvenance,
+};
 use crate::url::{build_url, normalize_repo_url};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
@@ -2616,18 +2619,30 @@ fn scmsync_pinned_sha(wc: &WorkingCopy) -> Option<&str> {
     fragment.filter(|fragment| looks_like_commit_sha(fragment))
 }
 
+/// The recorded scmsync URL re-pointed at `target`, for a pinned
+/// checkout: the URL names the commit the checkout holds. `None`
+/// for a branch checkout. The pure half of
+/// `repoint_pinned_scmsync_url`, so a stopped update can park the
+/// moved URL as a pending pin without writing the record yet.
+fn repointed_scmsync_url(wc: &WorkingCopy, target: &str) -> Option<String> {
+    if scmsync_pinned_sha(wc).is_some() {
+        wc.scmsync_url.as_deref().map(|url| {
+            let (clone_url, _) = split_scmsync_url(url);
+            format!("{clone_url}#{target}")
+        })
+    } else {
+        None
+    }
+}
+
 /// Re-point a pinned checkout's recorded scmsync URL at `target`:
 /// the URL names the commit the checkout holds, so an update — or
 /// the resolve that finishes one — that moves the base re-points
 /// it. A no-op for a branch checkout.
 fn repoint_pinned_scmsync_url(wc: &mut WorkingCopy, target: &str) -> Result<(), GeectlError> {
-    if scmsync_pinned_sha(wc).is_some() {
-        if let Some(url) = wc.scmsync_url.as_deref() {
-            let (clone_url, _) = split_scmsync_url(url);
-            let new_url = format!("{clone_url}#{target}");
-            git_config_set(&wc.root, "scmsync-url", &new_url)?;
-            wc.scmsync_url = Some(new_url);
-        }
+    if let Some(new_url) = repointed_scmsync_url(wc, target) {
+        git_config_set(&wc.root, "scmsync-url", &new_url)?;
+        wc.scmsync_url = Some(new_url);
     }
     Ok(())
 }
@@ -6669,6 +6684,25 @@ fn record_update_plan(
                 None => None,
             };
             refuse_on_rebase(wc)?;
+            // A recorded pull request names the plan's target
+            // without a network read: the base of the pull request
+            // this checkout filed, if it is still open.
+            if pin.is_none() {
+                if let Some(reference) = submitted_pull_request(&wc.root)? {
+                    let PullRequestRef::Gitea { .. } = reference else {
+                        return Err(GeectlError::new(
+                            ErrorKind::WorkingCopyInconsistent,
+                            format!(
+                                "geectl.submitted-pr value {reference} is not a Gitea pull request"
+                            ),
+                        ));
+                    };
+                    dry_run.note(&format!(
+                        "would fetch the base of {reference} and rebase onto it if it is still open"
+                    ));
+                    return Ok(());
+                }
+            }
             // A pinned checkout has no upstream head: the plan
             // names the obsinfo revision it would rebase onto —
             // or the `--rev` SHA when one is given, like live.
@@ -7290,6 +7324,114 @@ fn update_obs(
 
 /// The git-backed update: fetch, then rebase onto the upstream
 /// head, or onto the pinned SHA when `--rev` names one.
+/// The target a record-resolved update rebases onto: the base
+/// of the pull request this checkout filed, the revision the
+/// package's scmsync pins, or the upstream branch.
+enum GitUpdateTarget {
+    PrBase {
+        sha: String,
+        repo: String,
+        branch: String,
+    },
+    Pin {
+        sha: String,
+    },
+    Upstream,
+}
+
+/// Resolve the update target from the record, before any fetch:
+/// the base of the pull request this checkout filed (a Gitea
+/// read, no fetch), the revision the package's scmsync pins
+/// (the obsinfo read, no fetch), or the upstream branch. A
+/// pull request that is no longer open clears the record and
+/// falls through to the pin or the upstream.
+fn resolve_git_update_target(
+    wc: &WorkingCopy,
+    client: &ObsClient,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+) -> Result<GitUpdateTarget, GeectlError> {
+    if let Some(reference) = submitted_pull_request(&wc.root)? {
+        let PullRequestRef::Gitea { .. } = reference else {
+            // `submitted-pr` only ever records Gitea handles; an
+            // OBS handle here is a corrupt record, not a fallback.
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                format!("geectl.submitted-pr value {reference} is not a Gitea pull request"),
+            ));
+        };
+        let Some(auth) = gitea_auth else {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+                ),
+            ));
+        };
+        let Some(token) = auth.token else {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+                ),
+            ));
+        };
+        let token = token.to_string();
+        let gitea = GiteaClient::with_base(client.http, auth.url, Credentials::Bearer { token })?;
+        let pr = PullRequestClient::new(None, Some(&gitea)).show(&reference)?;
+        if pr.status == PullRequestStatus::Open {
+            let sha = pr
+                .target
+                .commit
+                .filter(|sha| !sha.is_empty())
+                .ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("the pull request {reference} names no base commit"),
+                    )
+                })?;
+            let branch = pr
+                .target
+                .branch
+                .filter(|branch| !branch.is_empty())
+                .ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("the pull request {reference} names no base branch"),
+                    )
+                })?;
+            return Ok(GitUpdateTarget::PrBase {
+                sha,
+                repo: pr.target.repository,
+                branch,
+            });
+        }
+        // The pull request is no longer open: the checkout backs
+        // no live pull request, so the record clears and the
+        // resolution falls through to the pin or the upstream.
+        clear_submitted_pull_request(&wc.root)?;
+    }
+    if scmsync_pinned_sha(wc).is_some() {
+        return Ok(GitUpdateTarget::Pin {
+            sha: pinned_update_target(wc, client)?,
+        });
+    }
+    Ok(GitUpdateTarget::Upstream)
+}
+
+/// Fail closed when `sha` is not in the checkout after the fetch:
+/// the target the record resolved to is not something the fetch
+/// brought, so rebasing onto it would rebase onto nothing.
+fn verify_commit_present(wc: &WorkingCopy, sha: &str, what: &str) -> Result<(), GeectlError> {
+    let arg = format!("{sha}^{{commit}}");
+    if git(&wc.root, "rev-parse", &["--verify", "--quiet", &arg], &[]).is_err() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{what} {sha} is not in this checkout after fetching origin"),
+        ));
+    }
+    Ok(())
+}
+
 fn update_git(
     wc: &mut WorkingCopy,
     client: &ObsClient,
@@ -7309,6 +7451,27 @@ fn update_git(
         None => None,
     };
     refuse_on_rebase(wc)?;
+    // A parked target with unmerged files is not stale: an
+    // autostash-conflict stop finishes the rebase but leaves the
+    // pop conflicted, and `resolve` still has to adopt the parked
+    // target once the files are resolved. Refuse before clearing,
+    // so the parked target survives.
+    let unmerged = unmerged_files(wc)?;
+    if !unmerged.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::FileConflict,
+            format!(
+                "unresolved conflicts remain in: {} — resolve them before updating",
+                unmerged.join(", ")
+            ),
+        ));
+    }
+    // A pending base or pin with no rebase in progress and no
+    // unresolved conflicts is stale: the rebase it waited out was
+    // finished or abandoned outside geectl, and a fresh update
+    // re-resolves the target from the record anyway.
+    clear_pending_base_rev(&wc.root)?;
+    clear_pending_scmsync_url(&wc.root)?;
     let mut header = String::new();
     let mut key = String::new();
     let env: Vec<(&str, &str)> = match gitea_auth {
@@ -7322,31 +7485,98 @@ fn update_git(
         Some(auth) => ssh_key_for_live_origin(wc, auth)?,
         None => None,
     };
-    git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
-    // A pinned checkout has no upstream branch: the OBS sync's
-    // revision is the target instead.
-    let upstream = match scmsync_pinned_sha(wc) {
-        Some(_) => pinned_update_target(wc, client)?,
-        None => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
-            Ok(sha) => sha.trim().to_string(),
-            Err(_) => {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "the working copy has no upstream branch to update from",
-                ));
-            }
-        },
-    };
-    // A pin rebase targets the pinned commit, not the upstream
-    // head — but only when the upstream already has it.
-    let target = match &pin {
+    // The target: an explicit `--rev` SHA pins it outright (it
+    // must be an ancestor of the upstream head, so the rebase can
+    // only move the base backwards along the upstream line); without
+    // one, it resolves from the record before any fetch — the base
+    // of the pull request this checkout filed, the revision the
+    // package's scmsync pins, or the upstream branch.
+    let (target, pin_url) = match &pin {
         Some(sha) => {
+            git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
+            // A pinned checkout has no upstream branch: the OBS
+            // sync's revision is the target instead.
+            let upstream = match scmsync_pinned_sha(wc) {
+                Some(_) => pinned_update_target(wc, client)?,
+                None => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+                    Ok(sha) => sha.trim().to_string(),
+                    Err(_) => {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "the working copy has no upstream branch to update from",
+                        ));
+                    }
+                },
+            };
             refuse_when_pin_not_ancestor(&wc.root, sha, &upstream)?;
-            sha.clone()
+            (sha.clone(), None)
         }
-        None => upstream,
+        None => {
+            let resolution = resolve_git_update_target(wc, client, gitea_auth)?;
+            git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
+            match resolution {
+                GitUpdateTarget::PrBase { sha, repo, branch } => {
+                    if verify_commit_present(
+                        wc,
+                        &sha,
+                        &format!("the pull-request base {repo}#{branch} head"),
+                    )
+                    .is_err()
+                    {
+                        // The base head is not on this checkout's
+                        // origin: fetch the base branch from the
+                        // pull request's target repo, then verify
+                        // again.
+                        let auth = gitea_auth.ok_or_else(|| {
+                            GeectlError::new(
+                                ErrorKind::ConfigError,
+                                "updating a checkout backed by a pull request needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
+                            )
+                        })?;
+                        let (base_owner, base_name) =
+                            repo.split_once('/').ok_or_else(|| {
+                                GeectlError::new(
+                                    ErrorKind::WorkingCopyInconsistent,
+                                    format!(
+                                        "the recorded pull request names a malformed base repo {repo:?}: expected owner/repo"
+                                    ),
+                                )
+                            })?;
+                        validate_gitea_name(base_owner, "base owner")?;
+                        validate_gitea_name(base_name, "base repo")?;
+                        validate_git_branch_name_for_clone(&branch)?;
+                        let base_repo = format!("{base_name}.git");
+                        let base_url = build_url(auth.url, &[base_owner, &base_repo], &[]);
+                        git_network(&wc.root, "fetch", &[&base_url, &branch], &env, None)?;
+                        verify_commit_present(
+                            wc,
+                            &sha,
+                            &format!("the pull-request base {repo}#{branch} head"),
+                        )?;
+                    }
+                    (sha, None)
+                }
+                GitUpdateTarget::Pin { sha } => {
+                    verify_commit_present(wc, &sha, "the pinned revision")?;
+                    let pin_url = repointed_scmsync_url(wc, &sha);
+                    (sha, pin_url)
+                }
+                GitUpdateTarget::Upstream => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+                    Ok(sha) => (sha.trim().to_string(), None),
+                    Err(_) => {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "the working copy has no upstream branch to update from",
+                        ));
+                    }
+                },
+            }
+        }
     };
     if wc.base.as_git() == Some(target.as_str()) {
+        // The pin did not move, but its URL may have (a repo
+        // move): the record still converges on the re-pointed URL.
+        repoint_pinned_scmsync_url(wc, &target)?;
         return Ok(UpdateReport {
             updated: false,
             old_base: wc.base.clone(),
@@ -7373,13 +7603,25 @@ fn update_git(
             wc.base = Base::Git { head: target };
             Ok(report)
         }
-        Some(conflicts) => Ok(UpdateReport {
-            updated: false,
-            old_base: wc.base.clone(),
-            new_base: Base::Git { head: target },
-            conflicts,
-            stash_remaining: outcome.stash_remaining,
-        }),
+        Some(conflicts) => {
+            // The rebase stopped: its resolved target waits as a
+            // pending base until the rebase finishes
+            // (`update --continue` applies it) or is abandoned
+            // (`update --abort` drops it).
+            record_pending_base_rev(&wc.root, &target)?;
+            if let Some(url) = pin_url {
+                // The pin moved but the rebase stopped: the new URL
+                // waits as a pending pin alongside the pending base.
+                record_pending_scmsync_url(&wc.root, &url)?;
+            }
+            Ok(UpdateReport {
+                updated: false,
+                old_base: wc.base.clone(),
+                new_base: Base::Git { head: target },
+                conflicts,
+                stash_remaining: outcome.stash_remaining,
+            })
+        }
     }
 }
 
