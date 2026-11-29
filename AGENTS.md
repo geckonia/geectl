@@ -19,8 +19,8 @@ geectl is one operation surface over OBS and Git workflows for openSUSE packagin
 
 ## Merging
 
-- Rebase-only. One approving review from a human with write access, all 15 required checks green on the head, no standing CHANGES_REQUESTED, not a draft.
-- A CHANGES_REQUESTED stands until a new review supersedes it. One human approval dismisses the other human's standing CHANGES_REQUESTED.
+- Rebase-only. One approving review from a human with write access, all required checks green on the head, no standing CHANGES_REQUESTED, not a draft.
+- A CHANGES_REQUESTED stands until a new review supersedes it. One human approval dismisses the other human's standing CHANGES_REQUESTED, once every blocker verifies fixed at the current head.
 
 ## Docs
 
