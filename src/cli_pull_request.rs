@@ -3233,6 +3233,8 @@ mod tests {
     fn fixture_opinion() -> ReviewOpinion {
         ReviewOpinion {
             reviewer: "plusky".to_string(),
+            team_id: None,
+            group: None,
             state: crate::pull_request::OpinionState::Approved,
             comment: "Looks good.".to_string(),
             when: Some("2026-11-22T19:52:58Z".to_string()),

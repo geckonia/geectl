@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-gitea-team-member-get 1  "geectl-gitea-team-member-get 0.3.0" 
+.SH NAME
+geectl\-gitea\-team\-member\-get \- Show one team member by team id and login: the read succeeds only when the login is a member, so it proves one identity holds a team review ask
+.SH SYNOPSIS
+\fBgeectl gitea team\-member\-get\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIID\fR> <\fIUSER\fR> 
+.SH DESCRIPTION
+Show one team member by team id and login: the read succeeds only when the login is a member, so it proves one identity holds a team review ask
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIID\fR>
+The team\*(Aqs numeric id
+.TP
+<\fIUSER\fR>
+The member\*(Aqs login
+.SH VERSION
+v0.3.0

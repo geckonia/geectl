@@ -518,6 +518,18 @@ _arguments "${_arguments_options[@]}" : \
 '::login -- The login name to look up; without one, the authenticated user:_default' \
 && ret=0
 ;;
+(group-members)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':group -- The group to list the members of:_default' \
+&& ret=0
+;;
 (link-target)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -996,6 +1008,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (whois)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(group-members)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -2968,6 +2984,43 @@ _arguments "${_arguments_options[@]}" : \
 ':repo -- The repository name:_default' \
 && ret=0
 ;;
+(team-list)
+_arguments "${_arguments_options[@]}" : \
+'--org=[The organization whose teams to list]:ORG:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(team-list-members)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The team'\''s numeric id:_default' \
+&& ret=0
+;;
+(team-member-get)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':id -- The team'\''s numeric id:_default' \
+':user -- The member'\''s login:_default' \
+&& ret=0
+;;
 (cleanup-forks)
 _arguments "${_arguments_options[@]}" : \
 '--user=[The OBS user whose \`home\:<user>\:branches\:*\` projects are listed; defaults to the OBS credential username]:USER:_default' \
@@ -3055,6 +3108,18 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (maintainers)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(team-list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(team-list-members)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(team-member-get)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4008,6 +4073,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(group-members)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (link-target)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -4545,6 +4614,18 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (maintainers)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(team-list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(team-list-members)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(team-member-get)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5389,6 +5470,9 @@ _geectl__subcmd__gitea_commands() {
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
 'maintainers:Show the maintainers recorded in a git project'\''s \`_maintainership.json\`\: the project maintainers and the per-package maintainers. The git-side counterpart of \`remote maintainers\`, read from the repo'\''s default branch' \
+'team-list:List the teams of an organization\: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members' \
+'team-list-members:List the members of a team by its numeric id\: the logins the membership read resolves a team review ask to' \
+'team-member-get:Show one team member by team id and login\: the read succeeds only when the login is a member, so it proves one identity holds a team review ask' \
 'cleanup-forks:List obsolete Gitea forks and their OBS home test projects, and delete them. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. A project is deleted only when its description marker names a fork that no longer exists on Gitea; every other project is listed and left in place' \
 'build-comment:Post the build-link comment on a Gitea pull request\: the OBS build results for the test project and package, as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry-run by default; mutates only with \`--live\`' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -5441,6 +5525,9 @@ _geectl__subcmd__gitea__subcmd__help_commands() {
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
 'maintainers:Show the maintainers recorded in a git project'\''s \`_maintainership.json\`\: the project maintainers and the per-package maintainers. The git-side counterpart of \`remote maintainers\`, read from the repo'\''s default branch' \
+'team-list:List the teams of an organization\: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members' \
+'team-list-members:List the members of a team by its numeric id\: the logins the membership read resolves a team review ask to' \
+'team-member-get:Show one team member by team id and login\: the read succeeds only when the login is a member, so it proves one identity holds a team review ask' \
 'cleanup-forks:List obsolete Gitea forks and their OBS home test projects, and delete them. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. A project is deleted only when its description marker names a fork that no longer exists on Gitea; every other project is listed and left in place' \
 'build-comment:Post the build-link comment on a Gitea pull request\: the OBS build results for the test project and package, as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry-run by default; mutates only with \`--live\`' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -5522,6 +5609,21 @@ _geectl__subcmd__gitea__subcmd__help__subcmd__repo-search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea help repo-search commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__team-list_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__team-list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help team-list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__team-list-members_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__team-list-members_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help team-list-members commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__team-member-get_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__team-member-get_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help team-member-get commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__whoami_commands] )) ||
 _geectl__subcmd__gitea__subcmd__help__subcmd__whoami_commands() {
     local commands; commands=()
@@ -5566,6 +5668,21 @@ _geectl__subcmd__gitea__subcmd__repo-list_commands() {
 _geectl__subcmd__gitea__subcmd__repo-search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea repo-search commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__team-list_commands] )) ||
+_geectl__subcmd__gitea__subcmd__team-list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea team-list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__team-list-members_commands] )) ||
+_geectl__subcmd__gitea__subcmd__team-list-members_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea team-list-members commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__team-member-get_commands] )) ||
+_geectl__subcmd__gitea__subcmd__team-member-get_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea team-member-get commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__gitea__subcmd__whoami_commands] )) ||
 _geectl__subcmd__gitea__subcmd__whoami_commands() {
@@ -5897,6 +6014,9 @@ _geectl__subcmd__help__subcmd__gitea_commands() {
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
 'maintainers:Show the maintainers recorded in a git project'\''s \`_maintainership.json\`\: the project maintainers and the per-package maintainers. The git-side counterpart of \`remote maintainers\`, read from the repo'\''s default branch' \
+'team-list:List the teams of an organization\: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members' \
+'team-list-members:List the members of a team by its numeric id\: the logins the membership read resolves a team review ask to' \
+'team-member-get:Show one team member by team id and login\: the read succeeds only when the login is a member, so it proves one identity holds a team review ask' \
 'cleanup-forks:List obsolete Gitea forks and their OBS home test projects, and delete them. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. A project is deleted only when its description marker names a fork that no longer exists on Gitea; every other project is listed and left in place' \
 'build-comment:Post the build-link comment on a Gitea pull request\: the OBS build results for the test project and package, as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry-run by default; mutates only with \`--live\`' \
     )
@@ -5971,6 +6091,21 @@ _geectl__subcmd__help__subcmd__gitea__subcmd__repo-list_commands() {
 _geectl__subcmd__help__subcmd__gitea__subcmd__repo-search_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help gitea repo-search commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__team-list_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__team-list_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea team-list commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__team-list-members_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__team-list-members_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea team-list-members commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__team-member-get_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__team-member-get_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea team-member-get commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__whoami_commands] )) ||
 _geectl__subcmd__help__subcmd__gitea__subcmd__whoami_commands() {
@@ -6249,6 +6384,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'owners-for-package:Show the owners of a package by name alone, in the owner root projects' \
 'maintainers:Show the maintainers of a package' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
+'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
@@ -6356,6 +6492,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__diff-packages_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__download_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote download commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__group-members_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__group-members_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote group-members commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__link-target_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__link-target_commands() {
@@ -7258,6 +7399,7 @@ _geectl__subcmd__remote_commands() {
 'maintainers:Show the maintainers of a package' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'whoami:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
+'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
@@ -7367,6 +7509,11 @@ _geectl__subcmd__remote__subcmd__download_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote download commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__group-members_commands] )) ||
+_geectl__subcmd__remote__subcmd__group-members_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote group-members commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help_commands] )) ||
 _geectl__subcmd__remote__subcmd__help_commands() {
     local commands; commands=(
@@ -7395,6 +7542,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'owners-for-package:Show the owners of a package by name alone, in the owner root projects' \
 'maintainers:Show the maintainers of a package' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
+'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
@@ -7503,6 +7651,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__diff-packages_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__download_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help download commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__group-members_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__group-members_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help group-members commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__help_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__help_commands() {

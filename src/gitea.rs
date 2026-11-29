@@ -901,6 +901,19 @@ impl<'de> Deserialize<'de> for GiteaAccessMode {
 }
 
 impl GiteaAccessMode {
+    /// The lowercase spelling (`none`, `read`, …), as the server
+    /// reports it; an unknown mode reads back verbatim.
+    pub fn as_str(&self) -> &str {
+        match self {
+            GiteaAccessMode::None => "none",
+            GiteaAccessMode::Read => "read",
+            GiteaAccessMode::Write => "write",
+            GiteaAccessMode::Admin => "admin",
+            GiteaAccessMode::Owner => "owner",
+            GiteaAccessMode::Unknown(other) => other,
+        }
+    }
+
     /// Whether this reported mode grants at least the requested
     /// level: the modes order none < read < write < admin <
     /// owner, and a mode a newer server reports cannot be
