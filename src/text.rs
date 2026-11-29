@@ -162,8 +162,19 @@ pub(crate) fn decode_legacy_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Decode bytes mixing valid UTF-8 with Windows-1252 runs, as a build log does: valid UTF-8 passes through, each invalid run decodes as Windows-1252, and bytes Windows-1252 leaves undefined substitute U+FFFD (read-only display text, never written back).
+/// Decode bytes mixing valid UTF-8 with Windows-1252 runs, as a build log does: valid UTF-8 passes through, each invalid run decodes as Windows-1252, and bytes Windows-1252 leaves undefined substitute U+FFFD (read-only display text, never written back). A BOM'd UTF-16 input decodes whole, and a UTF-32 BOM falls back to lossy (never misread as UTF-16). BOM-less UTF-16 is deliberately out of scope: this decodes windows as well as whole logs, and a window can start at an odd offset, which flips the NUL parity a BOM-less detector reads as the LE/BE signal — a NUL-pattern guard would misdecode half the windows, so only the BOM is trusted.
 pub(crate) fn decode_mixed_utf8(bytes: &[u8]) -> String {
+    if bytes.starts_with(b"\xFF\xFE\x00\x00") || bytes.starts_with(b"\x00\x00\xFE\xFF") {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
+        let (decoded, _, _) = encoding_rs::UTF_16LE.decode(rest);
+        return decoded.into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
+        let (decoded, _, _) = encoding_rs::UTF_16BE.decode(rest);
+        return decoded.into_owned();
+    }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
     }
@@ -238,6 +249,48 @@ mod tests {
     fn mixed_utf8_replaces_undefined_windows_1252_bytes() {
         assert_eq!(decode_mixed_utf8(b"\x81"), "\u{fffd}");
         assert_eq!(decode_mixed_utf8(b"a\x8db"), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn mixed_utf8_decodes_a_bomd_utf16le_log() {
+        let mut bytes = b"\xFF\xFE".to_vec();
+        bytes.extend_from_slice(
+            &"hello\n"
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(decode_mixed_utf8(&bytes), "hello\n");
+    }
+
+    #[test]
+    fn mixed_utf8_decodes_a_bomd_utf16be_log() {
+        let mut bytes = b"\xFE\xFF".to_vec();
+        bytes.extend_from_slice(
+            &"hello\n"
+                .encode_utf16()
+                .flat_map(|u| u.to_be_bytes())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(decode_mixed_utf8(&bytes), "hello\n");
+    }
+
+    #[test]
+    fn mixed_utf8_does_not_misread_a_utf32_bom_as_utf16() {
+        // UTF-32 reads lossy, never as UTF-16: stripping FF FE would read U+6100, not "a".
+        assert_eq!(
+            decode_mixed_utf8(b"\xFF\xFE\x00\x00a\x00\x00\x00"),
+            "\u{fffd}\u{fffd}\u{0}\u{0}a\u{0}\u{0}\u{0}"
+        );
+    }
+
+    #[test]
+    fn mixed_utf8_leaves_bomless_utf16_on_the_mixed_path() {
+        // Deliberate exclusion: no BOM, no NUL-pattern guard — valid UTF-8 passes through.
+        assert_eq!(
+            decode_mixed_utf8(b"h\x00e\x00l\x00l\x00o\x00"),
+            "h\u{0}e\u{0}l\u{0}l\u{0}o\u{0}"
+        );
     }
 
     #[test]

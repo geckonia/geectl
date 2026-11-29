@@ -745,18 +745,20 @@ impl UreqClient {
                                 return Err(err);
                             }
                             StatusAction::Retry(err) => {
+                                let outcome =
+                                    retry_outcome(status, status_summary(&body).as_deref());
                                 if emit_debug_attempts {
                                     let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                                     self.debug_attempt(
                                         "GET",
                                         url,
-                                        &status.to_string(),
+                                        &outcome,
                                         started.elapsed(),
                                         attempt + 1,
                                         Some((backoff, &format!("transient status {status}"))),
                                     );
                                 }
-                                last_desc = status.to_string();
+                                last_desc = outcome;
                                 last_error = Some(err);
                             }
                         }
@@ -1439,16 +1441,17 @@ impl UreqClient {
                             return Err(err);
                         }
                         StatusAction::Retry(err) => {
+                            let outcome = retry_outcome(status, status_summary(&body).as_deref());
                             let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                             self.debug_attempt(
                                 "PUT",
                                 url,
-                                &status.to_string(),
+                                &outcome,
                                 started.elapsed(),
                                 attempt + 1,
                                 Some((backoff, &format!("transient status {status}"))),
                             );
-                            last_desc = status.to_string();
+                            last_desc = outcome;
                             last_error = Some(err);
                         }
                     }
@@ -2041,6 +2044,18 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             ErrorKind::ServerError,
             format!("{safe_url} returned {code}{suffix}"),
         )),
+    }
+}
+
+/// What a retry log line names for a transient status: the code,
+/// plus the server's own diagnosis when the error body carried
+/// one. The summary is the cause; a bare code does not say why
+/// the server refused, and the returned error already carries it
+/// — the logged lines must not drop it.
+fn retry_outcome(status: u16, summary: Option<&str>) -> String {
+    match summary {
+        Some(summary) => format!("{status}: {summary}"),
+        None => status.to_string(),
     }
 }
 
@@ -5305,6 +5320,115 @@ mod tests {
                 "http: GET /public/source/openSUSE:Factory/foo failed after 4 attempts (last: 500)"
                     .to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn retry_outcome_names_the_summary_when_present() {
+        assert_eq!(
+            retry_outcome(503, Some("Service unavailable")),
+            "503: Service unavailable"
+        );
+        assert_eq!(retry_outcome(503, None), "503");
+    }
+
+    #[test]
+    fn debug_on_records_summary_in_retry_lines_for_transient_statuses() {
+        // A retryable status whose error body carries an OBS
+        // <summary> logs the summary in every retry line and the
+        // exhaustion line, not just the returned error: the summary
+        // is the server's diagnosis, and a bare code does not say
+        // why the server refused. 408 retries as Timeout, 429 and
+        // 5xx as ServerError.
+        for (status, summary, body, kind) in [
+            (
+                408,
+                "Request timed out",
+                "<status code=\"408\"><summary>Request timed out</summary></status>",
+                ErrorKind::Timeout,
+            ),
+            (
+                429,
+                "Too many requests",
+                "<status code=\"429\"><summary>Too many requests</summary></status>",
+                ErrorKind::ServerError,
+            ),
+            (
+                503,
+                "Service unavailable",
+                "<status code=\"503\"><summary>Service unavailable</summary></status>",
+                ErrorKind::ServerError,
+            ),
+        ] {
+            let server = CountingServer::serve_status(body, status);
+            let (debug, lines) = Debug::captured(true, false);
+            let client = UreqClient::new(Timeout::default())
+                .unwrap()
+                .with_debug(debug);
+            let url = format!(
+                "http://127.0.0.1:{}/public/source/openSUSE:Factory/foo",
+                server.port
+            );
+            let err = client.get(&url).unwrap_err();
+            assert_eq!(err.kind(), kind, "status {status}");
+            assert!(
+                err.to_string().contains(summary),
+                "status {status}: the returned error must carry the summary; got {err}"
+            );
+            assert_eq!(server.hits(), 4, "status {status}");
+            assert_eq!(
+                debug_lines_without_durations(&take_debug_lines(&lines)),
+                vec![
+                    "decision: read via /public/source (no credentials)".to_string(),
+                    format!(
+                        "http: GET /public/source/openSUSE:Factory/foo -> {status}: {summary} (attempt 1/4, retry in 1s: transient status {status})"
+                    ),
+                    format!(
+                        "http: GET /public/source/openSUSE:Factory/foo -> {status}: {summary} (attempt 2/4, retry in 2s: transient status {status})"
+                    ),
+                    format!(
+                        "http: GET /public/source/openSUSE:Factory/foo -> {status}: {summary} (attempt 3/4, retry in 4s: transient status {status})"
+                    ),
+                    format!(
+                        "http: GET /public/source/openSUSE:Factory/foo -> {status}: {summary} (attempt 4/4)"
+                    ),
+                    format!(
+                        "http: GET /public/source/openSUSE:Factory/foo failed after 4 attempts (last: {status}: {summary})"
+                    ),
+                ],
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_on_records_summary_in_put_retry_lines() {
+        // The PUT retry arm logs the summary the same way: a
+        // summary-bearing 503 names its diagnosis in the retry
+        // lines and the exhaustion line.
+        let body = "<status code=\"503\"><summary>Service unavailable</summary></status>";
+        let server = CountingServer::serve_status(body, 503);
+        let (debug, lines) = Debug::captured(true, false);
+        let client = UreqClient::new(Timeout::default())
+            .unwrap()
+            .with_debug(debug);
+        let err = client
+            .put(&server.url(), "<project/>", &Credentials::None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(server.hits(), 4);
+        let lines = debug_lines_without_durations(&take_debug_lines(&lines));
+        assert!(
+            lines.iter().any(|l| l
+                == "http: PUT /test -> 503: Service unavailable (attempt 1/4, retry in 1s: transient status 503)"),
+            "the first retry line must carry the summary; lines: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l
+                    == "http: PUT /test failed after 4 attempts (last: 503: Service unavailable)"),
+            "the exhaustion line must carry the summary; lines: {lines:?}"
         );
     }
 

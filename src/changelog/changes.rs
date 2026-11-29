@@ -607,8 +607,7 @@ mod tests {
             "- Update to 2.0\n"
         );
         assert_eq!(normalize_changes_content(b""), "");
-        // A final line that trims to empty is dropped when the
-        // input has no trailing newline; the newline state is kept.
+        // A trailing line that trims to empty is dropped; the newline state is kept.
         assert_eq!(normalize_changes_content(b"a\n   "), "a");
         assert_eq!(normalize_changes_content(b"a\n\n   "), "a");
         // CRLF line endings normalize to LF.
@@ -618,8 +617,7 @@ mod tests {
 
     #[test]
     fn decode_with_replaces_undecodable_bytes() {
-        // A lone Shift_JIS lead byte decodes with errors in Shift_JIS;
-        // the decoder marks it U+FFFD.
+        // A lone Shift_JIS lead byte decodes with errors to U+FFFD.
         let (out, had_errors) = decode_with(b"\x82", encoding_rs::SHIFT_JIS);
         assert_eq!(out, "\u{FFFD}");
         assert!(had_errors);
@@ -627,8 +625,7 @@ mod tests {
 
     #[test]
     fn decode_mixed_reports_an_undecodable_run() {
-        // A valid UTF-8 span plus a lone Shift_JIS lead byte: the
-        // run cannot decode, so the flag reports it.
+        // A lone undecodable run sets the flag.
         let mut bytes = "Th\u{e9} ".as_bytes().to_vec();
         bytes.extend_from_slice(b"\x82");
         let (text, had_errors) = decode_mixed(&bytes, encoding_rs::SHIFT_JIS);
@@ -638,8 +635,7 @@ mod tests {
 
     #[test]
     fn normalize_transcodes_and_trims_preserved_entries() {
-        // Two preserved entries: the older one carries trailing
-        // spaces and a Latin-1 author; both come out clean.
+        // Trailing spaces and a Latin-1 author come out clean.
         let mut bytes = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>\n\n- Update to 2.0\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Tom".to_vec();
         bytes.extend_from_slice(
             b"\xe1s Chv\xe1tal <tomas.chvatal@gmail.com>  \n\n- Initial package   \n",
@@ -653,10 +649,7 @@ mod tests {
 
     #[test]
     fn normalize_mixed_utf8_and_latin1_preserves_the_utf8_half() {
-        // A long-lived file: a newer UTF-8 entry above an older
-        // Latin-1 entry. The UTF-8 half must come out
-        // byte-identical; the Latin-1 byte is transcoded to the
-        // right character.
+        // The newer UTF-8 half stays byte-identical; the older Latin-1 byte transcodes.
         let mut input = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Tomás Chvátal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Andr".as_bytes().to_vec();
         input.extend_from_slice(b"\xe9 Martin <andre@example.com>\n\n- Fix the th\xe9\n");
         let normalized = normalize_changes_content(&input);
@@ -668,8 +661,7 @@ mod tests {
 
     #[test]
     fn normalize_mixed_line_keeps_the_valid_utf8_span() {
-        // Valid UTF-8 and a legacy byte on the same line: the valid
-        // span survives, the bad byte is transcoded.
+        // The valid span survives; the bad byte transcodes.
         let mut input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Th".to_vec();
         input.extend_from_slice("é and Th".as_bytes());
         input.extend_from_slice(b"\xe9\n");
@@ -682,9 +674,7 @@ mod tests {
 
     #[test]
     fn normalize_transcodes_a_windows1250_czech_entry() {
-        // 0xF8 is ř in windows-1250 and ø in windows-1252, 0xB9
-        // is š in windows-1250 and ¹ in windows-1252: this pins
-        // which encoding the detector guessed.
+        // 0xF8/0xB9 differ between windows-1250 and windows-1252: this pins the guessed encoding.
         let input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jan Novak <jan@example.com>\n\n- Oprava zpracov\xe1n\xed z\xe1znam\xf9 a p\xf8ehled\xf9\n- Zm\xecna nastaven\xed pro v\xb9echny u\xbeivatele\n";
         let normalized = normalize_changes_content(input);
         assert_eq!(
@@ -695,9 +685,7 @@ mod tests {
 
     #[test]
     fn normalize_transcodes_a_shift_jis_entry() {
-        // A multi-byte legacy encoding: each character is two
-        // bytes in Shift_JIS. The whole line is transcoded, not
-        // sliced apart byte by byte.
+        // The whole line transcodes, not byte by byte: Shift_JIS characters span two bytes.
         let mut input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - ".to_vec();
         input.extend_from_slice(b"\x8eR\x93c\x91\xbe\x98Y <yamada@example.com>\n\n- \x83e\x83X\x83g\x82\xcc\x8fC\x90\xb3\n");
         let normalized = normalize_changes_content(&input);
@@ -709,9 +697,7 @@ mod tests {
 
     #[test]
     fn normalize_mixed_shift_jis_and_utf8_preserves_the_utf8_line() {
-        // A file with Shift_JIS entries and one newer UTF-8 line:
-        // the UTF-8 line stays verbatim even though its bytes
-        // decode cleanly as half-width katakana in Shift_JIS.
+        // The UTF-8 line stays verbatim though its bytes decode as half-width katakana in Shift_JIS.
         let mut input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - ".to_vec();
         input.extend_from_slice(b"\x8eR\x93c\x91\xbe\x98Y <yamada@example.com>\n\n- \x83e\x83X\x83g\x82\xcc\x8fC\x90\xb3\n- Update the th\xc3\xa9\n");
         let normalized = normalize_changes_content(&input);
@@ -723,17 +709,14 @@ mod tests {
 
     #[test]
     fn normalize_replaces_a_lone_undecodable_byte() {
-        // A single 0x82 is not valid UTF-8 and not a decodable
-        // legacy sequence the detector can place: the detector
-        // reads it as windows-1252 ‚.
+        // The lone byte reads as windows-1252 ‚.
         let normalized = normalize_changes_content(b"\x82");
         assert_eq!(normalized, "‚");
     }
 
     #[test]
     fn normalize_strips_a_utf8_bom_on_both_paths() {
-        // Valid UTF-8 with a BOM, and a legacy file with a BOM:
-        // the BOM is stripped either way.
+        // The BOM is stripped on both paths.
         assert_eq!(
             normalize_changes_content(b"\xEF\xBB\xBF- Update to 2.0\n"),
             "- Update to 2.0\n"
@@ -748,8 +731,7 @@ mod tests {
 
     #[test]
     fn normalize_decodes_utf16_with_a_bom() {
-        // UTF-16LE and UTF-16BE with BOMs: decoded whole, not cut
-        // mid-character on `\n` bytes.
+        // Decoded whole, not cut mid-character on `\n` bytes.
         let text = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>\n\n- Update to 2.0\n";
         let mut le = vec![0xFF, 0xFE];
         le.extend(text.encode_utf16().flat_map(|unit| unit.to_le_bytes()));
@@ -761,8 +743,7 @@ mod tests {
 
     #[test]
     fn normalize_decodes_utf16_without_a_bom() {
-        // No BOM: the detector has to recognize UTF-16LE from the
-        // NUL pattern. A realistic entry carries enough text.
+        // No BOM: the detector recognizes UTF-16LE from the NUL pattern.
         let text = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0 with several words of body text here\n- And a second bullet line to give the detector more to read\n";
         let bytes: Vec<u8> = text
             .encode_utf16()
@@ -773,9 +754,7 @@ mod tests {
 
     #[test]
     fn normalize_checked_reports_undecodable_bytes() {
-        // A truncated UTF-16 file: the whole-input decode hits the
-        // lone trailing byte, so the report flags it and the text
-        // carries U+FFFD.
+        // A truncated UTF-16 file flags undecodable bytes and carries U+FFFD.
         let mut le = vec![0xFF, 0xFE];
         le.extend("ab\n".encode_utf16().flat_map(|unit| unit.to_le_bytes()));
         le.push(0x61);
@@ -786,26 +765,15 @@ mod tests {
         be.extend("ab\n".encode_utf16().flat_map(|unit| unit.to_be_bytes()));
         be.push(0x61);
         assert!(normalize_changes_content_checked(&be).had_undecodable_bytes);
-        // Clean input reports nothing, even with a genuine U+FFFD
-        // already in the text: valid UTF-8 is never re-decoded.
+        // Clean input reports nothing, even with a genuine U+FFFD already in the text.
         let clean = normalize_changes_content_checked("a \u{FFFD} b\n".as_bytes());
         assert!(!clean.had_undecodable_bytes);
-        // Note the limit this pins around, not through: a lone
-        // undecodable byte disables chardetng's multi-byte probers,
-        // so the file-level guess falls back to a single-byte
-        // encoding, which maps every byte without error — the
-        // per-line flag cannot fire there. Refusing on the guess
-        // cannot work either: a corrupt file guesses windows-1252,
-        // exactly like a legitimate mixed UTF-8 + Latin-1 file
-        // (pinned below), so the write path warns about the guess,
-        // naming it, instead of refusing.
+        // A lone byte disables the multi-byte probers, so the per-line flag cannot fire on single-byte guesses — the write path warns about the guess instead.
     }
 
     #[test]
     fn normalize_checked_reports_utf32_bom_as_undecodable() {
-        // A UTF-32 BOM is not UTF-16: `\xFF\xFE\x00\x00` would
-        // otherwise be misread as UTF-16LE below and the file
-        // silently mangled. Both BOMs report undecodable bytes.
+        // A UTF-32 BOM is not UTF-16: misreading it would silently mangle the file.
         let mut le = vec![0xFF, 0xFE, 0x00, 0x00];
         for ch in "ab\n".chars() {
             le.extend((ch as u32).to_le_bytes());
@@ -820,12 +788,7 @@ mod tests {
 
     #[test]
     fn normalize_mixed_utf8_with_a_lone_corrupt_byte_still_transcodes() {
-        // PROBE1 shape: a legitimate mixed UTF-8 + Latin-1 file
-        // plus one lone 0x82 byte. The guess is windows-1252 —
-        // the same guess as the mixed file without the corrupt
-        // byte — so no refusal can tell them apart, and the file
-        // still transcodes (the 0x82 becomes U+201A, silently
-        // wrong); the write path warns about the guess instead.
+        // The corrupt byte hides in the same windows-1252 guess, so no refusal can tell it apart — the file still transcodes.
         let mut input = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Tom\u{e1}s Chv\u{e1}tal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Andr".as_bytes().to_vec();
         input.extend_from_slice(b"\xe9 Martin <andre@example.com>\n\n- Fix the th\xe9\n");
         input.extend_from_slice(b"\x82\n");
@@ -837,14 +800,7 @@ mod tests {
 
     #[test]
     fn normalize_shift_jis_with_a_trailing_corrupt_byte_still_transcodes() {
-        // PROBE2 shape: a genuine Shift_JIS body plus one trailing
-        // 0x82 byte. The lone byte disables the multi-byte probers,
-        // so the guess falls back to windows-1252 and the Japanese
-        // body is rewritten as mojibake — but the only refusal rule
-        // that catches this file (a single-byte guess on a file
-        // with valid multi-byte UTF-8) also catches a legitimate
-        // mixed UTF-8 + Latin-1 file, which must keep writing, so
-        // the file still transcodes and the write path warns instead.
+        // The lone byte disables the multi-byte probers, so the Japanese body rewrites as mojibake — and the only refusal rule would also catch legitimate mixed files.
         let mut input = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - ".to_vec();
         input.extend_from_slice(b"\x8eR\x93c\x91\xbe\x98Y <yamada@example.com>\n\n- \x83e\x83X\x83g\x82\xcc\x8fC\x90\xb3\n");
         input.push(0x82);
@@ -856,10 +812,7 @@ mod tests {
 
     #[test]
     fn normalize_still_transcodes_a_pure_latin1_file() {
-        // A file wholly in Latin-1 holds no valid multi-byte UTF-8
-        // and guesses a single-byte encoding, so it still
-        // transcodes on the guess — with the flag set, so the write
-        // path warns about it.
+        // A pure Latin-1 file still transcodes on the guess, with the flag set for the write-path warning.
         let mut bytes = b"-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Andr".to_vec();
         bytes.extend_from_slice(b"\xe9 Martin <andre@example.com>\n\n- Fix the th\xe9\n");
         let report = normalize_changes_content_checked(&bytes);
@@ -870,8 +823,7 @@ mod tests {
 
     #[test]
     fn normalize_keeps_unicode_whitespace_and_lone_carriage_returns() {
-        // `trim_end` used to strip these too: NBSP and U+3000 are
-        // content, and a lone `\r` inside a line is not a line ending.
+        // `trim_end` used to strip these: NBSP/U+3000 are content, a lone `\r` is not a line ending.
         assert_eq!(
             normalize_changes_content("a\u{00A0}\n".as_bytes()),
             "a\u{00A0}\n"
@@ -888,8 +840,7 @@ mod tests {
 
     #[test]
     fn normalize_transcodes_an_euc_jp_entry() {
-        // A second multi-byte legacy encoding, pinned with a body
-        // long enough for the detector to place it.
+        // A second multi-byte legacy encoding, pinned with a body long enough to place.
         let (body, _, had_errors) =
             encoding_rs::EUC_JP.encode("\u{30c6}\u{30b9}\u{30c8}\u{306e}\u{4fee}\u{6b63}\u{3068}\u{66f4}\u{65b0}\u{306e}\u{78ba}\u{8a8d}");
         assert!(!had_errors);
