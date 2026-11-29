@@ -316,6 +316,17 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
         None => Vec::new(),
         Some(encoded) => decode_mtimes(&encoded)?,
     };
+    // A git base carries no md5: the record writes an empty
+    // `base-srcmd5` for one, so a non-empty value pairs a git
+    // backend with an OBS base and the record is inconsistent.
+    if backend == Backend::Git && !base_srcmd5.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::WorkingCopyInconsistent,
+            format!(
+                "the working copy record pairs a git backend with a base srcmd5: {base_srcmd5:?}"
+            ),
+        ));
+    }
     // The record keeps the base as two keys (`base-rev` /
     // `base-srcmd5`); the struct reads them as one base: an OBS
     // revision with its md5, or a git head SHA.

@@ -7846,6 +7846,34 @@ mod tests {
     }
 
     #[test]
+    fn open_rejects_a_git_record_carrying_a_base_srcmd5() {
+        // A git base carries no md5: write_record stores an empty
+        // `base-srcmd5` for one, so a non-empty value pairs the
+        // git backend with an OBS base and the record is
+        // inconsistent, not a git checkout with a stale md5.
+        let dir = TempDirGuard::new("git-srcmd5");
+        init_repo(&dir.path);
+        write_record(
+            &dir.path,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            &Base::Git {
+                head: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        git_config_set(&dir.path, "base-srcmd5", SRCMD5_1).unwrap();
+        let err = open(&dir.path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        assert!(err
+            .to_string()
+            .contains("pairs a git backend with a base srcmd5"));
+    }
+
+    #[test]
     fn open_heals_a_stale_record_from_the_root_commit() {
         let dir = TempDirGuard::new("heal");
         init_repo(&dir.path);
