@@ -345,6 +345,8 @@ without evaluating trust.
 - `geectl pull-request submit` — File a submission from the working copy in the current directory: an OBS submit request from an OBS-native checkout, a Gitea pull request from a git-backed one; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --description <DESCRIPTION>, --changes-entry <CHANGES_ENTRY>, --title <TITLE>, --body <BODY>, --draft
 - `geectl pull-request cleanup` — Clean the local build roots for the submit request or pull request filed from the working copy in the current directory, when that request is accepted (OBS) or merged (Gitea); a dry run still needs the recorded arm's credentials to build its client.
 
+The `pull-request search` JSON carries the skipped read-backs in `skipped_items` (each: `reference`, `kind`, `error` — the reference as `obs:<id>` or `gitea:<owner>/<repo>#<number>`, the kind as the error's code); the text rendering omits them; one `skipped: <reference>: <error>` line per item goes to stderr.
+
 ## `person` — unified person search
 
 - `geectl person search <QUERY>` — Search for a person: the OBS projects naming the login, and the Gitea users matching the keyword; one list of results, each naming its `source` (`obs` or `gitea`) and `kind` (`project` or `user`); an arm without credentials is skipped and the search runs on the other arm, naming the skipped arm in the result; key flags: --backend <BACKEND>

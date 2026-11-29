@@ -631,4 +631,23 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), ErrorKind::all().len());
     }
+
+    #[test]
+    fn serde_name_matches_code_for_every_kind() {
+        // The derived serde name and the stable code() are one
+        // value: the serde form is what `skipped_items[].kind`
+        // and any other serialized kind carries, so a new kind
+        // that renames one without the other breaks the JSON
+        // contract without any test noticing.
+        // The count is the tripwire: `all()` is hand-maintained,
+        // so a variant added to the enum but forgotten there would
+        // silently escape the pin below. Bump it with the variant.
+        assert_eq!(ErrorKind::all().len(), 37);
+        for kind in ErrorKind::all() {
+            let serialized = serde_json::to_string(kind).unwrap();
+            assert_eq!(serialized, format!("\"{}\"", kind.code()));
+            let round_tripped: ErrorKind = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(round_tripped, *kind);
+        }
+    }
 }
