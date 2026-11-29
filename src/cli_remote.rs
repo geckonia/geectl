@@ -2059,6 +2059,11 @@ pub fn run_remote(
 /// credential resolution (see [`auth::resolve_obs_for_url`]).
 /// Credentials are NOT resolved here: they resolve per command in
 /// `run_remote` (see `docs/cli.md` for which commands those are).
+/// That resolution distinguishes absent from misconfigured: absent
+/// credentials resolve to none — a dry-run plan proceeds without
+/// them, and only an operation that needs credentials fails closed —
+/// while a half-configured pair is a configuration error at
+/// resolution.
 /// Here the dry-run mutations need none either, but the library proves
 /// it (its dry-run guard runs before the credentials check), so nothing
 /// is swallowed.
