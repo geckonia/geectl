@@ -13,6 +13,10 @@ geectl is one operation surface over OBS and Git workflows for openSUSE packagin
 - Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --locked`. All green before pushing; CI on the pushed head is the arbiter.
 - New behaviour gets a test. Tests live at the proper level; don't duplicate coverage geectl already has.
 
+## Follow-ups
+
+- Blocking findings stay on the PR. Anything else — a follow-up, a nit, a future improvement — gets filed as a GitHub issue so it is not lost. Check for duplicates first; link the existing issue instead of opening a new one.
+
 ## Merging
 
 - Rebase-only. One approving review from a human with write access, all 15 required checks green on the head, no standing CHANGES_REQUESTED, not a draft.
