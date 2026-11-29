@@ -3531,6 +3531,11 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Resolve a source md5 to the (revision, md5) of its single history entry.
+    /// Reads the full history through the authenticated route, like
+    /// `package_log`: the public route 404s a hidden package, and a
+    /// `?rev` filter would bound the scan the no/more-than-one claims
+    /// are made over. The md5 is normalized to lowercase, like
+    /// `RevisionSpec::parse`.
     pub(crate) fn resolve_md5_to_rev(
         &self,
         project: &str,
@@ -3545,24 +3550,21 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if !is_md5(md5) {
+        let md5 = md5.to_ascii_lowercase();
+        if !is_md5(&md5) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid source md5: {md5:?}"),
             ));
         }
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, "_history"],
-            &[("rev", md5)],
-        );
-        let body = self.http.get_with(&url, &Credentials::None)?;
+        let url = build_url(&self.base, &["source", project, package, "_history"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
         let entries = parse_history(&body)?;
         let mut matches = entries.into_iter().filter(|entry| {
             entry
                 .srcmd5
                 .as_deref()
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(md5))
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&md5))
         });
         let Some(entry) = matches.next() else {
             return Err(GeectlError::new(
@@ -12452,7 +12454,7 @@ mod tests {
     #[test]
     fn resolve_md5_to_rev_reads_the_numeric_revision_from_history() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_history?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision><revision rev=\"4\" vrev=\"1\"><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
         );
         let client = ObsClient::new(&http);
@@ -12469,8 +12471,7 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_history?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_history".to_string(),
                 false
             )]
         );
@@ -12479,7 +12480,7 @@ mod tests {
     #[test]
     fn resolve_md5_to_rev_refuses_when_no_revision_carries_the_md5() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_history?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"4\" vrev=\"1\"><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
         );
         let client = ObsClient::new(&http);
@@ -12496,7 +12497,7 @@ mod tests {
     #[test]
     fn resolve_md5_to_rev_refuses_when_two_revisions_carry_the_md5() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_history?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision><revision rev=\"4\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
         );
         let client = ObsClient::new(&http);
@@ -12513,7 +12514,7 @@ mod tests {
     #[test]
     fn resolve_md5_to_rev_refuses_a_zero_revision() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_history?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"0\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>",
         );
         let client = ObsClient::new(&http);
@@ -12525,6 +12526,56 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn resolve_md5_to_rev_normalizes_an_uppercase_md5() {
+        // The query no longer carries the md5, but the match and
+        // the messages do: an uppercase md5 resolves to the same
+        // entry as its lowercase form.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
+            "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .resolve_md5_to_rev(
+                    "openSUSE:Factory",
+                    "foo",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                )
+                .unwrap(),
+            (3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_md5_to_rev_reads_the_history_authenticated() {
+        // A hidden package 404s on the public route: the resolve
+        // reads the authenticated history, like package_log.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
+            "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .resolve_md5_to_rev(
+                    "openSUSE:Factory",
+                    "foo",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                )
+                .unwrap(),
+            (3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_history".to_string(),
+                true
+            )]
+        );
     }
 
     #[test]

@@ -8473,7 +8473,7 @@ mod tests {
                 &listing,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo/_history?rev={SRCMD5_1}"),
+                "https://api.opensuse.org/source/home:alice/foo/_history",
                 &format!("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>{SRCMD5_1}</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>"),
             )
             .with_get_to_file(
@@ -8541,7 +8541,7 @@ mod tests {
                 &listing,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo/_history?rev={SRCMD5_1}"),
+                "https://api.opensuse.org/source/home:alice/foo/_history",
                 &format!("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>{SRCMD5_1}</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>"),
             )
             .with_get_to_file(
@@ -10092,7 +10092,7 @@ mod tests {
                 &listing,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo/_history?rev={SRCMD5_2}"),
+                "https://api.opensuse.org/source/home:alice/foo/_history",
                 &format!("<revisionlist><revision rev=\"2\" vrev=\"1\"><srcmd5>{SRCMD5_2}</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>"),
             )
             .with_get_to_file(
@@ -10151,7 +10151,7 @@ mod tests {
                 &listing,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo/_history?rev={SRCMD5_1}"),
+                "https://api.opensuse.org/source/home:alice/foo/_history",
                 "<revisionlist><revision rev=\"4\" vrev=\"1\"><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
             );
         let dir = TempDirGuard::new("checkout");
@@ -10199,7 +10199,7 @@ mod tests {
                 &listing,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo/_history?rev={SRCMD5_1}"),
+                "https://api.opensuse.org/source/home:alice/foo/_history",
                 &format!("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>{SRCMD5_1}</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>"),
             );
         let dir = TempDirGuard::new("checkout");
@@ -10238,7 +10238,7 @@ mod tests {
                 &listing,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo/_history?rev={SRCMD5_2}"),
+                "https://api.opensuse.org/source/home:alice/foo/_history",
                 &format!("<revisionlist><revision rev=\"2\" vrev=\"1\"><srcmd5>{SRCMD5_2}</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>"),
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
