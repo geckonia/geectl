@@ -106,7 +106,7 @@ pub struct SetMetaArgs {
     /// Clear a field instead of setting it: `description` or
     /// `url`. Repeatable; refused together with setting the same
     /// field.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "from_file")]
     clear: Vec<ClearField>,
     /// Write the given meta file as the whole meta instead of
     /// setting fields: the file is the typed JSON `remote
