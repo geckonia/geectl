@@ -2599,10 +2599,6 @@ fn meta_parse_detail(context: &str) -> &str {
         .unwrap_or(context)
 }
 
-/// Read a project meta file: the file's text parsed as a
-/// `<project>` document. A missing or unreadable file, or a file
-/// that is not a project meta document, is an input error naming
-/// the file.
 /// Read a project meta file: the typed JSON `remote project-meta`
 /// emits, or — as a legacy format — an OBS XML `<project>`
 /// document. The format is sniffed on the first non-whitespace
@@ -2655,10 +2651,6 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
     Ok(meta)
 }
 
-/// Read a package meta file: the file's text parsed as a
-/// `<package>` document. A missing or unreadable file, or a file
-/// that is not a package meta document, is an input error naming
-/// the file.
 /// Read a package meta file: the typed JSON `remote package-meta`
 /// emits, or — as a legacy format — an OBS XML `<package>`
 /// document. The format is sniffed on the first non-whitespace
@@ -2782,6 +2774,18 @@ fn json_optional_string(
             "{what} JSON field {field:?} must be a string or null"
         ))),
     }
+}
+
+/// The optional string field, with a blank value read as
+/// absent: the XML side filters blank attributes
+/// (`xml_attr_blank`), so a whitespace-only JSON value reads as
+/// `None` there too, not as `Some(" ")`.
+fn json_optional_non_blank_string(
+    obj: &Map<String, Value>,
+    field: &str,
+    what: &str,
+) -> Result<Option<String>, GeectlError> {
+    Ok(json_optional_string(obj, field, what)?.filter(|value| !value.trim().is_empty()))
 }
 
 fn json_array_field<'a>(
@@ -3007,17 +3011,77 @@ fn json_repository(value: &Value) -> Result<Repository, GeectlError> {
             )?);
         }
     }
-    Ok(Repository {
+    let repository = Repository {
         name: json_required_string(obj, "name", what)?,
         arch: json_string_list(obj, "arch", what)?,
         paths,
-        rebuild: json_optional_string(obj, "rebuild", what)?,
-        block: json_optional_string(obj, "block", what)?,
-        linkedbuild: json_optional_string(obj, "linkedbuild", what)?,
+        rebuild: json_optional_non_blank_string(obj, "rebuild", what)?,
+        block: json_optional_non_blank_string(obj, "block", what)?,
+        linkedbuild: json_optional_non_blank_string(obj, "linkedbuild", what)?,
         downloads,
         release_targets,
         hostsystem,
-    })
+    };
+    validate_json_repository(&repository, what)?;
+    Ok(repository)
+}
+
+/// The parse-time guards for one parsed repository: the rebuild,
+/// block, and linkedbuild flags carry the server's enumerations,
+/// and the name and every architecture must be valid OBS names
+/// with no architecture listed twice (case-insensitively) — the field checks the live
+/// write enforces (`validate_repository_entry` and
+/// `validate_repository_settings`), so a dry run fails fast on
+/// these fields instead of reporting success for a file the live
+/// write refuses over them. The sibling `json_download` arm
+/// applies the same fail-fast shape to its own fields. The rest of
+/// the live-write validation still runs at the live write, not at
+/// the parse.
+fn validate_json_repository(repository: &Repository, what: &str) -> Result<(), GeectlError> {
+    if !crate::obs_name::valid_obs_name(&repository.name) {
+        return Err(json_meta_error(format!(
+            "{what} JSON field \"name\" value {:?} is not a valid OBS name",
+            repository.name
+        )));
+    }
+    let mut seen_arches: Vec<String> = Vec::new();
+    for arch in &repository.arch {
+        if !crate::obs_name::valid_obs_name(arch) {
+            return Err(json_meta_error(format!(
+                "{what} JSON field \"arch\" value {arch:?} is not a valid OBS name"
+            )));
+        }
+        let lower = arch.to_lowercase();
+        if seen_arches.contains(&lower) {
+            return Err(json_meta_error(format!(
+                "{what} JSON field \"arch\" value {arch:?} is a duplicate architecture in repository {:?}",
+                repository.name
+            )));
+        }
+        seen_arches.push(lower);
+    }
+    for (field, value, allowed) in [
+        (
+            "rebuild",
+            &repository.rebuild,
+            "transitive, direct, local",
+        ),
+        ("block", &repository.block, "all, local, never"),
+        (
+            "linkedbuild",
+            &repository.linkedbuild,
+            "off, localdep, all, alldirect, alldirect_or_localdep",
+        ),
+    ] {
+        if let Some(value) = value {
+            if !allowed.split(", ").any(|allowed| allowed == value.as_str()) {
+                return Err(json_meta_error(format!(
+                    "{what} JSON field \"{field}\" value {value:?} is not one of {allowed}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn json_repositories(obj: &Map<String, Value>) -> Result<Vec<Repository>, GeectlError> {
@@ -7209,6 +7273,71 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("is not one of"), "{}", err.context);
+    }
+
+    #[test]
+    fn project_meta_from_json_reads_a_blank_repository_flag_as_absent() {
+        // The XML side filters blank attributes, so a
+        // whitespace-only flag reads as absent in JSON too — not
+        // as Some(" ").
+        let meta = project_meta_from_json(
+            r#"{"name": "home:alice", "repositories": [{"name": "standard",
+            "arch": ["x86_64"],
+            "paths": [{"project": "openSUSE:Factory", "repository": "standard"}],
+            "rebuild": " ", "block": "", "linkedbuild": null}]}"#,
+        )
+        .unwrap();
+        let repository = &meta.repositories[0];
+        assert!(repository.rebuild.is_none());
+        assert!(repository.block.is_none());
+        assert!(repository.linkedbuild.is_none());
+    }
+
+    #[test]
+    fn project_meta_from_json_rejects_a_repository_flag_outside_its_enumeration() {
+        // A flag outside the server's enumeration fails the live
+        // write, so the parse refuses it — otherwise a dry-run
+        // reports success for a file the live write refuses.
+        for (json, field) in [
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "rebuild": "banana"}]}"#,
+                "rebuild",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "block": "sometimes"}]}"#,
+                "block",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "linkedbuild": "everywhere"}]}"#,
+                "linkedbuild",
+            ),
+        ] {
+            let err = project_meta_from_json(json).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{field}");
+            assert!(err.context.contains("is not one of"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn project_meta_from_json_rejects_an_invalid_repository_name_or_arch() {
+        for (json, needle) in [
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "bad name", "arch": ["x86_64"]}]}"#,
+                "is not a valid OBS name",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["bad arch"]}]}"#,
+                "is not a valid OBS name",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["x86_64", "X86_64"]}]}"#,
+                "duplicate architecture",
+            ),
+        ] {
+            let err = project_meta_from_json(json).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{json}");
+            assert!(err.context.contains(needle), "{}", err.context);
+        }
     }
 
     #[test]
