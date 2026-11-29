@@ -329,7 +329,8 @@ otherwise refuse — gains a path to the same-named repository of the
 source project; a path that does not resolve is dropped from the copy, and a
 repository left with no resolving rebuild source is dropped too — and a
 reused target that still carries it has it removed, reported as a
-user-visible notice as well as on the debug channel. Decisions are
+user-visible notice as well as on the debug channel. Each removal prints
+a `notice:` line on stderr when live; a dry-run prints none. Decisions are
 computed for all repositories before any target mutation, so a path
 resolution never observes a replacement's temporary removal, and
 repositories the target carries but the source does not are left

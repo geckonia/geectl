@@ -6077,6 +6077,125 @@ fn branch_live_servers() -> (
     (gitea_addr, obs_addr, obs_rx)
 }
 
+/// Fresh routing fake servers for the dead-repository notice test:
+/// one pair per run: the Gitea fork lands, the test project is
+/// reused, the OBS fork lands in it, and the source project's
+/// repositories are copied into it. The build-results route
+/// answers from a two-answer queue - the baseline read takes the
+/// previous build's matrix and the wait's first poll takes the
+/// settled one - so a run exhausts the queue: the settled answer
+/// is sticky once the queue is empty, and a second run against
+/// the same servers would read the settled matrix as its baseline
+/// and poll it until the deadline, the state never moving past
+/// the baseline. Each run therefore gets its own servers.
+fn branch_live_servers_with_dead_repo() -> (
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<(String, String, String)>,
+) {
+    let fork_body = r#"{"id": 7, "owner": {"login": "fbui"}, "name": "descent3", "full_name": "fbui/descent3", "parent": {"owner": {"login": "jengelh"}, "name": "descent3", "full_name": "jengelh/descent3"}, "default_branch": "master", "private": false, "clone_url": "http://127.0.0.1/fbui/descent3.git", "ssh_url": "gitea@127.0.0.1:fbui/descent3.git"}"#;
+    let (gitea_addr, _gitea_rx) = serve_routes_queued(
+        "application/json",
+        &[
+            ("GET", "/api/v1/user", &[(200, r#"{"login": "fbui"}"#)]),
+            (
+                "GET",
+                "/api/v1/repos/fbui/descent3",
+                &[(404, ""), (200, fork_body)],
+            ),
+            (
+                "POST",
+                "/api/v1/repos/jengelh/descent3/forks",
+                &[(202, fork_body)],
+            ),
+        ],
+    );
+    let scmsync = format!("http://{gitea_addr}/jengelh/descent3#master");
+    let package_meta = format!(
+        "<package name=\"descent3\" project=\"games\"><title>t</title><scmsync>{scmsync}</scmsync></package>"
+    );
+    let target_meta = "<project name=\"home:fbui:test:descent3\"></project>";
+    let dead_repo = "<repository name=\"dead\"><arch>x86_64</arch><path project=\"openSUSE:Factory:NonFree\" repository=\"standard\"/></repository>";
+    let target_meta_with_dead =
+        format!("<project name=\"home:fbui:test:descent3\">{dead_repo}</project>");
+    let source_meta = format!("<project name=\"games\"><repository name=\"openSUSE_Factory\" rebuild=\"local\" block=\"all\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><repository name=\"openSUSE_Tumbleweed\" block=\"never\"><arch>x86_64</arch><path project=\"openSUSE:Tumbleweed\" repository=\"standard\"/></repository>{dead_repo}</project>");
+    let fork_status = "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">home:fbui:test:descent3</data><data name=\"targetpackage\">descent3</data><data name=\"sourceproject\">games</data><data name=\"sourcepackage\">descent3</data></status>";
+    let (obs_addr, obs_rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/source/games/descent3/_meta",
+                &[(200, package_meta.as_str())],
+            ),
+            (
+                "GET",
+                "/public/source/home:fbui:test:descent3/_meta",
+                &[(200, target_meta)],
+            ),
+            ("POST", "/source/games/descent3", &[(200, fork_status)]),
+            ("GET", "/public/source/games/_meta", &[(200, source_meta.as_str())]),
+            (
+                "GET",
+                "/source/home:fbui:test:descent3/_meta",
+                &[(200, target_meta_with_dead.as_str())],
+            ),
+            // The copy resolves each rebuild source live: the
+            // Factory repo builds against `openSUSE:Factory/snapshot`
+            // and the second repo against
+            // `openSUSE:Tumbleweed/standard`, and both targets exist.
+            (
+                "GET",
+                "/source/openSUSE:Factory/_meta",
+                &[(
+                    200,
+                    "<project name=\"openSUSE:Factory\"><repository name=\"snapshot\"><arch>x86_64</arch></repository></project>",
+                )],
+            ),
+            (
+                "GET",
+                "/source/openSUSE:Tumbleweed/_meta",
+                &[(
+                    200,
+                    "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+                )],
+            ),
+            // The dead repository's only rebuild source does not
+            // resolve: its project meta is a 404.
+            (
+                "GET",
+                "/source/openSUSE:Factory:NonFree/_meta",
+                &[(404, "")],
+            ),
+            (
+                "PUT",
+                "/source/home:fbui:test:descent3/_meta",
+                &[(200, "<status code=\"ok\" />")],
+            ),
+            // The build-results route answers in order: the
+            // baseline read takes the previous build's matrix,
+            // and the wait's first poll takes the new build's
+            // settled matrix — a different state, with the package
+            // in both copied repositories.
+            (
+                "GET",
+                "/build/home:fbui:test:descent3/_result",
+                &[
+                    (
+                        200,
+                        "<resultlist state=\"9f2c8e41\"><result project=\"home:fbui:test:descent3\" repository=\"openSUSE_Tumbleweed\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"descent3\" code=\"succeeded\" /></result></resultlist>",
+                    ),
+                    (
+                        200,
+                        "<resultlist state=\"a1b2c3d4\"><result project=\"home:fbui:test:descent3\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"descent3\" code=\"succeeded\" /></result><result project=\"home:fbui:test:descent3\" repository=\"openSUSE_Tumbleweed\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"descent3\" code=\"succeeded\" /></result></resultlist>",
+                    ),
+                ],
+            ),
+        ],
+    );
+    (gitea_addr, obs_addr, obs_rx)
+}
+
 #[test]
 fn branch_create_live_copies_the_source_repositories() {
     // The leaf end to end, against routing fake servers for both
@@ -6419,6 +6538,89 @@ fn detach_branch_dry_run() {
     assert_eq!(value["project"], "test:factory");
     assert_eq!(value["package"], "foo");
     assert_eq!(value["revision"], serde_json::Value::Null);
+}
+
+#[test]
+fn branch_create_live_removes_dead_repository_with_a_stderr_notice() {
+    // The reused test project still carries the source's dead
+    // repository, so the live copy removes it there and says so on
+    // stderr; a dry-run prints no notice line.
+    let (gitea_addr, obs_addr, obs_rx) = branch_live_servers_with_dead_repo();
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--live",
+            "branch",
+            "create",
+            "--project",
+            "games",
+            "--package",
+            "descent3",
+            "--target-project",
+            "home:fbui:test:descent3",
+            "--first-build-deadline-secs",
+            "600",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("notice: removed dead repository dead from test project home:fbui:test:descent3: none of its rebuild sources resolve"),
+        "stderr: {stderr}"
+    );
+    let puts: Vec<String> = obs_rx
+        .try_iter()
+        .filter(|(method, _, _)| method == "PUT")
+        .map(|(_, _, body)| body)
+        .collect();
+    assert_eq!(puts.len(), 3, "PUT bodies: {puts:?}");
+    assert!(
+        puts[0].contains("<repository name=\"openSUSE_Factory\""),
+        "PUT 0: {}",
+        puts[0]
+    );
+    assert!(
+        puts[1].contains("<repository name=\"openSUSE_Tumbleweed\""),
+        "PUT 1: {}",
+        puts[1]
+    );
+    assert!(
+        !puts[2].contains("<repository name=\"dead\""),
+        "PUT 2: {}",
+        puts[2]
+    );
+    // A dry-run run against fresh servers prints no notice: the
+    // copy records the plan and removes nothing.
+    let (gitea_addr, obs_addr, _obs_rx) = branch_live_servers_with_dead_repo();
+    let out = geectl_isolated(&dir)
+        .args([
+            "branch",
+            "create",
+            "--project",
+            "games",
+            "--package",
+            "descent3",
+            "--target-project",
+            "home:fbui:test:descent3",
+            "--first-build-deadline-secs",
+            "600",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("notice:"), "stderr: {stderr}");
 }
 
 #[test]
