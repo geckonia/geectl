@@ -8,6 +8,10 @@
 //! build a validated submit-request payload, and file it — or, in
 //! dry-run, log exactly what would be filed and file nothing.
 //!
+//! The `pub use` re-exports below are that public surface: callers use
+//! `crate::obs::X`, never a leaf module. The re-exports stay — they are
+//! the promised API, not indirection to remove.
+//!
 //! Behaviour rules, from the openSUSE packaging guide
 //! (`references/osc-usage.md` "Requests" and "Lookup",
 //! `references/request-text.md` "SR and PR messages",

@@ -2096,6 +2096,11 @@ impl<'a> SrFiling<'a> {
         // never an OBS-native filing. A resolver that resolves to no
         // head is not an error: the check is off and the skip is
         // recorded on the debug channel.
+        // The early return above is the guard: fail here in debug if a future wiring mode forgets both readers.
+        debug_assert!(
+            self.scm_head.is_some() || self.scm_head_resolver.is_some(),
+            "no SCM head reader wired in"
+        );
         let expected = match (self.scm_head, self.scm_head_resolver) {
             (Some(head), _) => head.expected_head_for_scmsync(&scmsync)?,
             (None, Some(resolver)) => match resolver(&scmsync)? {
