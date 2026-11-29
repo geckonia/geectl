@@ -6,7 +6,6 @@ geectl is one operation surface over OBS and Git workflows for openSUSE packagin
 
 - Every change goes through a pull request from a branch, reviewed by a human. No direct pushes to main.
 - Commits are atomic, one concern per commit. Never a revert commit on a PR — fold fixes into the introducing commit (`--fixup` + autosquash). Push lease-guarded.
-- Authorship: Tomáš Chvátal <tomas.chvatal@gmail.com>.
 
 ## Before pushing
 
