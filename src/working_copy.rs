@@ -6695,6 +6695,7 @@ fn record_update_plan(
                 None => None,
             };
             refuse_on_rebase(wc)?;
+            refuse_unmerged_for_update(wc)?;
             // A recorded pull request names the plan's target
             // without a network read: the base of the pull request
             // this checkout filed, if it is still open.
@@ -6772,6 +6773,24 @@ fn refuse_on_rebase(wc: &WorkingCopy) -> Result<(), GeectlError> {
         return Err(GeectlError::new(
             ErrorKind::FileConflict,
             "a rebase is in progress in the working copy: run update --continue to finish it or update --abort to abandon it",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse an update while files are unmerged: the rebase would
+/// stop in place on them, so live refuses before fetching — and
+/// the dry-run plan refuses the same way, so the plan never
+/// promises a rebase live would refuse.
+fn refuse_unmerged_for_update(wc: &WorkingCopy) -> Result<(), GeectlError> {
+    let unmerged = unmerged_files(wc)?;
+    if !unmerged.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::FileConflict,
+            format!(
+                "unresolved conflicts remain in: {} — resolve them before updating",
+                unmerged.join(", ")
+            ),
         ));
     }
     Ok(())
@@ -7493,16 +7512,7 @@ fn update_git(
     // pop conflicted, and `resolve` still has to adopt the parked
     // target once the files are resolved. Refuse before clearing,
     // so the parked target survives.
-    let unmerged = unmerged_files(wc)?;
-    if !unmerged.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::FileConflict,
-            format!(
-                "unresolved conflicts remain in: {} — resolve them before updating",
-                unmerged.join(", ")
-            ),
-        ));
-    }
+    refuse_unmerged_for_update(wc)?;
     // A pending base or pin with no rebase in progress and no
     // unresolved conflicts is stale: the rebase it waited out was
     // finished or abandoned outside geectl, and a fresh update
@@ -23837,6 +23847,38 @@ mod tests {
         assert_eq!(report.new_base.as_git().unwrap(), factory_head);
         assert_eq!(read_file(&wc.root, "foo.spec"), "Name: factory\n");
         assert_eq!(open(&wc.root).unwrap().base.as_git().unwrap(), factory_head);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_dry_run_refuses_unmerged_files() {
+        // The dry-run plan refuses unmerged files like live does:
+        // a plan must never promise a rebase live would refuse.
+        // A merge conflict leaves files unmerged with no rebase
+        // in progress, so the plan's rebase refusal passes and
+        // only the unmerged refusal fires.
+        let dir = TempDirGuard::new("git-update-dry-run-unmerged");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(&wc.root, &["checkout", "-q", "-b", "other"]);
+        write_file(&wc.root, "foo.spec", "Name: other\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "other change"]);
+        git_ok(&wc.root, &["checkout", "-q", "main"]);
+        write_file(&wc.root, "foo.spec", "Name: main\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "main change"]);
+        let _ = git(&wc.root, "merge", &["other"], &[]);
+        assert!(!unmerged_files(&wc).unwrap().is_empty());
+        assert!(!rebase_in_progress(&wc).unwrap());
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(&mut wc, &client, None, None, &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        assert!(
+            err.to_string().contains("unresolved conflicts remain in"),
+            "err: {err}"
+        );
         let _ = origin;
     }
 
