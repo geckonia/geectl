@@ -18631,6 +18631,7 @@ mod tests {
         // staged, and a tracked file deleted from the worktree
         // stages as a deletion.
         let (dir, wc) = do_checkout(&checkout_http());
+        std::fs::create_dir_all(wc.root.join(".git").join("info")).unwrap();
         std::fs::write(
             wc.root.join(".git").join("info").join("exclude"),
             "*.patch\n",
@@ -18981,6 +18982,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        std::fs::create_dir_all(wc.root.join(".git").join("info")).unwrap();
         std::fs::write(
             wc.root.join(".git").join("info").join("exclude"),
             "ignored.txt\n",

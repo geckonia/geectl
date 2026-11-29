@@ -8397,6 +8397,7 @@ please fix this</comment></comments>"#,
         assert!(git(&[
             "commit",
             "--quiet",
+            "--no-verify",
             "-m",
             "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
@@ -8498,7 +8499,7 @@ please fix this</comment></comments>"#,
         );
         std::fs::write(root.join("foo.spec"), "Name: foo\n").unwrap();
         assert!(git(&["add", "-A"]).status.success());
-        assert!(git(&["commit", "--quiet", "-m", "initial"])
+        assert!(git(&["commit", "--quiet", "--no-verify", "-m", "initial"])
             .status
             .success());
         let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();

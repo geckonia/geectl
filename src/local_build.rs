@@ -21555,6 +21555,7 @@ exit 0
                 git(&[
                     "commit",
                     "-q",
+                    "--no-verify",
                     "--allow-empty",
                     "-m",
                     "geectl base 1 deadbeefdeadbeefdeadbeefdeadbeef",
