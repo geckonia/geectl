@@ -10970,7 +10970,7 @@ fn local_build_dry_run_build_with_absent_instance_alias_plans_without_credential
     // Whatever the outcome (a plan, or a later failure on the
     // empty source directory), it must not be the ConfigError the
     // credential resolution fails with. The error envelope is the
-    // last stderr line: a  line precedes it.
+    // last stderr line: a dry-run would line precedes it.
     assert_ne!(out.status.code(), Some(9));
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -13886,6 +13886,47 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
 /// Issue #616: the Gitea token follows the same rule as the OBS
 /// credentials — a conflicting token (both the variable and the
 /// file) fails in dry-run and live alike.
+#[test]
+fn gitea_repo_create_dry_run_with_absent_instance_alias_plans_without_a_token() {
+    // Issue #616: with `--instance` and no Gitea token configured
+    // for any scope, a dry-run act builds the planning client
+    // instead of failing on the absent alias.
+    let dir = TempDir::new();
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "--instance",
+            "example",
+            "gitea",
+            "repo-create",
+            "newrepo",
+        ])
+        .env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
+        .env_remove("GEECTL_GITEA_TOKEN_EXAMPLE")
+        .env_remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE")
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains("dry-run: would create repository newrepo"),
+        "stdout: {stdout}"
+    );
+}
+
 #[test]
 fn gitea_repo_create_with_conflicting_token_fails_with_config_error_in_both_modes() {
     for live in [false, true] {

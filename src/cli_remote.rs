@@ -867,36 +867,17 @@ pub enum RemoteCommand {
     },
 }
 
-/// Run a `remote` command, returning the JSON payload and its text
-/// rendering. `live` performs the group's mutations; the reads
-/// ignore it.
-///
-/// Credentials resolve once, the same in dry-run and live (see
-/// `auth::resolve_for_call`); the command decides only whether the
-/// resolved credentials are used — public reads and dry-run
-/// mutations plan without them.
-pub fn run_remote(
-    command: RemoteCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, instances) = obs_endpoint(instance)?;
-    // Credentials resolve once, the same in dry-run and live (see
-    // `auth::resolve_for_call`): a half-configured, conflicting, or
-    // malformed set fails fast here. The command decides only
-    // whether the resolved credentials are used — public reads and
-    // dry-run mutations plan without them. With `--instance` and
-    // nothing set for the alias at all, the resolve is skipped:
-    // absent is not misconfigured, and the read or plan proceeds
-    // with none instead of failing the call on a credential it
-    // would throw away.
-    let resolved = match instance {
-        Some(alias) if !EnvObsAuth::obs_instance_has_any_credential(alias)? => Credentials::None,
-        _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
-    };
-    let credentials = match &command {
+/// Whether the command runs without the resolved credentials:
+/// the public reads always, the mutations in dry-run, and the
+/// reads whose output depends on the credentials never. The
+/// single source of truth for both the eager resolve's skip and
+/// the client construction in `run_remote` — the two must never
+/// disagree about whether a command uses credentials. The
+/// fallthrough is `false`: an unlisted command uses the
+/// credentials, so a future read that depends on them fails
+/// closed rather than planning anonymously.
+fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
+    match command {
         RemoteCommand::Cat { .. }
         | RemoteCommand::Download { .. }
         | RemoteCommand::ListPackages { .. }
@@ -905,38 +886,83 @@ pub fn run_remote(
         | RemoteCommand::LinkTarget { .. }
         | RemoteCommand::DevelProject { .. }
         | RemoteCommand::RevisionPatch { .. }
-        | RemoteCommand::DiffPackages { .. } => Credentials::None,
+        | RemoteCommand::DiffPackages { .. } => true,
         RemoteCommand::ListFiles {
             include_deleted, ..
-        } if !*include_deleted => Credentials::None,
+        } => !*include_deleted,
         RemoteCommand::ProjectDiff {
             annotate_requests, ..
-        } if !*annotate_requests => Credentials::None,
-        RemoteCommand::RepoAdd { .. } | RemoteCommand::RepoRemove { .. } if !live => {
+        } => !*annotate_requests,
+        RemoteCommand::RepoAdd { .. }
+        | RemoteCommand::RepoRemove { .. }
+        | RemoteCommand::UploadFile { .. }
+        | RemoteCommand::CreateProject { .. }
+        | RemoteCommand::CreatePackage { .. }
+        | RemoteCommand::CreateToken { .. }
+        | RemoteCommand::DeleteToken { .. }
+        | RemoteCommand::SetProjectMeta { .. }
+        | RemoteCommand::SetPackageMeta { .. }
+        | RemoteCommand::UpdatePackageMetaFromSpec { .. }
+        | RemoteCommand::DeletePackage { .. }
+        | RemoteCommand::DeleteLink { .. }
+        | RemoteCommand::DeleteFile { .. }
+        | RemoteCommand::DeleteProject { .. }
+        | RemoteCommand::UndeletePackage { .. }
+        | RemoteCommand::UndeleteProject { .. }
+        | RemoteCommand::AggregatePackage { .. }
+        | RemoteCommand::ReleasePackage { .. }
+        | RemoteCommand::ReleaseProject { .. }
+        | RemoteCommand::Lock { .. }
+        | RemoteCommand::Unlock { .. }
+        | RemoteCommand::AddChannels { .. }
+        | RemoteCommand::AddContainers { .. } => !live,
+        _ => false,
+    }
+}
+
+/// Run a `remote` command, returning the JSON payload and its text
+/// rendering. `live` performs the group's mutations; the reads
+/// ignore it.
+///
+/// Credentials resolve once (see `auth::resolve_for_call`); the
+/// command decides only whether the resolved credentials are used
+/// — public reads and dry-run mutations plan without them (see
+/// `remote_credentials_discarded`).
+pub fn run_remote(
+    command: RemoteCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let (base, instances) = obs_endpoint(instance)?;
+    // Credentials resolve once (see `auth::resolve_for_call`): a
+    // half-configured, conflicting, or malformed set fails fast
+    // here. The command decides only whether the resolved
+    // credentials are used — public reads and dry-run mutations
+    // plan without them (see `remote_credentials_discarded`).
+    // With `--instance` and nothing set for any scope at all,
+    // the resolve is skipped for a command that would discard
+    // the credentials: absent is not misconfigured, and the
+    // read or plan proceeds with none instead of failing the
+    // call on a credential it would throw away. Anything set
+    // anywhere means the alias's absence is a misconfiguration,
+    // and the strict resolve fails closed naming the alias's
+    // variables; a live mutation always resolves strictly, so
+    // it still fails with the alias-specific guidance.
+    let resolved = match instance {
+        Some(_)
+            if remote_credentials_discarded(&command, live)
+                && !EnvObsAuth::obs_has_any_credential(&instances)? =>
+        {
             Credentials::None
         }
-        RemoteCommand::UploadFile { .. } if !live => Credentials::None,
-        RemoteCommand::CreateProject { .. } if !live => Credentials::None,
-        RemoteCommand::CreatePackage { .. } if !live => Credentials::None,
-        RemoteCommand::CreateToken { .. } if !live => Credentials::None,
-        RemoteCommand::DeleteToken { .. } if !live => Credentials::None,
-        RemoteCommand::SetProjectMeta { .. } if !live => Credentials::None,
-        RemoteCommand::SetPackageMeta { .. } if !live => Credentials::None,
-        RemoteCommand::UpdatePackageMetaFromSpec { .. } if !live => Credentials::None,
-        RemoteCommand::DeletePackage { .. } if !live => Credentials::None,
-        RemoteCommand::DeleteLink { .. } if !live => Credentials::None,
-        RemoteCommand::DeleteFile { .. } if !live => Credentials::None,
-        RemoteCommand::DeleteProject { .. } if !live => Credentials::None,
-        RemoteCommand::UndeletePackage { .. } if !live => Credentials::None,
-        RemoteCommand::UndeleteProject { .. } if !live => Credentials::None,
-        RemoteCommand::AggregatePackage { .. } if !live => Credentials::None,
-        RemoteCommand::ReleasePackage { .. } if !live => Credentials::None,
-        RemoteCommand::ReleaseProject { .. } if !live => Credentials::None,
-        RemoteCommand::Lock { .. } if !live => Credentials::None,
-        RemoteCommand::Unlock { .. } if !live => Credentials::None,
-        RemoteCommand::AddChannels { .. } if !live => Credentials::None,
-        RemoteCommand::AddContainers { .. } if !live => Credentials::None,
-        _ => resolved,
+        _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
+    };
+    let credentials = if remote_credentials_discarded(&command, live) {
+        Credentials::None
+    } else {
+        resolved
     };
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());

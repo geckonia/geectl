@@ -572,7 +572,7 @@ pub fn run_build(
         )?),
         _ => None,
     };
-    // Credentials resolve once, the same in dry-run and live (see
+    // Credentials resolve once, before the command runs (see
     // `auth::resolve_for_call`): a half-configured, conflicting, or
     // malformed set fails fast here — except for `list-repositories`
     // (a public read, resolved never) and `results --all-instances`,
@@ -2039,7 +2039,12 @@ pub(crate) fn read_results_across_instances(
         // The flagged endpoint resolves strictly from the alias's
         // own variables: the plain variables must not apply to it
         // just because it is the call's base. The other endpoints
-        // resolve per URL as before.
+        // resolve per URL as before. No absent-alias gate here:
+        // the results read itself requires Basic credentials
+        // (`require_build_credentials`), so an absent alias fails
+        // closed either way — and the strict resolve fails with
+        // the alias-specific guidance, which the generic read
+        // error would not name.
         let credentials = match instance {
             Some(alias) if same_api_url(url, base).unwrap_or(false) => {
                 EnvObsAuth::credentials_for_instance(alias, instances)?

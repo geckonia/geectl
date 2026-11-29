@@ -1778,6 +1778,40 @@ impl EnvObsAuth {
         Ok(obs_instance_vars_set(alias, &|name| env.get(name).cloned()))
     }
 
+    /// Whether any OBS credential variable is set anywhere in the
+    /// process environment — the plain variables or any configured
+    /// alias's — the absent-vs-misconfigured split for the
+    /// `--instance` gates: nothing set anywhere is absent, and a
+    /// dry-run plan or public read proceeds with none; anything
+    /// set anywhere means the flagged alias's absence is a
+    /// misconfiguration, and the strict resolve fails closed
+    /// naming the alias's variables. One snapshot over the plain
+    /// variables and every configured alias's, so `.env`-merged
+    /// values count as set and a non-UTF-8 value fails here as
+    /// it would in resolution.
+    pub fn obs_has_any_credential(instances: &[(String, String)]) -> Result<bool, GeectlError> {
+        let mut names = vec![
+            OBS_USERNAME_VAR.to_string(),
+            OBS_PASSWORD_VAR.to_string(),
+            OBS_PASSWORD_FILE_VAR.to_string(),
+            OBS_APIKEY_VAR.to_string(),
+            OBS_APIKEY_FILE_VAR.to_string(),
+        ];
+        for (alias, _) in instances {
+            let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+                obs_alias_vars(alias);
+            names.extend([
+                username_var,
+                password_var,
+                password_file_var,
+                apikey_var,
+                apikey_file_var,
+            ]);
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(!snapshot_env(&refs)?.is_empty())
+    }
+
     /// OBS credentials for one call from the process environment:
     /// the one mode-independent resolver (see
     /// [`resolve_for_call`]). With `--instance`, strictly the
@@ -1853,7 +1887,28 @@ impl EnvGiteaAuth {
     pub fn gitea_instance_has_any_token(alias: &str) -> Result<bool, GeectlError> {
         let (token_var, token_file_var) = gitea_alias_vars(alias);
         let env = snapshot_env(&[&token_var, &token_file_var])?;
-        Ok(env.get(&token_var).is_some() || env.get(&token_file_var).is_some())
+        Ok(env.contains_key(&token_var) || env.contains_key(&token_file_var))
+    }
+
+    /// Whether any Gitea token variable is set anywhere in the
+    /// process environment — the plain variables or any configured
+    /// alias's — the same absent-vs-misconfigured split as the
+    /// OBS side, for the `gitea` group's dry-run planning client:
+    /// nothing set anywhere plans with none; anything set
+    /// anywhere means the flagged alias's absence is a
+    /// misconfiguration, and the strict resolve fails closed
+    /// naming the alias's variables.
+    pub fn gitea_has_any_token(instances: &[(String, String)]) -> Result<bool, GeectlError> {
+        let mut names = vec![
+            GITEA_TOKEN_VAR.to_string(),
+            GITEA_TOKEN_FILE_VAR.to_string(),
+        ];
+        for (alias, _) in instances {
+            let (token_var, token_file_var) = gitea_alias_vars(alias);
+            names.extend([token_var, token_file_var]);
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(!snapshot_env(&refs)?.is_empty())
     }
 
     /// Gitea credentials strictly for one named instance from the
@@ -1893,6 +1948,7 @@ impl AuthProvider for GiteaSshKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::test_support::{RestoreVar, OBS_ENV_LOCK};
 
     #[test]
     fn no_auth_supplies_no_credentials() {
@@ -2903,6 +2959,83 @@ mod tests {
         let err = open_secret_file_production(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn obs_has_any_credential_sees_plain_and_other_alias_variables() {
+        // The absent-vs-misconfigured split: nothing set anywhere
+        // reads as absent; a plain variable or another alias's
+        // variable reads as configured, so the flagged alias's
+        // absence fails closed instead of planning anonymously.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
+        let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _example_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
+        let _example_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
+        let _example_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        let _example_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
+        let _example_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
+        let _other_user = RestoreVar::remove("GEECTL_OBS_USERNAME_OTHER");
+        let _other_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_OTHER");
+        let _other_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_OTHER");
+        let _other_key = RestoreVar::remove("GEECTL_OBS_APIKEY_OTHER");
+        let _other_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_OTHER");
+        let instances = vec![
+            ("example".to_string(), "https://api.example.org".to_string()),
+            ("other".to_string(), "https://other.example.org".to_string()),
+        ];
+        assert!(!EnvObsAuth::obs_has_any_credential(&instances).unwrap());
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        assert!(EnvObsAuth::obs_has_any_credential(&instances).unwrap());
+        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _other_user = RestoreVar::set("GEECTL_OBS_USERNAME_OTHER", "carol");
+        assert!(EnvObsAuth::obs_has_any_credential(&instances).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn obs_instance_has_any_credential_fails_on_a_non_utf8_alias_variable() {
+        // The presence check sees what the resolver sees: a
+        // non-UTF-8 alias variable fails here instead of reading
+        // as present (raw var_os) or absent.
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "GEECTL_OBS_USERNAME_EXAMPLE";
+        let _guard = RestoreVar::remove(var);
+        std::env::set_var(var, OsStr::from_bytes(b"\xff"));
+        let err = EnvObsAuth::obs_instance_has_any_credential("example").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn gitea_has_any_token_sees_plain_and_other_alias_tokens() {
+        // Same split as the OBS side: nothing set anywhere reads
+        // as absent; a plain token or another alias's token reads
+        // as configured.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _plain = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _plain_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
+        let _example = RestoreVar::remove("GEECTL_GITEA_TOKEN_EXAMPLE");
+        let _example_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE");
+        let _other = RestoreVar::remove("GEECTL_GITEA_TOKEN_OTHER");
+        let _other_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_OTHER");
+        let instances = vec![
+            (
+                "example".to_string(),
+                "https://gitea.example.org".to_string(),
+            ),
+            ("other".to_string(), "https://other.example.org".to_string()),
+        ];
+        assert!(!EnvGiteaAuth::gitea_has_any_token(&instances).unwrap());
+        let _plain = RestoreVar::set("GEECTL_GITEA_TOKEN", "tok");
+        assert!(EnvGiteaAuth::gitea_has_any_token(&instances).unwrap());
+        let _plain = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _other = RestoreVar::set("GEECTL_GITEA_TOKEN_OTHER", "tok");
+        assert!(EnvGiteaAuth::gitea_has_any_token(&instances).unwrap());
     }
 
     #[test]

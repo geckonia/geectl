@@ -73,7 +73,8 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
 /// which is the single choke point. Credentials resolve for every
 /// leaf (see `obs_client`): a half-configured, conflicting, or
 /// malformed set fails fast even for a leaf that plans without
-/// them; an absent alias resolves to none.
+/// them; an absent alias resolves to none only when nothing is
+/// configured anywhere, and fails closed otherwise.
 fn needs_obs_credentials(leaf: &str, live: bool) -> bool {
     match leaf {
         "pull" | "checkout" => true,
@@ -93,13 +94,6 @@ fn needs_obs_credentials(leaf: &str, live: bool) -> bool {
 /// Whether any OBS credential variable is set for the alias: the
 /// absent-vs-misconfigured split for `obs_client` — nothing set
 /// is absent, anything set resolves strictly.
-fn obs_alias_configured(alias: &str) -> Result<bool, GeectlError> {
-    // Snapshot-based, like the resolver: a half-configured `.env`
-    // set reads as present (and fails fast), never as absent, and
-    // a non-UTF-8 value fails here as it would in resolution.
-    crate::auth::EnvObsAuth::obs_instance_has_any_credential(alias)
-}
-
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     endpoints: &Endpoints,
@@ -109,17 +103,18 @@ fn obs_client<'a>(
 ) -> Result<ObsClient<'a>, GeectlError> {
     // With `--instance` the flagged instance's credentials
     // resolve strictly from the alias's own variables — but only
-    // when anything is set for the alias at all: an absent alias
-    // resolves to none for a leaf that never uses the
-    // credentials, instead of failing the call on a credential
-    // it would throw away. A half-configured, conflicting, or
-    // malformed set still fails fast here, in dry-run too.
-    let alias_configured = match endpoints.instance.as_deref() {
-        Some(alias) => obs_alias_configured(alias)?,
-        None => false,
-    };
+    // when anything is set for any scope at all: with no OBS
+    // credential configured anywhere, an absent alias resolves
+    // to none for a leaf that never uses the credentials,
+    // instead of failing the call on a credential it would
+    // throw away. Anything set anywhere means the alias's
+    // absence is a misconfiguration, and the strict resolve
+    // fails closed naming the alias's variables. A
+    // half-configured, conflicting, or malformed set still
+    // fails fast here, in dry-run too.
+    let any_configured = EnvObsAuth::obs_has_any_credential(&endpoints.instances)?;
     let resolved = match endpoints.instance.as_deref() {
-        Some(_) if !needs_obs_credentials(leaf, live) && !alias_configured => Credentials::None,
+        Some(_) if !needs_obs_credentials(leaf, live) && !any_configured => Credentials::None,
         _ => EnvObsAuth::credentials_for_call(
             &endpoints.obs_base,
             endpoints.instance.as_deref(),
@@ -168,7 +163,7 @@ fn gitea_auth(
             // resolves to none. A set-but-broken configuration
             // still fails fast through the strict resolver, in
             // both modes.
-            if !live && !crate::auth::EnvGiteaAuth::gitea_instance_has_any_token(alias)? {
+            if !live && !crate::auth::EnvGiteaAuth::gitea_has_any_token(&endpoints.instances)? {
                 Credentials::None
             } else {
                 EnvGiteaAuth::credentials_for_instance(alias, &endpoints.instances)?
@@ -1638,19 +1633,42 @@ mod tests {
     }
 
     #[test]
-    fn obs_alias_configured_reads_the_alias_variables() {
-        // The presence check sees what the resolver sees: any one
-        // alias variable set reads as configured, none set reads
-        // as absent.
+    fn obs_client_dry_run_commit_with_other_scopes_set_fails_closed() {
+        // A dry-run commit with `--instance` and no variables set
+        // for the alias, but credentials configured for another
+        // scope, fails closed naming the alias: the other scope's
+        // credentials must not serve the flagged instance, and
+        // the absence is a misconfiguration, not an absent set.
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
-        let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
-        let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
-        let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
-        let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
-        assert!(!obs_alias_configured("example").unwrap());
-        let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
-        assert!(obs_alias_configured("example").unwrap());
+        let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _alias_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
+        let _alias_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
+        let _alias_api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
+        let _alias_api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
+        let _alias_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        let http = FakeHttp::new();
+        let endpoints = Endpoints {
+            obs_base: "https://api.example.org".to_string(),
+            instances: vec![("example".to_string(), "https://api.example.org".to_string())],
+            instance: Some("example".to_string()),
+            config: config::Config {
+                obs_url: None,
+                gitea_url: None,
+                format: None,
+                identity: None,
+                instances: vec![],
+                build_cache_dir: None,
+                build_cache_cap_gib: None,
+            },
+        };
+        match obs_client(&http, &endpoints, "commit", false, &Debug::disabled()) {
+            Err(err) => assert_eq!(err.kind(), ErrorKind::ConfigError),
+            Ok(_) => panic!("dry-run commit with other scopes set must fail closed"),
+        }
     }
 
     #[test]

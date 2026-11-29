@@ -727,7 +727,9 @@ fn cleanup_fork_entry_line(entry: &CleanupForkEntry, dry_run: &DryRun) -> String
 /// the plain variables otherwise — reporting on the debug channel.
 /// With `--instance`, strictly the flagged alias's variables (see
 /// `resolve_gitea_for_instance`); the host stays the configured URL.
-/// A half-configured or malformed token fails here, in dry-run too.
+/// A dry run with no token configured for any scope plans with none
+/// instead of failing on the absent alias. A half-configured or
+/// malformed token fails here, in dry-run too.
 /// Without a token, a live run fails closed; a dry run builds the
 /// planning client instead (see [`GiteaClient::with_base_planning`]):
 /// the plan reads public repositories and files nothing, so it
@@ -765,7 +767,14 @@ pub(crate) fn gitea_client<'a>(
     // alias or a missing token — the plain variables never apply
     // here. Without it, the per-URL resolution: the matching
     // alias's variables when one matches, else the plain variables.
+    // A dry run with no token configured for any scope plans with
+    // none instead: the planning client is unreachable otherwise,
+    // and the strict resolve would fail a plan on a credential
+    // it would throw away.
     let credentials = match instance {
+        Some(_) if !live && !EnvGiteaAuth::gitea_has_any_token(&file_config.instances)? => {
+            Credentials::None
+        }
         Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, &file_config.instances)?,
         None => EnvGiteaAuth::credentials_for_url(base, base, &file_config.instances)?,
     };

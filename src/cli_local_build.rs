@@ -353,9 +353,10 @@ pub fn run_local_build(
         LocalBuildCommand::Build { .. } => {
             // A dry-run build fetches nothing: missing credentials
             // must not gate it. Half-set or malformed still fails
-            // fast — only a wholly absent alias resolves to none.
+            // fast — only no credential configured anywhere
+            // resolves to none.
             match instance {
-                Some(alias) if !EnvObsAuth::obs_instance_has_any_credential(alias)? => {
+                Some(_) if !EnvObsAuth::obs_has_any_credential(&file_config.instances)? => {
                     Credentials::None
                 }
                 _ => EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?,
