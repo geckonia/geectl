@@ -444,19 +444,20 @@ pub(crate) fn resolve_changelog_identity(
 /// The OBS-account level of the identity chain: the authenticated
 /// user's real name and email from `whois`. No username in the
 /// credentials (API-key auth carries none) yields nothing — the
-/// chain falls through to git. With `--instance`, no credential
-/// configured for the named instance yields nothing the same way:
-/// the chain falls through to git, like no `--instance` with
-/// nothing configured. A half-set or malformed credential is
-/// still a configuration error: it fails in the resolver below,
-/// never silently papered over by the git author.
+/// chain falls through to git. With `--instance`, nothing
+/// configured anywhere yields nothing the same way: the chain
+/// falls through to git, like no `--instance` with nothing
+/// configured. Anything configured anywhere means the flagged
+/// alias's absence is a misconfiguration, and the strict resolve
+/// below fails closed naming the alias variables. A half-set or
+/// malformed credential is still a configuration error: it fails
+/// in the resolver below, never silently papered over by the git
+/// author.
 fn obs_identity(debug: &Debug, instance: Option<&str>) -> Result<Option<Identity>, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
-    if let Some(alias) = instance {
-        if !crate::auth::EnvObsAuth::obs_instance_has_any_credential(alias)? {
-            return Ok(None);
-        }
+    if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
+        return Ok(None);
     }
     let credentials = crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
     let client =
@@ -526,10 +527,8 @@ fn obs_username_available(instance: Option<&str>) -> Result<bool, GeectlError> {
     let Ok((base, instances)) = crate::cli_remote::obs_endpoint(instance) else {
         return Ok(false);
     };
-    if let Some(alias) = instance {
-        if !crate::auth::EnvObsAuth::obs_instance_has_any_credential(alias)? {
-            return Ok(false);
-        }
+    if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
+        return Ok(false);
     }
     let resolved = crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
     Ok(resolved.username().is_some())
