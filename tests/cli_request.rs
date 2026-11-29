@@ -3209,9 +3209,7 @@ fn request_file_change_devel_dry_run_text_names_source_and_target() {
 
 #[test]
 fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
-    // #565: the source is the NEW devel, the target the package
-    // whose devel changes. The dry-run plan carries the would-be
-    // request XML, so it pins the OBS reading end to end.
+    // #565: the plan XML pins source (new devel) and target (package whose devel changes).
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -3224,9 +3222,9 @@ fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
             "--target-project",
             "home:foo",
             "--target-package",
-            "bar",
+            "baz",
             "--description",
-            "Move bar to devel",
+            "Move baz to devel",
         ])
         .output()
         .unwrap();
@@ -3238,7 +3236,9 @@ fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(value["source_project"], "devel:foo");
+    assert_eq!(value["source_package"], "bar");
     assert_eq!(value["target_project"], "home:foo");
+    assert_eq!(value["target_package"], "baz");
     let plan = value["plan"].as_array().expect("payload carries a plan");
     let plan_text = plan
         .iter()
@@ -3250,7 +3250,7 @@ fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
         "plan XML names the new devel as source: {plan_text}"
     );
     assert!(
-        plan_text.contains("<target project=\"home:foo\" package=\"bar\" />"),
+        plan_text.contains("<target project=\"home:foo\" package=\"baz\" />"),
         "plan XML names the package whose devel changes as target: {plan_text}"
     );
 }
