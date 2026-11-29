@@ -2386,15 +2386,48 @@ fn repoint_pinned_scmsync_url(wc: &mut WorkingCopy, target: &str) -> Result<(), 
 /// Whether two repo URLs name the same repository: equal
 /// after the parser's normalisation (scheme prefix, userinfo,
 /// default port, `?...` query, `#fragment`, trailing `.git`), so a
-/// re-spelled origin still matches.
+/// re-spelled origin still matches. The authority compares
+/// case-insensitively — DNS names do not differ by case — while
+/// the scheme and the path stay case-sensitive, the same
+/// authority-only fold the forward loop applies.
 fn same_repo_url(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
     match (normalize_repo_url(left), normalize_repo_url(right)) {
-        (Ok(left), Ok(right)) => left == right,
+        (Ok(left), Ok(right)) => same_normalized_repo_url(&left, &right),
         _ => false,
     }
+}
+
+/// Whether two normalized repo URLs (`{scheme}://{authority}/{path}`)
+/// name the same repository: the authority compares
+/// case-insensitively, the scheme and path exactly.
+fn same_normalized_repo_url(left: &str, right: &str) -> bool {
+    match (
+        split_normalized_repo_url(left),
+        split_normalized_repo_url(right),
+    ) {
+        (
+            Some((left_scheme, left_authority, left_path)),
+            Some((right_scheme, right_authority, right_path)),
+        ) => {
+            left_scheme == right_scheme
+                && left_authority.eq_ignore_ascii_case(right_authority)
+                && left_path == right_path
+        }
+        // A normalized URL always has the shape above; an
+        // unparsable one falls back to the exact compare.
+        _ => left == right,
+    }
+}
+
+/// Split a normalized repo URL (`{scheme}://{authority}/{path}`)
+/// into its scheme, authority, and path.
+fn split_normalized_repo_url(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    Some((scheme, authority, path))
 }
 
 /// Refuse a checkout whose scmsync URL pins a commit the sync
@@ -12560,6 +12593,27 @@ mod tests {
             split_scmsync_url("https://example.com/x#"),
             ("https://example.com/x", Some(""))
         );
+    }
+
+    #[test]
+    fn same_repo_url_matches_a_host_case_only_re_spelling() {
+        // DNS names do not differ by case: a re-spelled origin
+        // differing only in host case still names the same repo,
+        // like the forward loop's authority check.
+        assert!(same_repo_url(
+            "https://SRC.OPENSUSE.ORG/xmpp/libstrophe",
+            "https://src.opensuse.org/xmpp/libstrophe"
+        ));
+        // The path stays case-sensitive: a different owner or repo
+        // is a different repo.
+        assert!(!same_repo_url(
+            "https://src.opensuse.org/Xmpp/libstrophe",
+            "https://src.opensuse.org/xmpp/libstrophe"
+        ));
+        assert!(!same_repo_url(
+            "https://src.opensuse.org/xmpp/libstrophe",
+            "https://src.opensuse.org/xmpp/libstrophe2"
+        ));
     }
 
     #[test]
