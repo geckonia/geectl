@@ -5565,8 +5565,7 @@ mod tests {
 
     #[test]
     fn build_log_default_read_fetches_the_tail_window() {
-        // The default read asks for one byte past the cap; a short
-        // log comes back whole, untruncated.
+        // A short log comes back whole: the read asks for one byte past the cap.
         let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/build/testproject/standard/x86_64/foo/_log?nostream=1&start=-4194305",
             "short log\n".as_bytes(),
@@ -5591,9 +5590,7 @@ mod tests {
 
     #[test]
     fn build_log_tail_window_starts_at_a_whole_line() {
-        // A log longer than the cap returns its last cap bytes
-        // with the partial first line dropped — the body starts
-        // mid-line, so the text starts at the next whole line.
+        // The partial first line is dropped; the text starts at the next whole line.
         let body = "line\n".repeat(838_861);
         assert_eq!(body.len() as u64, BUILD_LOG_TAIL_CAP_BYTES + 1);
         let http = FakeHttp::new().with_get_bytes(
@@ -5619,8 +5616,7 @@ mod tests {
 
     #[test]
     fn build_log_tail_window_on_a_line_boundary_keeps_the_first_line() {
-        // A newline as the first byte means the window starts on a
-        // line boundary: the window's first line is complete.
+        // A leading newline means the window starts on a line boundary.
         let body = format!("\n{}", "y".repeat(BUILD_LOG_TAIL_CAP_BYTES as usize));
         let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/build/testproject/standard/x86_64/foo/_log?nostream=1&start=-4194305",
@@ -5643,9 +5639,7 @@ mod tests {
 
     #[test]
     fn build_log_tail_window_starting_inside_a_multibyte_char_does_not_panic() {
-        // The window starts inside `é`: the byte cut plus lossy
-        // decode reads as whole lines instead of panicking on a
-        // string slice at a non-boundary.
+        // A byte cut inside `é` must not panic on a non-boundary string slice.
         let body = format!("é\n{}", "line\n".repeat(838_860)) + "xy";
         assert_eq!(body.len() as u64, BUILD_LOG_TAIL_CAP_BYTES + 1);
         let http = FakeHttp::new().with_get_bytes(
@@ -5693,12 +5687,7 @@ mod tests {
 
     #[test]
     fn build_log_tail_cap_measures_raw_bytes_not_transcoded_length() {
-        // A log dense with legacy bytes is short in raw bytes but
-        // long transcoded: one 0xe1 byte decodes to two, so a
-        // 3.6 MiB raw body transcodes to 4.8 MiB. The cap measures
-        // raw bytes, so the read is not truncated and drops no
-        // lines — a transcoded-length cap would false-report
-        // truncated and cut the first line.
+        // The cap measures raw bytes: a transcoded-length cap would false-report truncated.
         let body = b"x\xe1\n".repeat(1_200_000);
         assert_eq!(body.len(), 3_600_000);
         let http = FakeHttp::new().with_get_bytes(
@@ -5722,10 +5711,7 @@ mod tests {
 
     #[test]
     fn build_log_tail_window_cuts_raw_bytes_before_decoding() {
-        // The window is the last cap raw bytes: a newline as the
-        // first raw byte keeps the window's first line complete,
-        // and the decoded text may be longer than the cap in
-        // bytes — the cap is on raw bytes, not on the text.
+        // The window cuts raw bytes before decoding: the decoded text may exceed the cap.
         let mut body = vec![b'\n'];
         body.extend(std::iter::repeat_n(0xe1, BUILD_LOG_TAIL_CAP_BYTES as usize));
         assert_eq!(body.len() as u64, BUILD_LOG_TAIL_CAP_BYTES + 1);
