@@ -1119,7 +1119,9 @@ impl<'a> PullRequestClient<'a> {
     /// search fails naming the search to narrow, and the
     /// search-endpoint read is bounded the same way — past 100
     /// full pages it fails as `SearchTooBroad` instead of reading
-    /// unboundedly. A repo-scoped
+    /// unboundedly; a search of exactly 100 full pages is
+    /// returned, since the read fetches one more page to prove
+    /// it is longer. A repo-scoped
     /// search needs the Gitea backend; without it the search
     /// fails as invalid input instead of returning unscoped OBS
     /// hits. The result names the arms searched and skipped, so
@@ -4566,15 +4568,16 @@ mod tests {
     #[test]
     fn search_gitea_stops_past_the_endpoint_page_cap() {
         // The search-endpoint read is bounded like the read-backs:
-        // 100 full pages in, the search fails naming the search
-        // to narrow, and the 101st page is never fetched — the
-        // read-back cap never gets a chance to trip.
+        // 100 full pages in, the 101st page is fetched to prove
+        // the search is longer — one more issue on it fails
+        // naming the search to narrow, before any read-back, so
+        // the read-back cap never gets a chance to trip.
         let mut issues = Vec::new();
-        for number in 1..=5000u64 {
+        for number in 1..=5001u64 {
             issues.push(issue_json(number, "open", false, "scarabeusiv"));
         }
         let mut http = FakeHttp::new();
-        for page in 1..=100u32 {
+        for page in 1..=101u32 {
             let start = ((page - 1) * 50) as usize;
             let end = (start + 50).min(issues.len());
             let url = format!(
@@ -4590,7 +4593,12 @@ mod tests {
         };
         let err = client.search(&query).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
-        assert_eq!(http.get_calls().len(), 100);
+        assert!(
+            err.to_string()
+                .contains("exceeds the bounded read of 100 pages"),
+            "the bound error must be the endpoint bound, not the read-back cap; got {err}"
+        );
+        assert_eq!(http.get_calls().len(), 101);
     }
 
     #[test]
