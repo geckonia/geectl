@@ -4,13 +4,19 @@
 .SH NAME
 geectl\-update \- Update the working copy in the current directory to the latest base
 .SH SYNOPSIS
-\fBgeectl update\fR [\fB\-\-rev\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgeectl update\fR [\fB\-\-rev\fR] [\fB\-\-continue\fR] [\fB\-\-abort\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 Update the working copy in the current directory to the latest base
 .SH OPTIONS
 .TP
 \fB\-\-rev\fR \fI<REV>\fR
 The revision to update to: an OBS revision number or source md5 for an OBS\-native package, a git SHA for a git\-backed package. The latest when omitted
+.TP
+\fB\-\-continue\fR
+Continue a stopped rebase: stage the resolved files and finish the rebase
+.TP
+\fB\-\-abort\fR
+Abandon a stopped rebase: restore the pre\-rebase tree
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
