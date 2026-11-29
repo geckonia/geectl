@@ -2955,7 +2955,7 @@ fn json_download_master(value: &Value) -> Result<DownloadMaster, GeectlError> {
     json_check_keys(obj, &["url", "sslfingerprint"], what)?;
     Ok(DownloadMaster {
         url: json_required_string(obj, "url", what)?,
-        sslfingerprint: json_optional_string(obj, "sslfingerprint", what)?,
+        sslfingerprint: json_optional_non_blank_string(obj, "sslfingerprint", what)?,
     })
 }
 
@@ -3001,8 +3001,8 @@ fn json_download(value: &Value) -> Result<RepositoryDownload, GeectlError> {
         arch,
         url: json_required_string(obj, "url", what)?,
         repotype,
-        archfilter: json_optional_string(obj, "archfilter", what)?,
-        pubkey: json_optional_string(obj, "pubkey", what)?,
+        archfilter: json_optional_non_blank_string(obj, "archfilter", what)?,
+        pubkey: json_optional_non_blank_string(obj, "pubkey", what)?,
         master,
     })
 }
@@ -3014,7 +3014,7 @@ fn json_release_target(value: &Value) -> Result<ReleaseTarget, GeectlError> {
     Ok(ReleaseTarget {
         project: json_required_string(obj, "project", what)?,
         repository: json_required_string(obj, "repository", what)?,
-        trigger: json_optional_string(obj, "trigger", what)?,
+        trigger: json_optional_non_blank_string(obj, "trigger", what)?,
     })
 }
 
@@ -3173,9 +3173,9 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
         name: json_required_string(obj, "name", what)?,
         title: json_optional_string(obj, "title", what)?,
         description: json_optional_string(obj, "description", what)?,
-        url: json_optional_string(obj, "url", what)?,
-        scmsync: json_optional_string(obj, "scmsync", what)?,
-        devel: json_optional_string(obj, "devel", what)?,
+        url: json_optional_non_blank_string(obj, "url", what)?,
+        scmsync: json_optional_non_blank_string(obj, "scmsync", what)?,
+        devel: json_optional_non_blank_string(obj, "devel", what)?,
         persons: json_named_roles(obj, "persons", "person")?,
         groups: json_named_roles(obj, "groups", "group")?,
         repositories: json_repositories(obj)?,
@@ -3260,8 +3260,8 @@ fn package_meta_from_json(text: &str) -> Result<PackageMeta, GeectlError> {
         project: json_required_string(obj, "project", what)?,
         title: json_optional_string(obj, "title", what)?,
         description: json_optional_string(obj, "description", what)?,
-        url: json_optional_string(obj, "url", what)?,
-        scmsync: json_optional_string(obj, "scmsync", what)?,
+        url: json_optional_non_blank_string(obj, "url", what)?,
+        scmsync: json_optional_non_blank_string(obj, "scmsync", what)?,
         releasename: json_optional_string(obj, "releasename", what)?,
         devel,
         persons: json_named_roles(obj, "persons", "person")?,
@@ -7416,6 +7416,43 @@ mod tests {
         assert!(repository.rebuild.is_none());
         assert!(repository.block.is_none());
         assert!(repository.linkedbuild.is_none());
+    }
+
+    #[test]
+    fn project_meta_from_json_reads_blank_optional_strings_as_absent() {
+        // The XML side filters blank attributes, so a
+        // whitespace-only optional string reads as absent in JSON
+        // too — not as Some(" ").
+        let meta = project_meta_from_json(
+            r#"{"name": "home:alice", "url": " ", "scmsync": " ", "devel": " ",
+            "repositories": [{"name": "standard",
+            "downloads": [{"url": "https://example.com", "archfilter": " ", "pubkey": " ",
+            "master": {"url": "https://master.example.com", "sslfingerprint": " "}}],
+            "release_targets": [{"project": "openSUSE:Leap:15.6", "repository": "standard", "trigger": " "}]}]}"#,
+        )
+        .unwrap();
+        assert!(meta.url.is_none());
+        assert!(meta.scmsync.is_none());
+        assert!(meta.devel.is_none());
+        let repository = &meta.repositories[0];
+        let download = &repository.downloads[0];
+        assert!(download.archfilter.is_none());
+        assert!(download.pubkey.is_none());
+        assert!(download.master.as_ref().unwrap().sslfingerprint.is_none());
+        assert!(repository.release_targets[0].trigger.is_none());
+    }
+
+    #[test]
+    fn package_meta_from_json_reads_blank_url_and_scmsync_as_absent() {
+        // The XML side filters blank attributes, so a
+        // whitespace-only optional string reads as absent in JSON
+        // too — not as Some(" ").
+        let meta = package_meta_from_json(
+            r#"{"name": "foo", "project": "home:alice", "url": " ", "scmsync": " "}"#,
+        )
+        .unwrap();
+        assert!(meta.url.is_none());
+        assert!(meta.scmsync.is_none());
     }
 
     #[test]

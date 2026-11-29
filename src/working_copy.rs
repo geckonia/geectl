@@ -6020,8 +6020,10 @@ fn record_push_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlErro
     Ok(())
 }
 
-/// pre-push sanity checks run after the synthesized commit, before
-/// the push: a failed check blocks the push.
+/// Pre-push sanity checks, run after the synthesized commit
+/// and before the push.
+///
+/// A failed check blocks the push.
 fn commit_git(
     wc: &mut WorkingCopy,
     client: &ObsClient,
