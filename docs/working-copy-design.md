@@ -64,6 +64,8 @@ The base is reported in JSON as one object: `{"kind": "obs", "rev": "<number as 
 A plain file PUT is its own revision; `commitfilelist` finalizes the
 commit.
 
+The server does not check that a revision's files form a coherent package, so a revision can hold a file swap without the matching spec update; that revision stays in history.
+
 `PUT /source/:prj/:pkg/:file` with the `rev` param omitted creates a real revision immediately. Geectl's `upload_file` (plain PUT, returns the revision) is a single-revision upload: N files uploaded that way are N revisions.
 `PUT ...?rev=repository` stages files in the file store; the revision is created by the finalizer. This is the staging upload the existing tool uses.
 `POST /source/:prj/:pkg?cmd=commitfilelist` is the finalizer: the client sends the full file list (name + md5); the server answers `error=missing` with the files still to stage; the client stages those with `rev=repository`; the final call creates exactly one revision, then runs server-side services unless `noservice`. A validate pass with a complete file list also creates a revision: the server commits whenever the file list is complete, and `withvalidate` adds the SHA validation — so the sequence runs exactly one validate pass, and the final pass reports anything still missing itself (a stage that raced is retried, bounded).
