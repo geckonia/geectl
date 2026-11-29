@@ -642,7 +642,7 @@ pub fn run_gitea(
             Ok(team_member_result(id, &member))
         }
         GiteaCommand::CleanupForks { user } => {
-            let result = crate::cli_request::with_client(debug, live, instance, |obs| {
+            let result = crate::cli_request::with_client(debug, instance, |obs| {
                 client.cleanup_forks(obs, user.as_deref(), &dry_run)
             })?;
             let mut payload = cleanup_forks_json(&result, &dry_run);

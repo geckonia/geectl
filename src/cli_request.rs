@@ -21,19 +21,15 @@
 //! request already in the target state reports `false`, and a
 //! request that does not exist is `not_found`.
 //!
-//! Credentials in dry-run: this group swallows a half-configured
-//! credential pair in dry-run (the plan prints without credentials;
-//! the dropped error goes to the debug channel and to stderr as a
-//! warning), so a request preview
-//! never needs credentials at all — except `try-change-state`, which
-//! reads the request first and so needs credentials like the reads,
-//! `request accept`'s cleanup leg, which reads the request first and
-//! reports an error in its cleanup section without them, and with
-//! `--instance`, whose credentials are strict and whose
-//! resolution error propagates even in dry-run.
-//! A live run — and every read —
-//! still resolves credentials up front and fails fast. How the other
-//! groups handle a half-configured pair is stated in `docs/cli.md`.
+//! Credentials resolve once, the same in dry-run and live (see
+//! `auth::resolve_for_call`): absent credentials resolve to none
+//! and a dry-run plan prints without them, while a half-configured,
+//! conflicting, or malformed set fails fast with a `ConfigError`
+//! in both modes. The operations that need credentials fail closed
+//! without them: `try-change-state` reads the request first, and
+//! `request accept`'s cleanup leg reads the request first and
+//! reports an error in its cleanup section without them. With
+//! `--instance`, the flagged instance's credentials are strict.
 //!
 //! Text output echoes the query coordinates in one header line per
 //! command: the request id for the single-request reads and the
@@ -61,7 +57,7 @@
 //! These omissions are decided, not gaps: do not expand the tables
 //! to echo the full payload.
 
-use crate::auth::{Credentials, EnvObsAuth};
+use crate::auth::EnvObsAuth;
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
@@ -72,9 +68,9 @@ use crate::obs::request::validate_supersede_ids;
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledRequest, ForwardActionResult, ForwardResult,
-    MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request, RequestAction, RequestComment,
-    RequestHistory, RequestReview, RequestSearch, RequestState, RequestStateInfo, ReviewState,
-    ReviewTarget, SrFiling, SrPayload,
+    FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request,
+    RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestState,
+    RequestStateInfo, ReviewState, ReviewTarget, SrFiling, SrPayload,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -525,11 +521,11 @@ pub fn run(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     match command {
-        RequestCommand::Show { id } => with_client(debug, true, instance, |client| {
+        RequestCommand::Show { id } => with_client(debug, instance, |client| {
             let request = client.show_request(&id)?;
             Ok((request_json(&request), render_request_text(&request)))
         }),
-        RequestCommand::Log { id } => with_client(debug, true, instance, |client| {
+        RequestCommand::Log { id } => with_client(debug, instance, |client| {
             let history = client.request_log(&id)?;
             let payload = json!({
                 "id": request_id_json(&id),
@@ -602,7 +598,7 @@ pub fn run(
                 limit,
             )?;
             search.match_expr()?;
-            with_client(debug, true, instance, |client| {
+            with_client(debug, instance, |client| {
                 let requests = client.search_requests(&search)?;
                 let payload = json!({
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
@@ -652,7 +648,7 @@ pub fn run(
                 limit,
             )?;
             search.match_expr()?;
-            let result = with_client(debug, true, instance, |client| {
+            let result = with_client(debug, instance, |client| {
                 let requests = client.search_requests(&search)?;
                 let payload = json!({
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
@@ -670,7 +666,7 @@ pub fn run(
             );
             Ok(result)
         }
-        RequestCommand::Diff { id, xml } => with_client(debug, true, instance, |client| {
+        RequestCommand::Diff { id, xml } => with_client(debug, instance, |client| {
             let diff = client.request_diff(&id, xml)?;
             // A content command: the payload is the diff, and the
             // text rendering is the diff verbatim. Content commands
@@ -682,7 +678,7 @@ pub fn run(
             let payload = json!({ "id": request_id_json(&id), "diff": diff, "xml": xml });
             Ok((payload, render_diff_text(&id, &diff)))
         }),
-        RequestCommand::ListComments { id } => with_client(debug, true, instance, |client| {
+        RequestCommand::ListComments { id } => with_client(debug, instance, |client| {
             let comments = client.list_comments(&id)?;
             let payload = json!({
                 "id": request_id_json(&id),
@@ -744,7 +740,7 @@ pub fn run(
         } => {
             let state = parse_state(&state)?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 let changed = client.try_change_state(&id, state, &comment, force, &dry_run)?;
                 // `changed` is the library's would-change answer: in
                 // a dry run it is true only when the request exists
@@ -795,7 +791,7 @@ pub fn run(
                 package.as_deref(),
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 client.add_review(&id, &target, &comment, &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -852,7 +848,7 @@ pub fn run(
                 package.as_deref(),
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 client.change_review_state(&id, state, &target, &comment, &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -888,7 +884,7 @@ pub fn run(
         }
         RequestCommand::AddComment { id, body, parent } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 client.add_comment(&id, &body, parent.as_deref(), &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -929,7 +925,7 @@ pub fn run(
             // happens and no credentials are needed: the client is
             // built, the supersede is not called.
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 if dry_run.enabled() {
                     dry_run.note(&format!("would: supersede request {old_id} with {new_id}"));
                     let mut payload = json!({
@@ -970,7 +966,7 @@ pub fn run(
                 &description,
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
                 let id = filing.file_change_devel(&payload)?;
                 let filed = filed_payload(&id, &dry_run, |id| {
@@ -1022,7 +1018,7 @@ pub fn run(
             }
             let grantees = grantees.join(" and ");
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
                 let id = filing.file_add_role(&payload)?;
                 let filed = filed_payload(&id, &dry_run, |id| {
@@ -1088,7 +1084,7 @@ pub fn run(
                 payload = payload.with_accept_at_in_hours(hours)?;
             }
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, live, instance, |client| {
+            with_client(debug, instance, |client| {
                 let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
                 let id = filing.file_delete_request(&payload)?;
                 let filed = filed_payload(&id, &dry_run, |id| {
@@ -1289,7 +1285,7 @@ fn file_request(
     // OBS-native filing that never reaches Gitea.
     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-    with_client(debug, live, instance, |client| {
+    with_client(debug, instance, |client| {
         let filing = SrFiling::new(client, &dry_run)
             .with_debug(debug.clone())
             .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
@@ -1337,6 +1333,7 @@ fn file_request(
                     .map(|filed| filed.superseded.as_slice()),
                 file,
                 &cves,
+                filed_request.as_ref().map(|filed| filed.freshness),
             ),
             remediation.as_deref(),
         );
@@ -1383,6 +1380,9 @@ fn file_request_json(
     json!({
         "id": id.map(request_id_json).unwrap_or(Value::Null),
         "superseded": superseded,
+        "freshness": filed.map_or(Value::Null, |filed| {
+            Value::String(filed.freshness.as_str().to_string())
+        }),
         "source_project": file.source_project,
         "source_package": file.source_package,
         "target_project": file.target_project,
@@ -1440,6 +1440,7 @@ fn file_request_text(
     superseded: Option<&[String]>,
     file: &FileArgs,
     cves: &[CveId],
+    freshness: Option<FreshnessOutcome>,
 ) -> String {
     let cves = if cves.is_empty() {
         String::new()
@@ -1460,11 +1461,25 @@ fn file_request_text(
         Some(ids) if !ids.is_empty() => format!(", superseded {}", ids.join(", ")),
         _ => String::new(),
     };
+    // A live filing whose git-backed source could not be
+    // freshness-checked says so, as in `submit_text`: the JSON
+    // carries the outcome, and the text must not hide it.
+    let freshness = match freshness {
+        Some(FreshnessOutcome::SkippedNoToken) => {
+            " (freshness check skipped: no Gitea token configured)"
+        }
+        Some(FreshnessOutcome::SkippedNoClient) => {
+            " (freshness check skipped: no Gitea client configured)"
+        }
+        _ => "",
+    };
     match (id, supersede) {
         (Some(id), Some(_old_id)) => {
-            format!("filed request {id} for {coords}{cves}{superseded}")
+            format!("filed request {id} for {coords}{cves}{superseded}{freshness}")
         }
-        (Some(id), None) => format!("filed request {id} for {coords}{cves}{superseded}"),
+        (Some(id), None) => {
+            format!("filed request {id} for {coords}{cves}{superseded}{freshness}")
+        }
         (None, Some(old_id)) => {
             format!("dry-run: would file request for {coords}{cves} and supersede {old_id}")
         }
@@ -1497,7 +1512,7 @@ fn file_maintenance_incident(
         payload = payload.with_cleanup()?;
     }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, live, instance, |client| {
+    with_client(debug, instance, |client| {
         let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
         let id = match supersede {
             Some(old_id) => filing.refile_maintenance_incident(&payload, old_id)?,
@@ -1613,7 +1628,7 @@ fn act(
     verb: &str,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, live, instance, |client| {
+    with_client(debug, instance, |client| {
         client.change_state(id, state, comment, force, &dry_run)?;
         let mut payload = json!({
             "id": request_id_json(id),
@@ -1719,7 +1734,7 @@ pub(crate) fn accept_cleanup(
     instance: Option<&str>,
 ) -> (Value, String) {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    match with_client(debug, live, instance, |client| {
+    match with_client(debug, instance, |client| {
         client.cleanup_accepted_request(id, &dry_run)
     }) {
         Ok(cleanup) => (
@@ -1879,7 +1894,7 @@ pub(crate) fn forward(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, live, instance, |client| {
+    with_client(debug, instance, |client| {
         let result = client.forward_request(id, message, &dry_run)?;
         Ok((
             forward_json(&result, &dry_run),
@@ -2046,32 +2061,18 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
 /// Build the OBS client from the effective config and the
 /// environment credentials for the configured base URL (resolved
 /// for the URL from its instance alias — see
-/// `auth::resolve_obs_for_url`), wiring the debug sink
-/// through. The client borrows the transport, so both live in this
-/// scope and the caller runs inside it.
+/// `auth::resolve_for_call`), wiring the debug sink through. The
+/// client borrows the transport, so both live in this scope and
+/// the caller runs inside it.
 ///
-/// `live` says whether this run may perform live work. A dry-run
-/// mutation that plans from flags alone never touches the server, so
-/// a half-configured credential set (a username without a password
-/// source, or the reverse) must not fail it: the resolution error is
-/// replaced with no credentials and the plan prints. Three exceptions:
-/// with `--instance` the credentials are strict and the resolution
-/// error propagates even in dry-run, `try-change-state` reads the
-/// request back first in its dry run and fails closed without
-/// credentials (see `ObsClient::try_change_state`), and `request
-/// accept`'s cleanup leg reads the request back first in its dry run
-/// too — without credentials only its cleanup section carries an
-/// error, the plan still prints (see `accept_cleanup`). The dropped
-/// error is reported
-/// as a stderr warning (and on the debug channel), so a dry run still
-/// shows that the same credentials would fail a `--live` run — the
-/// debug channel alone would leave it silent without `--debug`.
-/// A live run — and every
-/// read, which is always live — still resolves credentials up front,
-/// so a misconfiguration fails fast with the precise error.
+/// Credentials resolve the same in dry-run and live: a
+/// half-configured, conflicting, or malformed set fails fast here
+/// with a `ConfigError`, and absent credentials resolve to none —
+/// a dry-run mutation plans without them, while a read or a live
+/// mutation fails closed without them (see
+/// `ObsClient::try_change_state` and `accept_cleanup`).
 pub(crate) fn with_client<T>(
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
@@ -2079,28 +2080,7 @@ pub(crate) fn with_client<T>(
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
-    // With `--instance` the error propagates even in dry-run: the
-    // flagged instance's credentials are strict, and a dry run
-    // must not silently plan against an instance it cannot use.
-    let resolve = match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance(alias, &file_config.instances),
-        None => EnvObsAuth::credentials_for_url(&base, &base, &file_config.instances),
-    };
-    let credentials = match resolve {
-        Ok(credentials) => credentials,
-        Err(err) if !live && instance.is_none() => {
-            // The dry run prints the plan without credentials, but
-            // the failure must not be silent: the same credentials
-            // would fail a `--live` run, so the error goes on the
-            // debug channel and as a stderr warning.
-            debug.emit(&format!(
-                "ignoring credential resolution error in dry-run mode: {err}"
-            ));
-            eprintln!("warning: ignoring credential resolution error in dry-run mode: {err}");
-            Credentials::None
-        }
-        Err(err) => return Err(err),
-    };
+    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)
@@ -4060,7 +4040,7 @@ mod tests {
         let file = sample_file_args();
         let cves = parse_cves(&file);
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves),
+            file_request_text(Some("123"), None, None, &file, &cves, None),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
@@ -4069,7 +4049,8 @@ mod tests {
                 Some("122"),
                 Some(&["122".to_string()]),
                 &file,
-                &cves
+                &cves,
+                None
             ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122"
         );
@@ -4082,16 +4063,17 @@ mod tests {
                 None,
                 Some(&["122".to_string(), "121".to_string()]),
                 &file,
-                &cves
+                &cves,
+                None
             ),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122, 121"
         );
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves),
+            file_request_text(None, None, None, &file, &cves, None),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
-            file_request_text(None, Some("122"), None, &file, &cves),
+            file_request_text(None, Some("122"), None, &file, &cves, None),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) and supersede 122"
         );
         // The CVE ids belong to the new request: the parenthetical
@@ -4103,6 +4085,7 @@ mod tests {
             Some(&["122".to_string()]),
             &file,
             &cves,
+            None,
         );
         assert!(
             refiled.find("(CVE-2026-1234)").expect("CVE suffix present")
@@ -4119,7 +4102,7 @@ mod tests {
         };
         let lower_cves = parse_cves(&lower);
         assert!(
-            file_request_text(Some("123"), None, None, &lower, &lower_cves)
+            file_request_text(Some("123"), None, None, &lower, &lower_cves, None)
                 .contains("(CVE-2026-1234)"),
             "lowercase CVE must render normalized"
         );
@@ -4130,7 +4113,7 @@ mod tests {
             ..sample_file_args()
         };
         assert_eq!(
-            file_request_text(Some("123"), None, None, &plain, &[]),
+            file_request_text(Some("123"), None, None, &plain, &[], None),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo"
         );
         let two = FileArgs {
@@ -4139,10 +4122,46 @@ mod tests {
         };
         let two_cves = parse_cves(&two);
         assert!(
-            file_request_text(Some("123"), None, None, &two, &two_cves)
+            file_request_text(Some("123"), None, None, &two, &two_cves, None)
                 .ends_with("(CVE-2026-1234, CVE-2026-5678)"),
             "{}",
-            file_request_text(Some("123"), None, None, &two, &two_cves)
+            file_request_text(Some("123"), None, None, &two, &two_cves, None)
+        );
+    }
+
+    #[test]
+    fn file_request_text_names_a_skipped_freshness_check() {
+        // A live filing whose git-backed source could not be
+        // freshness-checked says so in the text as well as the
+        // payload; a filing with no freshness outcome says
+        // nothing.
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        assert_eq!(
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &file,
+                &cves,
+                Some(FreshnessOutcome::SkippedNoToken)
+            ),
+            "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea token configured)"
+        );
+        assert_eq!(
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &file,
+                &cves,
+                Some(FreshnessOutcome::SkippedNoClient)
+            ),
+            "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea client configured)"
+        );
+        assert_eq!(
+            file_request_text(Some("123"), None, None, &file, &cves, None),
+            "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
     }
 
@@ -4420,6 +4439,7 @@ mod tests {
         let value = file_request_json(Some("123"), Some(&filed), &file, &cves, None);
         assert_eq!(value["id"], json!(123));
         assert_eq!(value["superseded"], json!([122]));
+        assert_eq!(value["freshness"], "skipped_no_client");
         // No superseded requests: an empty array, not null — the
         // open requests were read and there were none.
         let empty = FiledRequest {
@@ -4431,6 +4451,10 @@ mod tests {
         assert_eq!(
             file_request_json(Some("123"), Some(&empty), &file, &cves, None)["superseded"],
             json!([])
+        );
+        assert_eq!(
+            file_request_json(Some("123"), Some(&empty), &file, &cves, None)["freshness"],
+            "skipped_no_client"
         );
         // A dry-run id of None reads as null, and so do the
         // superseded ids — the open requests are unknown there.
