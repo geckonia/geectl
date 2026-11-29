@@ -2837,7 +2837,7 @@ mod tests {
     use crate::http::HttpClient;
     use crate::local_build::RootMarker;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
-    use crate::obs::{parse_request, SrPayload};
+    use crate::obs::{parse_request, FreshnessOutcome, SrPayload};
     use crate::pull_request::{git_submit_parts, resolve_git_submit_target, SubmittedProvenance};
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -3616,6 +3616,7 @@ mod tests {
             reference: PullRequestRef::Obs(123),
             superseded: vec![PullRequestRef::Obs(122)],
             provenance: None,
+            freshness: Some(FreshnessOutcome::Checked),
         }
     }
 
@@ -3634,6 +3635,7 @@ mod tests {
                 base_branch: "main".to_string(),
                 instance: "https://src.opensuse.org".to_string(),
             }),
+            freshness: None,
         }
     }
 
