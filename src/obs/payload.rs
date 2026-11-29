@@ -1579,10 +1579,11 @@ pub trait ScmHead {
 }
 
 /// A lazy resolver for the expected head: resolving reads config,
-/// so it runs only after the source meta says `<scmsync>` — a
-/// malformed config fails only a git-backed filing. `None` means
-/// no reader is configured and the freshness check is off. The
-/// closure takes the scmsync URL and returns the head it names.
+/// so it runs only after the source is found git-backed (meta
+/// `<scmsync>` or `_scmsync.obsinfo` fallback) — a malformed
+/// config fails only a git-backed filing. `None` means no reader
+/// is configured and the freshness check is off. The closure
+/// takes the scmsync URL and returns the head it names.
 pub type ScmHeadResolver<'a> = dyn Fn(&str) -> Result<Option<String>, GeectlError> + 'a;
 
 /// Files a submit request through the OBS API, and refiles one over
@@ -1768,8 +1769,9 @@ impl<'a> SrFiling<'a> {
     }
 
     /// Wire the resolver the freshness check reads the expected
-    /// head through — lazily, only after the source meta says
-    /// `<scmsync>`. The caller builds no reader up front: a
+    /// head through — lazily, only after the source is found
+    /// git-backed (meta `<scmsync>` or `_scmsync.obsinfo`
+    /// fallback). The caller builds no reader up front: a
     /// malformed `gitea_url`/instance config must not fail an
     /// OBS-native filing that never reaches the SCM side. See
     /// [`SrFiling::check_source_freshness`].

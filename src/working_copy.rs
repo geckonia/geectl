@@ -1793,11 +1793,7 @@ pub fn checkout(
     } else {
         client.package_meta(project, package)?
     };
-    let scmsync = if client.has_auth() {
-        client.package_scmsync(meta.scmsync, project, package)?
-    } else {
-        client.package_scmsync_public(meta.scmsync, project, package)?
-    };
+    let scmsync = client.package_scmsync(meta.scmsync, project, package)?;
     if let Some(spec) = rev {
         match (spec, &scmsync) {
             (RevisionSpec::Sha(_), None) => {
@@ -2396,13 +2392,9 @@ fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, 
     // exist, like the checkout does — otherwise a hidden checkout
     // could never update. Without credentials the public read
     // stays, so credential-free updates are unchanged.
-    let Some((url, Some(body))) = (if client.has_auth() {
+    let Some((url, Some(body))) =
         client.package_scmsync_with_obsinfo(None, &wc.project, &wc.package)?
-    } else {
-        client
-            .scmsync_url_from_obsinfo_public(&wc.project, &wc.package)?
-            .map(|(url, body)| (url, Some(body)))
-    }) else {
+    else {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(

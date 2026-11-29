@@ -962,12 +962,13 @@ fn submit(
             // this call only validates.
             let _ = crate::pull_request::obs_submit_target(&wc, &filing)?;
             // The freshness check's expected head resolves lazily,
-            // live-only, after the source meta says `<scmsync>`: a
-            // dry-run plan reads nothing, so no resolver is wired
-            // there; live, the filing path resolves the head through
-            // the resolver, so a malformed `gitea_url` / instance
-            // config never fails an OBS-native filing that never
-            // reaches Gitea.
+            // live-only, after the source is found git-backed (meta
+            // `<scmsync>` or `_scmsync.obsinfo` fallback): a dry-run
+            // plan reads nothing, so no resolver is wired there;
+            // live, the filing path resolves the head through the
+            // resolver, so a malformed `gitea_url` / instance config
+            // never fails an OBS-native filing that never reaches
+            // Gitea.
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
             with_obs(debug, live, instance, |obs| {

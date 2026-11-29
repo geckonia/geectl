@@ -1281,8 +1281,9 @@ fn file_request(
     }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     // The freshness check's expected head resolves lazily,
-    // live-only, after the source meta says `<scmsync>`: a dry-run
-    // plan reads nothing, so no resolver is wired there; live, the
+    // live-only, after the source is found git-backed (meta
+    // `<scmsync>` or `_scmsync.obsinfo` fallback): a dry-run plan
+    // reads nothing, so no resolver is wired there; live, the
     // filing path resolves the head through the resolver, so a
     // malformed `gitea_url` / instance config never fails an
     // OBS-native filing that never reaches Gitea.

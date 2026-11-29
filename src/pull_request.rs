@@ -998,8 +998,9 @@ impl<'a> PullRequestClient<'a> {
     }
 
     /// Wire the resolver the OBS-arm filing path reads the expected
-    /// head through — lazily, only after the source meta says
-    /// `<scmsync>`. See [`SrFiling::with_scm_head_resolver`].
+    /// head through — lazily, only after the source is found
+    /// git-backed (meta `<scmsync>` or `_scmsync.obsinfo`
+    /// fallback). See [`SrFiling::with_scm_head_resolver`].
     pub fn with_scm_head_resolver(mut self, resolver: Option<&'a ScmHeadResolver<'a>>) -> Self {
         self.scm_head_resolver = resolver;
         self
@@ -2745,7 +2746,8 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// alone, so its hits verify by owner/repo only — the same
 /// owner/repo on another Gitea host would match and forward to
 /// the wrong project, so the host must match the repo URL's host
-/// too. A hit with no branch named tracks the repo's default
+/// too, case-insensitively: DNS names do not differ by case. A hit
+/// with no branch named tracks the repo's default
 /// branch; a hit whose fragment pins a commit still tracks the
 /// branch its `trackingbranch` names, or the default branch when
 /// no tracking branch is named. No hit is `None` (nothing to
@@ -2753,7 +2755,11 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// forward must not guess which one the merge targeted. A hit
 /// whose scmsync does not parse is skipped, not an error: it
 /// cannot be verified as this repo, and the search prefix alone
-/// does not prove it is.
+/// does not prove it is. A hit whose `_scmsync.obsinfo` is present
+/// but unusable is skipped the same way: it cannot be verified as
+/// this repo either, and one malformed record must not abort the
+/// forward for the other hits. Any other read error aborts the
+/// forward.
 fn resolve_forward_package(
     obs: &ObsClient,
     repo_url: &str,
@@ -2784,12 +2790,13 @@ fn resolve_forward_package(
     // search term names the host. The same owner/repo on another
     // Gitea host (or a test instance) would match and forward to
     // the wrong project, so the host must match the PR's repo
-    // host too, normalized the way the parse normalizes it.
+    // host too, case-insensitively: DNS names do not differ by
+    // case.
     let mut matched: Vec<(String, String)> = Vec::new();
     for candidate in &candidates {
         let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
         let Some(scmsync) =
-            obs.package_scmsync(meta.scmsync, &candidate.project, &candidate.name)?
+            obs.package_scmsync_for_forward(meta.scmsync, &candidate.project, &candidate.name)?
         else {
             continue;
         };
@@ -2799,7 +2806,7 @@ fn resolve_forward_package(
         if parsed.owner != owner || parsed.repo != repo {
             continue;
         }
-        if parsed.authority != expected_authority {
+        if !parsed.authority.eq_ignore_ascii_case(&expected_authority) {
             continue;
         }
         if !scmsync_branch_matches(&parsed, branch, default_branch) {
@@ -7346,7 +7353,12 @@ please fix this</comment></comments>"#,
         // The live libstrophe shape: `openSUSE:Factory/libstrophe`
         // carries no `<scmsync>` in meta, so the scmsync-prefix
         // search answers empty — the name arm finds it, and the
-        // obsinfo fallback verifies repo and branch.
+        // obsinfo fallback verifies repo and branch. The obsinfo
+        // revision pins the synced commit, the live shape, so the
+        // test covers the pinned forward path. The branch pair is
+        // `factory`/`factory`, so only the pin arm matches: a
+        // `revision: main` fixture would name the branch `main`
+        // and fail to resolve.
         const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
         let http = FakeHttp::new()
             .with_get(
@@ -7364,7 +7376,7 @@ please fix this</comment></comments>"#,
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
                 &format!(
-                    "mtime: 1774534342\ncommit: {SHA}\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: main\n"
+                    "mtime: 1774534342\ncommit: {SHA}\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: {SHA}\n"
                 ),
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -7374,8 +7386,8 @@ please fix this</comment></comments>"#,
                 "https://src.opensuse.org/xmpp/libstrophe",
                 "xmpp",
                 "libstrophe",
-                "main",
-                "main",
+                "factory",
+                "factory",
             )
             .unwrap(),
             Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
@@ -7421,6 +7433,126 @@ please fix this</comment></comments>"#,
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\nurl: https://code.opensuse.org/xmpp/libstrophe\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_matches_the_same_repo_host_case_insensitively() {
+        // DNS names do not differ by case: an obsinfo URL whose
+        // host differs only in case still names the PR's repo.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\nurl: https://SRC.OPENSUSE.ORG/xmpp/libstrophe\nrevision: main\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+            )
+            .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_skips_a_hit_with_an_unusable_obsinfo() {
+        // A present-but-unusable obsinfo leaves the hit
+        // unverifiable, so the loop skips it and resolves to the
+        // healthy hit instead of aborting the forward.
+        const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"2\"><package name=\"libstrophe\" project=\"home:alice\"><title>libstrophe</title></package><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/libstrophe/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\nurl: https://src.opensuse.org/xmpp/libstrophe\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {SHA}\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: {SHA}\n"
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "https://src.opensuse.org/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+            )
+            .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_skips_the_only_hit_with_an_unusable_obsinfo() {
+        // The only hit is unverifiable, so the forward resolves
+        // to nothing — it does not abort with a server error.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"home:alice\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/libstrophe/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\nurl: https://src.opensuse.org/xmpp/libstrophe\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
