@@ -65,16 +65,21 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
 }
 
 /// Whether the leaf uses OBS credentials: `pull` and `checkout`
-/// read authed routes, `commit` mutates; the rest read public
-/// routes. Mode-independent — the leaf, not the mode, decides.
-/// The single source of truth for the credential wiring, pinned
-/// by the `leaf_credential_wiring` test; read only through
-/// `obs_client`, which is the single choke point. Credentials
-/// resolve for every leaf (see `obs_client`): a half-configured,
-/// conflicting, or malformed set fails fast even for a leaf that
-/// plans without them; an absent alias resolves to none.
-fn needs_obs_credentials(leaf: &str) -> bool {
-    matches!(leaf, "pull" | "checkout" | "commit")
+/// read authed routes, `commit` mutates, but only when live — a
+/// dry-run commit plans against public routes and local git reads,
+/// like the rest; the rest read public routes. The single source
+/// of truth for the credential wiring, pinned by the
+/// `leaf_credential_wiring` test; read only through `obs_client`,
+/// which is the single choke point. Credentials resolve for every
+/// leaf (see `obs_client`): a half-configured, conflicting, or
+/// malformed set fails fast even for a leaf that plans without
+/// them; an absent alias resolves to none.
+fn needs_obs_credentials(leaf: &str, live: bool) -> bool {
+    match leaf {
+        "pull" | "checkout" => true,
+        "commit" => live,
+        _ => false,
+    }
 }
 
 /// An OBS client on `http`: the endpoint's credentials,
@@ -88,24 +93,18 @@ fn needs_obs_credentials(leaf: &str) -> bool {
 /// Whether any OBS credential variable is set for the alias: the
 /// absent-vs-misconfigured split for `obs_client` — nothing set
 /// is absent, anything set resolves strictly.
-fn obs_alias_configured(alias: &str) -> bool {
-    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-        crate::auth::obs_alias_vars(alias);
-    [
-        &username_var,
-        &password_var,
-        &password_file_var,
-        &apikey_var,
-        &apikey_file_var,
-    ]
-    .iter()
-    .any(|var| std::env::var_os(var).is_some())
+fn obs_alias_configured(alias: &str) -> Result<bool, GeectlError> {
+    // Snapshot-based, like the resolver: a half-configured `.env`
+    // set reads as present (and fails fast), never as absent, and
+    // a non-UTF-8 value fails here as it would in resolution.
+    crate::auth::EnvObsAuth::obs_instance_has_any_credential(alias)
 }
 
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     endpoints: &Endpoints,
     leaf: &str,
+    live: bool,
     debug: &Debug,
 ) -> Result<ObsClient<'a>, GeectlError> {
     // With `--instance` the flagged instance's credentials
@@ -115,17 +114,19 @@ fn obs_client<'a>(
     // credentials, instead of failing the call on a credential
     // it would throw away. A half-configured, conflicting, or
     // malformed set still fails fast here, in dry-run too.
+    let alias_configured = match endpoints.instance.as_deref() {
+        Some(alias) => obs_alias_configured(alias)?,
+        None => false,
+    };
     let resolved = match endpoints.instance.as_deref() {
-        Some(alias) if !needs_obs_credentials(leaf) && !obs_alias_configured(alias) => {
-            Credentials::None
-        }
+        Some(_) if !needs_obs_credentials(leaf, live) && !alias_configured => Credentials::None,
         _ => EnvObsAuth::credentials_for_call(
             &endpoints.obs_base,
             endpoints.instance.as_deref(),
             &endpoints.instances,
         )?,
     };
-    let credentials = if needs_obs_credentials(leaf) {
+    let credentials = if needs_obs_credentials(leaf, live) {
         resolved
     } else {
         Credentials::None
@@ -167,11 +168,7 @@ fn gitea_auth(
             // resolves to none. A set-but-broken configuration
             // still fails fast through the strict resolver, in
             // both modes.
-            let (token_var, token_file_var) = crate::auth::gitea_alias_vars(alias);
-            if !live
-                && std::env::var_os(&token_var).is_none()
-                && std::env::var_os(&token_file_var).is_none()
-            {
+            if !live && !crate::auth::EnvGiteaAuth::gitea_instance_has_any_token(alias)? {
                 Credentials::None
             } else {
                 EnvGiteaAuth::credentials_for_instance(alias, &endpoints.instances)?
@@ -309,7 +306,7 @@ pub fn checkout(
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "checkout", debug)?;
+    let client = obs_client(&http, &endpoints, "checkout", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     // The Gitea token resolves for the plan too: in dry-run an
     // absent token is none, a malformed one fails fast; live, a
@@ -509,7 +506,7 @@ pub fn checkout_pr(
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let dir = current_dir()?;
     if live {
-        let obs = obs_client(&http, &endpoints, "checkout-pr", debug)?;
+        let obs = obs_client(&http, &endpoints, "checkout-pr", live, debug)?;
         let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
         // A live checkout-pr clones: resolving the Gitea token
         // here is live-only — the dry-run plan resolves nothing,
@@ -645,7 +642,7 @@ pub fn update(
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "update", debug)?;
+    let client = obs_client(&http, &endpoints, "update", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     // The Gitea token resolves for the plan too: in dry-run an
     // absent token is none, a malformed one fails fast; live, a
@@ -772,7 +769,7 @@ pub fn diff(debug: &Debug, instance: Option<&str>) -> Result<(Value, String), Ge
     let (diff, note) = if working_copy::is_linked(&wc)? {
         let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
         let endpoints = endpoints(instance)?;
-        let client = obs_client(&http, &endpoints, "diff", debug)?;
+        let client = obs_client(&http, &endpoints, "diff", false, debug)?;
         working_copy::diff(&wc, Some(&client))?
     } else {
         working_copy::diff(&wc, None)?
@@ -930,7 +927,7 @@ pub fn commit(
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "commit", debug)?;
+    let client = obs_client(&http, &endpoints, "commit", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     // The Gitea token resolves for the plan too: in dry-run an
     // absent token is none, a malformed one fails fast; live, a
@@ -1018,7 +1015,7 @@ pub fn pull(
     // `pull` resolves credentials even in dry-run (see
     // `obs_client`): its plan reads the authed expanded routes,
     // and the plan is read-only.
-    let client = obs_client(&http, &endpoints, "pull", debug)?;
+    let client = obs_client(&http, &endpoints, "pull", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let mut wc = open_working_copy(live, Some(&client))?;
     let report = working_copy::pull(&mut wc, &client, &dry_run)?;
@@ -1483,26 +1480,35 @@ mod tests {
                 build_cache_cap_gib: None,
             },
         };
-        let client = obs_client(&http, &endpoints, "diff", &Debug::disabled()).unwrap();
+        let client = obs_client(&http, &endpoints, "diff", false, &Debug::disabled()).unwrap();
         assert_eq!(client.base, "https://api.example.org");
     }
 
     #[test]
     fn leaf_credential_wiring_pins_which_leaves_need_credentials() {
-        // `pull`, `checkout` and `commit` need OBS credentials;
-        // the rest read public routes. The wiring is
-        // mode-independent: the leaf, not the mode, decides.
-        for leaf in ["pull", "checkout", "commit"] {
-            assert!(needs_obs_credentials(leaf));
+        // `pull` and `checkout` need OBS credentials in both
+        // modes; `commit` only when live — a dry-run commit plans
+        // against public routes and local git reads; the rest read
+        // public routes.
+        for leaf in ["pull", "checkout"] {
+            assert!(needs_obs_credentials(leaf, true));
+            assert!(needs_obs_credentials(leaf, false));
         }
+        assert!(needs_obs_credentials("commit", true));
+        assert!(!needs_obs_credentials("commit", false));
         for leaf in ["update", "status", "diff", "checkout-pr"] {
-            assert!(!needs_obs_credentials(leaf));
+            assert!(!needs_obs_credentials(leaf, true));
+            assert!(!needs_obs_credentials(leaf, false));
         }
     }
 
     #[test]
-    fn obs_client_resolves_credentials_in_dry_run_for_checkout_pull_and_commit() {
-        // `checkout`, `pull` and `commit` resolve OBS credentials even in dry-run; `diff` reads public routes only.
+    fn obs_client_resolves_credentials_in_dry_run_for_checkout_and_pull_but_commit_only_when_live()
+    {
+        // `checkout` and `pull` resolve OBS credentials even in
+        // dry-run; `commit` only when live — a dry-run commit plans
+        // against public routes and local git reads; `diff` reads
+        // public routes only.
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
@@ -1526,19 +1532,35 @@ mod tests {
             },
         };
         assert!(
-            obs_client(&http, &endpoints, "checkout", &Debug::disabled())
+            obs_client(&http, &endpoints, "checkout", false, &Debug::disabled())
                 .unwrap()
                 .has_auth()
         );
-        assert!(obs_client(&http, &endpoints, "pull", &Debug::disabled())
-            .unwrap()
-            .has_auth());
-        assert!(obs_client(&http, &endpoints, "commit", &Debug::disabled())
-            .unwrap()
-            .has_auth());
-        assert!(!obs_client(&http, &endpoints, "diff", &Debug::disabled())
-            .unwrap()
-            .has_auth());
+        assert!(
+            obs_client(&http, &endpoints, "pull", false, &Debug::disabled())
+                .unwrap()
+                .has_auth()
+        );
+        assert!(
+            !obs_client(&http, &endpoints, "commit", false, &Debug::disabled())
+                .unwrap()
+                .has_auth()
+        );
+        assert!(
+            obs_client(&http, &endpoints, "commit", true, &Debug::disabled())
+                .unwrap()
+                .has_auth()
+        );
+        assert!(
+            !obs_client(&http, &endpoints, "diff", false, &Debug::disabled())
+                .unwrap()
+                .has_auth()
+        );
+        assert!(
+            !obs_client(&http, &endpoints, "diff", true, &Debug::disabled())
+                .unwrap()
+                .has_auth()
+        );
     }
 
     #[test]
@@ -1568,11 +1590,67 @@ mod tests {
             },
         };
         for leaf in ["checkout", "pull", "commit", "diff"] {
-            match obs_client(&http, &endpoints, leaf, &Debug::disabled()) {
+            match obs_client(&http, &endpoints, leaf, false, &Debug::disabled()) {
                 Ok(_) => panic!("{leaf} resolved with half-configured credentials"),
                 Err(err) => assert_eq!(err.kind(), ErrorKind::ConfigError),
             }
         }
+    }
+
+    #[test]
+    fn obs_client_dry_run_commit_with_absent_instance_alias_plans_without_credentials() {
+        // A dry-run commit with `--instance` and no variables set
+        // for the alias plans with none: the plan reads public
+        // routes and local git only. Live, the same absence fails
+        // closed instead of planning anonymously.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
+        let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _alias_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
+        let _alias_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
+        let _alias_api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
+        let _alias_api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
+        let _alias_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        let http = FakeHttp::new();
+        let endpoints = Endpoints {
+            obs_base: "https://api.example.org".to_string(),
+            instances: vec![("example".to_string(), "https://api.example.org".to_string())],
+            instance: Some("example".to_string()),
+            config: config::Config {
+                obs_url: None,
+                gitea_url: None,
+                format: None,
+                identity: None,
+                instances: vec![],
+                build_cache_dir: None,
+                build_cache_cap_gib: None,
+            },
+        };
+        let planned = obs_client(&http, &endpoints, "commit", false, &Debug::disabled()).unwrap();
+        assert!(!planned.has_auth());
+        match obs_client(&http, &endpoints, "commit", true, &Debug::disabled()) {
+            Err(err) => assert_eq!(err.kind(), ErrorKind::ConfigError),
+            Ok(_) => panic!("live commit with no alias credentials must fail closed"),
+        }
+    }
+
+    #[test]
+    fn obs_alias_configured_reads_the_alias_variables() {
+        // The presence check sees what the resolver sees: any one
+        // alias variable set reads as configured, none set reads
+        // as absent.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
+        let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
+        let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
+        let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
+        let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        assert!(!obs_alias_configured("example").unwrap());
+        let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
+        assert!(obs_alias_configured("example").unwrap());
     }
 
     #[test]

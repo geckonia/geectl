@@ -887,8 +887,15 @@ pub fn run_remote(
     // `auth::resolve_for_call`): a half-configured, conflicting, or
     // malformed set fails fast here. The command decides only
     // whether the resolved credentials are used — public reads and
-    // dry-run mutations plan without them.
-    let resolved = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+    // dry-run mutations plan without them. With `--instance` and
+    // nothing set for the alias at all, the resolve is skipped:
+    // absent is not misconfigured, and the read or plan proceeds
+    // with none instead of failing the call on a credential it
+    // would throw away.
+    let resolved = match instance {
+        Some(alias) if !EnvObsAuth::obs_instance_has_any_credential(alias)? => Credentials::None,
+        _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
+    };
     let credentials = match &command {
         RemoteCommand::Cat { .. }
         | RemoteCommand::Download { .. }

@@ -336,17 +336,30 @@ pub fn run_local_build(
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
     let obs_url = config::obs_base_url(instance, &file_config)?;
-    // Credentials resolve for the build leaf, the same in dry-run
-    // and live (see `auth::resolve_for_call`): a half-configured,
-    // conflicting, or malformed set fails fast here, in dry-run
-    // too — the mode-independence table pins it. Only a live build
-    // uses them (it fetches buildinfo/buildconfig then); its dry
-    // run touches nothing. The service leaves make no server calls
-    // and resolve nothing. With `--instance` the credentials
-    // resolve strictly from the alias's own variables.
+    // Credentials resolve for the build leaf (see
+    // `auth::resolve_for_call`): a half-configured, conflicting,
+    // or malformed set fails fast here, in dry-run too. Only a
+    // live build uses them (it fetches buildinfo/buildconfig
+    // then); its dry run touches nothing, so a dry-run build
+    // with no credentials for the alias resolves to none instead
+    // of failing the call. The service leaves make no server
+    // calls and resolve nothing. With `--instance` the
+    // credentials resolve strictly from the alias's own
+    // variables.
     let resolved = match &command {
-        LocalBuildCommand::Build { .. } => {
+        LocalBuildCommand::Build { .. } if live => {
             EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?
+        }
+        LocalBuildCommand::Build { .. } => {
+            // A dry-run build fetches nothing: missing credentials
+            // must not gate it. Half-set or malformed still fails
+            // fast — only a wholly absent alias resolves to none.
+            match instance {
+                Some(alias) if !EnvObsAuth::obs_instance_has_any_credential(alias)? => {
+                    Credentials::None
+                }
+                _ => EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?,
+            }
         }
         _ => Credentials::None,
     };

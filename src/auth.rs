@@ -1845,6 +1845,17 @@ impl EnvGiteaAuth {
         )
     }
 
+    /// Whether any token variable is set for one named instance
+    /// from the process environment — the `--instance` presence
+    /// check. Snapshot-based, like the OBS side: `.env`-merged
+    /// values count as set, and a non-UTF-8 value fails here as
+    /// it would in resolution.
+    pub fn gitea_instance_has_any_token(alias: &str) -> Result<bool, GeectlError> {
+        let (token_var, token_file_var) = gitea_alias_vars(alias);
+        let env = snapshot_env(&[&token_var, &token_file_var])?;
+        Ok(env.get(&token_var).is_some() || env.get(&token_file_var).is_some())
+    }
+
     /// Gitea credentials strictly for one named instance from the
     /// process environment — the `--instance` path. See
     /// [`resolve_gitea_for_instance`]: only the alias's own variables

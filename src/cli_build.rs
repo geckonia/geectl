@@ -574,13 +574,15 @@ pub fn run_build(
     };
     // Credentials resolve once, the same in dry-run and live (see
     // `auth::resolve_for_call`): a half-configured, conflicting, or
-    // malformed set fails fast here — except for `results
-    // --all-instances`, which resolves per instance inside the
-    // merged read, so a half-set pair for one instance surfaces
-    // as that instance's error instead of failing the run before
-    // the other instances are read.
+    // malformed set fails fast here — except for `list-repositories`
+    // (a public read, resolved never) and `results --all-instances`,
+    // which resolves per instance inside the merged read, so a
+    // half-set pair for one instance surfaces as that instance's
+    // error instead of failing the run before the other instances
+    // are read.
     let resolved = match &command {
-        BuildCommand::Results {
+        BuildCommand::ListRepositories { .. }
+        | BuildCommand::Results {
             all_instances: true,
             ..
         } => Credentials::None,

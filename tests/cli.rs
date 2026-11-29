@@ -10627,6 +10627,45 @@ fn build_download_binary_refuses_an_existing_destination_before_downloading() {
 }
 
 #[test]
+fn remote_public_read_with_absent_instance_alias_plans_without_credentials() {
+    // With `--instance` and no variables set for the alias, a
+    // public read plans with none instead of failing the call on
+    // a credential it would throw away.
+    let addr = serve_once("<directory><entry name=\"curl\"/><entry name=\"vim\"/></directory>");
+    let dir = TempDir::new();
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        format!("[instances]\nexample = \"http://{addr}\"\n"),
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "remote",
+            "list-packages",
+            "openSUSE:Factory",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["packages"], serde_json::json!(["curl", "vim"]));
+}
+
+#[test]
 fn build_list_repositories_needs_no_credentials() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -10645,19 +10684,24 @@ fn build_list_repositories_needs_no_credentials() {
 }
 
 #[test]
-fn build_list_repositories_fails_with_config_error() {
-    // Credentials resolve the same in dry-run and live: a
-    // half-configured set fails fast before any work.
+fn build_list_repositories_ignores_half_configured_credentials() {
+    // `list-repositories` is a public read and never resolves
+    // credentials: a half-configured set must not fail it.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["build", "list-repositories", "openSUSE:Factory"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    // Whatever the outcome (success, or a network / server failure
+    // in a sandbox without OBS access), it must not be the
+    // ConfigError the credentialed reads fail with.
+    assert_ne!(out.status.code(), Some(9));
+    if !out.status.success() {
+        let value: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_ne!(value["error"]["code"], "config_error");
+    }
 }
 #[test]
 fn build_rebuild_restart_abort_dry_run_fails_with_config_error() {
@@ -10886,6 +10930,53 @@ fn docs_carry_no_verbatim_help_output() {
                 path.display()
             );
         }
+    }
+}
+
+#[test]
+fn local_build_dry_run_build_with_absent_instance_alias_plans_without_credentials() {
+    // A dry-run build fetches nothing: with `--instance` and no
+    // variables set for the alias, it plans instead of failing
+    // the call on a credential it would throw away.
+    let dir = TempDir::new();
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[instances]\nexample = \"https://api.opensuse.org\"\n",
+    )
+    .unwrap();
+    let src = dir.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "local-build",
+            "build",
+            src.to_str().unwrap(),
+            "--project",
+            "home:alice",
+            "--repository",
+            "standard",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    // Whatever the outcome (a plan, or a later failure on the
+    // empty source directory), it must not be the ConfigError the
+    // credential resolution fails with. The error envelope is the
+    // last stderr line: a  line precedes it.
+    assert_ne!(out.status.code(), Some(9));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let value: serde_json::Value =
+            serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        assert_ne!(value["error"]["code"], "config_error");
     }
 }
 
