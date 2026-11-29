@@ -13024,6 +13024,103 @@ fn changelog_identity_instance_flag_never_borrows_the_plain_obs_credentials() {
 }
 
 #[test]
+fn config_show_instance_flag_with_plain_credentials_reports_obs_error() {
+    // The show peeks at the OBS level without the network:
+    // plain credentials are set elsewhere, so the alias with no
+    // token is a misconfiguration — the level reports `obs
+    // (error)`, like `generate` fails closed, instead of falling
+    // through to git.
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&pkg)
+        .output()
+        .unwrap();
+    for (key, value) in [
+        ("user.name", "Git Author"),
+        ("user.email", "git@example.com"),
+    ] {
+        std::process::Command::new("git")
+            .args(["config", "--local", key, value])
+            .current_dir(&pkg)
+            .output()
+            .unwrap();
+    }
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://api.opensuse.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_OBS_USERNAME", "plain-user")
+        .env("GEECTL_OBS_PASSWORD", "plain-secret")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert!(value["identity"].is_null());
+    assert_eq!(value["identity_source"], "obs (error)");
+}
+
+#[test]
+fn config_show_instance_flag_without_any_credential_falls_through_to_git_identity() {
+    // The same peek with nothing configured anywhere: the alias
+    // reads as not configured, so the level falls through to
+    // git. (`config_show_reports_the_git_identity_level` covers
+    // the same fall-through without the flag.)
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&pkg)
+        .output()
+        .unwrap();
+    for (key, value) in [
+        ("user.name", "Git Author"),
+        ("user.email", "git@example.com"),
+    ] {
+        std::process::Command::new("git")
+            .args(["config", "--local", key, value])
+            .current_dir(&pkg)
+            .output()
+            .unwrap();
+    }
+    write_instances_config(
+        &dir,
+        "[instances]
+example = \"https://api.opensuse.org\"
+",
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "config", "show"])
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["identity"], "Git Author <git@example.com>");
+    assert_eq!(value["identity_source"], "git");
+}
+
+#[test]
 fn changelog_generate_message_hotfix_skips_news() {
     // The hotfix shape with upstream NEWS: the version is
     // unchanged, so no NEWS is extracted — no highlights slot, no
