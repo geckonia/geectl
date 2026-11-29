@@ -1898,10 +1898,8 @@ impl EnvObsAuth {
     /// from the process environment — the `--instance` presence
     /// check (see [`obs_instance_vars_set`]). The alias variables
     /// are the same variable set [`credentials_for_instance`]
-    /// resolves, snapshotted again for this check. Callers that
-    /// fall through when nothing is set (the changelog identity
-    /// chain) use this; the resolver itself still fails closed on
-    /// a missing credential.
+    /// resolves, snapshotted again for this check. The resolver
+    /// itself still fails closed on a missing credential.
     pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
         let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
             obs_alias_vars(alias);
