@@ -85,8 +85,13 @@ Every error geectl can produce is defined in one place: `ErrorKind`, with
 a stable code, a human message, a remediation, and an exit code per kind.
 `GeectlError` is a kind plus the context of the instance (what resource,
 what request) — the kind is the match key. An instance may also carry its
-own remediation, which replaces the kind's generic remediation in both
-renderings — one authoritative hint, never both.
+own remediation, attached with `with_remediation` (`with_remediation_opt`
+for the `Option` form) and kept across re-wraps by `with_context`: a
+refusal that names the exact command that unblocks it, for example.
+The override replaces the kind's generic remediation in both renderings:
+`remediation()` returns the instance's when one is set, else the kind's,
+so JSON carries one `remediation` field and text prints one `remediation:`
+line — one authoritative hint, never the generic alongside the override.
 
 Rules:
 
