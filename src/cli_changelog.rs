@@ -407,8 +407,14 @@ pub(crate) fn resolve_identity_with_source(
         },
         None => return Ok((None, "obs (unresolved)")),
     }
-    if let Some(identity) = crate::working_copy::git_identity(dir)? {
-        return Ok((Some(identity.format()), "git"));
+    match crate::working_copy::git_identity(dir) {
+        Ok(Some(identity)) => return Ok((Some(identity.format()), "git")),
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!(
+                "warning: the git identity lookup failed ({err}); no identity resolved"
+            );
+        }
     }
     Ok((None, "none"))
 }
