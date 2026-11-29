@@ -6851,6 +6851,17 @@ fn explicit_origin_error(err: GeectlError) -> GeectlError {
 /// actually names — except when the target was explicit: `--repo`
 /// was already passed, so the remedy there names the parent rule
 /// instead, and a parentless origin names branching first.
+/// The token error for a submit-target verification read that
+/// 404s without a token: an anonymous read 404s for a private
+/// repository too, so the 404 cannot say the origin is not a fork
+/// or the base does not exist — only that the check needs a token.
+fn unverifiable_without_token() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        "cannot verify the submit target without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",
+    )
+}
+
 fn verify_git_submit_target(
     wc: &WorkingCopy,
     target: &GitTargetVerification,
@@ -6872,7 +6883,13 @@ fn verify_git_submit_target(
     {
         verify_git_submit_fork(wc, target, &expected)?;
     } else {
-        let origin = target.client.repo_get(&origin_owner, &origin_repo)?;
+        let origin = match target.client.repo_get(&origin_owner, &origin_repo) {
+            Ok(origin) => origin,
+            Err(err) if err.kind() == ErrorKind::NotFound && !target.client.has_auth() => {
+                return Err(unverifiable_without_token());
+            }
+            Err(err) => return Err(err),
+        };
         let parent = origin.parent.as_ref().ok_or_else(|| {
             if target.repo_explicit {
                 GeectlError::new(
@@ -6904,6 +6921,9 @@ fn verify_git_submit_target(
         .branch_get(target.owner, target.repo, target.base)
     {
         Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound && !target.client.has_auth() => {
+            Err(unverifiable_without_token())
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -6928,7 +6948,13 @@ fn verify_git_submit_fork(
     expected: &str,
 ) -> Result<(), GeectlError> {
     let (fork_owner, fork_repo) = fork_repo(wc, target.instance_url)?;
-    let fork = target.client.repo_get(&fork_owner, &fork_repo)?;
+    let fork = match target.client.repo_get(&fork_owner, &fork_repo) {
+        Ok(fork) => fork,
+        Err(err) if err.kind() == ErrorKind::NotFound && !target.client.has_auth() => {
+            return Err(unverifiable_without_token());
+        }
+        Err(err) => return Err(err),
+    };
     let parent = fork.parent.as_ref().ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
@@ -21622,6 +21648,33 @@ mod tests {
             repo_explicit: false,
         };
         assert!(refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).is_ok());
+    }
+
+    #[test]
+    fn refuse_not_submittable_git_without_a_token_fails_closed_on_a_private_origin() {
+        // A planning client reads anonymously: a 404 on the origin
+        // cannot say the origin is not a fork — the origin may be
+        // private — so the verification fails closed naming the
+        // missing token instead of reporting the fork away.
+        let dir = TempDirGuard::new("submit-git-private-origin");
+        let wc = git_submit_checkout(&dir);
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let target = GitTargetVerification {
+            client: &gitea,
+            instance_url: "https://src.opensuse.org",
+            owner: "pool",
+            repo: "foo",
+            base: "main",
+            repo_explicit: false,
+        };
+        let err =
+            refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("Gitea token"), "err: {err}");
     }
 
     #[test]
