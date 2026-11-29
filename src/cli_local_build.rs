@@ -336,18 +336,36 @@ pub fn run_local_build(
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
     let obs_url = config::obs_base_url(instance, &file_config)?;
-    // Credentials resolve per command: the service leaves make no
-    // server calls, so none resolve there — a half-set credential
-    // env must not break a local run. The build leaf fetches
-    // buildinfo/buildconfig on a live run, so it resolves the
-    // endpoint's credentials; its dry run touches nothing and
-    // resolves none. With `--instance` the build leaf resolves
-    // strictly from the alias's own variables.
+    // Credentials resolve for the build leaf (see
+    // `auth::resolve_for_call`): a half-configured, conflicting,
+    // or malformed set fails fast here, in dry-run too. Only a
+    // live build uses them (it fetches buildinfo/buildconfig
+    // then); its dry run touches nothing, so a dry-run build
+    // with no credentials for the alias resolves to none instead
+    // of failing the call. The service leaves make no server
+    // calls and resolve nothing. With `--instance` the
+    // credentials resolve strictly from the alias's own
+    // variables.
+    let resolved = match &command {
+        LocalBuildCommand::Build { .. } if live => {
+            EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?
+        }
+        LocalBuildCommand::Build { .. } => {
+            // A dry-run build fetches nothing: missing credentials
+            // must not gate it. Half-set or malformed still fails
+            // fast — only no credential configured anywhere
+            // resolves to none.
+            match instance {
+                Some(_) if !EnvObsAuth::obs_has_any_credential(&file_config.instances)? => {
+                    Credentials::None
+                }
+                _ => EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?,
+            }
+        }
+        _ => Credentials::None,
+    };
     let credentials = match &command {
-        LocalBuildCommand::Build { .. } if live => match instance {
-            Some(alias) => EnvObsAuth::credentials_for_instance(alias, &file_config.instances)?,
-            None => EnvObsAuth::credentials_for_url(&obs_url, &obs_url, &file_config.instances)?,
-        },
+        LocalBuildCommand::Build { .. } if live => resolved,
         _ => Credentials::None,
     };
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
