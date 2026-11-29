@@ -329,6 +329,7 @@ without evaluating trust.
 - `geectl gitea branch-get <OWNER> <REPO> <BRANCH>` — Show one branch: name, head commit, protection.
 - `geectl gitea branch-head <OWNER> <REPO> <BRANCH>` — Print the head commit SHA of a branch.
 - `geectl gitea raw-file <OWNER> <REPO> <PATH>` — Print one file from a repository verbatim; key flags: --ref <REF>
+- `geectl gitea repo-tree <OWNER> <REPO> <SHA>` — List a repository tree: the entries at a commit or tree SHA, and the tree's own SHA; key flags: --recursive
 - `geectl gitea commit-statuses <OWNER> <REPO> <SHA>` — List a commit's statuses: the CI states reported for that commit.
 - `geectl gitea maintainers <OWNER> <REPO>` — Show the maintainers recorded in a git project's `_maintainership.json`: the project maintainers and the per-package maintainers.
 - `geectl gitea team-list --org <ORG>` — List the teams of an organization: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members.
@@ -445,6 +446,7 @@ geectl gitea repo-get pool systemd
 geectl gitea repo-search geectl
 geectl gitea branch-head pool systemd factory
 geectl gitea raw-file pool systemd .obs
+geectl gitea repo-tree pool systemd 0123456789abcdef0123456789abcdef01234567 --recursive
 geectl gitea commit-statuses pool systemd 0123456789abcdef0123456789abcdef01234567
 geectl gitea maintainers pool systemd
 geectl gitea team-list --org pool

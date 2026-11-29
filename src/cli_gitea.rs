@@ -48,7 +48,8 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
     ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
-    GiteaTeam, GiteaUser, MaintainerInfo, Maintainership, RepoCreateOptions,
+    GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership,
+    RepoCreateOptions,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
@@ -150,6 +151,22 @@ pub enum GiteaCommand {
         /// The branch, tag, or commit to read from; the default branch when omitted.
         #[arg(long = "ref")]
         git_ref: Option<String>,
+    },
+    /// List a repository tree: the entries at a commit or tree
+    /// SHA, and the tree's own SHA — the stable identity of the
+    /// tree contents. `--recursive` lists the whole tree; without
+    /// it only the top level. A truncated recursive listing still
+    /// carries the exact tree SHA.
+    RepoTree {
+        /// The repository owner.
+        owner: String,
+        /// The repository name.
+        repo: String,
+        /// The commit or tree SHA to list.
+        sha: String,
+        /// List the whole tree, not just the top level.
+        #[arg(long)]
+        recursive: bool,
     },
     /// List a commit's statuses: the CI states reported for that commit.
     CommitStatuses {
@@ -531,6 +548,31 @@ pub fn run_gitea(
             });
             // Content command: the text IS the file content.
             Ok((payload, content))
+        }
+        GiteaCommand::RepoTree {
+            owner,
+            repo,
+            sha,
+            recursive,
+        } => {
+            let tree = client.repo_tree(&owner, &repo, &sha, recursive)?;
+            let payload = json!({
+                "owner": owner,
+                "repo": repo,
+                "sha": sha,
+                "tree_sha": tree.sha,
+                "truncated": tree.truncated,
+                "recursive": recursive,
+                "entries": tree
+                    .entries
+                    .iter()
+                    .map(gitea_tree_entry_json)
+                    .collect::<Vec<_>>(),
+            });
+            Ok((
+                payload,
+                with_header(&format!("owner: {owner} repo: {repo}"), render_tree(&tree)),
+            ))
         }
         GiteaCommand::CommitStatuses { owner, repo, sha } => {
             let statuses = client.commit_statuses(&owner, &repo, &sha)?;
@@ -1002,6 +1044,56 @@ fn render_branch(branch: &GiteaBranch) -> String {
     lines.join("\n")
 }
 
+/// One tree entry as JSON: the path, mode, kind, size, and SHA.
+fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
+    json!({
+        "path": entry.path,
+        "mode": entry.mode,
+        "type": entry.entry_type,
+        "size": entry.size,
+        "sha": entry.sha,
+    })
+}
+
+/// A tree as text: the tree SHA first — the stable identity of
+/// the contents — then the entries as a table. A truncated
+/// listing says so: the entries are partial then, the SHA exact.
+/// An empty tree reads `no entries`. Paths are server free text:
+/// terminal controls are stripped at the render, leaving a marker
+/// where characters were removed, and newlines are flattened —
+/// the table needs one line per entry.
+fn render_tree(tree: &GiteaTree) -> String {
+    let mut text = format!("tree: {}", tree.sha);
+    if tree.truncated {
+        text.push_str("\ntruncated: yes");
+    }
+    if tree.entries.is_empty() {
+        text.push_str("\nno entries");
+        return text;
+    }
+    let rows: Vec<Vec<String>> = tree
+        .entries
+        .iter()
+        .map(|entry| {
+            vec![
+                strip_terminal_controls_marked(&entry.path).replace('\n', " "),
+                entry.mode.clone(),
+                entry.entry_type.clone(),
+                entry
+                    .size
+                    .map(|size| size.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                entry.sha.clone(),
+            ]
+        })
+        .collect();
+    text.push_str(&format!(
+        "\n{}",
+        render_table(&["PATH", "MODE", "TYPE", "SIZE", "SHA"], &rows)
+    ));
+    text
+}
+
 /// One commit status as JSON: the id, state, target URL,
 /// description, context, reporting user, and timestamps.
 fn commit_status_json(status: &GiteaCommitStatus) -> Value {
@@ -1304,7 +1396,8 @@ mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
     use crate::gitea::{
-        GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions, GiteaTeamOrg,
+        GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions,
+        GiteaTeamOrg, GiteaTree, GiteaTreeEntry,
     };
     use clap::Parser;
 
@@ -1818,6 +1911,142 @@ mod tests {
             ]),
             GiteaCommand::CommitStatuses { .. }
         ));
+        let parsed = parse(&[
+            "geectl",
+            "gitea",
+            "repo-tree",
+            "openSUSE",
+            "Leap",
+            "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68",
+            "--recursive",
+        ]);
+        assert!(matches!(
+            parsed,
+            GiteaCommand::RepoTree {
+                recursive: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "gitea",
+                "repo-tree",
+                "openSUSE",
+                "Leap",
+                "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68",
+            ]),
+            GiteaCommand::RepoTree {
+                recursive: false,
+                ..
+            }
+        ));
+    }
+
+    /// The `openSUSE/Leap` tree fixture: the real top level at the
+    /// `leap-16.1` head, as the library test cans it.
+    fn tree_fixture() -> GiteaTree {
+        GiteaTree {
+            sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
+            entries: vec![
+                GiteaTreeEntry {
+                    path: ".gitea".to_string(),
+                    mode: "040000".to_string(),
+                    entry_type: "tree".to_string(),
+                    size: Some(0),
+                    sha: "d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"
+                        .to_string(),
+                },
+                GiteaTreeEntry {
+                    path: ".gitattributes".to_string(),
+                    mode: "100644".to_string(),
+                    entry_type: "blob".to_string(),
+                    size: Some(869),
+                    sha: "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0"
+                        .to_string(),
+                },
+            ],
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn repo_tree_payload_carries_tree_sha_and_entries() {
+        let tree = tree_fixture();
+        let payload = json!({
+            "owner": "openSUSE",
+            "repo": "Leap",
+            "sha": "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68",
+            "tree_sha": tree.sha,
+            "truncated": tree.truncated,
+            "recursive": true,
+            "entries": tree
+                .entries
+                .iter()
+                .map(gitea_tree_entry_json)
+                .collect::<Vec<_>>(),
+        });
+        assert_eq!(
+            payload["tree_sha"],
+            "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d"
+        );
+        assert_eq!(payload["truncated"], false);
+        assert_eq!(payload["entries"][0]["type"], "tree");
+        assert_eq!(payload["entries"][0]["size"], 0);
+        assert_eq!(payload["entries"][1]["path"], ".gitattributes");
+        assert_eq!(payload["entries"][1]["size"], 869);
+    }
+
+    #[test]
+    fn repo_tree_text_is_tree_sha_and_table() {
+        let tree = tree_fixture();
+        let text = with_header("owner: openSUSE repo: Leap", render_tree(&tree));
+        assert_eq!(
+            text,
+            "owner: openSUSE repo: Leap\ntree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\nPATH           MODE   TYPE SIZE SHA\n.gitea         040000 tree 0    d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd\n.gitattributes 100644 blob 869  d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0"
+        );
+    }
+
+    #[test]
+    fn repo_tree_text_marks_a_truncated_listing() {
+        let mut tree = tree_fixture();
+        tree.truncated = true;
+        let text = render_tree(&tree);
+        assert!(text.contains("truncated: yes"));
+        assert!(
+            text.contains("tree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d")
+        );
+    }
+
+    #[test]
+    fn repo_tree_text_of_an_empty_tree() {
+        let tree = GiteaTree {
+            sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
+            entries: vec![],
+            truncated: false,
+        };
+        assert_eq!(
+            render_tree(&tree),
+            "tree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\nno entries"
+        );
+    }
+
+    #[test]
+    fn repo_tree_render_strips_control_characters() {
+        let tree = GiteaTree {
+            sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
+            entries: vec![GiteaTreeEntry {
+                path: "a\x1b[31mred\nx".to_string(),
+                mode: "100644".to_string(),
+                entry_type: "blob".to_string(),
+                size: Some(1),
+                sha: "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0".to_string(),
+            }],
+            truncated: false,
+        };
+        let text = render_tree(&tree);
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(text.contains("a\u{2026}[31mred x"));
     }
 
     #[test]

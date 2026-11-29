@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-gitea-repo-tree 1  "geectl-gitea-repo-tree 0.3.0" 
+.SH NAME
+geectl\-gitea\-repo\-tree \- List a repository tree: the entries at a commit or tree SHA, and the tree\*(Aqs own SHA — the stable identity of the tree contents. `\-\-recursive` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA
+.SH SYNOPSIS
+\fBgeectl gitea repo\-tree\fR [\fB\-\-recursive\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIOWNER\fR> <\fIREPO\fR> <\fISHA\fR> 
+.SH DESCRIPTION
+List a repository tree: the entries at a commit or tree SHA, and the tree\*(Aqs own SHA — the stable identity of the tree contents. `\-\-recursive` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA
+.SH OPTIONS
+.TP
+\fB\-\-recursive\fR
+List the whole tree, not just the top level
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIOWNER\fR>
+The repository owner
+.TP
+<\fIREPO\fR>
+The repository name
+.TP
+<\fISHA\fR>
+The commit or tree SHA to list
+.SH VERSION
+v0.3.0

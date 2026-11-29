@@ -205,7 +205,7 @@ layout. Incident filing lives with the other filings under `geectl request`
 
 | osc | geectl | Why |
 |---|---|---|
-| — | `geectl gitea repo-get` / `geectl gitea repo-list` / `geectl gitea branch-list` / `geectl gitea branch-get` / `geectl gitea branch-head` | New surface: Gitea reads on the configured instance |
+| — | `geectl gitea repo-get` / `geectl gitea repo-list` / `geectl gitea branch-list` / `geectl gitea branch-get` / `geectl gitea branch-head` / `geectl gitea repo-tree` | New surface: Gitea reads on the configured instance |
 | — | `geectl gitea repo-create` | New surface: create a repository on the configured instance; mutations take the global `--live` |
 | `osc api -X DELETE /repos/...` | `geectl gitea repo-delete` | The delete op under the `geectl gitea` noun; mutations take the global `--live`; the library requires `--force` |
 | `osc fork` | `geectl branch create` | `osc fork` is a composite: Gitea fork + OBS branch. `geectl branch create` is the composite: repo fork, OBS fork into a test project with the source project's repositories, and the first-build report. `geectl gitea repo-fork` is the Gitea half only. `osc fork` is scmsync-only; it clones the fork locally and inits `.osc` |
