@@ -21560,13 +21560,20 @@ exit 0
                     "geectl base 1 deadbeefdeadbeefdeadbeefdeadbeef",
                 ]);
             }
+            // A git base carries no md5: the record writes an
+            // empty `base-srcmd5` for one, like write_record does.
+            let base_srcmd5 = if backend == "git" {
+                ""
+            } else {
+                "deadbeefdeadbeefdeadbeefdeadbeef"
+            };
             for (key, value) in [
                 ("apiurl", "https://api.opensuse.org"),
                 ("project", project),
                 ("package", package),
                 ("backend", backend),
                 ("base-rev", "1"),
-                ("base-srcmd5", "deadbeefdeadbeefdeadbeefdeadbeef"),
+                ("base-srcmd5", base_srcmd5),
             ] {
                 let key = format!("geectl.{key}");
                 git(&["config", "--local", &key, value]);
