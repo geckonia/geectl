@@ -623,7 +623,7 @@ fn branch(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = obs_client(&http, debug, instance)?;
-    let gitea = gitea_client(&http, debug, instance)?;
+    let gitea = gitea_client(&http, debug, instance, live)?;
     match gitea.branch(&obs, &args.project, &args.package, &options, &dry_run)? {
         // Dry-run: the guard returned None and recorded the plan.
         // The target is the requested one when the flags named it,

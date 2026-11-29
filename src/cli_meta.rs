@@ -177,7 +177,7 @@ pub fn run_meta(
                             client.set_meta(&target, &fields, &dry_run)
                         })?
                     }
-                    MetaTarget::GiteaRepo { .. } => with_gitea(debug, instance, |gitea| {
+                    MetaTarget::GiteaRepo { .. } => with_gitea(debug, live, instance, |gitea| {
                         let client = MetaClient::new(None, Some(gitea));
                         client.set_meta(&target, &fields, &dry_run)
                     })?,
@@ -270,11 +270,12 @@ fn with_obs<T>(
 /// the caller runs inside it.
 fn with_gitea<T>(
     debug: &Debug,
+    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = crate::cli_gitea::gitea_client(&http, debug, instance)?;
+    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
     f(&client)
 }
 

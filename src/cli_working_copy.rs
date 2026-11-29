@@ -457,7 +457,7 @@ pub fn checkout_pr(
     let dir = current_dir()?;
     if live {
         let obs = obs_client(&http, &endpoints, "checkout-pr", live, debug)?;
-        let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
+        let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
         // A live checkout-pr clones: resolving the Gitea token
         // here is live-only, like `checkout`.
         let auth = gitea_auth(&endpoints, instance)?;

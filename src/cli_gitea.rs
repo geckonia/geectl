@@ -6,10 +6,11 @@
 //! the typed values, and the text renderer prints the same values in
 //! a human-readable form.
 //!
-//! The token is required even in dry-run: `GiteaClient` construction
-//! fails closed without a Bearer <redacted> (`GEECTL_GITEA_TOKEN` or
-//! `GEECTL_GITEA_TOKEN_FILE`), so a dry-run preview cannot be built
-//! without one. That is the library's rule, not a CLI shortcut.
+//! A dry-run preview needs no token: the planning client reads
+//! public repositories unauthenticated, and a live run fails closed
+//! without a Bearer <redacted> (`GEECTL_GITEA_TOKEN` or
+//! `GEECTL_GITEA_TOKEN_FILE`). A half-configured or malformed token
+//! fails in dry-run too — the resolution is the same in both modes.
 //! Per-instance Gitea credentials (one token per configured Gitea
 //! instance, on the alias model): the host stays configured and
 //! `--instance` selects the alias token.
@@ -39,7 +40,7 @@
 //! server sent permissions, while admin and pull stay JSON-only.
 //! The JSON payload remains the complete record in every case.
 
-use crate::auth::EnvGiteaAuth;
+use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth};
 use crate::cli_pull_request::payload_json;
 use crate::cli_request::add_plan;
 use crate::config::{self, DEFAULT_GITEA_URL};
@@ -231,6 +232,36 @@ pub enum GiteaCommand {
     BuildComment(BuildCommentArgs),
 }
 
+impl GiteaCommand {
+    /// Whether the command is an act (a mutation): only a dry-run
+    /// act plans without a token. Exhaustive — a new variant must
+    /// be classified here, so it cannot silently misclassify as a
+    /// read and build the strict client in dry-run.
+    fn is_act(&self) -> bool {
+        match self {
+            GiteaCommand::RepoCreate(_)
+            | GiteaCommand::RepoDelete { .. }
+            | GiteaCommand::RepoFork(_)
+            | GiteaCommand::CleanupForks { .. }
+            | GiteaCommand::BuildComment(_) => true,
+            GiteaCommand::RepoGet { .. }
+            | GiteaCommand::RepoList(_)
+            | GiteaCommand::RepoSearch { .. }
+            | GiteaCommand::Whoami
+            | GiteaCommand::BranchList { .. }
+            | GiteaCommand::BranchGet { .. }
+            | GiteaCommand::BranchHead { .. }
+            | GiteaCommand::RawFile { .. }
+            | GiteaCommand::CommitStatuses { .. }
+            | GiteaCommand::Maintainers { .. }
+            | GiteaCommand::RepoTree { .. }
+            | GiteaCommand::TeamList { .. }
+            | GiteaCommand::TeamListMembers { .. }
+            | GiteaCommand::TeamMemberGet { .. } => false,
+        }
+    }
+}
+
 /// Arguments for `gitea repo-list`.
 #[derive(Debug, Args)]
 pub struct RepoListArgs {
@@ -314,7 +345,11 @@ pub fn run_gitea(
         }
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = gitea_client(&http, debug, instance)?;
+    // Reads are always live: they need the token, so they never
+    // build the planning client — only a dry-run act plans without
+    // one (see `gitea_client` and `GiteaCommand::is_act`).
+    let client_live = live || !command.is_act();
+    let client = gitea_client(&http, debug, instance, client_live)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match command {
         GiteaCommand::BuildComment(args) => {
@@ -773,15 +808,23 @@ fn cleanup_fork_entry_line(entry: &CleanupForkEntry, dry_run: &DryRun) -> String
 /// the plain variables otherwise — reporting on the debug channel.
 /// With `--instance`, strictly the flagged alias's variables (see
 /// `resolve_gitea_for_instance`); the host stays the configured URL.
-/// Construction fails closed without a token — even in dry-run, even
-/// for reads (see the `gitea` group's module docs). The one
-/// construction for the `gitea` group, the `pull-request` group's
-/// Gitea backend, and the `meta` group's Gitea arm, so the credential
-/// resolution cannot drift between them.
+/// A dry run with no token configured for any scope plans with none
+/// instead of failing on the absent alias. A half-configured or
+/// malformed token fails here, in dry-run too.
+/// Without a token, a live run fails closed; a dry run builds the
+/// planning client instead (see [`GiteaClient::with_base_planning`]):
+/// the plan reads public repositories and files nothing, so it
+/// needs no credential. `live` says whether this run performs
+/// live work: reads pass true — they always need the token —
+/// and only a dry-run act passes false. The one construction
+/// for the `gitea` group, the `pull-request` group's Gitea
+/// backend, and the `meta` group's Gitea arm, so the
+/// credential resolution cannot drift between them.
 pub(crate) fn gitea_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
     instance: Option<&str>,
+    live: bool,
 ) -> Result<GiteaClient<'a>, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
@@ -805,16 +848,38 @@ pub(crate) fn gitea_client<'a>(
     // alias or a missing token — the plain variables never apply
     // here. Without it, the per-URL resolution: the matching
     // alias's variables when one matches, else the plain variables.
+    // The alias is validated before the dry-run gate below: an
+    // unknown alias must fail as unknown-instance even when
+    // nothing is configured — otherwise the gate would match
+    // first and plan anonymously against a typoed alias.
+    if let Some(alias) = instance {
+        let _ = url_for_alias(&file_config.instances, alias)?;
+    }
+    // A dry run with no token configured for any scope plans with
+    // none instead: the planning client is unreachable otherwise,
+    // and the strict resolve would fail a plan on a credential
+    // it would throw away.
     let credentials = match instance {
+        Some(_) if !live && !EnvGiteaAuth::gitea_has_any_token(&file_config.instances)? => {
+            Credentials::None
+        }
         Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, &file_config.instances)?,
-        None => require_credentials_for_url(
-            EnvGiteaAuth::credentials_for_url(base, base, &file_config.instances)?,
-            base,
-            base,
-            &file_config.instances,
-        )?,
+        None => EnvGiteaAuth::credentials_for_url(base, base, &file_config.instances)?,
     };
-    GiteaClient::with_base(http, base, credentials).map(|client| client.with_debug(debug.clone()))
+    // A dry-run plan reads to plan against and files nothing, so
+    // it needs no token: with none configured, the planning client
+    // reads public repositories unauthenticated. Live, a missing
+    // token fails closed with the alias-aware guidance.
+    let client = match credentials {
+        Credentials::None if !live => GiteaClient::with_base_planning(http, base)?,
+        Credentials::None => {
+            let credentials =
+                require_credentials_for_url(credentials, base, base, &file_config.instances)?;
+            GiteaClient::with_base(http, base, credentials)?
+        }
+        credentials => GiteaClient::with_base(http, base, credentials)?,
+    };
+    Ok(client.with_debug(debug.clone()))
 }
 
 /// The `repo-create` result line: the created repository's full

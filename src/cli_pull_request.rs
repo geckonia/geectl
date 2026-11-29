@@ -451,7 +451,7 @@ pub fn run_pull_request(
                 PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
                     show_with(&PullRequestClient::new(Some(obs), None), &reference)
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     show_with(&PullRequestClient::new(None, Some(gitea)), &reference)
                 }),
             }
@@ -475,7 +475,7 @@ pub fn run_pull_request(
                 PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
                     diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     diff_with(&PullRequestClient::new(None, Some(gitea)), &reference, xml)
                 }),
             }
@@ -515,7 +515,7 @@ pub fn run_pull_request(
                         comment_text(&reference, &comment, &args.body, &dry_run),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let comment =
                         client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
@@ -541,7 +541,7 @@ pub fn run_pull_request(
                 ));
             }
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_gitea(debug, instance, |gitea| {
+            with_gitea(debug, live, instance, |gitea| {
                 let client = PullRequestClient::new(None, Some(gitea));
                 let pr = client.edit(
                     &reference,
@@ -566,7 +566,7 @@ pub fn run_pull_request(
                         comments_text(&reference, &comments),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let comments = client.comments(&reference)?;
                     Ok((
@@ -594,7 +594,7 @@ pub fn run_pull_request(
                         cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let cancelled = client.cancel_review_request(
                         &reference,
@@ -758,7 +758,7 @@ pub fn run_pull_request(
                         &coordinates,
                     )
                 }),
-                Some(PullRequestBackend::Gitea) => with_gitea(debug, instance, |gitea| {
+                Some(PullRequestBackend::Gitea) => with_gitea(debug, live, instance, |gitea| {
                     search_with(
                         &PullRequestClient::new(None, Some(gitea)),
                         &query,
@@ -921,11 +921,12 @@ fn skipped_arm_reason(backend: PullRequestBackend) -> &'static str {
 /// the caller runs inside it.
 fn with_gitea<T>(
     debug: &Debug,
+    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = crate::cli_gitea::gitea_client(&http, debug, instance)?;
+    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
     f(&client)
 }
 
@@ -1190,7 +1191,7 @@ fn review_act_with(
                 ),
             ))
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
             let client = PullRequestClient::new(None, Some(gitea));
             let opinion = act(
                 &client,
@@ -1386,7 +1387,7 @@ fn merge_gitea(
     // merge before anything runs.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = merge_obs_client(&http, debug, instance)?;
-    with_gitea(debug, instance, |gitea| {
+    with_gitea(debug, live, instance, |gitea| {
         let client = PullRequestClient::new(obs.as_ref(), Some(gitea)).with_debug(debug.clone());
         let outcome = client.merge_with_forward(
             &reference,
@@ -1593,7 +1594,7 @@ fn level_act_with(
                 level_act_text(present, past, &reference, &outcome, message, &dry_run),
             ))
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
             let client = PullRequestClient::new(None, Some(gitea));
             let outcome = act(&client, &reference, &dry_run)?;
             Ok((
@@ -1842,7 +1843,7 @@ fn cleanup(
             let effective = config::effective_config(&file_config)?;
             cleanup_with(obs, &effective.config, &wc, *id, &dry_run)
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
