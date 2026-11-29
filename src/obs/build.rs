@@ -2544,7 +2544,7 @@ pub(crate) fn validate_repository_settings(repository: &Repository) -> Result<()
 }
 
 /// The download repository types the server accepts.
-const DOWNLOAD_REPOTYPES: [&str; 7] =
+pub(crate) const DOWNLOAD_REPOTYPES: [&str; 7] =
     ["rpmmd", "susetags", "deb", "arch", "mdk", "registry", "apk"];
 
 /// A url carries a scheme when it starts with a URI scheme
