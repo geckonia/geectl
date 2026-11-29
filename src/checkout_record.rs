@@ -9,20 +9,14 @@
 //!
 //! The record is read with local `git` calls only (`rev-parse`,
 //! `config`, `rev-list`, `log`, and the heal write `config
-//! --local`). They run through a small private runner below that
-//! mirrors the shared runner in `working_copy` (`run_git_inner`):
+//! --local`). They run through the shared runner in `git_runner`:
 //! the same fixed flags, scrubbed environment, spawn-error mapping,
-//! pipe draining, and timeout. It is a copy because the record
-//! reader cannot use that runner -- it lives in the module this one
-//! breaks the cycle with. If the shared runner's environment
-//! handling changes, change this one the same way; the `open_read`
+//! pipe draining, and timeout as `working_copy`. The `open_read`
 //! tests pin the read path end to end.
 
 use crate::error::{ErrorKind, GeectlError};
-use std::io::Read;
+use crate::git_runner::{git_error, run_git};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 /// The git config keys that make up the checkout record.
 const CONFIG_KEYS: [&str; 6] = [
@@ -437,7 +431,7 @@ pub(crate) fn git_config_get(dir: &Path, key: &str) -> Result<Option<String>, Ge
     } else if stderr.trim().is_empty() {
         Ok(None)
     } else {
-        Err(record_git_error("config", stderr.as_bytes()))
+        Err(git_error("config", stderr.as_bytes()))
     }
 }
 
@@ -539,249 +533,14 @@ fn unescape_mtime_name(escaped: &str) -> Option<String> {
     Some(name)
 }
 
-/// The git binary's fixed timeout for the record read path, as in
-/// `working_copy::GIT_TIMEOUT`: generous, since a local operation
-/// never should take this long.
-const RECORD_GIT_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Environment variables scrubbed from every record git call.
-/// Mirrors `working_copy::GIT_ENV_SCRUB`: a caller's `GIT_DIR`,
-/// `GIT_WORK_TREE`, or `GIT_INDEX_FILE` would redirect the call at
-/// another repository, and a `GIT_CONFIG_*` would inject config.
-/// Keep in sync with that list.
-const RECORD_GIT_ENV_SCRUB: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_NOSYSTEM",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_AUTHOR_NAME",
-    "GIT_AUTHOR_EMAIL",
-    "GIT_COMMITTER_NAME",
-    "GIT_COMMITTER_EMAIL",
-    "GIT_ASKPASS",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_ALLOW_PROTOCOL",
-    "GIT_PROTOCOL_FROM_USER",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_QUARANTINE_PATH",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_DEFAULT_HASH",
-    "GIT_DEFAULT_BRANCH",
-];
-
-/// The outcome of one record git run: whether it succeeded and its
-/// captured output.
-struct RecordGitOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-/// Build the `git` command for the record read path: the fixed `-c`
-/// flags, the scrubbed environment, and the fixed environment, as
-/// in `working_copy::git_command`. No signing and no line-ending
-/// conversion, no hooks, no color, and `LC_ALL=C` so error text
-/// classifies in English.
-fn record_git_command(dir: &Path, subcommand: &str, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-c")
-        .arg("commit.gpgsign=false")
-        .arg("-c")
-        .arg("core.autocrlf=false")
-        .arg("-c")
-        .arg("protocol.ext.allow=never")
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .arg("-c")
-        .arg("color.ui=false")
-        .arg(subcommand)
-        .args(args);
-    cmd.current_dir(dir);
-    for key in RECORD_GIT_ENV_SCRUB {
-        cmd.env_remove(key);
-    }
-    for n in 0..16 {
-        cmd.env_remove(format!("GIT_CONFIG_KEY_{n}"));
-        cmd.env_remove(format!("GIT_CONFIG_VALUE_{n}"));
-    }
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.env("GIT_EDITOR", "true");
-    cmd.env("GIT_SEQUENCE_EDITOR", "true");
-    cmd.env("LC_ALL", "C");
-    cmd
-}
-
-/// Run `git` in `dir` with `subcommand` and `args`, with a fixed
-/// environment and a fixed timeout. Mirrors
-/// `working_copy::run_git_inner`: the pipes are drained on reader
-/// threads while the main thread polls, and a spawn failure maps to
-/// `NoGit` / `InternalError` the same way.
-fn record_run_git(
-    dir: &Path,
-    subcommand: &str,
-    args: &[&str],
-) -> Result<RecordGitOutput, GeectlError> {
-    if !dir.is_dir() {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("git working directory does not exist: {}", dir.display()),
-        ));
-    }
-    let mut cmd = record_git_command(dir, subcommand, args);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(GeectlError::new(
-                ErrorKind::NoGit,
-                "git is not installed or not on PATH",
-            ));
-        }
-        Err(e) => {
-            return Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!("failed to run git {subcommand}: {e}"),
-            ));
-        }
-    };
-    let stdout_thread = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_thread = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let deadline = Instant::now() + RECORD_GIT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_thread
-                    .map(|thread| thread.join().unwrap_or_default())
-                    .unwrap_or_default();
-                let stderr = stderr_thread
-                    .map(|thread| thread.join().unwrap_or_default())
-                    .unwrap_or_default();
-                return Ok(RecordGitOutput {
-                    success: status.success(),
-                    stdout,
-                    stderr,
-                });
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(GeectlError::new(
-                        ErrorKind::Timeout,
-                        format!(
-                            "git {subcommand} timed out after {} seconds",
-                            RECORD_GIT_TIMEOUT.as_secs()
-                        ),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                return Err(GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("failed to wait for git {subcommand}: {e}"),
-                ));
-            }
-        }
-    }
-}
-
-/// The error kind for a failed `git` run, from its stderr: an
-/// auth failure, a network failure, a non-fast-forward, an
-/// overwrite a rebase would do, or a missing repository are
-/// distinct, actionable states — not an internal error. Anything
-/// else stays `InternalError`: the failure is the tool's, not the
-/// caller's or the network's. The HTTP codes match only as tokens
-/// (`http 401`, `error: 401`, `401 unauthorized`): a bare `401` /
-/// `403` digit run also matches a SHA, a file name, or a port.
-fn record_classify_git_failure(stderr: &str) -> ErrorKind {
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("not a git repository") {
-        ErrorKind::WorkingCopyNotFound
-    } else if lower.contains("authentication failed")
-        || lower.contains("permission denied (publickey)")
-        || lower.contains("permission denied, please try again")
-        || lower.contains("could not read username")
-        || lower.contains("http 401")
-        || lower.contains("http 403")
-        || lower.contains("status 401")
-        || lower.contains("status 403")
-        || lower.contains("error: 401")
-        || lower.contains("error: 403")
-        || lower.contains("code 401")
-        || lower.contains("code 403")
-        || lower.contains("401 unauthorized")
-        || lower.contains("403 forbidden")
-    {
-        ErrorKind::AuthFailed
-    } else if lower.contains("could not resolve host")
-        || lower.contains("connection refused")
-        || lower.contains("failed to connect")
-        || lower.contains("network is unreachable")
-        || lower.contains("connection reset")
-        || lower.contains("connection timed out")
-        || lower.contains("unable to connect")
-    {
-        ErrorKind::NetworkError
-    } else if lower.contains("non-fast-forward")
-        || lower.contains("fetch first")
-        || lower.contains("updates were rejected because the remote contains work")
-    {
-        ErrorKind::WorkingCopyOutdated
-    } else if lower.contains("untracked working tree files would be overwritten") {
-        ErrorKind::FileConflict
-    } else {
-        ErrorKind::InternalError
-    }
-}
-
-/// The error for a failed record git run, from its bounded stderr.
-/// Mirrors `working_copy::git_error`.
-fn record_git_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
-    let text = String::from_utf8_lossy(stderr);
-    let bounded: String = text.chars().take(2048).collect();
-    let message = if bounded.trim().is_empty() {
-        format!("git {subcommand} failed")
-    } else {
-        format!("git {subcommand} failed: {}", bounded.trim())
-    };
-    GeectlError::new(record_classify_git_failure(&text), message)
-}
-
 /// Run `git` and return its stdout as text. A non-zero exit is an
 /// error carrying the subcommand and the bounded stderr.
 fn record_git(dir: &Path, subcommand: &str, args: &[&str]) -> Result<String, GeectlError> {
-    let output = record_run_git(dir, subcommand, args)?;
+    let output = run_git(dir, subcommand, args, &[])?;
     if output.success {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(record_git_error(subcommand, &output.stderr))
+        Err(git_error(subcommand, &output.stderr))
     }
 }
 
@@ -794,7 +553,7 @@ fn record_git_status(
     subcommand: &str,
     args: &[&str],
 ) -> Result<(bool, String, String), GeectlError> {
-    let output = record_run_git(dir, subcommand, args)?;
+    let output = run_git(dir, subcommand, args, &[])?;
     Ok((
         output.success,
         String::from_utf8_lossy(&output.stdout).into_owned(),
