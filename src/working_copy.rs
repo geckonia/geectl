@@ -95,6 +95,30 @@ const PRECOMMIT_TIMEOUT_SECS: u64 = 3600;
 /// wait for the server side to catch up.
 const POLL_TIMEOUT: Duration = Duration::from_secs(60);
 
+// The poll deadline, overridable per test thread: the timeout test
+// shrinks it to seconds instead of burning the full minute.
+#[cfg(test)]
+thread_local! {
+    static POLL_TIMEOUT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn poll_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        POLL_TIMEOUT_OVERRIDE.with(|cell| cell.get().unwrap_or(POLL_TIMEOUT))
+    }
+    #[cfg(not(test))]
+    {
+        POLL_TIMEOUT
+    }
+}
+
+#[cfg(test)]
+fn set_poll_timeout_for_test(timeout: Option<Duration>) {
+    POLL_TIMEOUT_OVERRIDE.with(|cell| cell.set(timeout));
+}
+
 /// How long each poll waits between reads.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -437,15 +461,28 @@ fn parse_origin_repo(url: &str) -> Option<(String, String)> {
 /// the head branch the pull request comes from when the agent
 /// names no `--head`. A detached HEAD has no branch to file from.
 pub fn current_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
+    match current_branch_name(wc)? {
+        Some(branch) => Ok(branch),
+        None => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "the checkout is on a detached HEAD: pass --head",
+        )),
+    }
+}
+
+/// The checkout's current branch, or `None` when HEAD is detached:
+/// the typed shape of the detached state, so callers that report it
+/// in their own words match on the value instead of on
+/// `current_branch`'s message — a reword there cannot leak another
+/// flag's phrasing into their error.
+fn current_branch_name(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
     let branch = git(&wc.root, "rev-parse", &["--abbrev-ref", "HEAD"], &[])?;
     let branch = branch.trim();
     if branch.is_empty() || branch == "HEAD" {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "the checkout is on a detached HEAD: pass --head",
-        ));
+        Ok(None)
+    } else {
+        Ok(Some(branch.to_string()))
     }
-    Ok(branch.to_string())
 }
 
 /// One file's state against the base, in `git status --porcelain`
@@ -1561,6 +1598,55 @@ pub fn clear_submitted_pull_request(dir: &Path) -> Result<(), GeectlError> {
     }
 }
 
+pub fn record_pending_scmsync_url(dir: &Path, url: &str) -> Result<(), GeectlError> {
+    git_config_set(dir, "pending-scmsync-url", url)
+}
+
+pub fn pending_scmsync_url(dir: &Path) -> Result<Option<String>, GeectlError> {
+    git_config_get(dir, "pending-scmsync-url")
+}
+
+pub fn clear_pending_scmsync_url(dir: &Path) -> Result<(), GeectlError> {
+    let (success, _stdout, stderr) = git_status(
+        dir,
+        "config",
+        &["--local", "--unset", "geectl.pending-scmsync-url"],
+        &[],
+    )?;
+    if success || stderr.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
+/// The base a stopped update resolved to: the rebase stopped on a
+/// conflict before the record could move, so the target waits here
+/// until the rebase finishes. Applied when the rebase finishes —
+/// whether it finishes here or finished during the update and only
+/// the staged files waited — dropped when it is abandoned.
+pub fn record_pending_base_rev(dir: &Path, rev: &str) -> Result<(), GeectlError> {
+    git_config_set(dir, "pending-base-rev", rev)
+}
+
+pub fn pending_base_rev(dir: &Path) -> Result<Option<String>, GeectlError> {
+    git_config_get(dir, "pending-base-rev")
+}
+
+pub fn clear_pending_base_rev(dir: &Path) -> Result<(), GeectlError> {
+    let (success, _stdout, stderr) = git_status(
+        dir,
+        "config",
+        &["--local", "--unset", "geectl.pending-base-rev"],
+        &[],
+    )?;
+    if success || stderr.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
 /// Open the working copy at `dir` for `client`: the record is
 /// read, and the recorded apiurl must match the client's — a
 /// checkout from another instance refuses loudly, naming both
@@ -1762,8 +1848,15 @@ fn unmerged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
     Ok(split_nul(&out))
 }
 
+/// Whether a stopped rebase waits in the checkout: a rebase is in
+/// progress, or files are unmerged. `update --continue` acts on
+/// either; `update --abort` acts on a rebase in progress only.
+pub(crate) fn rebase_waiting(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    Ok(rebase_in_progress(wc)? || !unmerged_files(wc)?.is_empty())
+}
+
 /// Whether a rebase is in progress in the repository.
-fn rebase_in_progress(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+pub(crate) fn rebase_in_progress(wc: &WorkingCopy) -> Result<bool, GeectlError> {
     let git_dir = git(&wc.root, "rev-parse", &["--absolute-git-dir"], &[])?;
     let git_dir = Path::new(git_dir.trim());
     Ok(git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir())
@@ -1889,15 +1982,29 @@ fn refuse_existing_checkout_target(client: &ObsClient, target: &Path) -> Result<
         if let Ok(existing) = open_read(target) {
             existing.check_apiurl(&client.base)?;
         }
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "checkout target already exists: {}; on a case-insensitive filesystem a checkout with the same name in different case counts as existing",
-                target.display()
-            ),
-        ));
+        return Err(existing_checkout_target_error(target));
     }
     Ok(())
+}
+
+/// The refusal for a checkout target that already exists, without
+/// the apiurl check: the dry-run checkout-pr resolves no client, so
+/// it refuses on existence alone.
+pub(crate) fn refuse_existing_target(target: &Path) -> Result<(), GeectlError> {
+    if target.exists() {
+        return Err(existing_checkout_target_error(target));
+    }
+    Ok(())
+}
+
+fn existing_checkout_target_error(target: &Path) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "checkout target already exists: {}; on a case-insensitive filesystem a checkout with the same name in different case counts as existing",
+            target.display()
+        ),
+    )
 }
 
 /// Check out package `package` in project `project` into
