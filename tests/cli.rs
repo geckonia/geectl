@@ -229,6 +229,23 @@ fn config_show_reports_environment_source() {
     assert_eq!(value["obs_url_source"], "environment");
 }
 
+/// Write a PEM SSH key file into the temp dir (0600 on unix, so
+/// the mode check passes) and return its path.
+fn write_ssh_key(dir: &TempDir, name: &str) -> PathBuf {
+    let path = dir.0.join(name);
+    fs::write(
+        &path,
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    path
+}
+
 /// Write a `.env` file into the temp dir (0600 on unix, so the mode
 /// check passes) and return its path.
 fn write_dotenv(dir: &TempDir, content: &str) -> PathBuf {
@@ -944,6 +961,81 @@ fn debug_config_line_reports_alias_credentials() {
         "config: obs api.opensuse.org (auth: basic), gitea src.opensuse.org (auth: none)"
     ));
     assert!(!stderr.contains("target-secret"));
+}
+
+#[test]
+fn debug_config_line_reports_the_flagged_obs_auth() {
+    // With `--instance`, the debug config line resolves OBS auth
+    // with the same per-instance resolver as `config show`:
+    // alias-only credentials read as `basic` for the flagged host,
+    // not `none`. The Gitea host stays the effective one; the
+    // Gitea side reads `none` here because no alias token is set.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "--debug", "version"])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alias-user")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "alias-secret")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(
+        "config: obs api.example.org (auth: basic), gitea src.opensuse.org (auth: none)"
+    ));
+    assert!(!stderr.contains("alias-secret"));
+}
+
+#[test]
+fn debug_config_line_reports_the_flagged_gitea_account_on_the_effective_host() {
+    // With `--instance`, the debug config line names the effective
+    // Gitea host with the alias token's kind — not the plain
+    // token's: the flag selects the account, never the host.
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "--debug", "version"])
+        .env("GEECTL_GITEA_URL", "https://src.opensuse.org")
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gitea src.opensuse.org (auth: bearer)"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("alias-token"));
+    assert!(!stderr.contains("plain-token"));
+}
+
+#[test]
+fn debug_config_line_reports_the_alias_ssh_key_kind() {
+    // With `--instance` and an alias key but no token, the debug
+    // config line reads the key for the flagged instance: kind
+    // `ssh` on the effective host, not the plain key or `none`.
+    let dir = TempDir::new();
+    let alias_key = write_ssh_key(&dir, "id_example");
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "--debug", "version"])
+        .env("GEECTL_GITEA_SSH_KEY_EXAMPLE", &alias_key)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gitea src.opensuse.org (auth: ssh)"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("BEGIN OPENSSH"));
 }
 
 // --- remote-read integration tests ---
@@ -2330,16 +2422,17 @@ fn remote_unknown_command_in_text_mode_stays_json() {
     assert_eq!(value["error"]["code"], "invalid_input");
 }
 
-// --- remote lazy credential resolution (issue #82) ---
+// --- remote credential resolution (issue #82, #616) ---
 //
-// The public reads never resolve credentials, so a half-set env
-// (username without password) must not break them; the credentialed
-// reads and a live mutation fail fast with a config error. The
-// fixture-backed tests prove the public read actually runs, offline:
-// a half-set env would fail before the first request.
+// Credentials resolve once, the same in dry-run and live: a half-set
+// env (username without password) fails fast with a config error
+// before any work, even for a public read. What a public read
+// skips is *using* credentials, not resolving them.
 
 #[test]
-fn remote_list_packages_ignores_half_set_credentials() {
+fn remote_list_packages_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let addr = serve_once("<directory><entry name=\"curl\"/><entry name=\"vim\"/></directory>");
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -2348,16 +2441,11 @@ fn remote_list_packages_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["packages"], serde_json::json!(["curl", "vim"]));
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_list_packages_needs_no_credentials() {
     // With nothing configured the public read runs with no
@@ -2381,7 +2469,9 @@ fn remote_list_packages_needs_no_credentials() {
 }
 
 #[test]
-fn remote_cat_ignores_half_set_credentials() {
+fn remote_cat_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let addr = serve_once("hello from the fixture");
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -2390,24 +2480,15 @@ fn remote_cat_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["content"], "hello from the fixture");
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_public_reads_ignore_half_set_credentials() {
-    // Every remaining public read, one case each: a half-set env must
-    // not fail it, and the fixture body lets the command succeed, so
-    // success proves the read ran past credential resolution. The
-    // fan-out commands (`diff-packages`, `project-diff`) get the
-    // many-shot fixture — one canned body answers every request —
-    // and an empty listing on both sides diffs to nothing.
+fn remote_public_reads_fail_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let cases: &[(&[&str], &str, bool)] = &[
         (
             &["remote", "list-files", "openSUSE:Factory", "vim"],
@@ -2470,18 +2551,12 @@ fn remote_public_reads_ignore_half_set_credentials() {
             .env("GEECTL_OBS_USERNAME", "alice")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "args {args:?} failed: stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // The payload parses: the command ran to completion.
-        let _: serde_json::Value =
-            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
-                .unwrap_or_else(|_| panic!("args {args:?}: stdout is not JSON"));
+        assert_eq!(out.status.code(), Some(9), "args {args:?}");
+        let value: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(value["error"]["code"], "config_error", "args {args:?}");
     }
 }
-
 #[test]
 fn remote_search_packages_with_half_set_credentials_fails_with_config_error() {
     // The credentialed reads still resolve up front and fail fast on
@@ -3267,10 +3342,9 @@ fn remote_project_diff_annotate_requests_with_half_set_credentials_fails_with_co
 }
 
 #[test]
-fn remote_repo_add_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_repo_add_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -3286,16 +3360,11 @@ fn remote_repo_add_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
     // `--devel-package` without `--devel-project` needs a devel
@@ -3325,31 +3394,24 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
 }
 
 #[test]
-fn remote_repo_remove_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_repo_remove_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["remote", "repo-remove", "openSUSE:Factory", "standard"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_upload_file_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_upload_file_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let from = dir.0.join("vim.spec");
     std::fs::write(&from, "Name: vim\n").unwrap();
@@ -3366,25 +3428,15 @@ fn remote_upload_file_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["file"], "vim.spec");
-    assert_eq!(value["rev"], serde_json::Value::Null);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_create_project_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_create_project_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -3399,18 +3451,11 @@ fn remote_create_project_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["title"], "Alice");
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_create_project_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -3436,11 +3481,10 @@ fn remote_create_project_live_with_half_set_credentials_fails_with_config_error(
 }
 
 #[test]
-fn remote_create_package_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all. Both
-    // creation forms are covered: the direct form and the options
+fn remote_create_package_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
+    // Both creation forms are covered: the direct form and the options
     // form (`--scmsync` selects it).
     let dir = TempDir::new();
     for args in [
@@ -3473,70 +3517,42 @@ fn remote_create_package_dry_run_ignores_half_set_credentials() {
             .env("GEECTL_OBS_USERNAME", "alice")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "args {args:?} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_eq!(out.status.code(), Some(9), "args {args:?}");
         let value: serde_json::Value =
-            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-        assert_eq!(value["dry_run"], true);
-        assert_eq!(value["project"], "home:alice");
-        assert_eq!(value["package"], "vim");
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(value["error"]["code"], "config_error", "args {args:?}");
     }
 }
-
 #[test]
-fn remote_delete_package_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_delete_package_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["remote", "delete-package", "home:alice", "vim", "--force"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["force"], true);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_delete_link_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_delete_link_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["remote", "delete-link", "home:alice", "vim"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: delete link of home:alice/vim"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_delete_link_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -3553,33 +3569,20 @@ fn remote_delete_link_live_with_half_set_credentials_fails_with_config_error() {
 }
 
 #[test]
-fn remote_delete_file_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_delete_file_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["remote", "delete-file", "home:alice", "vim", "foo.spec"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["file"], "foo.spec");
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: delete file home:alice/vim/foo.spec"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_delete_file_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -3654,10 +3657,9 @@ fn remote_delete_file_missing_file_is_not_found() {
 }
 
 #[test]
-fn remote_set_project_meta_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_set_project_meta_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -3670,25 +3672,11 @@ fn remote_set_project_meta_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["name"], "home:alice");
-    assert_eq!(value["title"], "Alice");
-    // Unmentioned fields are absent from the dry-run payload, not cleared.
-    assert!(value.get("description").is_none());
-    assert!(value.get("repositories").is_none());
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: set project meta of home:alice"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_set_project_meta_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -3712,10 +3700,9 @@ fn remote_set_project_meta_live_with_half_set_credentials_fails_with_config_erro
 }
 
 #[test]
-fn remote_set_package_meta_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_set_package_meta_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -3729,26 +3716,11 @@ fn remote_set_package_meta_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["name"], "vim");
-    assert_eq!(value["title"], "Vim");
-    // Unmentioned fields are absent from the dry-run payload, not cleared.
-    assert!(value.get("description").is_none());
-    assert!(value.get("persons").is_none());
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: set package meta of home:alice/vim"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_set_package_meta_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -4242,10 +4214,9 @@ fn remote_add_containers_live_with_half_set_credentials_fails_with_config_error(
 }
 
 #[test]
-fn remote_set_project_meta_add_person_dry_run_ignores_half_set_credentials() {
-    // A person-only change writes no meta itself — the meta write
-    // runs only when a field flag is set — so the plan carries only
-    // the role entry, and the payload carries the granted person.
+fn remote_set_project_meta_add_person_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -4258,25 +4229,11 @@ fn remote_set_project_meta_add_person_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["name"], "home:alice");
-    assert_eq!(value["persons"][0]["name"], "alice");
-    assert_eq!(value["persons"][0]["role"], "maintainer");
-    assert_eq!(
-        value["plan"],
-        serde_json::json!([
-            "[dry-run] would: add maintainer role for person alice on project home:alice"
-        ])
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_set_project_meta_field_and_person_flags_dry_run() {
     // A field flag and a person flag combine: the meta write plans
@@ -4292,7 +4249,6 @@ fn remote_set_project_meta_field_and_person_flags_dry_run() {
             "--add-person",
             "alice:maintainer",
         ])
-        .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
     assert!(
@@ -4330,7 +4286,6 @@ fn remote_set_package_meta_person_flags_dry_run_records_removal_before_addition(
             "--remove-person",
             "bob",
         ])
-        .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
     assert!(
@@ -4444,7 +4399,6 @@ fn remote_set_project_meta_handover_dry_run_grants_the_maintainer_first() {
             "--remove-person",
             "alice",
         ])
-        .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
     assert!(
@@ -4482,7 +4436,6 @@ fn remote_set_project_meta_same_person_move_dry_run_removes_before_adding() {
             "--add-person",
             "alice:reviewer",
         ])
-        .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
     assert!(
@@ -4639,6 +4592,67 @@ fn remote_set_project_meta_from_file_dry_run() {
 }
 
 #[test]
+fn remote_set_project_meta_from_file_json_dry_run() {
+    // The whole-file write takes the typed JSON `remote
+    // project-meta` emits: title, description, URL, devel project,
+    // person, and a repository carrying its full settings.
+    let dir = TempDir::new();
+    let file = dir.0.join("meta.json");
+    fs::write(
+        &file,
+        r#"{"name": "home:alice", "title": "Alice",
+        "description": "Home project", "url": "https://example.org",
+        "scmsync": null, "devel": "openSUSE:Factory",
+        "persons": [{"name": "alice", "role": "maintainer", "email": null}],
+        "groups": [],
+        "repositories": [{"name": "standard",
+        "arch": ["x86_64", "aarch64"],
+        "paths": [{"project": "openSUSE:Factory", "repository": "standard"}],
+        "rebuild": "local", "block": "all", "linkedbuild": "all",
+        "downloads": [{"arch": "x86_64", "url": "https://example.org/repo",
+        "repotype": "rpmmd", "archfilter": null, "pubkey": null,
+        "master": {"url": "https://example.org/master", "sslfingerprint": "AA:BB"}}],
+        "release_targets": [{"project": "openSUSE:Factory", "repository": "snapshot", "trigger": "manual"}],
+        "hostsystem": [{"project": "openSUSE:Factory", "repository": "standard"}]}]}"#,
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--from-file",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["name"], "home:alice");
+    assert_eq!(value["title"], "Alice");
+    assert_eq!(value["description"], "Home project");
+    assert_eq!(value["url"], "https://example.org");
+    assert_eq!(value["devel"], "openSUSE:Factory");
+    assert_eq!(value["persons"][0]["name"], "alice");
+    let repo = &value["repositories"][0];
+    assert_eq!(repo["name"], "standard");
+    assert_eq!(repo["arch"][1], "aarch64");
+    assert_eq!(repo["rebuild"], "local");
+    assert_eq!(repo["downloads"][0]["master"]["sslfingerprint"], "AA:BB");
+    assert_eq!(repo["release_targets"][0]["trigger"], "manual");
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would: set project meta of home:alice"])
+    );
+}
+
+#[test]
 fn remote_set_package_meta_from_file_dry_run() {
     // The whole-file write plans the file's meta: title, URL,
     // release name, devel pair, and person.
@@ -4653,6 +4667,56 @@ fn remote_set_package_meta_from_file_dry_run() {
          <devel project=\"devel:languages:vim\" package=\"vim\"/>\
          <person userid=\"alice\" role=\"maintainer\"/>\
          </package>",
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-package-meta",
+            "home:alice",
+            "vim",
+            "--from-file",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["project"], "home:alice");
+    assert_eq!(value["name"], "vim");
+    assert_eq!(value["title"], "Vim");
+    assert_eq!(value["url"], "https://example.org/vim");
+    assert_eq!(value["releasename"], "vim");
+    assert_eq!(value["devel"]["project"], "devel:languages:vim");
+    assert_eq!(value["devel"]["package"], "vim");
+    assert_eq!(value["persons"][0]["name"], "alice");
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would: set package meta of home:alice/vim"])
+    );
+}
+
+#[test]
+fn remote_set_package_meta_from_file_json_dry_run() {
+    // The whole-file write takes the typed JSON `remote
+    // package-meta` emits: title, URL, release name, devel pair,
+    // and person.
+    let dir = TempDir::new();
+    let file = dir.0.join("meta.json");
+    fs::write(
+        &file,
+        r#"{"name": "vim", "project": "home:alice", "title": "Vim",
+        "description": null, "url": "https://example.org/vim",
+        "scmsync": null, "releasename": "vim",
+        "devel": {"project": "devel:languages:vim", "package": "vim"},
+        "persons": [{"name": "alice", "role": "maintainer", "email": null}],
+        "groups": []}"#,
     )
     .unwrap();
     let out = geectl_isolated(&dir)
@@ -4985,10 +5049,9 @@ fn remote_set_project_meta_add_person_live_with_half_set_credentials_fails_with_
 }
 
 #[test]
-fn remote_update_package_meta_from_spec_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_update_package_meta_from_spec_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5000,22 +5063,11 @@ fn remote_update_package_meta_from_spec_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: update package meta of home:alice/vim from spec"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_update_package_meta_from_spec_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -5038,10 +5090,9 @@ fn remote_update_package_meta_from_spec_live_with_half_set_credentials_fails_wit
 }
 
 #[test]
-fn remote_delete_project_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_delete_project_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5056,70 +5107,45 @@ fn remote_delete_project_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["recursive"], true);
-    assert_eq!(value["force"], true);
-    assert_eq!(value["comment"], "cleanup");
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_undelete_package_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_undelete_package_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["remote", "undelete-package", "home:alice", "vim"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["package"], "vim");
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_undelete_project_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_undelete_project_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["remote", "undelete-project", "home:alice"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_aggregate_package_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_aggregate_package_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5137,28 +5163,15 @@ fn remote_aggregate_package_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["source_project"], "openSUSE:Factory");
-    assert_eq!(value["source_package"], "vim");
-    assert_eq!(value["target_project"], "home:alice");
-    assert_eq!(value["target_package"], "vim");
-    assert_eq!(value["repository_map"][0]["source"], "standard");
-    assert_eq!(value["no_sources"], true);
-    assert_eq!(value["disable_publish"], true);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_release_package_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_release_package_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5181,29 +5194,15 @@ fn remote_release_package_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["repository"], "standard");
-    assert_eq!(value["architecture"], "x86_64");
-    assert_eq!(value["target_project"], "openSUSE:Factory");
-    assert_eq!(value["target_repository"], "standard");
-    assert_eq!(value["set_release"], "1.0");
-    assert_eq!(value["no_delay"], true);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_release_project_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_release_project_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5225,28 +5224,15 @@ fn remote_release_project_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "home:alice");
-    assert_eq!(value["repository"], "standard");
-    assert_eq!(value["architecture"], "x86_64");
-    assert_eq!(value["target_project"], "openSUSE:Factory");
-    assert_eq!(value["target_repository"], "standard");
-    assert_eq!(value["set_release"], "1.0");
-    assert_eq!(value["no_delay"], true);
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_lock_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_lock_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5260,47 +5246,15 @@ fn remote_lock_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["message"], "freeze for release");
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: lock package openSUSE:Factory/vim (message freeze for release)"
-    );
-    // A project lock without a message plans with no suffix.
-    let out = geectl_isolated(&dir)
-        .args(["remote", "lock", "openSUSE:Factory"])
-        .env("GEECTL_OBS_USERNAME", "alice")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: lock project openSUSE:Factory"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
-fn remote_unlock_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_unlock_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5314,23 +5268,11 @@ fn remote_unlock_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["message"], "release done");
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: unlock package openSUSE:Factory/vim (message release done)"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_unlock_empty_message_fails_with_invalid_input() {
     // The server requires a comment, so an empty message is refused
@@ -5349,10 +5291,9 @@ fn remote_unlock_empty_message_fails_with_invalid_input() {
 }
 
 #[test]
-fn remote_add_channels_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_add_channels_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5365,23 +5306,11 @@ fn remote_add_channels_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["enable_all"], true);
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: add channels to package openSUSE:Factory/vim (enable all)"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_add_channels_both_modes_fails_with_invalid_input() {
     // `--enable-all` and `--skip-disabled` conflict at parse time:
@@ -5405,10 +5334,9 @@ fn remote_add_channels_both_modes_fails_with_invalid_input() {
 }
 
 #[test]
-fn remote_add_containers_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn remote_add_containers_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -5421,23 +5349,11 @@ fn remote_add_containers_dry_run_ignores_half_set_credentials() {
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(value["package"], "vim");
-    assert_eq!(value["extend_package_names"], true);
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: add containers to package openSUSE:Factory/vim (extend package names)"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn remote_repo_add_live_with_half_set_credentials_fails_with_config_error() {
     // A live mutation does need credentials, so it fails fast.
@@ -7147,13 +7063,14 @@ fn meta_set_help_names_the_target_and_field_flags() {
         "--description",
         "--url",
         "--clear",
+        "--from-file",
     ] {
         assert!(text.contains(flag), "meta set --help misses {flag}");
     }
 }
 
 #[test]
-fn meta_set_obs_dry_run_without_credentials_fails_with_config_error() {
+fn meta_set_obs_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -7166,18 +7083,134 @@ fn meta_set_obs_dry_run_without_credentials_fails_with_config_error() {
         ])
         .output()
         .unwrap();
-    // ConfigError exits 9; a dry-run write needs its arm's
-    // credentials, like a live write does — dry-run only skips
-    // the mutation.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    // A dry-run write plans without its arm's credentials: the
+    // credentials resolve the same in dry-run and live, and absent
+    // credentials resolve to none.
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: set project meta of home:alice"
+    );
+}
+
+#[test]
+fn meta_set_from_file_dry_run() {
+    // The unified leaf writes a whole OBS project meta from the
+    // typed JSON file: description and URL come from the file, and
+    // the plan names the file. The dry-run plan still needs the
+    // arm's credentials to build its client, so the test sets
+    // them.
+    let dir = TempDir::new();
+    let file = dir.0.join("meta.json");
+    fs::write(
+        &file,
+        r#"{"name": "home:alice", "title": "Alice",
+        "description": "Whole description", "url": "https://example.org/whole",
+        "scmsync": null, "devel": null,
+        "persons": [], "groups": [], "repositories": []}"#,
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--from-file",
+            file.to_str().unwrap(),
+        ])
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["backend"], "obs");
+    assert_eq!(value["project"], "home:alice");
+    assert_eq!(value["description"], "Whole description");
+    assert_eq!(value["url"], "https://example.org/whole");
+    assert_eq!(
+        value["fields"],
+        serde_json::json!([format!("from-file: {}", file.display())])
+    );
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would: set project meta of home:alice"])
+    );
+}
+
+#[test]
+fn meta_set_from_file_refuses_a_gitea_target() {
+    // Gitea has no whole-file meta concept: the flag refuses
+    // before any client is built, naming it.
+    let dir = TempDir::new();
+    let file = dir.0.join("meta.json");
+    fs::write(
+        &file,
+        r#"{"name": "home:alice", "title": "Alice",
+        "description": "Whole description", "url": null,
+        "scmsync": null, "devel": null,
+        "persons": [], "groups": [], "repositories": []}"#,
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "meta",
+            "set",
+            "--repo",
+            "pool/systemd",
+            "--from-file",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("no whole-file meta concept"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn meta_set_from_file_conflicts_with_description() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--from-file",
+            "meta.json",
+            "--description",
+            "New description",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
 }
 
 #[test]
@@ -7238,6 +7271,31 @@ fn checkout_pr_dry_run_without_credentials_prints_plan() {
     assert!(target.ends_with(&suffix), "dir: {target}");
     let plan_line = format!("[dry-run] would: check out gitea:alice/foo#7 into {target}");
     assert_eq!(value["plan"][0].as_str(), Some(plan_line.as_str()));
+}
+
+#[test]
+fn checkout_pr_dry_run_refuses_an_existing_target() {
+    let dir = TempDir::new();
+    let target = dir.0.join("alice").join("foo");
+    std::fs::create_dir_all(&target).unwrap();
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["checkout-pr", "gitea:alice/foo#7"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("checkout target already exists"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -7307,46 +7365,61 @@ fn checkout_pr_invalid_handle_fails() {
 }
 
 #[test]
-fn pull_request_merge_obs_dry_run_without_credentials_fails_with_config_error() {
+fn pull_request_merge_obs_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["pull-request", "merge", "obs:123"])
         .output()
         .unwrap();
-    // ConfigError exits 9; a dry-run act needs its arm's
-    // credentials, like a live act does — dry-run only skips the
-    // mutation.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    // A dry-run merge plans without its arm's credentials; the
+    // cleanup leg cannot read the request without them, so it
+    // reports the lack in its cleanup section instead of failing
+    // the merge.
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: change state of submit request 123 to accepted"
+    );
+    assert_eq!(
+        value["plan"][1],
+        "[dry-run] would: forward request 123 after merge"
+    );
+    assert!(
+        value["cleanup"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read a submit request without OBS credentials"),
+        "cleanup: {}",
+        value["cleanup"]
+    );
 }
 
 #[test]
-fn pull_request_merge_obs_text_dry_run_without_credentials_fails_with_config_error() {
+fn pull_request_merge_obs_text_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["--format", "text", "pull-request", "merge", "obs:123"])
         .output()
         .unwrap();
-    // ConfigError exits 9; a dry-run act needs its arm's
-    // credentials, like a live act does. In text mode the error
-    // renders as plain text on stderr, not JSON, so the
-    // assertions are substrings.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("error:"), "stderr: {stderr}");
+    // A dry-run merge plans without its arm's credentials; in text
+    // mode the plan renders as the one-line summary, with the
+    // cleanup leg noting it did not run.
     assert!(
-        stderr.contains("no OBS credentials configured"),
-        "stderr: {stderr}"
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(stderr.contains("GEECTL_OBS_USERNAME"), "stderr: {stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "dry-run: would merge obs:123; branch cleanup not run; would forward after merge"
+    );
 }
 
 #[test]
@@ -7396,27 +7469,54 @@ fn pull_request_merge_obs_live_without_credentials_fails_with_config_error() {
 }
 
 #[test]
-fn pull_request_merge_gitea_without_credentials_fails_with_config_error() {
+fn pull_request_merge_gitea_dry_run_without_credentials_prints_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["pull-request", "merge", "gitea:openSUSE/geectl#122"])
         .output()
         .unwrap();
-    // ConfigError exits 9; a Gitea act needs the Bearer <redacted>
-    // even in dry-run and fails loudly without it.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    // A dry-run Gitea merge plans without a token: the planning
+    // client plans the merge, and the forward preflight is
+    // skipped without OBS credentials — the forward is planned
+    // unverified.
+    assert!(out.status.success());
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_GITEA_TOKEN"));
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["reference"], "gitea:openSUSE/geectl#122");
+    assert_eq!(value["status"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    let plan = value["plan"].as_array().expect("payload carries a plan");
+    assert_eq!(plan.len(), 3);
+    assert!(
+        plan[0]
+            .as_str()
+            .unwrap()
+            .contains("merge pull request openSUSE/geectl#122"),
+        "plan: {plan:?}"
+    );
+    assert_eq!(
+        plan[1],
+        "[dry-run] would: forward gitea:openSUSE/geectl#122 after merge"
+    );
+    assert_eq!(
+        plan[2],
+        "[dry-run] note: forward preflight skipped: no OBS credentials, so the forward was not verified"
+    );
+    // The merge-time cleanup cannot resolve the branch home without
+    // OBS credentials, so it reports instead of planning deletes.
+    assert_eq!(value["cleanup"]["outcomes"], serde_json::json!([]));
+    assert!(
+        value["cleanup"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("OBS credentials"),
+        "cleanup: {:?}",
+        value["cleanup"]
+    );
 }
 
 #[test]
-fn pull_request_cleanup_obs_dry_run_without_credentials_fails_with_config_error() {
+fn pull_request_cleanup_obs_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
     let checkout = obs_submit_checkout(&dir, "https://api.opensuse.org");
     git_in(
@@ -7428,22 +7528,25 @@ fn pull_request_cleanup_obs_dry_run_without_credentials_fails_with_config_error(
         .args(["pull-request", "cleanup"])
         .output()
         .unwrap();
-    // ConfigError exits 9; the cleanup dry-run reads no server
-    // at all, yet still needs the recorded arm's credentials to
-    // build its client — dry-run only skips the mutation.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    // A dry-run cleanup plans from the local record alone, with no
+    // server read — so it needs no credentials to plan: the state
+    // is unknown until the live check, and the fixture checkout
+    // has no build roots to plan.
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["recorded"], "obs:1398492");
+    assert_eq!(value["state"], serde_json::Value::Null);
+    assert!(value["plan"].as_array().unwrap().is_empty());
 }
 
 #[test]
-fn pull_request_cleanup_gitea_dry_run_without_credentials_fails_with_config_error() {
+fn pull_request_cleanup_gitea_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
     let checkout = git_submit_checkout(&dir);
     git_in(
@@ -7460,18 +7563,21 @@ fn pull_request_cleanup_gitea_dry_run_without_credentials_fails_with_config_erro
         .args(["pull-request", "cleanup"])
         .output()
         .unwrap();
-    // ConfigError exits 9; the cleanup dry-run reads no server
-    // at all, yet still needs the recorded arm's token to build
-    // its client — dry-run only skips the mutation.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    // A dry-run cleanup plans from the local record alone, with no
+    // server read — so it needs no token to plan: the state is
+    // unknown until the live check, and the fixture checkout has
+    // no build roots to plan.
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_GITEA_TOKEN"));
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["recorded"], "gitea:openSUSE/geectl#122");
+    assert_eq!(value["state"], serde_json::Value::Null);
+    assert!(value["plan"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -8124,6 +8230,354 @@ fn serve_obs_gitea_merge_forward_ambiguous(
         }
     });
     (addr, seen)
+}
+
+/// An OBS stub for an aliased filing: the alias URL serves the OBS
+/// backend only. The source package syncs from the Gitea stub's own
+/// repo on `factory`, with the obsinfo commit matching the branch
+/// head — so a freshness client that mistakes the alias URL for the
+/// Gitea host reads the branch from here and fails.
+fn serve_obs_aliased_filing(
+    gitea_addr: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
+    let head = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
+    let source_meta = format!(
+        "<package name=\"gsl\" project=\"science\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
+    );
+    let obsinfo = format!(
+        "mtime: 1774534342\ncommit: {head}\nurl: http://{gitea_addr}/adamm/gsl.git\nrevision: factory\n"
+    );
+    let empty_collection = "<collection matches=\"0\"></collection>";
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            seen_in_thread
+                .lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or("").to_string());
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (status, body) = if method == "POST" && target.contains("cmd=create") {
+                (
+                    200,
+                    "<request id=\"1400001\" creator=\"alice\"></request>".to_string(),
+                )
+            } else if target.contains("/_scmsync.obsinfo") {
+                (200, obsinfo.clone())
+            } else if target.contains("/_meta") {
+                (200, source_meta.clone())
+            } else if target.contains("search/request") {
+                (200, empty_collection.to_string())
+            } else {
+                (404, "<status code=\"not_found\" />".to_string())
+            };
+            let reason = http_reason(status);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
+}
+
+/// A Gitea stub for the freshness check's branch read: it answers
+/// only the branch endpoint, and records the authorization header
+/// it was called with, so the test proves which token the lazy
+/// client carried.
+fn serve_gitea_branch() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
+    let head = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
+    let branch = format!(
+        "{{\"name\": \"factory\", \"commit\": {{\"id\": \"{head}\", \"message\": \"OBS bridge sync\"}}, \"protected\": false}}"
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let mut recorded = text.lines().next().unwrap_or("").to_string();
+            if let Some(auth) = text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+            {
+                recorded.push('\n');
+                recorded.push_str(auth);
+            }
+            seen_in_thread.lock().unwrap().push(recorded);
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (status, body) =
+                if method == "GET" && target.contains("/api/v1/repos/adamm/gsl/branches/factory") {
+                    (200, branch.clone())
+                } else {
+                    (404, "{\"message\":\"not found\"}".to_string())
+                };
+            let reason = http_reason(status);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
+}
+
+#[test]
+fn request_file_aliased_filing_uses_the_flagged_token_on_the_effective_gitea_host() {
+    // The freshness check's lazy Gitea client resolves the branch
+    // read to the effective Gitea host with the flagged alias's
+    // token: the alias URL is the OBS host, never the Gitea host.
+    // A client using the alias URL as the host would read the
+    // branch from the OBS stub and fail; a client using the plain
+    // token would carry the wrong credential.
+    let (gitea_addr, gitea_seen) = serve_gitea_branch();
+    let (obs_addr, obs_seen) = serve_obs_aliased_filing(gitea_addr);
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        &format!("[instances]\nexample = \"http://{obs_addr}\"\n"),
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--live",
+            "--instance",
+            "example",
+            "request",
+            "file",
+            "--source-project",
+            "science",
+            "--source-package",
+            "gsl",
+            "--target-project",
+            "devel:languages:python",
+            "--target-package",
+            "gsl",
+            "--description",
+            "Update gsl to 2.0",
+            "--changes-entry",
+            "- Update to version 2.0.",
+        ])
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "test-token")
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], 1400001);
+    let gitea_seen = gitea_seen.lock().unwrap();
+    assert!(
+        gitea_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        gitea_seen.iter().any(|r| r.contains("test-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        !gitea_seen.iter().any(|r| r.contains("plain-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    let obs_seen = obs_seen.lock().unwrap();
+    assert!(
+        obs_seen.iter().any(|r| r.contains("cmd=create")),
+        "obs requests: {obs_seen:?}"
+    );
+    assert!(
+        !obs_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "obs requests: {obs_seen:?}"
+    );
+}
+
+/// An OBS stub for a live aliased `pull-request submit`: the alias
+/// URL serves the OBS backend only, including the base-revision
+/// listing the submit refusal reads. The source package syncs from
+/// the Gitea stub's own repo on `factory`, with the obsinfo commit
+/// matching the branch head.
+fn serve_obs_aliased_submit(
+    gitea_addr: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
+    let head = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c818d54d0880ec";
+    let source_meta = format!(
+        "<package name=\"foo\" project=\"home:alice\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
+    );
+    let obsinfo = format!(
+        "mtime: 1774534342\ncommit: {head}\nurl: http://{gitea_addr}/adamm/gsl.git\nrevision: factory\n"
+    );
+    let listing = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        </directory>";
+    let empty_collection = "<collection matches=\"0\"></collection>";
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            seen_in_thread
+                .lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or("").to_string());
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (status, body) = if method == "POST" && target.contains("cmd=create") {
+                (
+                    200,
+                    "<request id=\"1400001\" creator=\"alice\"></request>".to_string(),
+                )
+            } else if target.contains("/_scmsync.obsinfo") {
+                (200, obsinfo.clone())
+            } else if target.contains("/_meta") {
+                (200, source_meta.clone())
+            } else if target.contains("search/request") {
+                (200, empty_collection.to_string())
+            } else if target.contains("/source/home:alice/foo") {
+                (200, listing.to_string())
+            } else {
+                (404, "<status code=\"not_found\" />".to_string())
+            };
+            let reason = http_reason(status);
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
+}
+
+#[test]
+fn pull_request_submit_obs_live_aliased_filing_uses_the_flagged_token_on_the_effective_gitea_host()
+{
+    // The OBS-arm submit threads the flagged instance into the
+    // filing path, so the freshness check's lazy Gitea client
+    // resolves the branch read to the effective Gitea host with
+    // the flagged alias's token: the alias URL is the OBS host,
+    // never the Gitea host. Without the threading, the check would
+    // use the plain token and the filing would carry the wrong
+    // credential.
+    let (gitea_addr, gitea_seen) = serve_gitea_branch();
+    let (obs_addr, obs_seen) = serve_obs_aliased_submit(gitea_addr);
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        &format!("[instances]\nexample = \"http://{obs_addr}\"\n"),
+    );
+    let checkout = obs_submit_checkout(&dir, &format!("http://{obs_addr}"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args([
+            "--live",
+            "--instance",
+            "example",
+            "pull-request",
+            "submit",
+            "--target-project",
+            "home:devel",
+            "--description",
+            "Update foo",
+            "--changes-entry",
+            "- Update to 1.1.",
+        ])
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "test-token")
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["reference"], "obs:1400001");
+    assert_eq!(value["dry_run"], false);
+    let gitea_seen = gitea_seen.lock().unwrap();
+    assert!(
+        gitea_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        gitea_seen.iter().any(|r| r.contains("test-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        !gitea_seen.iter().any(|r| r.contains("plain-token")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    let obs_seen = obs_seen.lock().unwrap();
+    assert!(
+        obs_seen.iter().any(|r| r.contains("cmd=create")),
+        "obs requests: {obs_seen:?}"
+    );
+    assert!(
+        !obs_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/branches/factory")),
+        "obs requests: {obs_seen:?}"
+    );
 }
 
 #[test]
@@ -9118,9 +9572,14 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
 }
 
 #[test]
-fn pull_request_submit_obs_dry_run_without_credentials_fails_with_config_error() {
+fn pull_request_submit_obs_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
-    let checkout = obs_submit_checkout(&dir, "https://api.opensuse.org");
+    let addr = serve_once(
+        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+        </directory>",
+    );
+    let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
         .args([
@@ -9133,21 +9592,26 @@ fn pull_request_submit_obs_dry_run_without_credentials_fails_with_config_error()
             "--changes-entry",
             "- Update to 1.1.",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
-    // ConfigError exits 9; a dry-run act needs its arm's
-    // credentials, like a live act does. The flag validation
-    // still precedes credential resolution, so an invalid flag
-    // fails as InvalidInput instead.
-    assert_eq!(out.status.code(), Some(9));
-    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    // A dry-run submit on OBS prints the plan without credentials:
+    // the plan names no acting user, and the only network read is
+    // the public base revision.
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
-    assert!(value["error"]["context"]
-        .as_str()
-        .unwrap()
-        .contains("GEECTL_OBS_USERNAME"));
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["reference"], serde_json::Value::Null);
+    assert_eq!(value["superseded"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: file submit request for foo to home:devel"
+    );
 }
 
 #[test]
@@ -9343,6 +9807,9 @@ fn pull_request_submit_gitea_instance_flag_uses_the_alias_token() {
         &["config", "--local", "remote.origin.url", origin.as_str()],
     );
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    // The alias URL names the OBS host, not the Gitea host: the
+    // git side keeps the configured Gitea URL (the mock server),
+    // and the flag selects only the alias's token variables.
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
         .args([
@@ -9388,6 +9855,10 @@ fn pull_request_submit_gitea_instance_flag_never_borrows_the_plain_token() {
         &["config", "--local", "remote.origin.url", origin.as_str()],
     );
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    // The alias URL names the OBS host, so the origin-host check
+    // runs against the configured Gitea URL (the mock server) and
+    // passes; the token resolution is what fails: the plain token
+    // never serves the flagged alias.
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
         .args([
@@ -10347,6 +10818,45 @@ fn gitea_build_comment_dry_run_plans_and_posts_nothing() {
 }
 
 #[test]
+fn gitea_build_comment_dry_run_plans_without_a_token() {
+    // Issue #616: a dry-run act plans without its arm's
+    // credentials — the build-comment plan needs no Gitea token.
+    let (gitea, recorded, dir) = build_comment_setup();
+    let mut cmd = geectl_isolated(&dir);
+    cmd.args([
+        "--format",
+        "text",
+        "gitea",
+        "build-comment",
+        "gitea:owner/repo#122",
+        "--project",
+        "testproject",
+        "--package",
+        "foo",
+    ]);
+    build_comment_env(&mut cmd, gitea);
+    cmd.env_remove("GEECTL_GITEA_TOKEN")
+        .env_remove("GEECTL_GITEA_TOKEN_FILE");
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains(
+            "dry-run: would post the build-link comment on gitea:owner/repo#122 for testproject/foo:"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        recorded.try_iter().next().is_none(),
+        "dry-run posted to Gitea"
+    );
+}
+
+#[test]
 fn gitea_build_comment_live_posts_once() {
     let (gitea, recorded, dir) = build_comment_setup();
     let link = "https://build.opensuse.org/package/show/testproject/foo";
@@ -10464,13 +10974,15 @@ fn gitea_build_comment_refuses_a_non_production_host() {
 }
 
 #[test]
-fn gitea_build_comment_without_credentials_fails_with_config_error() {
-    // No credentials: the Gitea client is built first, so the
+fn gitea_build_comment_live_without_credentials_fails_with_config_error() {
+    // No credentials, live: the Gitea client is built first, so the
     // missing token fails before the OBS results read — no comment
-    // is posted.
+    // is posted. (Dry-run plans without a token; see
+    // `gitea_build_comment_dry_run_plans_without_a_token`.)
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
+            "--live",
             "gitea",
             "build-comment",
             "gitea:owner/repo#122",
@@ -10882,6 +11394,45 @@ fn build_download_binary_refuses_an_existing_destination_before_downloading() {
 }
 
 #[test]
+fn remote_public_read_with_absent_instance_alias_plans_without_credentials() {
+    // With `--instance` and no variables set for the alias, a
+    // public read plans with none instead of failing the call on
+    // a credential it would throw away.
+    let addr = serve_once("<directory><entry name=\"curl\"/><entry name=\"vim\"/></directory>");
+    let dir = TempDir::new();
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        format!("[instances]\nexample = \"http://{addr}\"\n"),
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "remote",
+            "list-packages",
+            "openSUSE:Factory",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["packages"], serde_json::json!(["curl", "vim"]));
+}
+
+#[test]
 fn build_list_repositories_needs_no_credentials() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -10900,16 +11451,18 @@ fn build_list_repositories_needs_no_credentials() {
 }
 
 #[test]
-fn build_list_repositories_ignores_half_set_credentials() {
+fn build_list_repositories_ignores_half_configured_credentials() {
+    // `list-repositories` is a public read and never resolves
+    // credentials: a half-configured set must not fail it.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["build", "list-repositories", "openSUSE:Factory"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    // Username without password is a ConfigError for the credentialed
-    // reads — but the public read never resolves credentials, so it
-    // must not fail that way.
+    // Whatever the outcome (success, or a network / server failure
+    // in a sandbox without OBS access), it must not be the
+    // ConfigError the credentialed reads fail with.
     assert_ne!(out.status.code(), Some(9));
     if !out.status.success() {
         let value: serde_json::Value =
@@ -10917,14 +11470,12 @@ fn build_list_repositories_ignores_half_set_credentials() {
         assert_ne!(value["error"]["code"], "config_error");
     }
 }
-
 #[test]
-fn build_rebuild_restart_abort_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn build_rebuild_restart_abort_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
-    for (leaf, plan) in [
+    for (leaf, _plan) in [
         (
             "rebuild-package",
             "[dry-run] would: rebuild package openSUSE:Factory/vim (standard/x86_64)",
@@ -10950,49 +11501,27 @@ fn build_rebuild_restart_abort_dry_run_ignores_half_set_credentials() {
             .env("GEECTL_OBS_USERNAME", "alice")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "leaf {leaf} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_eq!(out.status.code(), Some(9), "leaf {leaf}");
         let value: serde_json::Value =
-            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-        assert_eq!(value["dry_run"], true);
-        assert_eq!(value["project"], "openSUSE:Factory");
-        assert_eq!(value["package"], "vim");
-        assert_eq!(value["repository"], "standard");
-        assert_eq!(value["arch"], "x86_64");
-        assert_eq!(value["plan"][0], plan);
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(value["error"]["code"], "config_error", "leaf {leaf}");
     }
 }
-
 #[test]
-fn build_wipe_binaries_dry_run_ignores_half_set_credentials() {
-    // A dry-run mutation preview needs no credentials — the
-    // library's dry-run guard runs before its credentials check —
-    // so it runs with a half-set env and no server at all.
+fn build_wipe_binaries_dry_run_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["build", "wipe-binaries", "openSUSE:Factory", "--all"])
         .env("GEECTL_OBS_USERNAME", "alice")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["project"], "openSUSE:Factory");
-    assert_eq!(value["all"], true);
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: wipe binaries in project openSUSE:Factory (all)"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
-
 #[test]
 fn build_wipe_binaries_without_scope_fails_with_invalid_input() {
     // An unscoped wipe would delete every binary in the project, so
@@ -11168,6 +11697,53 @@ fn docs_carry_no_verbatim_help_output() {
                 path.display()
             );
         }
+    }
+}
+
+#[test]
+fn local_build_dry_run_build_with_absent_instance_alias_plans_without_credentials() {
+    // A dry-run build fetches nothing: with `--instance` and no
+    // variables set for the alias, it plans instead of failing
+    // the call on a credential it would throw away.
+    let dir = TempDir::new();
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[instances]\nexample = \"https://api.opensuse.org\"\n",
+    )
+    .unwrap();
+    let src = dir.0.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "local-build",
+            "build",
+            src.to_str().unwrap(),
+            "--project",
+            "home:alice",
+            "--repository",
+            "standard",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    // Whatever the outcome (a plan, or a later failure on the
+    // empty source directory), it must not be the ConfigError the
+    // credential resolution fails with. The error envelope is the
+    // last stderr line: a dry-run would line precedes it.
+    assert_ne!(out.status.code(), Some(9));
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let value: serde_json::Value =
+            serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        assert_ne!(value["error"]["code"], "config_error");
     }
 }
 
@@ -12232,6 +12808,162 @@ fn changelog_identity_instance_flag_resolves_the_author_on_the_flagged_instance(
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(value["author"], "Admin User <admin@example.com>");
+}
+
+#[test]
+fn changelog_identity_instance_without_credentials_falls_through_to_git() {
+    // #640: with `--instance` and no credential configured for the
+    // named instance, the OBS level yields nothing and the chain
+    // falls through to git identity — the same as no `--instance`
+    // with nothing configured. The fake server answers the whois
+    // route, so the git author proves the OBS lookup was skipped,
+    // not merely failed.
+    let addr = serve_routes(&[("/person/Admin", ADMIN_PERSON_BODY)]);
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    git_in(&pkg, &["init", "--quiet"]);
+    git_in(&pkg, &["config", "--local", "user.name", "Git Author"]);
+    git_in(
+        &pkg,
+        &["config", "--local", "user.email", "git@example.com"],
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "changelog", "identity", "."])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["author"], "Git Author <git@example.com>");
+}
+
+#[test]
+fn changelog_identity_instance_half_set_credential_still_errors() {
+    // #640: a half-set credential for the named instance is still
+    // a configuration error — it is reported, never silently
+    // papered over by the git author. Git identity is present, so
+    // falling through would succeed; the failure proves the
+    // half-set credential was reported instead.
+    let addr = serve_routes(&[("/person/Admin", ADMIN_PERSON_BODY)]);
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    git_in(&pkg, &["init", "--quiet"]);
+    git_in(&pkg, &["config", "--local", "user.name", "Git Author"]);
+    git_in(
+        &pkg,
+        &["config", "--local", "user.email", "git@example.com"],
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "changelog", "identity", "."])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "Admin")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(9));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("GEECTL_OBS_PASSWORD_EXAMPLE"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn changelog_validate_target_read_with_missing_instance_credentials() {
+    // #640: the target read takes no credentials, so a missing
+    // instance credential never breaks it: the fake server
+    // answers nothing, the target 404s and reads as a new
+    // package, and the local fixture still validates clean.
+    let addr = serve_routes(&[]);
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        false,
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "changelog", "validate"])
+        .arg(&pkg)
+        .args([
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["verdict"], "pass");
+}
+
+#[test]
+fn changelog_identity_instance_flag_never_borrows_the_plain_obs_credentials() {
+    // The flagged alias names the default OBS URL, so a lenient
+    // per-URL identity lookup would borrow the plain credentials
+    // and contact the default host. The strict per-instance path
+    // fails first, naming the alias variables, before any server
+    // contact — so no mock server is needed here.
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://api.opensuse.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "changelog", "identity", "."])
+        .env("GEECTL_OBS_USERNAME", "plain-user")
+        .env("GEECTL_OBS_PASSWORD", "plain-secret")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    let message = value["error"]["context"].as_str().unwrap();
+    assert!(
+        message.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("plain-user"));
+    assert!(!stderr.contains("plain-secret"));
 }
 
 #[test]
@@ -13407,6 +14139,349 @@ fn instance_flag_beats_environment_in_config_show() {
 }
 
 #[test]
+fn instance_flag_selects_the_gitea_account_not_the_host_in_config_show() {
+    // The flag selects the Gitea account, never the host: `config
+    // show --instance example` reports the effective Gitea URL
+    // with its own source and the alias token's status — not the
+    // alias URL, and not the default instance's token.
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_GITEA_URL", "https://src.opensuse.org")
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["gitea_url"], "https://src.opensuse.org");
+    assert_eq!(value["gitea_url_source"], "environment");
+    assert_eq!(value["gitea_auth"]["status"], "configured");
+    assert!(!stdout.contains("alias-token"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("alias-token"));
+}
+
+#[test]
+fn config_show_with_instance_never_borrows_the_plain_obs_credentials() {
+    // The flagged alias names the default OBS URL, so a lenient
+    // per-URL status would match the plain credentials. The
+    // per-instance path reports the flagged alias as not configured
+    // instead — it reads only the alias's own variables, never the
+    // plain ones — and no plain credential value leaks into the
+    // output.
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://api.opensuse.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_OBS_USERNAME", "plain-user")
+        .env("GEECTL_OBS_PASSWORD", "plain-secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["obs_auth"]["status"], "not_configured");
+    assert!(!stdout.contains("plain-user"));
+    assert!(!stdout.contains("plain-secret"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("plain-secret"));
+}
+
+#[test]
+fn config_show_reports_the_config_identity_level() {
+    // The `[identity]` section wins the funnel, and `config show`
+    // reports it with its source.
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        "[identity]\nname = \"Config Author\"\nemail = \"config@example.com\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["identity"], "Config Author <config@example.com>");
+    assert_eq!(value["identity_source"], "config");
+}
+
+#[test]
+fn config_show_reports_the_env_identity_level() {
+    // No `[identity]` in the config: the `VC_REALNAME` /
+    // `VC_MAILADDR` environment is the level reported.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["config", "show"])
+        .env("VC_REALNAME", "Env Author")
+        .env("VC_MAILADDR", "env@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["identity"], "Env Author <env@example.com>");
+    assert_eq!(value["identity_source"], "env");
+}
+
+#[test]
+fn config_show_reports_env_unresolved_for_a_half_set_env_identity() {
+    // VC_REALNAME without VC_MAILADDR is a refused env level, not
+    // a fatal error: the show reports `env (unresolved)` and exits 0.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["config", "show"])
+        .env("VC_REALNAME", "Half Author")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert!(value["identity"].is_null());
+    assert_eq!(value["identity_source"], "env (unresolved)");
+}
+
+#[test]
+fn config_show_reports_no_identity_when_nothing_identifies() {
+    // Isolated, no config or env identity, no OBS username, and
+    // the working directory is no repo: no level yields one.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert!(value["identity"].is_null());
+    assert_eq!(value["identity_source"], "none");
+}
+
+#[test]
+fn config_show_reports_obs_unresolved_without_the_flag() {
+    // No config or env identity, but the flagged alias carries an
+    // OBS username: OBS might still identify the author, so the
+    // level reports `obs (unresolved)` — and no whois call is
+    // made, so no mock server is needed here. No credential value
+    // leaks into the output.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alias-user")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "alias-secret")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(value["identity"].is_null());
+    assert_eq!(value["identity_source"], "obs (unresolved)");
+    // The username is reported by `obs_auth` by design; the
+    // password must never appear.
+    assert_eq!(value["obs_auth"]["username"], "alias-user");
+    assert!(!stdout.contains("alias-secret"));
+}
+
+#[test]
+fn config_show_reports_obs_error_for_a_misconfigured_obs_credential() {
+    // A half-configured OBS credential is a read error, not an
+    // absence: the OBS level reports `obs (error)` instead of
+    // falling through to git and misattributing the level.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alias-user")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert!(value["identity"].is_null());
+    assert_eq!(value["identity_source"], "obs (error)");
+}
+
+#[test]
+fn config_show_resolve_identity_reports_the_obs_identity_level() {
+    // With `--resolve-identity` the OBS lookup runs over the
+    // network, like a generate: the fixture is the flagged
+    // instance only, so success proves the author came from the
+    // flagged instance's whois.
+    let addr = serve_routes(&[("/person/Admin", ADMIN_PERSON_BODY)]);
+    let dir = TempDir::new();
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args([
+            "--instance",
+            "example",
+            "config",
+            "show",
+            "--resolve-identity",
+        ])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "Admin")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "secret")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["identity"], "Admin User <admin@example.com>");
+    assert_eq!(value["identity_source"], "obs");
+    assert!(!stdout.contains("secret"));
+}
+
+#[test]
+fn config_show_reports_the_git_identity_level() {
+    // No config, env, or OBS identity: the working copy's local
+    // git identity is the level reported.
+    let dir = TempDir::new();
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "--quiet"]);
+    git_in(&repo, &["config", "--local", "user.name", "Git Author"]);
+    git_in(
+        &repo,
+        &["config", "--local", "user.email", "git@example.com"],
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&repo)
+        .args(["config", "show"])
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["identity"], "Git Author <git@example.com>");
+    assert_eq!(value["identity_source"], "git");
+}
+
+#[test]
+fn config_show_with_instance_reports_the_alias_ssh_key() {
+    // With `--instance`, the flagged alias's own key variable is
+    // the key reported — not the plain key — and only the path is
+    // shown, never the key itself.
+    let dir = TempDir::new();
+    let alias_key = write_ssh_key(&dir, "id_example");
+    let plain_key = write_ssh_key(&dir, "id_plain");
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_GITEA_SSH_KEY_EXAMPLE", &alias_key)
+        .env("GEECTL_GITEA_SSH_KEY", &plain_key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["gitea_ssh_key"]["status"], "configured");
+    assert_eq!(
+        value["gitea_ssh_key"]["path"].as_str(),
+        Some(alias_key.to_str().unwrap())
+    );
+    assert!(!stdout.contains("BEGIN OPENSSH"));
+}
+
+#[test]
+fn config_show_with_instance_falls_back_to_the_plain_ssh_key() {
+    // An alias without its own key keeps using the single
+    // configured git key: the alias form overrides, it does not
+    // strictly replace.
+    let dir = TempDir::new();
+    let plain_key = write_ssh_key(&dir, "id_plain");
+    write_instances_config(
+        &dir,
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&dir.0)
+        .args(["--instance", "example", "config", "show"])
+        .env("GEECTL_GITEA_SSH_KEY", &plain_key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["gitea_ssh_key"]["status"], "configured");
+    assert_eq!(
+        value["gitea_ssh_key"]["path"].as_str(),
+        Some(plain_key.to_str().unwrap())
+    );
+}
+
+#[test]
 fn instance_flag_with_missing_credentials_fails_closed() {
     // Plain credentials and another instance's credentials are set;
     // neither may serve the flagged instance: the call fails naming
@@ -13496,7 +14571,9 @@ fn instance_flag_obs_leaf_success_reads_from_the_flagged_endpoint() {
 fn instance_flag_gitea_leaf_uses_the_alias_token() {
     // The flag selects the account on every Gitea leaf, not just on
     // pull-request filing: with only the alias token set, a `gitea`
-    // read succeeds and returns the fixture's repository.
+    // read succeeds and returns the fixture's repository. The host
+    // stays the configured URL (the mock server); the alias names
+    // an OBS host and selects only its token.
     let addr = serve_routes(&[("/api/v1/repos/owner/repo", SUBMIT_FORK_REPO_JSON)]);
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
@@ -13554,7 +14631,9 @@ fn instance_flag_gitea_leaf_never_borrows_the_plain_token() {
 #[test]
 fn instance_flag_person_search_gitea_uses_the_alias_token() {
     // `person search --backend gitea` builds its own Gitea client:
-    // the flag selects the account there too.
+    // the flag selects the account there too — the host stays the
+    // configured URL (the mock server), while the alias names an
+    // OBS host and selects only its token.
     let gitea_addr = serve_once(
         r#"{"ok": true, "data": [{"login": "alice", "full_name": "Alice", "email": "alice@example.com"}]}"#,
     );
@@ -13595,6 +14674,8 @@ fn instance_flag_beats_working_copy_state() {
     let checkout = obs_native_checkout(&dir);
     let out = geectl_isolated(&dir)
         .args(["--instance", "other", "update"])
+        .env("GEECTL_OBS_USERNAME_OTHER", "alice")
+        .env("GEECTL_OBS_PASSWORD_OTHER", "secret")
         .current_dir(&checkout)
         .output()
         .unwrap();
@@ -13611,4 +14692,410 @@ fn instance_flag_beats_working_copy_state() {
         message.contains("https://api.example.org"),
         "stderr: {stderr}"
     );
+}
+
+/// Issue #616: one mode-independent credential rule, proven across
+/// every command group that resolves OBS credentials. Each row is a
+/// mutation (or, for `working-copy`, `local-build`, and `changelog`,
+/// a leaf that resolves credentials before its own failure) run in
+/// dry-run and live, under each credential state, against a dead OBS
+/// URL (and a dead Gitea URL) so a live run that passes resolution
+/// fails on the transport, never on the real server.
+///
+/// The `gitea` row resolves no OBS credentials: it proves the Gitea
+/// arm follows the same shape (a dry run plans without a token; a
+/// live run fails closed without one) whatever the OBS state, and the
+/// conflicting-token case is pinned by
+/// `gitea_repo_create_with_conflicting_token_fails_with_config_error_in_both_modes`.
+/// `person` is not in the table: it resolves no OBS credentials and
+/// has no dry-run mode (its reads always need the Gitea token); that
+/// rule is pinned by the person/gitea read tests.
+///
+/// The table asserts the resolution outcome, not the operation:
+/// half-configured and conflicting credentials fail with a
+/// `ConfigError` in both modes (the context names the credential
+/// variable, proving the failure is the resolution, not the
+/// operation); absent and valid credentials pass resolution in both
+/// modes, so the dry run plans (or reaches the leaf's own failure)
+/// and the live run reaches the operation (which fails closed
+/// without credentials, or on the dead URL with them). A malformed
+/// credential value (a NUL byte in the password) cannot cross
+/// execve, so that state is covered by the lib-level table
+/// `resolve_for_call_is_mode_independent_across_credential_states`.
+#[test]
+fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Expected {
+        /// The run plans (exit 0).
+        Plan,
+        /// Resolution itself failed (exit 9, `config_error`, the
+        /// context names the credential variable).
+        ResolutionConfigError,
+        /// Resolution passed but the operation needs credentials
+        /// (exit 9, `config_error`).
+        OperationConfigError,
+        /// Resolution passed and the live call hit the dead URL
+        /// (exit 7, `network_error`).
+        NetworkError,
+        /// The leaf's own failure, reached after resolution.
+        WorkingCopyNotFound,
+        /// The leaf's own failure, reached after resolution.
+        InvalidInput,
+    }
+
+    struct Row {
+        group: &'static str,
+        args: &'static [&'static str],
+        dry_absent: Expected,
+        dry_valid: Expected,
+        live_absent: Expected,
+        live_valid: Expected,
+        /// False when the group resolves no OBS credentials (the
+        /// OBS state then cannot change the outcome).
+        resolves_obs: bool,
+    }
+
+    fn error_code(out: &std::process::Output) -> (i32, String, String) {
+        let code = out.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // A leaf may print a plain-text notice to stderr before
+        // the error (local-build announces the cache cleanup
+        // it would install); the JSON error is the last line.
+        let last = stderr.trim().lines().last().unwrap_or("");
+        let value: serde_json::Value = serde_json::from_str(last)
+            .unwrap_or_else(|_| panic!("stderr is not a JSON error: {stderr}"));
+        let error = value["error"]["code"].as_str().unwrap().to_string();
+        let context = value["error"]["context"].as_str().unwrap_or("").to_string();
+        (code, error, context)
+    }
+
+    fn check(out: &std::process::Output, expected: Expected, group: &str, live: bool, state: &str) {
+        let label = format!("{group} live={live} state={state}");
+        match expected {
+            Expected::Plan => assert!(
+                out.status.success(),
+                "{label}: expected a plan, got exit {:?}\nstdout: {}\nstderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            ),
+            Expected::ResolutionConfigError => {
+                let (code, error, context) = error_code(out);
+                assert_eq!((code, error.as_str()), (9, "config_error"), "{label}");
+                assert!(
+                    context.contains("GEECTL_OBS_USERNAME"),
+                    "{label}: expected the resolution failure to name the credential variable, got: {context}"
+                );
+            }
+            Expected::OperationConfigError => {
+                let (code, error, _) = error_code(out);
+                assert_eq!((code, error.as_str()), (9, "config_error"), "{label}");
+            }
+            Expected::NetworkError => {
+                let (code, error, _) = error_code(out);
+                assert_eq!((code, error.as_str()), (7, "network_error"), "{label}");
+            }
+            Expected::WorkingCopyNotFound => {
+                let (code, error, _) = error_code(out);
+                assert_eq!(
+                    (code, error.as_str()),
+                    (25, "working_copy_not_found"),
+                    "{label}"
+                );
+            }
+            Expected::InvalidInput => {
+                let (code, error, _) = error_code(out);
+                assert_eq!((code, error.as_str()), (2, "invalid_input"), "{label}");
+            }
+        }
+    }
+
+    let rows: &[Row] = &[
+        Row {
+            group: "request",
+            args: &["request", "accept", "42", "--comment", "looks good"],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "remote",
+            args: &[
+                "remote",
+                "repo-add",
+                "openSUSE:Factory",
+                "standard",
+                "--arch",
+                "x86_64",
+                "--path",
+                "openSUSE:Factory/standard",
+            ],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "build",
+            args: &[
+                "build",
+                "rebuild-package",
+                "openSUSE:Factory",
+                "vim",
+                "standard",
+                "x86_64",
+            ],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "meta",
+            args: &[
+                "meta",
+                "set",
+                "--project",
+                "home:alice",
+                "--description",
+                "D",
+            ],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "pull-request",
+            args: &["pull-request", "merge", "obs:123"],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "service",
+            args: &["service", "trigger", "P", "K"],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "branch",
+            args: &[
+                "branch",
+                "branch-package",
+                "--project",
+                "openSUSE:Factory",
+                "--package",
+                "vim",
+            ],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "working-copy",
+            args: &["update"],
+            dry_absent: Expected::WorkingCopyNotFound,
+            dry_valid: Expected::WorkingCopyNotFound,
+            live_absent: Expected::WorkingCopyNotFound,
+            live_valid: Expected::WorkingCopyNotFound,
+            resolves_obs: true,
+        },
+        Row {
+            group: "local-build",
+            args: &[
+                "local-build",
+                "build",
+                ".",
+                "--project",
+                "home:alice",
+                "--repo",
+                "standard",
+            ],
+            dry_absent: Expected::InvalidInput,
+            dry_valid: Expected::InvalidInput,
+            live_absent: Expected::InvalidInput,
+            live_valid: Expected::InvalidInput,
+            resolves_obs: true,
+        },
+        Row {
+            group: "maintenance",
+            args: &["maintenance", "maintenance-branch", "--package", "vim"],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::NetworkError,
+            resolves_obs: true,
+        },
+        Row {
+            group: "gitea",
+            args: &["gitea", "repo-create", "newrepo"],
+            dry_absent: Expected::Plan,
+            dry_valid: Expected::Plan,
+            live_absent: Expected::OperationConfigError,
+            live_valid: Expected::OperationConfigError,
+            resolves_obs: false,
+        },
+        Row {
+            group: "changelog",
+            args: &[
+                "changelog",
+                "generate",
+                ".",
+                "--target-project",
+                "openSUSE:Factory",
+                "--target-package",
+                "vim",
+            ],
+            // With no credentials the leaf fails before reading
+            // the target; with valid credentials the identity
+            // lookup hits the dead URL, the failure is swallowed
+            // into a warning, and the leaf fails the same way —
+            // the target is never read in this empty directory.
+            // The mode axis is degenerate here (generate ignores
+            // `--live`), so both modes agree per state.
+            dry_absent: Expected::InvalidInput,
+            dry_valid: Expected::InvalidInput,
+            live_absent: Expected::InvalidInput,
+            live_valid: Expected::InvalidInput,
+            resolves_obs: true,
+        },
+    ];
+    let states: &[(&str, &[(&str, &str)])] = &[
+        ("absent", &[]),
+        ("half", &[("GEECTL_OBS_USERNAME", "alice")]),
+        (
+            "conflicting",
+            &[
+                ("GEECTL_OBS_USERNAME", "alice"),
+                ("GEECTL_OBS_PASSWORD", "secret"),
+                ("GEECTL_OBS_APIKEY", "key123"),
+            ],
+        ),
+        (
+            "valid",
+            &[
+                ("GEECTL_OBS_USERNAME", "alice"),
+                ("GEECTL_OBS_PASSWORD", "secret"),
+            ],
+        ),
+    ];
+    for row in rows {
+        for live in [false, true] {
+            for (state, vars) in states {
+                let expected = if !row.resolves_obs {
+                    // The OBS state cannot change the outcome: a
+                    // dry run plans without a token, a live run
+                    // fails closed without one.
+                    if live {
+                        Expected::OperationConfigError
+                    } else {
+                        Expected::Plan
+                    }
+                } else {
+                    match (*state, live) {
+                        ("half" | "conflicting", _) => Expected::ResolutionConfigError,
+                        ("absent", false) => row.dry_absent,
+                        ("valid", false) => row.dry_valid,
+                        ("absent", true) => row.live_absent,
+                        ("valid", true) => row.live_valid,
+                        _ => unreachable!(),
+                    }
+                };
+                let dir = TempDir::new();
+                let mut cmd = geectl_isolated(&dir);
+                cmd.env("GEECTL_OBS_URL", "http://127.0.0.1:9")
+                    .env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
+                    .env_remove("GEECTL_OBS_APIKEY")
+                    .current_dir(&dir.0);
+                for (name, value) in *vars {
+                    cmd.env(name, value);
+                }
+                if live {
+                    cmd.arg("--live");
+                }
+                let out = cmd.args(row.args).output().unwrap();
+                check(&out, expected, row.group, live, state);
+            }
+        }
+    }
+}
+
+/// Issue #616: the Gitea token follows the same rule as the OBS
+/// credentials — a conflicting token (both the variable and the
+/// file) fails in dry-run and live alike.
+#[test]
+fn gitea_repo_create_dry_run_with_absent_instance_alias_plans_without_a_token() {
+    // Issue #616: with `--instance` and no Gitea token configured
+    // for any scope, a dry-run act builds the planning client
+    // instead of failing on the absent alias.
+    let dir = TempDir::new();
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[instances]\nexample = \"https://gitea.example.org\"\n",
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "--instance",
+            "example",
+            "gitea",
+            "repo-create",
+            "newrepo",
+        ])
+        .env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
+        .env_remove("GEECTL_GITEA_TOKEN_EXAMPLE")
+        .env_remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE")
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains("dry-run: would create repository newrepo"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn gitea_repo_create_with_conflicting_token_fails_with_config_error_in_both_modes() {
+    for live in [false, true] {
+        let dir = TempDir::new();
+        let mut cmd = geectl_isolated(&dir);
+        cmd.env("GEECTL_GITEA_URL", "http://127.0.0.1:9")
+            .env("GEECTL_GITEA_TOKEN", "tok123")
+            .env("GEECTL_GITEA_TOKEN_FILE", "/nonexistent")
+            .current_dir(&dir.0);
+        if live {
+            cmd.arg("--live");
+        }
+        let out = cmd
+            .args(["gitea", "repo-create", "newrepo"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(9), "live={live}");
+        let value: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(value["error"]["code"], "config_error", "live={live}");
+    }
 }
