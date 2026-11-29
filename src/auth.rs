@@ -226,6 +226,9 @@ pub const OBS_APIKEY_VAR: &str = "GEECTL_OBS_APIKEY";
 /// is the OBS API token. Set exactly one of this and
 /// [`OBS_APIKEY_VAR`].
 pub const OBS_APIKEY_FILE_VAR: &str = "GEECTL_OBS_APIKEY_FILE";
+/// The credential-source hint appended to errors that need OBS credentials.
+pub const OBS_CREDENTIALS_HINT: &str =
+    "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])";
 /// Environment variable holding the Gitea API token (Bearer). Set
 /// exactly one of this and [`GITEA_TOKEN_FILE_VAR`].
 pub const GITEA_TOKEN_VAR: &str = "GEECTL_GITEA_TOKEN";

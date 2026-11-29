@@ -56,7 +56,7 @@ use super::ServiceState;
 use super::SourceFile;
 use super::TokenEntry;
 use super::FACTORY_PROJECT;
-use crate::auth::Credentials;
+use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -2450,7 +2450,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot delete a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot delete a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         if !options.force {
@@ -2521,7 +2521,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot create a project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot create a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let meta = format!(
@@ -2627,7 +2627,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot create a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot create a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let meta = format!(
@@ -2704,7 +2704,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot upload a file without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot upload a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["source", project, package, filename], &[]);
@@ -2760,7 +2760,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot upload a file without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot upload a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["source", project, package, filename], &[]);
@@ -2856,7 +2856,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot stage a file without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot stage a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(
@@ -3386,7 +3386,7 @@ impl<'a> ObsClient<'a> {
             if !self.has_auth() {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    format!("cannot list deleted files of package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+                    format!("cannot list deleted files of package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"),
                 ));
             }
             query.push(("deleted", "1"));
@@ -3814,7 +3814,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "reading package meta requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("reading package meta requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
@@ -3835,7 +3835,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching packages requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("searching packages requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let match_expr = format!(
@@ -3865,7 +3865,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching projects requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("searching projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let match_expr = format!(
@@ -3904,7 +3904,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching projects by person requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = format!("person/@userid='{userid}'");
@@ -3941,7 +3943,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching packages by person requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let match_expr = format!("person/@userid='{userid}'");
@@ -3992,7 +3996,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching packages by devel project requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("searching packages by devel project requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         let match_expr = match term {
@@ -4040,7 +4044,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching packages by scmsync URL requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("searching packages by scmsync URL requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         let match_expr = format!("starts-with(scmsync,'{repo_url}')");
@@ -4087,7 +4091,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                format!("{verb} scmsync projects requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
+                format!("{verb} scmsync projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let match_expr = format!("starts-with(scmsync,'{url_prefix}')");
@@ -4131,7 +4135,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "searching owners requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("searching owners requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["search", "owner"], params);
@@ -4262,7 +4266,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "finding the maintenance project requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         let match_expr = format!("maintenance/maintains/@project='{target_project}'");
@@ -4390,7 +4394,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "reading a person requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("reading a person requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["person", login], &[]);
@@ -4828,7 +4832,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot delete a file without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot delete a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         self.delete_file_unchecked(project, package, filename)
@@ -4867,7 +4871,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot delete the link of a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot delete the link of a package without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         self.delete_file_unchecked(project, package, "_link")
@@ -4936,7 +4940,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot delete a project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot delete a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         // The server deletes a non-empty project without complaint,
@@ -5015,7 +5019,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot restore a deleted package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot restore a deleted package without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         let url = build_url(
@@ -5065,7 +5069,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot restore a deleted project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot restore a deleted project without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         let url = build_url(&self.base, &["source", project], &[("cmd", "undelete")]);
@@ -5158,7 +5162,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot aggregate a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot aggregate a package without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let source_url = build_url(
@@ -5296,7 +5302,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot release a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot release a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         self.release(
@@ -5340,7 +5346,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot release a project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot release a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         self.release(&[project], options, &format!("release project {project}"))
@@ -5465,9 +5471,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                format!(
-                    "cannot lock {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-                ),
+                format!("cannot lock {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let path: Vec<&str> = match package {
@@ -5554,9 +5558,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                format!(
-                    "cannot unlock {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-                ),
+                format!("cannot unlock {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let query: Vec<(&str, &str)> = vec![("cmd", "unlock"), ("comment", message)];
@@ -5618,7 +5620,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "cannot add channels to {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot add channels to {what} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -5681,7 +5683,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "cannot add containers to package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot add containers to package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -5772,7 +5774,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot create a token without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot create a token without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let Some(login) = self.credentials.username() else {
@@ -5817,7 +5819,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot list tokens without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot list tokens without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let Some(login) = self.credentials.username() else {
@@ -5845,7 +5847,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot delete a token without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot delete a token without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let Some(login) = self.credentials.username() else {
@@ -5922,7 +5924,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot create a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot create a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         // A project managed in git creates its own packages through

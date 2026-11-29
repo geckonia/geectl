@@ -5643,6 +5643,7 @@ mod tests {
     use crate::http::UreqClient;
     use crate::obs::test_support::basic_credentials;
     use crate::obs::test_support::FakeHttp;
+    use crate::obs::test_support::RestoreVar;
     use crate::obs::{BuildResult, PackageBuildStatus};
 
     /// Fixture layout: the real openSUSE Gitea instance and the
@@ -9013,35 +9014,6 @@ mod tests {
     /// first; tests that only need fake variables use `test_vars`,
     /// which passes a map and touches no process state.
     static GITEA_CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Sets an environment variable, restoring the previous value
-    /// (or removing it) on drop: the resolver reads the live
-    /// config, so a changed variable must not leak into later
-    /// tests.
-    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
-
-    impl RestoreVar {
-        fn set(name: &'static str, value: &str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::set_var(name, value);
-            RestoreVar(name, old)
-        }
-
-        fn remove(name: &'static str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::remove_var(name);
-            RestoreVar(name, old)
-        }
-    }
-
-    impl Drop for RestoreVar {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(old) => std::env::set_var(self.0, old),
-                None => std::env::remove_var(self.0),
-            }
-        }
-    }
 
     #[test]
     fn scm_head_resolver_malformed_config_fails() {

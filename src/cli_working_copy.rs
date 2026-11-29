@@ -64,13 +64,7 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
     })
 }
 
-/// Whether the leaf resolves OBS credentials for this run:
-/// `pull` and `checkout` read authed routes even in dry-run
-/// (their plans are read-only), `commit` mutates and resolves
-/// only when live; the rest read public routes. The single
-/// source of truth for the credential wiring, pinned by the
-/// `leaf_credential_wiring` test; read only through `obs_client`,
-/// which is the single choke point.
+/// Whether the leaf resolves OBS credentials for this run: pull and checkout read authed routes even in dry-run, commit only when live, the rest never.
 fn resolves_obs_credentials(leaf: &str, live: bool) -> bool {
     match leaf {
         "pull" | "checkout" => true,
@@ -79,14 +73,7 @@ fn resolves_obs_credentials(leaf: &str, live: bool) -> bool {
     }
 }
 
-/// An OBS client on `http`: the per-instance OBS credentials for
-/// a leaf that needs them, per `resolves_obs_credentials` — the
-/// leaf name and liveness are the only inputs, so the wiring is
-/// pinned by the `leaf_credential_wiring` test by construction.
-/// A dry-run resolves no credentials except for `pull` and
-/// `checkout`, whose plans read authed routes (a dry-run pull
-/// without them 401s on exactly the servers the credential fix
-/// was for).
+/// An OBS client on `http`: per-instance credentials for a leaf that needs them, per `resolves_obs_credentials` — pull and checkout plans read authed routes.
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     endpoints: &Endpoints,
@@ -1104,7 +1091,7 @@ fn resolve_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{FakeHttp, OBS_ENV_LOCK};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, OBS_ENV_LOCK};
     use crate::working_copy::StatusEntry;
 
     fn wc() -> WorkingCopy {
@@ -1453,32 +1440,6 @@ mod tests {
         for leaf in ["update", "status", "diff", "checkout-pr"] {
             assert!(!resolves_obs_credentials(leaf, true));
             assert!(!resolves_obs_credentials(leaf, false));
-        }
-    }
-
-    /// An environment variable restored (or removed) on drop: the OBS credential variables are process-wide.
-    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
-
-    impl RestoreVar {
-        fn set(name: &'static str, value: &str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::set_var(name, value);
-            RestoreVar(name, old)
-        }
-
-        fn remove(name: &'static str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::remove_var(name);
-            RestoreVar(name, old)
-        }
-    }
-
-    impl Drop for RestoreVar {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(old) => std::env::set_var(self.0, old),
-                None => std::env::remove_var(self.0),
-            }
         }
     }
 

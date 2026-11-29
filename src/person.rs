@@ -13,6 +13,7 @@
 //! credentials, and a search on the other arm never needs them —
 //! the same arm rule as the unified pull-request client.
 
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, GiteaUser};
 use crate::obs::{ObsClient, ProjectMatch};
@@ -157,7 +158,7 @@ impl<'a> PersonClient<'a> {
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
         ErrorKind::ConfigError,
-        "cannot search for a person on OBS without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+        format!("cannot search for a person on OBS without OBS credentials {OBS_CREDENTIALS_HINT}"),
     )
 }
 
