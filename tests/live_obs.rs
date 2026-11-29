@@ -6986,8 +6986,7 @@ fn live_trigger_service_dry_run_sends_nothing() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    // No `_service` file yet: the unnamed form fails closed
-    // instead of planning a trigger that cannot run.
+    // No `_service` file yet: the unnamed form fails closed instead of planning a trigger that cannot run.
     let dry_run = DryRun::new(true);
     assert_eq!(
         authed
@@ -7020,8 +7019,7 @@ fn live_trigger_service_dry_run_sends_nothing() {
             "[dry-run] would: trigger services for {source_project}/{package}"
         )]
     );
-    // The named form validates against the stored file, then plans
-    // the trigger without posting it.
+    // The named form validates against the stored file, then plans the trigger without posting it.
     let dry_run = DryRun::new(true);
     assert_eq!(
         authed
