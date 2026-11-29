@@ -13,6 +13,32 @@ use std::sync::Mutex;
 /// Serializes the tests that read or mutate the process-wide OBS credential variables.
 pub(crate) static OBS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// An environment variable restored (or removed) on drop: process-wide variables must not leak into later tests.
+pub(crate) struct RestoreVar(&'static str, Option<std::ffi::OsString>);
+
+impl RestoreVar {
+    pub(crate) fn set(name: &'static str, value: &str) -> Self {
+        let old = std::env::var_os(name);
+        std::env::set_var(name, value);
+        RestoreVar(name, old)
+    }
+
+    pub(crate) fn remove(name: &'static str) -> Self {
+        let old = std::env::var_os(name);
+        std::env::remove_var(name);
+        RestoreVar(name, old)
+    }
+}
+
+impl Drop for RestoreVar {
+    fn drop(&mut self) {
+        match self.1.take() {
+            Some(old) => std::env::set_var(self.0, old),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
 /// A fake HTTP client with canned responses, for fixtures. GET,
 /// POST, PATCH, and DELETE are keyed separately by URL; a URL with
 /// no canned response is a transport error. Calls are recorded so

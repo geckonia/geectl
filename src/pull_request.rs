@@ -6,7 +6,7 @@
 //! backends, with a unified status ([`PullRequestStatus`]). This module
 //! carries the handle, the shapes, and the status mappings.
 
-use crate::auth::Credentials;
+use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
@@ -1775,7 +1775,7 @@ impl<'a> PullRequestClient<'a> {
                             } else {
                                 return Err(GeectlError::new(
                                     ErrorKind::ConfigError,
-                                    "cannot merge a Gitea pull request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]): the forward cannot be validated before the merge",
+                                    format!("cannot merge a Gitea pull request without OBS credentials {OBS_CREDENTIALS_HINT}: the forward cannot be validated before the merge")
                                 ));
                             }
                         }
@@ -1926,7 +1926,7 @@ impl<'a> PullRequestClient<'a> {
             self.debug.emit("decision: skipping the merge-time branch cleanup: no OBS credentials in dry-run, so the home package cannot be resolved");
             return not_run(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot clean up the branch home without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot clean up the branch home without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
         let (owner, repo, number) = match reference {
@@ -3454,7 +3454,7 @@ fn refuse_obs_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
         ErrorKind::ConfigError,
-        "cannot read an OBS pull request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+        format!("cannot read an OBS pull request without OBS credentials {OBS_CREDENTIALS_HINT}"),
     )
 }
 

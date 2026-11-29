@@ -7137,7 +7137,7 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
 mod tests {
     use super::*;
     use crate::auth::Credentials;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -13433,28 +13433,6 @@ mod tests {
             Some(old_base.as_str())
         );
         let _ = dir;
-    }
-
-    /// Sets an environment variable, restoring the previous value
-    /// (or removing it) on drop: a fixed git date must not leak
-    /// into later tests.
-    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
-
-    impl RestoreVar {
-        fn set(name: &'static str, value: &str) -> Self {
-            let old = std::env::var_os(name);
-            std::env::set_var(name, value);
-            RestoreVar(name, old)
-        }
-    }
-
-    impl Drop for RestoreVar {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(old) => std::env::set_var(self.0, old),
-                None => std::env::remove_var(self.0),
-            }
-        }
     }
 
     /// Serializes the tests that pin `GIT_AUTHOR_DATE` /

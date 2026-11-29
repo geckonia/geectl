@@ -10,7 +10,7 @@ use super::Repository;
 use super::RepositoryDownload;
 use super::WipeBinariesOptions;
 use super::WipeCode;
-use crate::auth::Credentials;
+use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
@@ -2952,7 +2952,7 @@ impl<'a> ObsClient<'a> {
         }
         Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "reading build state requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            format!("reading build state requires OBS credentials {OBS_CREDENTIALS_HINT}"),
         ))
     }
 
@@ -3482,7 +3482,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "cannot {cmd} package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot {cmd} package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -3570,7 +3570,7 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "cannot wipe binaries in {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    "cannot wipe binaries in {what} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
             ));
         }
@@ -4070,7 +4070,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot add a repository without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!("cannot add a repository without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let mut doc = self.read_project_meta_doc(project)?;
@@ -4115,7 +4115,9 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "cannot remove a repository without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                format!(
+                    "cannot remove a repository without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
             ));
         }
         let mut doc = self.read_project_meta_doc(project)?;
