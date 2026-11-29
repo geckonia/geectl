@@ -61,8 +61,9 @@ pub(crate) fn validate_request_id(id: &str) -> Result<u64, GeectlError> {
 
 /// Validate a comment's body and parent before any read or post:
 /// the parent is a comment id, so the same positive-number shape
-/// as a request id applies, and an empty body says nothing. Returns
-/// the parsed parent, for the re-read match to compare against.
+/// as a request id applies, and an empty or blank body says
+/// nothing. Returns the parsed parent, for the re-read match to
+/// compare against.
 pub(crate) fn validate_comment_body_and_parent(
     body: &str,
     parent_id: Option<&str>,
@@ -71,7 +72,7 @@ pub(crate) fn validate_comment_body_and_parent(
         Some(parent) => Some(validate_request_id(parent)?),
         None => None,
     };
-    if body.is_empty() {
+    if body.trim().is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "a comment with no text says nothing; refusing an empty comment",
@@ -9427,6 +9428,18 @@ description</description>
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let err = obs.add_comment("42", "", None, &dry).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn add_comment_refuses_a_blank_body() {
+        // Whitespace only is no comment either: the validator
+        // trims, so a blank body fails before the post.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = obs.add_comment("42", "  \n\t ", None, &dry).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
     }
