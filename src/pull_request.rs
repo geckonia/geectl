@@ -1373,6 +1373,9 @@ impl<'a> PullRequestClient<'a> {
                     ));
                 }
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                // An empty body fails like the OBS arm, before the
+                // post: a comment with no text says nothing.
+                validate_comment_body_and_parent(body, None)?;
                 let comment = gitea.pr_comment_add(owner, repo, *number, body, dry_run)?;
                 Ok(comment.map(|comment| ReviewComment {
                     id: comment.id,
@@ -5351,6 +5354,19 @@ mod tests {
             .expect_err("a parent on a Gitea ref must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--parent 7"));
+    }
+
+    #[test]
+    fn comment_gitea_empty_body_fails_before_any_post() {
+        // An empty body fails in validation, before the post: no
+        // network call runs for a comment that says nothing.
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .comment(&gitea_ref(), "", None, &DryRun::new(false))
+            .expect_err("an empty comment must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
