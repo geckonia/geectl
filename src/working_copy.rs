@@ -38,8 +38,8 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::classify_git_failure;
 use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
 use crate::gitea::{
-    looks_like_commit_sha, scmsync_tracking_branch, validate_git_branch_name_for_clone,
-    validate_gitea_name, GiteaClient,
+    looks_like_commit_sha, percent_decode, scmsync_tracking_branch,
+    validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient,
 };
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
@@ -1793,7 +1793,15 @@ pub fn checkout(
     } else {
         client.package_meta(project, package)?
     };
-    let scmsync = client.package_scmsync(meta.scmsync, project, package)?;
+    // The scmsync URL plus the obsinfo body when the URL came
+    // from that file: the pinned-checkout check below reuses the
+    // body instead of reading the file a second time.
+    // `package_scmsync` is this same call with the body dropped.
+    let (scmsync, obsinfo_body) =
+        match client.package_scmsync_with_obsinfo(meta.scmsync, project, package)? {
+            Some((url, body)) => (Some(url), body),
+            None => (None, None),
+        };
     if let Some(spec) = rev {
         match (spec, &scmsync) {
             (RevisionSpec::Sha(_), None) => {
@@ -1847,6 +1855,20 @@ pub fn checkout(
     // target did not exist on entry (refused above), so anything
     // there on failure is this call's, and the next attempt must
     // not trip over it.
+    // A pinned checkout clones a commit the sync may not have
+    // landed yet: the obsinfo `revision:` must agree with its
+    // `commit:` line, like the pinned update demands — otherwise
+    // the fresh checkout clones a commit the next update
+    // immediately refuses, and "check out again" just recreates
+    // the stuck checkout. Live only: the dry-run plan names the
+    // pin, never verified.
+    if let Some(url) = &scmsync {
+        if let (_, Some(fragment)) = split_scmsync_url(url) {
+            if looks_like_commit_sha(fragment) {
+                refuse_unlanded_pin(client, project, package, url, obsinfo_body.as_deref())?;
+            }
+        }
+    }
     let pin = match rev {
         Some(RevisionSpec::Sha(sha)) => Some(sha.as_str()),
         _ => None,
@@ -2351,11 +2373,12 @@ fn scmsync_pinned_sha(wc: &WorkingCopy) -> Option<&str> {
 /// it. A no-op for a branch checkout.
 fn repoint_pinned_scmsync_url(wc: &mut WorkingCopy, target: &str) -> Result<(), GeectlError> {
     if scmsync_pinned_sha(wc).is_some() {
-        let url = wc.scmsync_url.clone().unwrap_or_default();
-        let (clone_url, _) = split_scmsync_url(&url);
-        let new_url = format!("{clone_url}#{target}");
-        git_config_set(&wc.root, "scmsync-url", &new_url)?;
-        wc.scmsync_url = Some(new_url);
+        if let Some(url) = wc.scmsync_url.as_deref() {
+            let (clone_url, _) = split_scmsync_url(url);
+            let new_url = format!("{clone_url}#{target}");
+            git_config_set(&wc.root, "scmsync-url", &new_url)?;
+            wc.scmsync_url = Some(new_url);
+        }
     }
     Ok(())
 }
@@ -2371,6 +2394,58 @@ fn same_repo_url(left: &str, right: &str) -> bool {
     match (normalize_repo_url(left), normalize_repo_url(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
+    }
+}
+
+/// Refuse a checkout whose scmsync URL pins a commit the sync
+/// has not landed: the obsinfo `revision:` must agree with its
+/// `commit:` line, like the pinned update demands. `body` is the
+/// obsinfo body when the URL came from that file; without one the
+/// file is read here.
+fn refuse_unlanded_pin(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    checkout_url: &str,
+    body: Option<&str>,
+) -> Result<(), GeectlError> {
+    let owned_url;
+    let owned_body;
+    let (obsinfo_url, body) = match body {
+        Some(body) => (checkout_url, body),
+        None => {
+            let Some((url, Some(read))) =
+                client.package_scmsync_with_obsinfo(None, project, package)?
+            else {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "cannot check out {project}/{package}: the package carries no usable _scmsync.obsinfo, so the pinned revision cannot be verified against the sync; try again once the sync has recorded it"
+                    ),
+                ));
+            };
+            owned_url = url;
+            owned_body = read;
+            (&owned_url[..], &owned_body[..])
+        }
+    };
+    let (_, revision) = split_scmsync_url(obsinfo_url);
+    let Some(revision) = revision.filter(|revision| looks_like_commit_sha(revision)) else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot check out {project}/{package}: the package's _scmsync.obsinfo no longer pins a commit, so the pinned revision cannot be verified against the sync; try again once the sync has recorded it"
+            ),
+        ));
+    };
+    match parse_obsinfo_commit(body) {
+        Some(commit) if commit == revision => Ok(()),
+        _ => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot check out {project}/{package}: the package's _scmsync.obsinfo revision {revision} does not match its synced commit; the sync has not landed the revision yet, so the checkout would be stuck — try again once it has"
+            ),
+        )),
     }
 }
 
@@ -2461,6 +2536,14 @@ fn checkout_git(
     // the fragment part of the path, and the clone fails. Strip it
     // and check the branch out with `--branch` instead.
     let (clone_url, branch) = split_scmsync_url(url);
+    // The fragment names the branch like `trackingbranch` does —
+    // and like it, it is percent-decoded: `#feature%2Fx` is the
+    // branch `feature/x`, not the literal `%2F`. The parse decodes
+    // both; the clone must too, or `git clone --branch` fails on
+    // the encoded name and the record misnames the branch. A SHA
+    // fragment has no `%` in it, so decoding never changes a pin.
+    let decoded_branch = branch.map(percent_decode);
+    let branch = decoded_branch.as_deref();
     // The `?...` query names the tracked branch, not the
     // repository: git does not understand it either, so it is
     // stripped from the clone URL the same way the fragment is.
@@ -2478,6 +2561,22 @@ fn checkout_git(
     // branch exists. Pinned updates follow the obsinfo revision
     // regardless of the recorded branch.
     let pinned_sha = branch.filter(|branch| looks_like_commit_sha(branch));
+    // An explicit `--rev` wins over the URL's pin, but the record
+    // keeps the URL's fragment: a differing pin would leave the
+    // recorded scmsync URL naming a SHA the head no longer holds,
+    // and later refuse_pinned diagnostics would name the stale
+    // SHA. Refuse a differing pin up front; a matching one is
+    // the same checkout.
+    if let (Some(pin), Some(url_sha)) = (pin, pinned_sha) {
+        if pin != url_sha {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; pass --rev {url_sha} or no --rev"
+                ),
+            ));
+        }
+    }
     let tracking_branch = scmsync_tracking_branch(url);
     let tracked_branch = match branch {
         Some(fragment) if looks_like_commit_sha(fragment) => tracking_branch.as_deref(),
@@ -5790,6 +5889,15 @@ fn record_update_plan(
             if scmsync_pinned_sha(wc).is_some() {
                 match pin {
                     Some(sha) => {
+                        // Validate like live: the obsinfo must still
+                        // be usable and agree with the sync before
+                        // the plan promises the rebase — otherwise
+                        // the plan names a SHA live would refuse on
+                        // a missing, re-pointed or unlanded
+                        // obsinfo. The ancestor check stays
+                        // live-only: it needs the fetched objects,
+                        // and the plan fetches nothing.
+                        let _revision = pinned_update_target(wc, client)?;
                         dry_run.note(&format!("would fetch origin and rebase onto {sha}"));
                     }
                     None => {
@@ -12629,6 +12737,59 @@ mod tests {
     }
 
     #[test]
+    fn checkout_git_decodes_an_encoded_fragment() {
+        // The scmsync fragment names a branch with a slash,
+        // percent-encoded in the URL: the clone takes the decoded
+        // branch, and the record names it decoded too — while the
+        // recorded URL keeps the original encoded form.
+        let dir = TempDirGuard::new("git-checkout-encoded-fragment");
+        let origin = git_origin(&dir.path);
+        // A second branch, `other`, becomes the origin's default:
+        // the clone must still check out the fragment's branch,
+        // not the default — and an undecodable fragment would fail
+        // the clone outright.
+        let work = dir.path.join("work");
+        git_ok(&work, &["checkout", "--quiet", "-b", "other"]);
+        write_file(&work, "foo.spec", "Name: other\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "other branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "other"]);
+        git_ok(&work, &["checkout", "--quiet", "-b", "feature/x"]);
+        write_file(&work, "foo.spec", "Name: feature\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "feature branch"]);
+        git_ok(&work, &["push", "--quiet", "origin", "feature/x"]);
+        git(
+            &origin.path,
+            "symbolic-ref",
+            &["HEAD", "refs/heads/other"],
+            &[],
+        )
+        .unwrap();
+        let feature_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}#feature%2Fx</scmsync></package>",
+                origin.url
+            ),
+        );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(wc.base.as_git(), Some(feature_head.as_str()));
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: feature\n");
+        let expected_url = format!("{}#feature%2Fx", origin.url);
+        assert_eq!(wc.scmsync_url.as_deref(), Some(expected_url.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("feature/x"));
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, wc);
+        let _ = origin;
+    }
+
+    #[test]
     fn checkout_git_clones_from_obsinfo_when_meta_has_no_scmsync() {
         // A Factory package carries no `<scmsync>` in meta, but
         // its `_scmsync.obsinfo` names the repo and branch: the
@@ -12764,13 +12925,28 @@ mod tests {
             &[],
         )
         .unwrap();
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/home:alice/foo/_meta",
-            &format!(
-                "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
-                origin.url
-            ),
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
         let wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.backend, Backend::Git);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
@@ -12782,6 +12958,266 @@ mod tests {
         assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
         let reopened = open(&wc.root).unwrap();
         assert_eq!(reopened, wc);
+    }
+
+    #[test]
+    fn checkout_refuses_a_pinned_url_whose_obsinfo_revision_disagrees_with_its_commit() {
+        // The meta scmsync URL pins a commit the sync has not
+        // landed yet (revision newer than commit): the checkout
+        // refuses instead of cloning a commit the next update
+        // immediately refuses.
+        let dir = TempDirGuard::new("git-checkout-pin-unlanded");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{new_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {new_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {new_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("does not match its synced commit"),
+            "refusal names the disagreement: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_refuses_a_pinned_url_without_a_usable_obsinfo() {
+        // The meta scmsync URL pins a commit, but the package
+        // carries no usable obsinfo to verify it against: the
+        // checkout refuses instead of cloning blind.
+        let dir = TempDirGuard::new("git-checkout-pin-no-obsinfo");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("carries no usable _scmsync.obsinfo"),
+            "refusal names the missing obsinfo: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_refuses_a_pinned_obsinfo_url_whose_revision_disagrees_with_its_commit() {
+        // The meta carries no scmsync, so the URL comes from the
+        // obsinfo itself — and its revision is newer than its
+        // commit: the checkout refuses on the threaded body,
+        // without reading the file a second time.
+        let dir = TempDirGuard::new("git-checkout-obsinfo-unlanded");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {new_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("does not match its synced commit"),
+            "refusal names the disagreement: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_refuses_a_rev_that_disagrees_with_the_urls_pin() {
+        // The meta scmsync URL pins a commit and the obsinfo
+        // agrees with it — but `--rev` names a different commit:
+        // the checkout refuses instead of recording a URL whose
+        // fragment the head no longer holds.
+        let dir = TempDirGuard::new("git-checkout-pin-rev-mismatch");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let pin = RevisionSpec::Sha(new_head.clone());
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&pin),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("disagrees with the scmsync URL's pinned commit"),
+            "refusal names the disagreement: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_accepts_a_rev_matching_the_urls_pin() {
+        // A `--rev` naming the same commit the URL pins is the
+        // same checkout: the refusal only fires on a differing
+        // pin.
+        let dir = TempDirGuard::new("git-checkout-pin-rev-match");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let pin = RevisionSpec::Sha(main_head.clone());
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&pin),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
     }
 
     #[test]
@@ -15769,6 +16205,110 @@ mod tests {
             open(&wc.root).unwrap().base.as_git(),
             Some(main_head.as_str())
         );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_dry_run_refuses_a_rev_for_a_pinned_checkout_without_a_usable_obsinfo() {
+        // The plan for a `--rev` on a pinned checkout validates
+        // the obsinfo like live does: with the obsinfo gone, the
+        // plan refuses instead of promising a rebase live would
+        // refuse, and the base is untouched.
+        let dir = TempDirGuard::new("git-update-dry-run-pinned-rev-gone");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        // The update re-reads the obsinfo and finds it absent.
+        let update_http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = update(&mut wc, &client, Some(main_head.as_str()), None, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("no longer carries a usable _scmsync.obsinfo"),
+            "refusal names the missing obsinfo: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_dry_run_refuses_a_rev_for_a_pinned_checkout_whose_obsinfo_disagrees() {
+        // The plan for a `--rev` on a pinned checkout validates
+        // the obsinfo like live does: with the obsinfo revision
+        // ahead of its synced commit, the plan refuses instead of
+        // promising a rebase live would refuse.
+        let dir = TempDirGuard::new("git-update-dry-run-pinned-rev-lag");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        // The update re-reads the obsinfo: the revision moved,
+        // the synced commit did not.
+        let update_http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {new_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = update(&mut wc, &client, Some(main_head.as_str()), None, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("does not match its synced commit"),
+            "refusal names the disagreement: {err}"
+        );
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let _ = origin;
     }
 
