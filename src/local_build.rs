@@ -6909,12 +6909,31 @@ impl<'a> LocalBuild<'a> {
     /// Take a project-repo-arch lock, non-blocking: eviction holds
     /// it while deleting that dir's pkg files. None when a download
     /// holds it — the file is skipped, not deleted under the
-    /// download.
+    /// download. A lock that frees within a few milliseconds is
+    /// retried, not refused: a `Command::spawn` in another thread
+    /// forks the process, and the forked child holds a reference
+    /// to the lock file's open file description until exec closes
+    /// it — so a flock dropped just before that fork still reads
+    /// as held for a few milliseconds (see `acquire_root_lock`).
+    /// A download holds the lock for the whole ensure, so a probe
+    /// that lands while one runs still reads as held.
     fn try_pkg_lock(&self, project: &str, repo: &str, arch: &str) -> Option<BuildLock> {
-        let file = self.open_pkg_lock(project, repo, arch).ok()?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Some(BuildLock { _file: file }),
-            Err(_) => None,
+        // A just-released lock can read as held for a few
+        // milliseconds (see above): retry briefly, then refuse.
+        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        loop {
+            let file = self.open_pkg_lock(project, repo, arch).ok()?;
+            match file.try_lock_exclusive() {
+                Ok(()) => return Some(BuildLock { _file: file }),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    drop(file);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
         }
     }
 
@@ -20399,6 +20418,78 @@ exit 0
             assert!(vertical.pkg_lock_for_path(&current).is_none());
             drop(held);
             assert!(vertical.pkg_lock_for_path(&current).is_some());
+        }
+
+        #[test]
+        fn pkg_lock_for_path_survives_the_fork_window() {
+            // A flock dropped just before a `Command::spawn` in
+            // another thread forks still reads as held until the
+            // forked child execs (see `acquire_root_lock`): the
+            // probe must retry briefly instead of reporting the
+            // lock as held. Hammered with four spawner threads:
+            // the freed lock is taken within the retry budget.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            // Stops the spawners and joins them on drop, so a
+            // panic mid-loop cannot leak spawners into the sibling
+            // tests (their forks would keep opening fork windows).
+            struct SpawnerGuard {
+                stop: Arc<AtomicBool>,
+                handles: Vec<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for SpawnerGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    for handle in self.handles.drain(..) {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let cache = dir.path().join("cache");
+            let current = cache
+                .join("pkg")
+                .join("home%3Afoo")
+                .join("standard")
+                .join(host_arch())
+                .join("glibc-2.38-1.x86_64.rpm");
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let stop = Arc::clone(&stop);
+                handles.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                }));
+            }
+            let _guard = SpawnerGuard {
+                stop: Arc::clone(&stop),
+                handles,
+            };
+            // A held lock still refuses, checked once before the
+            // loop: asserting it every round would burn the retry
+            // budget 500 times.
+            let held = vertical
+                .acquire_pkg_lock("home:foo", "standard", host_arch())
+                .unwrap();
+            assert!(vertical.pkg_lock_for_path(&current).is_none());
+            drop(held);
+            let mut flakes = 0;
+            for _ in 0..500 {
+                let held = vertical
+                    .acquire_pkg_lock("home:foo", "standard", host_arch())
+                    .unwrap();
+                drop(held);
+                if vertical.pkg_lock_for_path(&current).is_none() {
+                    flakes += 1;
+                }
+            }
+            assert_eq!(flakes, 0, "fork-window flakes seen: {flakes} in 500 rounds");
         }
 
         #[test]
