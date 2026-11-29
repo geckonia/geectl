@@ -7337,6 +7337,10 @@ please fix this</comment></comments>"#,
             )
             .with_get(&search_url, search_xml)
             .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+                search_xml,
+            )
+            .with_get(
                 "https://api.opensuse.org/source/home:foo/geectl/_meta",
                 meta_xml,
             )
