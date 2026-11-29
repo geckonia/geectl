@@ -5588,6 +5588,74 @@ fn require_gitea_auth_for_origin<'a, 'b>(
     Ok(auth)
 }
 
+/// Poll `_scmsync.obsinfo` until its `commit:` matches the pushed
+/// head, bounded: a sync that never arrives is a timeout, not a
+/// successful push. A read that fails (a 401 or 404 while the sync
+/// is pending) is kept, not swallowed: the timeout names the last
+/// failure instead of hiding it.
+fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result<(), GeectlError> {
+    let timeout = poll_timeout();
+    let deadline = Instant::now() + timeout;
+    let mut last_err: Option<String>;
+    loop {
+        match client.scmsync_commit(&wc.project, &wc.package) {
+            Ok(synced) => {
+                // A successful read clears the last error: a stale
+                // one would otherwise name a read that recovered.
+                last_err = None;
+                if synced.as_deref() == Some(head) {
+                    return Ok(());
+                }
+            }
+            Err(e) => last_err = Some(e.to_string()),
+        }
+        if Instant::now() >= deadline {
+            return Err(GeectlError::new(
+                ErrorKind::Timeout,
+                match last_err {
+                    Some(last) => format!(
+                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
+                        timeout.as_secs()
+                    ),
+                    None => {
+                        format!("the push landed (head {head}), but the OBS side did not sync it within {} seconds", timeout.as_secs())
+                    }
+                },
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Record a pushed head as the checkout's base: the base record,
+/// the in-memory base, and the file mtimes move together, so a
+/// later status read sees the pushed state. `context` names the
+/// situation for the failure message — the push landed, or the
+/// branch was already up to date — because a failure here must
+/// name the pushed head either way.
+fn record_pushed_head(wc: &mut WorkingCopy, head: &str, context: &str) -> Result<(), GeectlError> {
+    git_config_set(&wc.root, "base-rev", head).map_err(|e| {
+        GeectlError::new(
+            e.kind(),
+            format!("{context} (head {head}), but the base record could not be updated: {e}; run update, then check status"),
+        )
+    })?;
+    wc.base = Base::Git {
+        head: head.to_string(),
+    };
+    refresh_mtimes(wc)
+}
+
+/// The git-backed commit: commit staged changes, push, and poll the
+/// OBS side until the synced commit matches the pushed head. A
+/// pull-request checkout has no OBS side to sync: the push landing
+/// is the commit, and there is nothing to poll. The
+/// refusals run before the service gate, in order: the remote has
+/// commits the checkout lacks, conflicts, nothing to commit. The
+/// gate runs last of the checks, and its outputs are staged into
+/// the index, so the commit sends them. The changelog gate runs
+/// after the service gate's outputs are staged, on the final
+/// staged state, before the staged changes become a commit. The
 /// pre-push sanity checks run after the synthesized commit, before
 /// the push: a failed check blocks the push.
 fn commit_git(
@@ -5818,51 +5886,10 @@ fn commit_git(
     // still OBS/scmsync-backed, and skipping its poll would
     // report success without verifying synchronization.
     if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
-        let deadline = Instant::now() + POLL_TIMEOUT;
-        let mut last_err: Option<String>;
-        loop {
-            match client.scmsync_commit(&wc.project, &wc.package) {
-                Ok(synced) => {
-                    // A successful read clears the last error: a stale
-                    // one would otherwise name a read that recovered.
-                    last_err = None;
-                    if synced.as_deref() == Some(head.as_str()) {
-                        break;
-                    }
-                }
-                Err(e) => last_err = Some(e.to_string()),
-            }
-            if Instant::now() >= deadline {
-                return Err(GeectlError::new(
-                    ErrorKind::Timeout,
-                    match last_err {
-                        Some(last) => format!(
-                            "the OBS side did not sync the pushed head within 60 seconds; the last sync read failed: {last}"
-                        ),
-                        None => {
-                            "the OBS side did not sync the pushed head within 60 seconds"
-                                .to_string()
-                        }
-                    },
-                ));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
+        poll_scmsync_head(client, wc, &head)?;
     }
     let old_base = base_head.clone();
-    // The push landed: a failure here must name the pushed head,
-    // like the OBS path names the landed revision — otherwise the
-    // agent cannot tell the push landed and pushes again.
-    git_config_set(&wc.root, "base-rev", &head).map_err(|e| {
-        GeectlError::new(
-            e.kind(),
-            format!(
-                "the push landed (head {head}), but the base record could not be updated: {e}; run update, then check status"
-            ),
-        )
-    })?;
-    wc.base = Base::Git { head: head.clone() };
-    refresh_mtimes(wc)?;
+    record_pushed_head(wc, &head, "the push landed")?;
     let changed = git(
         &wc.root,
         "diff",
