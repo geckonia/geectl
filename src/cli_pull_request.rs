@@ -451,7 +451,7 @@ pub fn run_pull_request(
                 PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
                     show_with(&PullRequestClient::new(Some(obs), None), &reference)
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
                     show_with(&PullRequestClient::new(None, Some(gitea)), &reference)
                 }),
             }
@@ -475,7 +475,7 @@ pub fn run_pull_request(
                 PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
                     diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
                     diff_with(&PullRequestClient::new(None, Some(gitea)), &reference, xml)
                 }),
             }
@@ -566,7 +566,7 @@ pub fn run_pull_request(
                         comments_text(&reference, &comments),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let comments = client.comments(&reference)?;
                     Ok((
@@ -758,7 +758,7 @@ pub fn run_pull_request(
                         &coordinates,
                     )
                 }),
-                Some(PullRequestBackend::Gitea) => with_gitea(debug, live, instance, |gitea| {
+                Some(PullRequestBackend::Gitea) => with_gitea(debug, true, instance, |gitea| {
                     search_with(
                         &PullRequestClient::new(None, Some(gitea)),
                         &query,
