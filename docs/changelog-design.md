@@ -13,7 +13,7 @@ geectl changelog identity [<dir>]
 ```
 
 `dir` defaults to `.`. The target flags pass as a pair.
-`--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
+`--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a missing credential for the named instance falls through to git only when nothing is configured anywhere — anything set anywhere is a misconfiguration and fails closed naming the alias variables; a half-set or malformed credential and an authentication failure are errors; any other failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
 
 ## Rules (V1–V12)
 
@@ -21,7 +21,8 @@ Validation runs over a package snapshot (file name → text) plus an
 optional target snapshot. A `.changes` snapshot is the normalized
 form of the file (see below); target reads are public
 (`list_files`, plus `cat` for `.spec` and a byte fetch for
-`.changes`, normalized at load like the local files). A target that
+`.changes`, normalized at load like the local files) and never
+resolve credentials, even with `--instance`. A target that
 does not exist is a new package: the target-relative rules are
 skipped. Any other fetch failure is a hard error.
 

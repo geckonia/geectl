@@ -3,9 +3,9 @@
 The command reference for the geectl binary: one subcommand per
 operation, grouped under a top-level noun (`remote`, `request`,
 `branch`, `build`, `local-build`, `maintenance`, `service`, `gitea`, `pull-request`, `person`, `meta`, `changelog`, `prjconf`), plus `version`
-and `config`, plus the eleven working-copy leaves (`checkout`, `checkout-pr`, `update`,
+and `config`, plus the twelve working-copy leaves (`checkout`, `checkout-pr`, `update`,
 `status`, `diff`, `add`, `rm`, `addremove`, `commit`, `pull`,
-`resolve`) that operate on the checkout in the current directory.
+`resolve`, `push`) that operate on the checkout in the current directory.
 The reference below lists every command with what it does
 and its key flags. The binary's `--help` is the source of
 truth for the full text: run `geectl --help` or
@@ -86,30 +86,26 @@ The same rule applies to Gitea: `GEECTL_GITEA_TOKEN_<ALIAS>` (or
 `live`; the plain `GEECTL_GITEA_TOKEN` (or
 `GEECTL_GITEA_TOKEN_FILE`) applies to the configured Gitea URL only.
 
-A half-configured credential pair (username only, or password
-only) is handled per group. Absent credentials are the other case:
-with nothing configured at all, resolution returns none — the public
-reads proceed without credentials, and an operation that needs
-credentials fails closed without them. `branch`, `maintenance`, and
-`service` fail fast on it before any work — `branch` and `maintenance`
-in dry-run too, since a dry run previews a live run
-(`service`'s trigger is the mutation there; its reads are public
-but resolve credentials up front).
-`request` swallows it in dry-run (a preview performs no write;
-the dropped error goes to the debug channel) — except
-`try-change-state`, which reads the request first and so needs
-credentials like the reads, and `request accept`'s cleanup leg,
-which reads the request first and reports an error in its cleanup
-section without them. With `--instance` the flagged instance's
-credentials are strict, so the error propagates even in dry-run. `meta` fails fast on it on both arms: a dry-run `meta set` needs its arm's credentials to build its client, like a live write does — dry-run only skips the mutation. The Gitea arm resolves its token up front: a dry-run `meta set --repo` reports a missing token as a configuration error, and a dry-run `meta set --project` without OBS credentials reports them the same way. `remote` and `build`
-resolve credentials per command instead: the public reads (see
-Credentials in `docs/architecture.md`) skip credentials, so a half-set
-env leaves them working; a dry-run `remote` mutation
-preview leaves them working too; every other command in those groups
-fails fast on a half-set pair up front. `remote list-files --include-deleted` resolves
-credentials too: the deleted listing reads the authenticated route.
-Setting both a token and a Basic pair for one instance
-is a configuration error at the same resolution points.
+Credentials resolve once, the same in dry-run and live: a
+half-configured pair (username only, or password only), a
+conflicting set (both a token and a Basic pair for one
+instance), or a malformed value fails fast with a
+configuration error before any work, in dry-run too — a dry
+run previews a live run, so it fails on the credentials the
+live run would fail on. Absent credentials resolve to none:
+a dry-run mutation plans without them, while an operation
+that needs credentials fails closed without them — a read, a
+live mutation, `try-change-state` (which reads the request
+first), `request accept`'s cleanup leg (which reads the
+request first). What needs credentials is a property of the
+operation, not of the mode: the public reads (see
+Credentials in `docs/architecture.md`) run credential-free,
+and a dry-run plan step that needs credentials and has none
+reports the skip in the plan payload, not only on the debug
+channel. The same rule applies to the Gitea token: a
+half-configured or malformed token fails fast in dry-run
+too, while a missing token plans without one in dry-run (a
+planning client, public reads only) and fails closed live.
 
 ### `.env` file
 
@@ -155,7 +151,7 @@ directory's `.env` only.
 - `geectl prjconf` — OBS only. Read, validate and clean a project's prjconf.
 - `geectl version` — Print version information as the result payload.
 - `geectl config` — Inspect or initialise the config file.
-- `geectl config show` — Show the effective config: endpoint URLs with their source, the changelog identity with its source (`config` or `none`), and credential status (never a secret value).
+- `geectl config show` — Show the effective config: endpoint URLs with their source, the changelog identity with its source (`config`, `env`, `obs`, `git`, `obs (unresolved)`, `env (unresolved)`, `obs (error)`, or `none`), and credential status (never a secret value). `--resolve-identity` resolves the OBS identity over the network too, like `changelog generate` does; without it the OBS level reports `obs (unresolved)` when the OBS account might still identify the author.
 - `geectl config init` — Write the config template (endpoints only); refuses if the file already exists.
 - `geectl config import-oscrc` — Import one instance mapping from an oscrc file (one-time migration); dry-run is the default, `--live` writes the config.
 
@@ -354,7 +350,7 @@ without evaluating trust.
 - `geectl pull-request withdraw <REFERENCE>` — Withdraw a pull request; key flags: --comment <COMMENT>
 - `geectl pull-request reopen <REFERENCE>` — Reopen a pull request.
 - `geectl pull-request submit` — File a submission from the working copy in the current directory: an OBS submit request from an OBS-native checkout, a Gitea pull request from a git-backed one; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --description <DESCRIPTION>, --changes-entry <CHANGES_ENTRY>, --title <TITLE>, --body <BODY>, --draft
-- `geectl pull-request cleanup` — Clean the local build roots for the submit request or pull request filed from the working copy in the current directory, when that request is accepted (OBS) or merged (Gitea); a dry run still needs the recorded arm's credentials to build its client.
+- `geectl pull-request cleanup` — Clean the local build roots for the submit request or pull request filed from the working copy in the current directory, when that request is accepted (OBS) or merged (Gitea); a dry run plans from the local record alone, with no server read.
 
 The `pull-request search` JSON carries the skipped read-backs in `skipped_items` (each: `reference`, `kind`, `error` — the reference as `obs:<id>` or `gitea:<owner>/<repo>#<number>`, the kind as the error's code); the text rendering omits them; one `skipped: <reference>: <error>` line per item goes to stderr.
 
@@ -387,7 +383,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 
 - `geectl checkout <PROJECT> [PACKAGE]` — Check out a package into a git working copy, under the current directory; without a package, every package in the project; key flags: --rev <REV>
 - `geectl checkout-pr gitea:<owner>/<repo>#<number>` — Check out a Gitea pull request into a git working copy, under the current directory: the pull request's head repo at its head branch.
-- `geectl update` — Update the working copy in the current directory to the latest base; key flags: --rev <REV>
+- `geectl update` — Update the working copy in the current directory to the latest base; key flags: --rev <REV>, --continue, --abort
 - `geectl status` — Show the working copy's state against the base.
 - `geectl diff` — Show the diff of the worktree and the index against the base, plus the link diff on a linked checkout.
 - `geectl add <FILES>...` — Stage files for commit.
@@ -396,6 +392,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl commit --message <MESSAGE>` — Commit the staged changes; key flags: --no-service
 - `geectl pull` — Pull a linked package to the link target's latest revision.
 - `geectl resolve` — Stage the resolved files and continue a stopped rebase.
+- `geectl push` — Push the working copy's branch to its origin, lease-guarded; the leaf that completes a rebase.
 
 ## `prjconf` — project-config reads and cleanup
 
@@ -441,7 +438,7 @@ geectl service list openSUSE:Factory vim
 geectl service state openSUSE:Factory vim
 geectl --live service trigger openSUSE:Factory vim
 
-# Gitea (needs GEECTL_GITEA_TOKEN, or GEECTL_GITEA_TOKEN_<ALIAS> for an aliased instance, even in dry-run)
+# Gitea (needs GEECTL_GITEA_TOKEN, or GEECTL_GITEA_TOKEN_<ALIAS> for an aliased instance, for private reads and live mutations)
 geectl gitea repo-get pool systemd
 geectl gitea repo-search geectl
 geectl gitea branch-head pool systemd factory
