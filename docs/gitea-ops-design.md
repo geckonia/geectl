@@ -110,13 +110,16 @@ bare SHA.
 | `gitea branch-list <OWNER/REPO>` | List the branches a repo carries |
 | `gitea branch-get <OWNER/REPO> <BRANCH>` | Read one branch |
 | `gitea branch-head <OWNER/REPO> <BRANCH>` | The head commit SHA of a branch |
+| `gitea repo-tree <OWNER/REPO> <SHA> [--recursive]` | List a repo tree: the entries at a commit or tree SHA, and the tree's own SHA |
 | `gitea maintainers <OWNER/REPO>` | The maintainers recorded in the repo's `_maintainership.json` |
 | `gitea whoami` | Show the token owner: login, full name, email |
 
 `repo-list` text carries identifiers; the clone URLs and the fork parent
 are in the JSON payload. `branch-list` text carries the full head SHA; the
 commit message is in the JSON payload. `repo-create` text carries
-the created name; the description is in the JSON payload.
+the created name; the description is in the JSON payload. `repo-tree`
+text carries the tree SHA and the entry SHAs, and marks a truncated
+listing.
 
 ### The `branch` group
 

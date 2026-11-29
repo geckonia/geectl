@@ -358,6 +358,47 @@ pub struct GiteaBranch {
     pub protected: bool,
 }
 
+/// One entry of a git tree: the path, mode, kind, and SHA. Only
+/// the fields the tree read needs are modelled — the path, mode,
+/// type, and SHA are required; the size is present on blobs and
+/// zero on trees, so a server that omits it reads as no size.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GiteaTreeEntry {
+    /// The entry path, relative to the tree root.
+    pub path: String,
+    /// The entry mode, as the server sends it (`100644`, `040000`).
+    pub mode: String,
+    /// The entry kind: `blob`, `tree`, or `commit` (a submodule).
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    /// The blob size in bytes, when the server sends one: blobs
+    /// carry it, trees carry zero.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// The entry SHA: the blob SHA, the subtree SHA, or the
+    /// submodule commit.
+    pub sha: String,
+}
+
+/// A git tree: its own SHA and its entries. The SHA is the stable
+/// identity of the tree contents: any change anywhere below the
+/// tree changes it, so a truncated listing still stamps exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GiteaTree {
+    /// The tree SHA.
+    pub sha: String,
+    /// The entries, in server order: the top level, or the whole
+    /// tree when the read was recursive.
+    #[serde(rename = "tree")]
+    pub entries: Vec<GiteaTreeEntry>,
+    /// Whether the server cut the listing short: a recursive read
+    /// of a large tree. The entries are partial then; the SHA is
+    /// still exact. Required, not defaulted: the server always
+    /// emits it, and a response that omits it must fail the parse
+    /// rather than read a cut listing as complete.
+    pub truncated: bool,
+}
+
 /// One commit status: the state one CI reported for a commit,
 /// the context that reported it, and where to read the run.
 /// Only the fields the read needs are modelled — the id, the
@@ -2866,6 +2907,47 @@ impl<'a> GiteaClient<'a> {
         };
         let url = build_url(&self.base, &segments, &query);
         self.http.get_with(&url, &self.credentials)
+    }
+
+    /// List a repository tree (`GET
+    /// /api/v1/repos/{owner}/{repo}/git/trees/{sha}`): the entries
+    /// at a commit or tree SHA, and the tree's own SHA — the stable
+    /// identity of the tree contents a caller stamps the tree
+    /// with. `recursive` lists the whole tree (`?recursive=1`);
+    /// without it only the top level. The SHA is a 40- or
+    /// 64-hex-digit commit or tree SHA; a branch name is refused
+    /// client-side — resolve it to a head SHA with `branch_head`
+    /// first. A truncated recursive listing still carries the
+    /// exact tree SHA; the entries are partial then.
+    pub fn repo_tree(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+    ) -> Result<GiteaTree, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        if !looks_like_commit_sha(sha) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid Gitea SHA: {sha:?} (expected a 40- or 64-hex-digit commit or tree SHA)"
+                ),
+            ));
+        }
+        let query: Vec<(&str, &str)> = if recursive {
+            vec![("recursive", "1")]
+        } else {
+            vec![]
+        };
+        let url = build_url(
+            &self.base,
+            &["api", "v1", "repos", owner, repo, "git", "trees", sha],
+            &query,
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_tree(&body, owner, repo, sha)
     }
 
     /// List a commit's statuses (`GET
@@ -5424,6 +5506,28 @@ fn parse_branch(
     Ok(parsed)
 }
 
+/// Parse a git-trees response into its typed form. The tree SHA
+/// the server answers with is a checksum, not free text: a value
+/// that is not exactly 40 or 64 hex digits is a malformed
+/// response, never a tree.
+fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTree, GeectlError> {
+    let parsed: GiteaTree = serde_json::from_str(body).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected Gitea tree response for {owner}/{repo}@{sha}: {err}"),
+        )
+    })?;
+    if !looks_like_commit_sha(&parsed.sha) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected Gitea tree response for {owner}/{repo}@{sha}: the tree SHA is not a 40- or 64-hex-digit SHA"
+            ),
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Parse a `_maintainership.json` document (the `obs-maintainers`
 /// format osc's `gitea_api/maintainership.py` reads) into its typed
 /// form. Two shapes parse to the same value:
@@ -7239,6 +7343,115 @@ mod tests {
         let branches = client(&http).branch_list("pool", "systemd").unwrap();
         assert!(branches.is_empty());
     }
+
+    /// A git-tree JSON body, shaped like Gitea 1.24.7 answers for
+    /// `GET /api/v1/repos/openSUSE/Leap/git/trees/{sha}` — the real
+    /// top level of `openSUSE/Leap` at the `leap-16.1` head
+    /// `4681fa13…`, fetched live: tree SHA `d0c6c7f9…`, truncated
+    /// false. Directories carry `size` 0, as the server sends them.
+    fn tree_json(truncated: bool) -> String {
+        format!(
+            r#"{{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "url": "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{{"path": ".gitea", "mode": "040000", "type": "tree", "size": 0, "sha": "d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd", "url": "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"}}, {{"path": ".gitattributes", "mode": "100644", "type": "blob", "size": 869, "sha": "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0", "url": "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0"}}, {{"path": ".gitignore", "mode": "100644", "type": "blob", "size": 33, "sha": "8b731c36e6ed8ff156667c50cd932fbfa144e0ac90f5c0341625787cca0fbf1e", "url": "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/8b731c36e6ed8ff156667c50cd932fbfa144e0ac90f5c0341625787cca0fbf1e"}}], "truncated": {truncated}}}"#
+        )
+    }
+
+    #[test]
+    fn repo_tree_parses_entries() {
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_json(false),
+        );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert_eq!(
+            tree.sha,
+            "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d"
+        );
+        assert!(!tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(tree.entries[0].path, ".gitea");
+        assert_eq!(tree.entries[0].entry_type, "tree");
+        assert_eq!(tree.entries[0].mode, "040000");
+        assert_eq!(tree.entries[0].size, Some(0));
+        assert_eq!(
+            tree.entries[0].sha,
+            "d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"
+        );
+        assert_eq!(tree.entries[1].path, ".gitattributes");
+        assert_eq!(tree.entries[1].entry_type, "blob");
+        assert_eq!(tree.entries[1].size, Some(869));
+        assert_eq!(tree.entries[2].path, ".gitignore");
+        assert_eq!(tree.entries[2].size, Some(33));
+    }
+
+    #[test]
+    fn repo_tree_recursive_passes_recursive_1() {
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?recursive=1"
+            ),
+            &tree_json(false),
+        );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, true)
+            .unwrap();
+        assert_eq!(tree.entries.len(), 3);
+    }
+
+    #[test]
+    fn repo_tree_refuses_a_branch_name() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", "leap-16.1", false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_tree_rejects_a_garbage_tree_sha() {
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "xyz", "tree": [], "truncated": false}"#,
+        );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_tree_truncated_is_carried() {
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_json(true),
+        );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+    }
+
+    #[test]
+    fn repo_tree_entry_without_size_is_none() {
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "dir", "mode": "040000", "type": "tree", "sha": "d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"}], "truncated": false}"#,
+        );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(tree.entries[0].size, None);
+    }
+
     #[test]
     fn pr_get_round_trip() {
         let http = FakeHttp::new().with_get(
