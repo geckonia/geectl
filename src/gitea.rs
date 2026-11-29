@@ -1510,11 +1510,11 @@ impl<'a> GiteaClient<'a> {
 
     /// A lazy resolver for the filing-path expected head: calling
     /// it reads the config and resolves the client, so the caller
-    /// calls it only after the source meta says `<scmsync>` — a
-    /// malformed `gitea_url`/instance config then fails only a
-    /// git-backed filing, never an OBS-native one. `None` when no
-    /// token is configured: the freshness check is off without a
-    /// reader.
+    /// calls it only after the source is found git-backed (meta
+    /// `<scmsync>` or `_scmsync.obsinfo` fallback) — a malformed
+    /// `gitea_url`/instance config then fails only a git-backed
+    /// filing, never an OBS-native one. `None` when no token is
+    /// configured: the freshness check is off without a reader.
     pub fn scm_head_resolver(
         http: &'a dyn HttpClient,
         debug: Debug,

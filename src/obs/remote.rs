@@ -2284,6 +2284,23 @@ fn assert_obs_revision(rev: Option<&RevisionSpec>) -> Result<(), GeectlError> {
     Ok(())
 }
 
+/// What a `_scmsync.obsinfo` read found: absent, usable, or
+/// present-but-unusable. The split lets the callers decide the
+/// unusable case: the detection paths fail closed on it (a
+/// malformed record must never read as "not git-backed"), while
+/// forward verification reads it as no scmsync (an unverifiable
+/// hit the forward loop skips).
+enum ObsinfoRead {
+    /// No `_scmsync.obsinfo` file (a 404).
+    Absent,
+    /// The file exists and carries a usable `url` and
+    /// `revision`, plus the raw body it was parsed from.
+    Found { url: String, body: String },
+    /// The file exists but carries no usable `url`/`revision`:
+    /// a malformed server record.
+    Unusable,
+}
+
 impl<'a> ObsClient<'a> {
     /// Return the devel (project, package) pair for `package` in
     /// project `project`, or None when no devel mapping is
@@ -3171,15 +3188,28 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        // Credentials, when held, read through the authenticated
-        // route: the public read of a hidden package burns the
-        // full poll before it fails.
-        let body = if self.has_auth() {
-            self.authed_cat(project, package, "_scmsync.obsinfo")?
-        } else {
-            self.cat(project, package, "_scmsync.obsinfo", None)?
-        };
+        // The routed read: with credentials the poll reads
+        // authenticated — the public read of a hidden package
+        // would burn the full poll before it fails.
+        let body = self.cat_routed(project, package, "_scmsync.obsinfo")?;
         Ok(parse_obsinfo_commit(&body))
+    }
+
+    /// Read a package file through the route the credentials
+    /// allow: the authenticated read when credentials are held,
+    /// the public read otherwise. The one place the obsinfo
+    /// file-read route split lives: the checkout, the pinned
+    /// update and the commit poll all read their obsinfo through
+    /// it, instead of each spelling the split out. A hidden
+    /// package's obsinfo 404s on the public
+    /// route, so a caller that must see a hidden package holds
+    /// credentials and reads authenticated.
+    fn cat_routed(&self, project: &str, package: &str, file: &str) -> Result<String, GeectlError> {
+        if self.has_auth() {
+            self.authed_cat(project, package, file)
+        } else {
+            self.cat(project, package, file, None)
+        }
     }
 
     /// Read file `file` of package `package` in project `project`
@@ -3831,11 +3861,13 @@ impl<'a> ObsClient<'a> {
     /// meta, so meta-only detection misses them. The meta read
     /// stays the caller's own (public or authenticated, as its
     /// hidden-404 handling requires); only the obsinfo read is
-    /// added here, and it is the authenticated one. Detection
-    /// still needs the caller's meta read to succeed first, so a
-    /// caller that reads meta on the public route still misses a
-    /// hidden package at that read — the authenticated obsinfo
-    /// read only helps once the meta read succeeded. A blank
+    /// added here, on the route the credentials allow — the
+    /// authenticated read when credentials are held, the public
+    /// read otherwise. Detection still needs the caller's meta
+    /// read to succeed first, so a caller that reads meta on the
+    /// public route still misses a hidden package at that read —
+    /// the obsinfo read only helps once the meta read succeeded.
+    /// A blank
     /// meta value counts as none. A missing obsinfo is `None`,
     /// not an error; a present one without a usable
     /// `url`/`revision` is a server error — a malformed record
@@ -3852,24 +3884,6 @@ impl<'a> ObsClient<'a> {
             .map(|(url, _)| url))
     }
 
-    /// The credential-free twin of [`ObsClient::package_scmsync`]:
-    /// the obsinfo fallback reads the public route, so the call
-    /// stays credential-free — the authenticated read would 401
-    /// without credentials. Callers with credentials use
-    /// `package_scmsync` instead: a hidden package's obsinfo
-    /// 404s on the public route and reads as not git-backed, the
-    /// same as its public meta read already does.
-    pub(crate) fn package_scmsync_public(
-        &self,
-        meta_scmsync: Option<String>,
-        project: &str,
-        package: &str,
-    ) -> Result<Option<String>, GeectlError> {
-        Ok(self
-            .package_scmsync_with_route(meta_scmsync, project, package, true)?
-            .map(|(url, _)| url))
-    }
-
     /// The scmsync URL a package is synced from, plus the raw
     /// `_scmsync.obsinfo` body when the URL came from that file:
     /// callers that also need the file's `commit:` line (the
@@ -3878,77 +3892,71 @@ impl<'a> ObsClient<'a> {
     /// the URL came from the meta. `None` overall when neither
     /// the meta nor the obsinfo carries a URL — a present
     /// obsinfo without a usable `url`/`revision` is a server
-    /// error, not `None`.
+    /// error, not `None`. The obsinfo read takes the route the
+    /// credentials allow, through the shared helper: the
+    /// authenticated read when credentials are held, the public
+    /// read otherwise.
     pub(crate) fn package_scmsync_with_obsinfo(
         &self,
         meta_scmsync: Option<String>,
         project: &str,
         package: &str,
     ) -> Result<Option<(String, Option<String>)>, GeectlError> {
-        self.package_scmsync_with_route(meta_scmsync, project, package, false)
-    }
-
-    /// The shared fallback: the meta's `<scmsync>` when present,
-    /// else the `_scmsync.obsinfo` on the route `public` selects.
-    fn package_scmsync_with_route(
-        &self,
-        meta_scmsync: Option<String>,
-        project: &str,
-        package: &str,
-        public: bool,
-    ) -> Result<Option<(String, Option<String>)>, GeectlError> {
         match meta_scmsync {
             Some(url) if !url.trim().is_empty() => Ok(Some((url, None))),
-            _ => Ok(self
-                .scmsync_from_obsinfo(project, package, public)?
-                .map(|(url, body)| (url, Some(body)))),
-        }
-    }
-
-    /// The scmsync URL from a package's `_scmsync.obsinfo`, as
-    /// `url#revision` when the file exists and carries both,
-    /// plus the raw body it was parsed from. `None` only when
-    /// the file is absent (a 404); a present file without a
-    /// usable `url`/`revision` is a server error. The read is
-    /// the public one, so the call stays credential-free: a
-    /// hidden package's obsinfo 404s here and reads as not
-    /// git-backed, the same as its public meta read already
-    /// does.
-    pub(crate) fn scmsync_url_from_obsinfo_public(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<Option<(String, String)>, GeectlError> {
-        self.scmsync_from_obsinfo(project, package, true)
-    }
-
-    /// The obsinfo read behind both routes: a missing file is
-    /// `None`; a present file without a usable `url`/`revision`
-    /// fails closed as a server error — only a successful
-    /// absent record may mean "not git-backed". Any other read
-    /// error propagates.
-    fn scmsync_from_obsinfo(
-        &self,
-        project: &str,
-        package: &str,
-        public: bool,
-    ) -> Result<Option<(String, String)>, GeectlError> {
-        let result = if public {
-            self.cat(project, package, "_scmsync.obsinfo", None)
-        } else {
-            self.authed_cat(project, package, "_scmsync.obsinfo")
-        };
-        match result {
-            Ok(body) => match parse_obsinfo_scmsync(&body) {
-                Some(url) => Ok(Some((url, body))),
-                None => Err(GeectlError::new(
+            _ => match self.scmsync_from_obsinfo(project, package)? {
+                ObsinfoRead::Absent => Ok(None),
+                ObsinfoRead::Found { url, body } => Ok(Some((url, Some(body)))),
+                ObsinfoRead::Unusable => Err(GeectlError::new(
                     ErrorKind::ServerError,
                     format!(
                         "{project}/{package} carries a _scmsync.obsinfo without a usable url and revision; refusing to treat it as not git-backed"
                     ),
                 )),
             },
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        }
+    }
+
+    /// The scmsync URL a package is synced from, for forward
+    /// verification: the meta's `<scmsync>` when present, else
+    /// the `_scmsync.obsinfo` `url` + `revision` — except a
+    /// present-but-unusable obsinfo reads as no scmsync, not an
+    /// error: the forward loop skips a hit it cannot verify,
+    /// like one whose scmsync does not parse. Any other read
+    /// error propagates. The obsinfo read takes the route the
+    /// credentials allow, like [`ObsClient::package_scmsync`].
+    pub(crate) fn package_scmsync_for_forward(
+        &self,
+        meta_scmsync: Option<String>,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<String>, GeectlError> {
+        match meta_scmsync {
+            Some(url) if !url.trim().is_empty() => Ok(Some(url)),
+            _ => match self.scmsync_from_obsinfo(project, package)? {
+                ObsinfoRead::Absent | ObsinfoRead::Unusable => Ok(None),
+                ObsinfoRead::Found { url, .. } => Ok(Some(url)),
+            },
+        }
+    }
+
+    /// The obsinfo read behind the scmsync fallback: the routed
+    /// read, so the caller's credentials decide the route. A
+    /// missing file is `Absent`; a present file without a usable
+    /// `url`/`revision` is `Unusable`, never an error here — the
+    /// caller decides whether that fails closed. Any other read
+    /// error propagates.
+    fn scmsync_from_obsinfo(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<ObsinfoRead, GeectlError> {
+        match self.cat_routed(project, package, "_scmsync.obsinfo") {
+            Ok(body) => match parse_obsinfo_scmsync(&body) {
+                Some(url) => Ok(ObsinfoRead::Found { url, body }),
+                None => Ok(ObsinfoRead::Unusable),
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(ObsinfoRead::Absent),
             Err(err) => Err(err),
         }
     }
@@ -13710,22 +13718,22 @@ mod tests {
     }
 
     #[test]
-    fn scmsync_url_from_obsinfo_absent_is_none() {
+    fn scmsync_from_obsinfo_absent_is_none() {
         let http = FakeHttp::new().with_get_error(
             "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let client = ObsClient::new(&http);
         assert_eq!(
             client
-                .scmsync_url_from_obsinfo_public("openSUSE:Factory", "libstrophe")
+                .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
                 .unwrap(),
             None
         );
     }
 
     #[test]
-    fn scmsync_url_from_obsinfo_malformed_fails_closed() {
+    fn scmsync_from_obsinfo_malformed_fails_closed() {
         // A present file without a usable url/revision is a
         // server error, never "not git-backed": callers must not
         // classify a git-backed package as plain and skip checks.
@@ -13738,9 +13746,9 @@ mod tests {
                 "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
                 body,
             );
-            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let client = ObsClient::new(&http);
             let err = client
-                .scmsync_url_from_obsinfo_public("openSUSE:Factory", "libstrophe")
+                .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ServerError);
             assert!(
@@ -13752,29 +13760,53 @@ mod tests {
     }
 
     #[test]
-    fn scmsync_url_from_obsinfo_public_reads_the_public_route() {
+    fn package_scmsync_with_obsinfo_reads_the_route_the_credentials_allow() {
+        // The one entry point routes on credentials: without
+        // them the obsinfo read goes out public, with them it
+        // goes out authenticated.
         let body = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: main\n";
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
             body,
         );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let client = ObsClient::new(&http);
         assert_eq!(
             client
-                .scmsync_url_from_obsinfo_public("openSUSE:Factory", "libstrophe")
+                .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
                 .unwrap(),
             Some((
                 "https://src.opensuse.org/xmpp/libstrophe#main".to_string(),
-                body.to_string()
+                Some(body.to_string())
             ))
         );
-        // The public read carries no credentials.
         assert_eq!(
             http.get_calls(),
             vec![(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo"
                     .to_string(),
                 false
+            )]
+        );
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+            body,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
+                .unwrap(),
+            Some((
+                "https://src.opensuse.org/xmpp/libstrophe#main".to_string(),
+                Some(body.to_string())
+            ))
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo"
+                    .to_string(),
+                true
             )]
         );
     }
