@@ -6760,7 +6760,7 @@ fn refuse_on_rebase(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if rebase_in_progress(wc)? {
         return Err(GeectlError::new(
             ErrorKind::FileConflict,
-            "a rebase is in progress in the working copy: run resolve to continue it first",
+            "a rebase is in progress in the working copy: run update --continue to finish it or update --abort to abandon it",
         ));
     }
     Ok(())
@@ -8105,7 +8105,11 @@ fn record_resolve_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlE
     let before = unmerged_files(wc)?;
     let in_progress = rebase_in_progress(wc)?;
     if before.is_empty() && !in_progress {
-        dry_run.note("nothing to resolve: no conflicts and no rebase in progress");
+        if pending_target_waiting(wc)? {
+            dry_run.note("would adopt the parked update target");
+        } else {
+            dry_run.note("nothing to resolve: no conflicts and no rebase in progress");
+        }
         return Ok(());
     }
     // The plan refuses what live would refuse: markers still in
@@ -8117,7 +8121,149 @@ fn record_resolve_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlE
     if in_progress {
         dry_run.note("would continue the rebase");
     }
+    if pending_target_waiting(wc)? {
+        dry_run.note("would adopt the parked update target");
+    }
     Ok(())
+}
+
+/// Adopt a target parked by a stopped update: the resolved base
+/// (`pending-base-rev`) and, when the pin moved, the new scmsync
+/// URL (`pending-scmsync-url`). Returns true when anything was
+/// adopted. Git-backed only: only `update_git` ever writes the
+/// keys.
+fn adopt_pending_target(wc: &mut WorkingCopy) -> Result<bool, GeectlError> {
+    let mut pending_applied = false;
+    if wc.backend == Backend::Git {
+        if let Some(target) = pending_base_rev(&wc.root)? {
+            // Adopt only what HEAD actually contains: a rebase
+            // finished by hand onto a different target strands
+            // the parked target, and adopting it would record a
+            // base HEAD never descended from. A parked key the
+            // checkout cannot resolve is adopted as before — the
+            // next update clears stale keys — while a resolvable
+            // target HEAD does not contain refuses, naming
+            // `update` to drop it (`update --abort` needs a
+            // rebase still in progress).
+            let spec = format!("{target}^{{commit}}");
+            let (exists, _, _) =
+                git_status(&wc.root, "rev-parse", &["--verify", "--quiet", &spec], &[])?;
+            if exists {
+                let (is_ancestor, _, stderr) = git_status(
+                    &wc.root,
+                    "merge-base",
+                    &["--is-ancestor", &target, "HEAD"],
+                    &[],
+                )?;
+                if !stderr.trim().is_empty() {
+                    return Err(git_error("merge-base", stderr.as_bytes()));
+                }
+                if !is_ancestor {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "the parked update target {target} is not an ancestor of HEAD: the rebase finished onto a different target — run update to drop the parked target"
+                        ),
+                    ));
+                }
+            }
+            git_config_set(&wc.root, "base-rev", &target)?;
+            wc.base = Base::Git { head: target };
+            clear_pending_base_rev(&wc.root)?;
+            pending_applied = true;
+        }
+        if let Some(url) = pending_scmsync_url(&wc.root)? {
+            git_config_set(&wc.root, "scmsync-url", &url)?;
+            wc.scmsync_url = Some(url);
+            clear_pending_scmsync_url(&wc.root)?;
+            pending_applied = true;
+        }
+    }
+    Ok(pending_applied)
+}
+
+/// Whether a stopped update parked a target that still waits to
+/// be adopted. Git-backed only: only `update_git` ever writes
+/// the keys.
+pub(crate) fn pending_target_waiting(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    Ok(wc.backend == Backend::Git
+        && (pending_base_rev(&wc.root)?.is_some() || pending_scmsync_url(&wc.root)?.is_some()))
+}
+
+/// Continue a stopped rebase, the same stage-and-continue path
+/// as `resolve`, reported as an update. A rebase that finishes
+/// adopts the new base, on disk and in this checkout; a resolve
+/// that only staged files moved no base. When the rebase already
+/// finished by hand, the parked target is adopted when HEAD
+/// contains it; a parked target that resolves to a commit HEAD
+/// does not contain refuses, naming `update` to drop it. Returns
+/// `None` in dry-run.
+pub fn update_continue(
+    wc: &mut WorkingCopy,
+    dry_run: &DryRun,
+) -> Result<Option<UpdateReport>, GeectlError> {
+    // A live continue with no rebase in progress, no
+    // conflicts to stage, and no parked target to adopt is a
+    // refusal, like `--abort`: a dry run still plans (the plan
+    // names that there is nothing to do).
+    if !dry_run.enabled() && !rebase_waiting(wc)? && !pending_target_waiting(wc)? {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "no rebase is in progress in the working copy: nothing to continue",
+        ));
+    }
+    let old_base = wc.base.clone();
+    let resolved = resolve(wc, dry_run)?;
+    let Some(_) = resolved else {
+        return Ok(None);
+    };
+    Ok(Some(UpdateReport {
+        updated: wc.base != old_base,
+        old_base,
+        new_base: wc.base.clone(),
+        conflicts: Vec::new(),
+        stash_remaining: false,
+    }))
+}
+
+/// Abandon a stopped rebase through `update --abort`: the rebase
+/// state is dropped and the pre-rebase worktree changes are
+/// restored, so the checkout is back at its recorded base.
+/// Refused when no rebase is in progress. Returns `None` in
+/// dry-run.
+pub fn abort_rebase(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<()>, GeectlError> {
+    // The rebase check comes before the dry-run gate, like
+    // `update --continue`: a dry run plans "nothing to abort"
+    // instead of claiming an abort a live run would refuse.
+    if !rebase_in_progress(wc)? {
+        if dry_run.enabled() {
+            dry_run.note("nothing to abort: no rebase is in progress");
+            return Ok(None);
+        }
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "no rebase is in progress in the working copy: nothing to abort",
+        ));
+    }
+    if !dry_run.allow(&format!(
+        "abort the stopped rebase in {}",
+        wc.root.display()
+    )) {
+        return Ok(None);
+    }
+    let (success, _, stderr) = git_status(&wc.root, "rebase", &["--abort"], &[])?;
+    if !success {
+        return Err(git_error("rebase --abort", stderr.as_bytes()));
+    }
+    // The rebase is abandoned: a pending base and pin move die
+    // with it — the base stays old, so the record keeps the old
+    // pin.
+    clear_pending_base_rev(&wc.root)?;
+    clear_pending_scmsync_url(&wc.root)?;
+    // The rebase is gone: restore the worktree changes the
+    // stopped update stashed before rebasing.
+    restore_autostash(wc)?;
+    Ok(Some(()))
 }
 
 /// Resolve the conflicts a stopped rebase left in the tree: stage
@@ -8141,6 +8287,11 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
         // from an earlier stopped update may still be waiting:
         // restore it now, instead of leaving it stranded.
         restore_autostash(wc)?;
+        // The rebase already finished by hand: adopt the target
+        // the stopped update parked, instead of leaving it stranded.
+        if adopt_pending_target(wc)? {
+            refresh_mtimes(wc)?;
+        }
         return Ok(Some(Vec::new()));
     }
     if !before.is_empty() {
@@ -8292,11 +8443,16 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
     // changes in the `geectl autostash` entry: restore them now
     // that the rebase is done (or was never in progress).
     restore_autostash(wc)?;
+    // The rebase just finished: adopt the target the stopped
+    // update parked — the pending keys are the record of the same
+    // move the rebase just adopted, so adopting them here is
+    // idempotent with the `rebase_target` adoption above.
+    let pending_applied = adopt_pending_target(wc)?;
     // A finished rebase moved the base: the worktree files are
     // rewritten (and the stashed changes restored), so the
     // recorded mtimes are re-snapshotted. A resolve that only
     // staged files moved no base and records nothing new.
-    if in_progress {
+    if in_progress || pending_applied {
         refresh_mtimes(wc)?;
     }
     Ok(Some(before))
@@ -12176,7 +12332,41 @@ mod tests {
     }
 
     #[test]
-    fn resolve_adopts_the_new_base_when_the_stash_pop_fails() {
+    fn resolve_refuses_a_parked_target_head_never_contained() {
+        // A rebase finished by hand onto a different target
+        // strands the parked target: adopting it would record a
+        // base HEAD never descended from, so resolve refuses
+        // naming `update` to drop it, leaving the keys parked.
+        let dir = TempDirGuard::new("git-resolve-parked-elsewhere");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(&wc.root, &["checkout", "-q", "-b", "other"]);
+        write_file(&wc.root, "foo.spec", "Name: other\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "other change"]);
+        let other_head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(&wc.root, &["checkout", "-q", "main"]);
+        record_pending_base_rev(&wc.root, &other_head).unwrap();
+        let err = resolve(&mut wc, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not an ancestor of HEAD"),
+            "err: {err}"
+        );
+        assert!(
+            err.to_string().contains("run update to drop"),
+            "err: {err}"
+        );
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), Some(other_head));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_applies_a_moved_pin() {
         let http = gtxt6_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
