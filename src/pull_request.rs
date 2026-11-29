@@ -345,6 +345,19 @@ pub struct ReviewOpinion {
     /// the reviewer login on Gitea, or @<team name> for a team review.
     #[serde(default)]
     pub reviewer: String,
+    /// The Gitea team's numeric id, when the review is asked of or
+    /// given by a team: the address of the membership read that
+    /// proves the acting identity holds the ask. `None` for a user
+    /// review, and always `None` on OBS, which names groups, not
+    /// numeric teams.
+    #[serde(default)]
+    pub team_id: Option<i64>,
+    /// The OBS group the review is asked of, when it names one:
+    /// the identity the group-membership read resolves. `None`
+    /// for a user, project, or package review, and always `None`
+    /// on Gitea, which names teams by id, not groups.
+    #[serde(default)]
+    pub group: Option<String>,
     /// The review's state.
     pub state: OpinionState,
     /// The review's comment, when it carries one.
@@ -461,6 +474,8 @@ impl PullRequest {
             )?;
             reviews.push(ReviewOpinion {
                 reviewer: target.describe(),
+                team_id: None,
+                group: review.by_group.clone(),
                 state: OpinionState::from(review.state),
                 comment: review.comment.clone(),
                 when: review.when.clone(),
@@ -2534,6 +2549,8 @@ impl<'a> PullRequestClient<'a> {
                 }
                 Ok(Some(ReviewOpinion {
                     reviewer: target.describe(),
+                    team_id: None,
+                    group: target.by_group.clone(),
                     state: OpinionState::from(state),
                     comment: message.unwrap_or_default().to_string(),
                     when: None,
@@ -2941,7 +2958,9 @@ fn refuse_gitea_target(target: Option<&ReviewTarget>) -> Result<(), GeectlError>
 }
 
 /// One Gitea review as the unified opinion: a user review reads
-/// as the reviewer login, a team review as @<team name>.
+/// as the reviewer login, a team review as @<team name> carrying
+/// the team's numeric id — the address of the membership read
+/// that proves the acting identity holds the ask.
 fn opinion_from_gitea_review(review: &GiteaReview) -> Result<ReviewOpinion, GeectlError> {
     let reviewer = match (&review.user, &review.team) {
         (Some(user), _) => user.login.clone(),
@@ -2950,6 +2969,8 @@ fn opinion_from_gitea_review(review: &GiteaReview) -> Result<ReviewOpinion, Geec
     };
     Ok(ReviewOpinion {
         reviewer,
+        team_id: review.team.as_ref().map(|team| team.id),
+        group: None,
         state: OpinionState::from_gitea(&review.state, review.dismissed)?,
         // Terminal control characters are stripped from the
         // review comment: reviewer text, rendered to the terminal.
@@ -2958,9 +2979,22 @@ fn opinion_from_gitea_review(review: &GiteaReview) -> Result<ReviewOpinion, Geec
     })
 }
 
+/// One pending team review request: the team's numeric id and
+/// name. The id is the address of the membership read; the name
+/// is the wire spelling the cancel call sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTeam {
+    /// The team's numeric id.
+    pub id: i64,
+    /// The team's name, as the server spells it.
+    pub name: String,
+}
+
 /// The pending review requests on a Gitea pull request: the users
-/// and teams with a `REQUEST_REVIEW` entry, in server order.
-fn pending_review_requests(reviews: &[GiteaReview]) -> (Vec<String>, Vec<String>) {
+/// and teams with a `REQUEST_REVIEW` entry, in server order. A
+/// team carries its numeric id as well as its name, so the
+/// membership read has an address.
+fn pending_review_requests(reviews: &[GiteaReview]) -> (Vec<String>, Vec<PendingTeam>) {
     let mut users = Vec::new();
     let mut teams = Vec::new();
     for review in reviews {
@@ -2971,7 +3005,10 @@ fn pending_review_requests(reviews: &[GiteaReview]) -> (Vec<String>, Vec<String>
             users.push(user.login.clone());
         }
         if let Some(team) = &review.team {
-            teams.push(team.name.clone());
+            teams.push(PendingTeam {
+                id: team.id,
+                name: team.name.clone(),
+            });
         }
     }
     (users, teams)
@@ -3030,7 +3067,8 @@ fn resolve_cancel(
             .collect();
         let teams = pending_teams
             .into_iter()
-            .filter(|team| !excluded(team, true))
+            .filter(|team| !excluded(&team.name, true))
+            .map(|team| team.name)
             .collect();
         return Ok((dedup_cancel_names(users), dedup_cancel_names(teams)));
     }
@@ -3040,9 +3078,9 @@ fn resolve_cancel(
         match reviewer.strip_prefix('@') {
             Some(team) => match pending_teams
                 .iter()
-                .find(|pending| pending.eq_ignore_ascii_case(team))
+                .find(|pending| pending.name.eq_ignore_ascii_case(team))
             {
-                Some(pending) => teams.push(pending.clone()),
+                Some(pending) => teams.push(pending.name.clone()),
                 None => {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
@@ -3821,6 +3859,36 @@ mod tests {
     }
 
     #[test]
+    fn gitea_team_review_carries_the_team_id() {
+        let reviews: Vec<GiteaReview> =
+            serde_json::from_str(&pending_reviews_json()).expect("fixture reviews parse");
+        let team = opinion_from_gitea_review(&reviews[1]).unwrap();
+        assert_eq!(team.reviewer, "@probe-team");
+        assert_eq!(team.team_id, Some(3));
+        assert_eq!(team.group, None);
+        assert_eq!(team.state, OpinionState::Asked);
+        let user = opinion_from_gitea_review(&reviews[0]).unwrap();
+        assert_eq!(user.reviewer, "bob");
+        assert_eq!(user.team_id, None);
+        assert_eq!(user.group, None);
+    }
+
+    #[test]
+    fn pending_review_requests_carry_team_ids() {
+        let reviews: Vec<GiteaReview> =
+            serde_json::from_str(&pending_reviews_json()).expect("fixture reviews parse");
+        let (users, teams) = pending_review_requests(&reviews);
+        assert_eq!(users, vec!["bob".to_string()]);
+        assert_eq!(
+            teams,
+            vec![PendingTeam {
+                id: 3,
+                name: "probe-team".to_string(),
+            }]
+        );
+    }
+
+    #[test]
     fn pull_request_json_carries_the_text_handle_and_all_keys() {
         let pull_request = PullRequest {
             reference: PullRequestRef::Obs(1398977),
@@ -3837,6 +3905,8 @@ mod tests {
             action_count: 1,
             reviews: vec![ReviewOpinion {
                 reviewer: "dimstar".to_string(),
+                team_id: None,
+                group: None,
                 state: OpinionState::Approved,
                 comment: String::new(),
                 when: None,
@@ -3853,6 +3923,8 @@ mod tests {
         assert_eq!(json["mergeable"], serde_json::Value::Null);
         assert_eq!(json["merge_base"], serde_json::Value::Null);
         assert_eq!(json["reviews"][0]["state"], "approved");
+        assert_eq!(json["reviews"][0]["team_id"], serde_json::Value::Null);
+        assert_eq!(json["reviews"][0]["group"], serde_json::Value::Null);
         assert_eq!(json["action_count"], 1);
         assert_eq!(json["labels"], serde_json::json!([]));
         let round_tripped: PullRequest = serde_json::from_value(json).unwrap();
@@ -4008,6 +4080,8 @@ mod tests {
         assert_eq!(pr.target.repository, "");
         assert_eq!(pr.reviews.len(), 1);
         assert_eq!(pr.reviews[0].reviewer, "group group1");
+        assert_eq!(pr.reviews[0].group.as_deref(), Some("group1"));
+        assert_eq!(pr.reviews[0].team_id, None);
         assert_eq!(pr.reviews[0].state, OpinionState::Asked);
         assert_eq!(pr.reviews[0].comment, "review start");
         assert_eq!(pr.reviews[0].when.as_deref(), Some("2010-12-28T00:11:22"));
@@ -5201,6 +5275,31 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, "Looks good.");
         assert!(calls[0].2);
+    }
+
+    #[test]
+    fn approve_obs_as_a_group_carries_the_group() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/1398977?cmd=changereviewstate&newstate=accepted&by_group=reviewers",
+            "<status code=\"ok\" />",
+        );
+        let obs = obs_client(&http);
+        let target = ReviewTarget::new(None, Some("reviewers"), None, None).unwrap();
+        let opinion = act_client(Some(&obs), None)
+            .approve(
+                &obs_ref(),
+                Some(&target),
+                Some("Looks good."),
+                None,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(opinion.reviewer, "group reviewers");
+        assert_eq!(opinion.group.as_deref(), Some("reviewers"));
+        assert_eq!(opinion.team_id, None);
+        assert_eq!(opinion.state, OpinionState::Approved);
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]

@@ -2236,6 +2236,23 @@ pub(crate) fn parse_person(body: &str) -> Option<Person> {
     })
 }
 
+/// Parse a group read (`<group>` with `<person userid/>`
+/// members). None when the response is not a group document: an
+/// unexpected response is an error, never an empty list. A
+/// `<person>` without a userid is skipped, not an error: only the
+/// group envelope itself is validated here. A group with no
+/// members reads as an empty list.
+pub(crate) fn parse_group_members(body: &str) -> Option<Vec<String>> {
+    let (_, inner) = meta_envelope(body, "group").ok()?;
+    let mut members = Vec::new();
+    for (element, _) in elements(inner, "person").ok()? {
+        if let Some(userid) = tag_attr(&element, "userid") {
+            members.push(xml_unescape(&userid));
+        }
+    }
+    Some(members)
+}
+
 /// Validate a login name against the server's format: 2–100
 /// characters, from `[\w $\^\-.#*+&'"]` (word characters plus space,
 /// `$`, `^`, `-`, `.`, `#`, `*`, `+`, `&`, `'`, `"`).
@@ -4575,6 +4592,36 @@ impl<'a> ObsClient<'a> {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS person response for login {login:?}"),
+            )
+        })
+    }
+
+    /// Read the members of the group `group` (`GET
+    /// /group/<group>`): the logins of its `<person userid/>`
+    /// members, in server order. The membership read a consumer
+    /// uses to prove the acting identity holds a group-asked
+    /// review. Requires credentials; without them the read fails
+    /// loudly before any request. An unknown group is an error,
+    /// never an empty list.
+    pub fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+        if !valid_obs_name(group) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS group name: {group:?}"),
+            ));
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("reading a group requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(&self.base, &["group", group], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_group_members(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected OBS group response for group {group:?}"),
             )
         })
     }
@@ -14403,6 +14450,12 @@ mod tests {
         <globalrole>Admin</globalrole>\
         </person>";
 
+    const GROUP_FIXTURE: &str = "<group>\
+        <title>Reviewers</title>\
+        <person userid=\"alice\"/>\
+        <person userid=\"bob\"/>\
+        </group>";
+
     const PERSON_SCARABEUS_FIXTURE: &str = "<person>\
         <login>scarabeus_iv</login><email>scarabeus@example.com</email>\
         <state>confirmed</state>\
@@ -14910,6 +14963,42 @@ mod tests {
     }
 
     #[test]
+    fn group_members_reads_the_member_logins() {
+        let http =
+            FakeHttp::new().with_get("https://api.opensuse.org/group/reviewers", GROUP_FIXTURE);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.group_members("reviewers").unwrap(),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![("https://api.opensuse.org/group/reviewers".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn group_members_empty_group_is_an_empty_list() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/group/empty",
+            "<group><title>Empty</title></group>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client.group_members("empty").unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_members_unexpected_response_is_an_error() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/group/reviewers",
+            "<person><login>alice</login></person>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.group_members("reviewers").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
     fn owner_and_whois_reads_require_credentials() {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
@@ -14918,6 +15007,7 @@ mod tests {
         assert!(client.owners_for_package("foo").is_err());
         assert!(client.maintainers("openSUSE:Factory", "foo").is_err());
         assert!(client.whois("Admin").is_err());
+        assert!(client.group_members("reviewers").is_err());
         assert!(http.get_calls().is_empty());
     }
 
@@ -14930,6 +15020,8 @@ mod tests {
         assert!(client.owners_for_package("foo/bar").is_err());
         assert!(client.whois("a").is_err());
         assert!(client.whois("a/b").is_err());
+        assert!(client.group_members("a/b").is_err());
+        assert!(client.group_members("").is_err());
         assert!(http.get_calls().is_empty());
     }
 

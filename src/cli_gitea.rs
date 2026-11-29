@@ -47,8 +47,8 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
-    ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaRepository, GiteaUser,
-    MaintainerInfo, Maintainership, RepoCreateOptions,
+    ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
+    GiteaTeam, GiteaUser, MaintainerInfo, Maintainership, RepoCreateOptions,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
@@ -169,6 +169,29 @@ pub enum GiteaCommand {
         owner: String,
         /// The repository name.
         repo: String,
+    },
+    /// List the teams of an organization: id, name, description,
+    /// and permission. The name-to-id read a consumer uses before
+    /// resolving a team review ask to its members.
+    TeamList {
+        /// The organization whose teams to list.
+        #[arg(long)]
+        org: String,
+    },
+    /// List the members of a team by its numeric id: the logins
+    /// the membership read resolves a team review ask to.
+    TeamListMembers {
+        /// The team's numeric id.
+        id: i64,
+    },
+    /// Show one team member by team id and login: the read
+    /// succeeds only when the login is a member, so it proves
+    /// one identity holds a team review ask.
+    TeamMemberGet {
+        /// The team's numeric id.
+        id: i64,
+        /// The member's login.
+        user: String,
     },
     /// List obsolete Gitea forks and their OBS home test projects,
     /// and delete them. A mutation: dry-run is the default (only the
@@ -528,6 +551,18 @@ pub fn run_gitea(
         GiteaCommand::Maintainers { owner, repo } => {
             let maintainership = client.maintainership(&owner, &repo)?;
             Ok(maintainers_result(&owner, &repo, &maintainership))
+        }
+        GiteaCommand::TeamList { org } => {
+            let teams = client.team_list(&org)?;
+            Ok(team_list_result(&org, &teams))
+        }
+        GiteaCommand::TeamListMembers { id } => {
+            let members = client.team_list_members(id)?;
+            Ok(team_members_result(id, &members))
+        }
+        GiteaCommand::TeamMemberGet { id, user } => {
+            let member = client.team_member_get(id, &user)?;
+            Ok(team_member_result(id, &member))
         }
         GiteaCommand::CleanupForks { user } => {
             let result = crate::cli_request::with_client(debug, live, instance, |obs| {
@@ -1023,6 +1058,89 @@ fn maintainers_result(owner: &str, repo: &str, maintainership: &Maintainership) 
     )
 }
 
+/// The `team-list` result as JSON: the org and one entry per
+/// team. A team carries its id, name, description, organization,
+/// and permission — the per-unit grants are repo-access detail,
+/// not the membership identity, and are not carried.
+fn team_list_result(org: &str, teams: &[GiteaTeam]) -> (Value, String) {
+    (
+        json!({
+            "org": org,
+            "teams": teams.iter().map(gitea_team_json).collect::<Vec<_>>(),
+        }),
+        with_header(&format!("org: {org}"), render_teams(teams)),
+    )
+}
+
+/// A team as JSON: the id, name, description, organization, and
+/// permission.
+fn gitea_team_json(team: &GiteaTeam) -> Value {
+    json!({
+        "id": team.id,
+        "name": team.name,
+        "description": team.description,
+        "organization": team.organization.as_ref().map(|org| org.name.clone()),
+        "permission": team.permission.as_str(),
+    })
+}
+
+/// The teams as a table: id, name, and permission. An org with
+/// no teams reads `no teams`.
+fn render_teams(teams: &[GiteaTeam]) -> String {
+    if teams.is_empty() {
+        return "no teams".to_string();
+    }
+    let rows: Vec<Vec<String>> = teams
+        .iter()
+        .map(|team| {
+            vec![
+                team.id.to_string(),
+                team.name.clone(),
+                team.permission.as_str().to_string(),
+            ]
+        })
+        .collect();
+    render_table(&["ID", "NAME", "PERMISSION"], &rows)
+}
+
+/// The `team-list-members` result as JSON: the team id and the
+/// member logins, in server order.
+fn team_members_result(id: i64, members: &[GiteaOwner]) -> (Value, String) {
+    (
+        json!({
+            "team_id": id,
+            "members": members.iter().map(|member| member.login.clone()).collect::<Vec<_>>(),
+        }),
+        with_header(&format!("team: {id}"), render_team_members(members)),
+    )
+}
+
+/// The member logins, one per line. A team with no members reads
+/// `no members`.
+fn render_team_members(members: &[GiteaOwner]) -> String {
+    if members.is_empty() {
+        return "no members".to_string();
+    }
+    members
+        .iter()
+        .map(|member| member.login.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `team-member-get` result as JSON: the team id and the
+/// member login. The read succeeding is the membership proof, so
+/// the text states the membership outright.
+fn team_member_result(id: i64, member: &GiteaOwner) -> (Value, String) {
+    (
+        json!({
+            "team_id": id,
+            "login": member.login,
+        }),
+        format!("team: {id} member: {}", member.login),
+    )
+}
+
 fn maintainership_json(owner: &str, repo: &str, maintainership: &Maintainership) -> Value {
     let mut packages = serde_json::Map::new();
     for (name, info) in &maintainership.packages {
@@ -1173,7 +1291,9 @@ fn build_comment_text(
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
-    use crate::gitea::{GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions};
+    use crate::gitea::{
+        GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions, GiteaTeamOrg,
+    };
     use clap::Parser;
 
     fn parse(args: &[&str]) -> GiteaCommand {
@@ -1189,6 +1309,104 @@ mod tests {
             parse(&["geectl", "gitea", "maintainers", "pool", "systemd"]),
             GiteaCommand::Maintainers { .. }
         ));
+    }
+
+    #[test]
+    fn gitea_team_commands_parse() {
+        match parse(&["geectl", "gitea", "team-list", "--org", "pool"]) {
+            GiteaCommand::TeamList { org } => assert_eq!(org, "pool"),
+            _ => panic!("wrong variant"),
+        }
+        match parse(&["geectl", "gitea", "team-list-members", "7"]) {
+            GiteaCommand::TeamListMembers { id } => assert_eq!(id, 7),
+            _ => panic!("wrong variant"),
+        }
+        match parse(&["geectl", "gitea", "team-member-get", "7", "fbui"]) {
+            GiteaCommand::TeamMemberGet { id, user } => {
+                assert_eq!(id, 7);
+                assert_eq!(user, "fbui");
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    fn sample_team(id: i64, name: &str, permission: GiteaAccessMode) -> GiteaTeam {
+        GiteaTeam {
+            id,
+            name: name.to_string(),
+            description: String::new(),
+            organization: Some(GiteaTeamOrg {
+                name: "pool".to_string(),
+            }),
+            permission,
+            units: vec![],
+            units_map: Default::default(),
+            includes_all_repositories: false,
+            can_create_org_repo: false,
+        }
+    }
+
+    #[test]
+    fn team_list_result_renders_a_table_and_carries_ids() {
+        let teams = vec![
+            sample_team(7, "factory-team", GiteaAccessMode::None),
+            sample_team(8, "reviewers", GiteaAccessMode::Read),
+        ];
+        let (payload, text) = team_list_result("pool", &teams);
+        assert_eq!(payload["org"], json!("pool"));
+        assert_eq!(payload["teams"][0]["id"], json!(7));
+        assert_eq!(payload["teams"][0]["name"], json!("factory-team"));
+        assert_eq!(payload["teams"][0]["organization"], json!("pool"));
+        assert_eq!(payload["teams"][0]["permission"], json!("none"));
+        assert_eq!(payload["teams"][1]["id"], json!(8));
+        assert_eq!(payload["teams"][1]["permission"], json!("read"));
+        assert_eq!(
+            text,
+            "org: pool\nID NAME         PERMISSION\n7  factory-team none\n8  reviewers    read"
+        );
+    }
+
+    #[test]
+    fn team_list_result_empty_is_no_teams() {
+        let (payload, text) = team_list_result("pool", &[]);
+        assert_eq!(payload["teams"], json!([]));
+        assert_eq!(text, "org: pool\nno teams");
+    }
+
+    #[test]
+    fn team_members_result_renders_one_login_per_line() {
+        let members = vec![
+            GiteaOwner {
+                login: "alice".to_string(),
+            },
+            GiteaOwner {
+                login: "bob".to_string(),
+            },
+        ];
+        let (payload, text) = team_members_result(7, &members);
+        assert_eq!(payload["team_id"], json!(7));
+        assert_eq!(payload["members"], json!(["alice", "bob"]));
+        assert_eq!(text, "team: 7\nalice\nbob");
+    }
+
+    #[test]
+    fn team_members_result_empty_is_no_members() {
+        let (payload, text) = team_members_result(7, &[]);
+        assert_eq!(payload["members"], json!([]));
+        assert_eq!(text, "team: 7\nno members");
+    }
+
+    #[test]
+    fn team_member_result_states_the_membership() {
+        let (payload, text) = team_member_result(
+            7,
+            &GiteaOwner {
+                login: "fbui".to_string(),
+            },
+        );
+        assert_eq!(payload["team_id"], json!(7));
+        assert_eq!(payload["login"], json!("fbui"));
+        assert_eq!(text, "team: 7 member: fbui");
     }
 
     fn maintainership_fixture() -> Maintainership {

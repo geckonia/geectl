@@ -481,6 +481,13 @@ pub enum RemoteCommand {
         /// authenticated user.
         login: Option<String>,
     },
+    /// List the members of a group: the logins of its members,
+    /// in server order. The membership read a consumer uses to
+    /// prove the acting identity holds a group-asked review.
+    GroupMembers {
+        /// The group to list the members of.
+        group: String,
+    },
     /// Show the link target of a package, when it is a link.
     LinkTarget {
         /// The project the package lives in.
@@ -1463,6 +1470,10 @@ pub fn run_remote(
             let person = client.whois(&login)?;
             let payload = person_json(&person);
             Ok((payload, render_person(&person)))
+        }
+        RemoteCommand::GroupMembers { group } => {
+            let members = client.group_members(&group)?;
+            Ok(group_members_result(&group, &members))
         }
         RemoteCommand::LinkTarget { project, package } => {
             let target = client.link_target(&project, &package)?;
@@ -4140,6 +4151,23 @@ fn person_json(person: &Person) -> Value {
     })
 }
 
+/// The `group-members` result as JSON: the group and the member
+/// logins, in server order. The text opens with the coordinate
+/// header, then one login per line; a group with no members reads
+/// `no members`.
+fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
+    let payload = json!({
+        "group": group,
+        "members": members,
+    });
+    let text = if members.is_empty() {
+        format!("group: {group}\nno members")
+    } else {
+        format!("group: {group}\n{}", members.join("\n"))
+    };
+    (payload, text)
+}
+
 fn file_patch_status(status: FilePatchStatus) -> &'static str {
     match status {
         FilePatchStatus::Added => "added",
@@ -4998,6 +5026,10 @@ mod tests {
             RemoteCommand::Whois { login } => assert_eq!(login, None),
             _ => panic!("wrong variant"),
         }
+        match parse(&["geectl", "remote", "group-members", "reviewers"]) {
+            RemoteCommand::GroupMembers { group } => assert_eq!(group, "reviewers"),
+            _ => panic!("wrong variant"),
+        }
         assert!(matches!(
             parse(&["geectl", "remote", "link-target", "P", "K"]),
             RemoteCommand::LinkTarget { .. }
@@ -5032,6 +5064,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved, "bob");
+    }
+
+    #[test]
+    fn group_members_result_renders_one_login_per_line() {
+        let (payload, text) =
+            group_members_result("reviewers", &["alice".to_string(), "bob".to_string()]);
+        assert_eq!(payload["group"], json!("reviewers"));
+        assert_eq!(payload["members"], json!(["alice", "bob"]));
+        assert_eq!(text, "group: reviewers\nalice\nbob");
+    }
+
+    #[test]
+    fn group_members_result_empty_is_no_members() {
+        let (payload, text) = group_members_result("reviewers", &[]);
+        assert_eq!(payload["members"], json!([]));
+        assert_eq!(text, "group: reviewers\nno members");
     }
 
     #[test]

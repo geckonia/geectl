@@ -203,6 +203,9 @@ reason was given), recoverable from the issue comments.
 `ReviewOpinion` is one review on the pull request: `reviewer: String` (the
 asked-of target on OBS — user, group, project, or package; the reviewer
 login on Gitea, or `@<team name>` for a team review),
+`team_id: Option<i64>` (the Gitea team's numeric id, the address of the
+membership read that proves the acting identity holds a team ask),
+`group: Option<String>` (the OBS group the review is asked of),
 `state: OpinionState`, `comment: String`, `when: Option<String>`.
 `OpinionState` is the union of the per-review states:
 
@@ -398,10 +401,12 @@ owner-or-admin-only delete.
 
 Team operations live in `GiteaClient` as library operations: team list,
 get, create, delete, member list, get, add, and remove, repo list, get,
-add, and remove. An agent uses them through the pull-request read and
-act surfaces: a team review reads as `@<team name>`, and a team review
-request is cancelled by `@team`, so the team operations resolve the team
-behind a review — its members and its repos. Collaborator operations live
+add, and remove. The membership reads are exposed as CLI leaves
+(`gitea team-list`, `gitea team-list-members`, `gitea team-member-get`).
+An agent uses them through the pull-request read and act surfaces: a team
+review reads as `@<team name>` carrying the team's numeric id, and a team
+review request is cancelled by `@team`, so the team operations resolve the
+team behind a review — its members and its repos. Collaborator operations live
 in `GiteaClient` as library operations: permission read, membership check,
 add, and remove. An agent uses them to read the access a user holds on a
 repo and whether the user is a collaborator, and to grant or revoke repo

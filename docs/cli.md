@@ -186,6 +186,7 @@ directory's `.env` only.
 - `geectl remote owners-for-package <PACKAGE>` — Show the owners of a package by name alone, in the owner root projects; key flags: --verbose
 - `geectl remote maintainers <PROJECT> <PACKAGE>` — Show the maintainers of a package.
 - `geectl remote whois [LOGIN]` — Show a user's full name, email, and account state (also available as `remote whoami`): any login is accepted, or the authenticated user with no login.
+- `geectl remote group-members <GROUP>` — List the members of a group: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review.
 - `geectl remote link-target <PROJECT> <PACKAGE>` — Show the link target of a package, when it is a link.
 - `geectl remote project-diff <OLD> <NEW>` — Diff two projects, package by package; key flags: --include <INCLUDE>, --exclude <EXCLUDE>, --annotate-requests
 - `geectl remote diff-packages <OLD_PROJECT> <OLD_PACKAGE> <NEW_PROJECT> <NEW_PACKAGE>` — Diff two packages, file by file.
@@ -330,6 +331,9 @@ without evaluating trust.
 - `geectl gitea raw-file <OWNER> <REPO> <PATH>` — Print one file from a repository verbatim; key flags: --ref <REF>
 - `geectl gitea commit-statuses <OWNER> <REPO> <SHA>` — List a commit's statuses: the CI states reported for that commit.
 - `geectl gitea maintainers <OWNER> <REPO>` — Show the maintainers recorded in a git project's `_maintainership.json`: the project maintainers and the per-package maintainers.
+- `geectl gitea team-list --org <ORG>` — List the teams of an organization: id, name, description, and permission. The name-to-id read a consumer uses before resolving a team review ask to its members.
+- `geectl gitea team-list-members <ID>` — List the members of a team by its numeric id: the logins the membership read resolves a team review ask to.
+- `geectl gitea team-member-get <ID> <USER>` — Show one team member by team id and login: the read succeeds only when the login is a member, so it proves one identity holds a team review ask.
 - `geectl gitea cleanup-forks` — List obsolete Gitea forks and their OBS home test projects, and delete them; key flags: --user <USER>
 - `geectl gitea build-comment --project <PROJECT> --package <PACKAGE> <REFERENCE>` — Post the build-link comment on a Gitea pull request: the OBS build results for the test project and package as a link plus a one-line per-instance summary. The comment is posted once, on PR opening; key flags: --project <PROJECT>, --package <PACKAGE>
 
@@ -404,6 +408,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 # Read-only: what the distribution holds
 geectl remote list-packages openSUSE:Factory
 geectl remote list-files openSUSE:Factory vim
+geectl remote group-members reviewers
 geectl remote cat openSUSE:Factory vim vim.spec
 geectl remote download openSUSE:Factory vim vim.spec --output vim.spec
 geectl --format text remote list-packages openSUSE:Factory
@@ -442,6 +447,9 @@ geectl gitea branch-head pool systemd factory
 geectl gitea raw-file pool systemd .obs
 geectl gitea commit-statuses pool systemd 0123456789abcdef0123456789abcdef01234567
 geectl gitea maintainers pool systemd
+geectl gitea team-list --org pool
+geectl gitea team-list-members 7
+geectl gitea team-member-get 7 fbui
 geectl gitea repo-create vim --private
 
 # Pull requests (OBS + Gitea as one surface)
