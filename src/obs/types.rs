@@ -181,6 +181,8 @@ pub enum RevisionSpec {
     /// Source md5 (32 hex digits, normalized to lowercase).
     Md5(String),
     /// Git commit SHA (40 hex digits, normalized to lowercase).
+    /// No OBS source read accepts one: a SHA in an OBS position
+    /// is refused, never sent as `?rev=`.
     Sha(String),
 }
 
@@ -202,6 +204,17 @@ impl RevisionSpec {
             )),
             Ok(n) => Ok(RevisionSpec::Rev(n)),
         }
+    }
+
+    /// Refuse a git SHA where an OBS revision belongs: the one
+    /// error for every SHA refusal, so the wording changes in
+    /// one place. `detail` names what the value should have
+    /// been: a pin, a history range, a link revision.
+    pub(crate) fn sha_not_obs_revision(detail: &str) -> GeectlError {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("a git SHA is not an OBS revision: {detail}"),
+        )
     }
 }
 
