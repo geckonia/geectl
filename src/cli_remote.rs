@@ -977,7 +977,7 @@ pub fn run_remote(
             include_deleted,
         } => {
             let rev = rev.as_deref().map(RevisionSpec::parse).transpose()?;
-            let files = client.list_files(&project, &package, rev.as_ref(), include_deleted)?;
+            let listing = client.list_files(&project, &package, rev.as_ref(), include_deleted)?;
             let payload = json!({
                 "project": project,
                 "package": package,
@@ -987,14 +987,19 @@ pub fn run_remote(
                     Some(RevisionSpec::Md5(md5)) => json!(md5),
                     Some(RevisionSpec::Sha(sha)) => json!(sha),
                 },
+                "srcmd5": listing.srcmd5,
                 "include_deleted": include_deleted,
-                "files": files.iter().map(source_file_json).collect::<Vec<_>>(),
+                "files": listing
+                    .entries
+                    .iter()
+                    .map(source_file_json)
+                    .collect::<Vec<_>>(),
             });
             Ok((
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
-                    render_source_files(&files),
+                    render_source_files(&listing.entries),
                 ),
             ))
         }
@@ -4728,6 +4733,7 @@ mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
     use crate::obs::BuildFlag;
+    use crate::obs::DirectoryListing;
     use clap::Parser;
 
     fn parse(args: &[&str]) -> RemoteCommand {
@@ -7941,31 +7947,43 @@ mod tests {
 
     #[test]
     fn list_files_payload_carries_md5_but_text_does_not() {
-        let files = vec![
-            SourceFile {
-                name: "vim.spec".to_string(),
-                size: Some(1234),
-                mtime: Some(1_700_000_000),
-                md5: Some("deadbeef".to_string()),
-            },
-            SourceFile {
-                name: "README".to_string(),
-                size: None,
-                mtime: None,
-                md5: None,
-            },
-        ];
+        let listing = DirectoryListing {
+            entries: vec![
+                SourceFile {
+                    name: "vim.spec".to_string(),
+                    size: Some(1234),
+                    mtime: Some(1_700_000_000),
+                    md5: Some("deadbeef".to_string()),
+                },
+                SourceFile {
+                    name: "README".to_string(),
+                    size: None,
+                    mtime: None,
+                    md5: None,
+                },
+            ],
+            linkinfo: None,
+            serviceinfo: None,
+            srcmd5: Some("0123456789abcdef0123456789abcdef".to_string()),
+        };
         let payload = json!({
-            "files": files.iter().map(source_file_json).collect::<Vec<_>>(),
+            "srcmd5": listing.srcmd5,
+            "files": listing
+                .entries
+                .iter()
+                .map(source_file_json)
+                .collect::<Vec<_>>(),
         });
+        assert_eq!(payload["srcmd5"], "0123456789abcdef0123456789abcdef");
         assert_eq!(payload["files"][0]["md5"], "deadbeef");
         assert_eq!(payload["files"][1]["md5"], Value::Null);
-        let text = render_source_files(&files);
+        let text = render_source_files(&listing.entries);
         assert!(text.contains("vim.spec"));
         assert!(text.contains("1234"));
         assert!(text.contains("1700000000"));
         assert!(text.contains("README"));
         assert!(!text.contains("deadbeef"));
+        assert!(!text.contains("0123456789abcdef0123456789abcdef"));
         assert_eq!(render_source_files(&[]), "no files");
     }
 

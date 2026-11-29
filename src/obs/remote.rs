@@ -3455,18 +3455,17 @@ impl<'a> ObsClient<'a> {
     /// `/source/<project>/<package>?deleted=1` with the client's
     /// credentials. The listing carries each
     /// file's name, size, modification time, and md5, in server
-    /// order.
+    /// order, and the listing's `srcmd5`: the expanded revision
+    /// the entries belong to, the stable tree identity a caller
+    /// stamps the listing with.
     pub fn list_files(
         &self,
         project: &str,
         package: &str,
         rev: Option<&RevisionSpec>,
         include_deleted: bool,
-    ) -> Result<Vec<SourceFile>, GeectlError> {
-        assert_obs_revision(rev)?;
-        Ok(self
-            .directory_listing(project, package, rev, include_deleted)?
-            .entries)
+    ) -> Result<DirectoryListing, GeectlError> {
+        self.directory_listing(project, package, rev, include_deleted)
     }
 
     /// List the packages of project `project` (`GET
@@ -3693,9 +3692,12 @@ impl<'a> ObsClient<'a> {
                 files: Vec::new(),
             });
         }
-        let new_files = self.list_files(project, package, Some(&RevisionSpec::Rev(rev)), false)?;
-        let old_files =
-            self.list_files(project, package, Some(&RevisionSpec::Rev(rev - 1)), false)?;
+        let new_files = self
+            .list_files(project, package, Some(&RevisionSpec::Rev(rev)), false)?
+            .entries;
+        let old_files = self
+            .list_files(project, package, Some(&RevisionSpec::Rev(rev - 1)), false)?
+            .entries;
         let mut patches = Vec::new();
         for new in &new_files {
             match old_files.iter().find(|old| old.name == new.name) {
@@ -4767,8 +4769,12 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        let old_files = self.list_files(old_project, old_package, None, false)?;
-        let new_files = self.list_files(new_project, new_package, None, false)?;
+        let old_files = self
+            .list_files(old_project, old_package, None, false)?
+            .entries;
+        let new_files = self
+            .list_files(new_project, new_package, None, false)?
+            .entries;
         self.diff_files(
             old_project,
             old_package,
@@ -4854,8 +4860,8 @@ impl<'a> ObsClient<'a> {
                 (true, false) => (PackageDiffStatus::OnlyInOld, Vec::new()),
                 (false, true) => (PackageDiffStatus::OnlyInNew, Vec::new()),
                 (true, true) => {
-                    let old_files = self.list_files(old, &name, None, false)?;
-                    let new_files = self.list_files(new, &name, None, false)?;
+                    let old_files = self.list_files(old, &name, None, false)?.entries;
+                    let new_files = self.list_files(new, &name, None, false)?.entries;
                     let files = self.diff_files(old, &name, &old_files, new, &name, &new_files)?;
                     let status = if files.is_empty() {
                         PackageDiffStatus::Identical
@@ -12016,12 +12022,16 @@ mod tests {
             DIRECTORY_FIXTURE,
         );
         let client = ObsClient::new(&http);
-        let files = client
+        let listing = client
             .list_files("openSUSE:Factory", "foo", None, false)
             .unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0].name, "foo.spec");
-        assert_eq!(files[2].name, "_link");
+        assert_eq!(
+            listing.srcmd5.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(listing.entries[0].name, "foo.spec");
+        assert_eq!(listing.entries[2].name, "_link");
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -12038,7 +12048,7 @@ mod tests {
             DIRECTORY_FIXTURE,
         );
         let client = ObsClient::new(&http);
-        let files = client
+        let listing = client
             .list_files(
                 "openSUSE:Factory",
                 "foo",
@@ -12046,8 +12056,8 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0].name, "foo.spec");
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(listing.entries[0].name, "foo.spec");
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -12065,7 +12075,7 @@ mod tests {
             DIRECTORY_FIXTURE,
         );
         let client = ObsClient::new(&http);
-        let files = client
+        let listing = client
             .list_files(
                 "openSUSE:Factory",
                 "foo",
@@ -12073,7 +12083,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(listing.entries.len(), 3);
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -12106,11 +12116,11 @@ mod tests {
             DIRECTORY_FIXTURE,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let files = client
+        let listing = client
             .list_files("openSUSE:Factory", "foo", None, true)
             .unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!(files[0].name, "foo.spec");
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(listing.entries[0].name, "foo.spec");
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -12127,10 +12137,10 @@ mod tests {
             DIRECTORY_FIXTURE,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let files = client
+        let listing = client
             .list_files("openSUSE:Factory", "foo", Some(&RevisionSpec::Rev(2)), true)
             .unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(listing.entries.len(), 3);
         assert_eq!(
             http.get_calls(),
             vec![(

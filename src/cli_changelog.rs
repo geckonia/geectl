@@ -228,7 +228,7 @@ fn fetch_target(
         ObsClient::with_base_and_credentials(&http, &base, crate::auth::Credentials::None)?
             .with_debug(debug.clone());
     let files = match client.list_files(project, package, None, false) {
-        Ok(files) => files,
+        Ok(listing) => listing.entries,
         Err(err) if err.kind == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
