@@ -1567,8 +1567,11 @@ impl<'a> GiteaClient<'a> {
     /// The client for a filing-path freshness check: the effective
     /// Gitea URL and the token for `instance` — the flag selects
     /// the account, never the host, so the alias's URL is never
-    /// the Gitea base. `None` when no token is configured: the
-    /// freshness check is off without a reader.
+    /// the Gitea base. `None` when no token is configured for the
+    /// instance: the freshness check is off without a reader, and
+    /// the filing records the skip instead of failing on a
+    /// credential the check itself does not need. A set-but-
+    /// misconfigured token still fails closed.
     pub fn try_from_config_for(
         http: &'a dyn HttpClient,
         instance: Option<&str>,
@@ -1577,8 +1580,23 @@ impl<'a> GiteaClient<'a> {
         let path = config::config_path()?;
         let file_config = config::load_config_at(&path)?;
         let base = config::gitea_base_url(&file_config)?;
-        let credentials =
-            EnvGiteaAuth::credentials_for_call(&base, instance, &file_config.instances)?;
+        let credentials = match instance {
+            Some(alias) => {
+                match EnvGiteaAuth::credentials_for_instance_optional(
+                    alias,
+                    &file_config.instances,
+                )? {
+                    Some(credentials) => credentials,
+                    None => {
+                        debug.emit(
+                            "decision: no Gitea token configured; the filing-path freshness check is off",
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+            None => EnvGiteaAuth::credentials_for_call(&base, None, &file_config.instances)?,
+        };
         if matches!(credentials, Credentials::None) {
             debug.emit(
                 "decision: no Gitea token configured; the filing-path freshness check is off",
