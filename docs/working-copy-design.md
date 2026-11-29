@@ -59,6 +59,8 @@ commit other than a `geectl base …` commit is `WorkingCopyInconsistent`.
 
 The base is reported in JSON as one object: `{"kind": "obs", "rev": "<number as a string>", "srcmd5": "<32 hex>"}` for OBS-native checkouts, `{"kind": "git", "head": "<40 hex>"}` for git-backed ones — `checkout` reports it as `base`, `update` and `pull` as `old_base`/`new_base`, `commit` as `landed`. The OBS revision is a string, not a JSON number.
 
+The old flat shapes are gone: `checkout` carried `base_rev`/`base_srcmd5`, `update` and `pull` carried `old_base_rev`/`new_base_rev`/`old_base_srcmd5`/`new_base_srcmd5`, and `commit` carried `rev` (a JSON number), `srcmd5` and `pushed_head`. Read the `base`/`old_base`/`new_base`/`landed` objects instead. A git SHA is likewise refused wherever an OBS revision belongs: only git-backed `checkout`/`update` take a SHA pin.
+
 ## Commit protocol
 
 A plain file PUT is its own revision; `commitfilelist` finalizes the
