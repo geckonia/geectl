@@ -60,6 +60,19 @@ requested of the token owner's login, server-side (`review_requested`).
 `--repo` scopes the Gitea arm to one repo; otherwise the Gitea arm uses
 the global search.
 
+The global Gitea search reads each surviving pull request back for
+its endpoints — the search answer carries no head/base — after the
+client-side filter, so a dropped item costs no read. A read-back
+that fails as not-found skips that item and reports it in the
+answer's `skipped_items`; any other read-back failure aborts the
+search. Read-backs are bounded: past 1000 the search fails as
+`SearchTooBroad`, naming the search to narrow. The search-endpoint
+read is bounded the same way — past 100 full pages of 50 rows it
+fails as `SearchTooBroad`, while a search of exactly 100 full pages
+is returned, since the read fetches one more page to prove it is
+longer. The OBS arm bounds its paged re-read the same way: past 100
+pages of 1000 rows it fails as `SearchTooBroad`.
+
 The `request` group carries the OBS backend spelling of read and act; the
 `gitea` group carries the Gitea backend spelling of repo and branch. The
 `pull-request` group is the uniform surface over both.
