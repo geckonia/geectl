@@ -19,7 +19,7 @@
 //! coordinate header, then `dry_run:`, then the result line and the
 //! plan.
 
-use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
+use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey};
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -126,6 +126,26 @@ fn gitea_auth(
         Credentials::Bearer { token } => Ok(Some((token, url))),
         _ => Ok(None),
     }
+}
+
+/// The configured Gitea SSH key path for `instance`: the alias's
+/// own variable (`GEECTL_GITEA_SSH_KEY_<ALIAS>`) wins when set,
+/// else the plain variable — the key is a git-transport
+/// credential, not an API credential, so an alias without its own
+/// key keeps using the single configured git key. `None` when
+/// neither is set. A set-but-misconfigured key fails closed.
+pub(crate) fn gitea_ssh_key_path(
+    instance: Option<&str>,
+    instances: &[(String, String)],
+) -> Result<Option<PathBuf>, GeectlError> {
+    let credentials = match instance {
+        Some(alias) => GiteaSshKey::credentials_for_instance(alias, instances)?,
+        None => GiteaSshKey.credentials()?,
+    };
+    Ok(match credentials {
+        Credentials::SshKey { path } => Some(path),
+        _ => None,
+    })
 }
 
 /// The configured Gitea instance as a `working_copy::GiteaAuth`,

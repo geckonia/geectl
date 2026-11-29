@@ -176,7 +176,7 @@ fn obs_client_from<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
+    let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
     let credentials = resolve?;
     Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
@@ -195,7 +195,7 @@ fn try_obs_client<'a>(
     instance: Option<&str>,
     skipped: &mut Vec<PersonBackend>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
+    let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
     let credentials = resolve?;
     if instance.is_none() && matches!(credentials, Credentials::None) {
         skipped.push(PersonBackend::Obs);
@@ -221,7 +221,7 @@ fn gitea_client<'a>(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<GiteaClient<'a>, GeectlError> {
-    let (base, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
+    let (base, _instances, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
     let credentials = resolve?;
     GiteaClient::with_base(http, &base, credentials).map(|client| client.with_debug(debug.clone()))
 }
@@ -237,7 +237,7 @@ fn try_gitea_client<'a>(
     instance: Option<&str>,
     skipped: &mut Vec<PersonBackend>,
 ) -> Result<Option<GiteaClient<'a>>, GeectlError> {
-    let (base, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
+    let (base, _instances, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
     let credentials = resolve?;
     if instance.is_none() && matches!(credentials, Credentials::None) {
         skipped.push(PersonBackend::Gitea);
