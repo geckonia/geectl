@@ -532,11 +532,14 @@ fn build_log_header(project: &str, package: &str, repository: &str, arch: &str) 
 /// loudly without them (the library's `require_build_credentials`),
 /// except that the three control mutations resolve no credentials
 /// in dry-run, like the `remote` mutations.
-/// Credentials resolve per command: `list-repositories` is a public
-/// read and never touches them (a half-set credential env must not
-/// break it); every other command fails fast on a half-set pair up
-/// front, unless it is a dry-run control preview. How the other
-/// groups handle a half-configured pair is stated in `docs/cli.md`.
+/// Credentials resolve once, the same in dry-run and live (see
+/// `auth::resolve_for_call`); the command decides only whether
+/// the resolved credentials are used. `list-repositories` is a
+/// public read and never touches them (a half-set credential env
+/// must not break it); every other command fails fast on a
+/// half-set pair up front, unless it is a dry-run control preview.
+/// How the other groups handle a half-configured pair is stated
+/// in `docs/cli.md`.
 pub fn run_build(
     debug: &Debug,
     command: BuildCommand,
@@ -544,9 +547,11 @@ pub fn run_build(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    // Credentials resolve lazily for `list-repositories`: the read is
-    // public and never touches them, so a half-set credential env
-    // (username without password) must not break it.
+    // Credentials resolve once, the same in dry-run and live (see
+    // `auth::resolve_for_call`); the command decides only whether
+    // the resolved credentials are used. The resolution runs after
+    // the build-log coordinates below, so a coordinate error beats
+    // a credentials error.
     let (base, instances) = obs_endpoint(instance)?;
     // The build-log coordinates resolve before credentials: a pasted
     // URL or a half-given coordinate set fails with its own typed
@@ -570,6 +575,29 @@ pub fn run_build(
         )?),
         _ => None,
     };
+    // Credentials resolve once, before the command runs (see
+    // `auth::resolve_for_call`): a half-configured, conflicting, or
+    // malformed set fails fast here — except for `list-repositories`
+    // (a public read, resolved never) and `results --all-instances`,
+    // which resolves per instance inside the merged read, so a
+    // half-set pair for one instance surfaces as that instance's
+    // error instead of failing the run before the other instances
+    // are read. A dry run with nothing configured for any scope at
+    // all resolves nothing either: absent is not misconfigured,
+    // and the plan proceeds with none instead of failing the call
+    // on a credential it would throw away (the dry-run control
+    // mutations) or on one the read itself refuses without
+    // (the library's `require_build_credentials`).
+    let dry_run_unconfigured = !live && !EnvObsAuth::obs_has_any_credential(&instances)?;
+    let resolved = match &command {
+        BuildCommand::ListRepositories { .. }
+        | BuildCommand::Results {
+            all_instances: true,
+            ..
+        } => Credentials::None,
+        _ if dry_run_unconfigured => Credentials::None,
+        _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
+    };
     let credentials = match &command {
         BuildCommand::ListRepositories { .. } => Credentials::None,
         // `results --all-instances` resolves credentials per
@@ -588,10 +616,7 @@ pub fn run_build(
         {
             Credentials::None
         }
-        _ => match instance {
-            Some(alias) => EnvObsAuth::credentials_for_instance(alias, &instances)?,
-            None => EnvObsAuth::credentials_for_url(&base, &base, &instances)?,
-        },
+        _ => resolved,
     };
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
@@ -1803,7 +1828,8 @@ fn write_downloaded(output: &PathBuf, bytes: &[u8]) -> Result<(), GeectlError> {
 /// environment.
 /// The configured OBS base URL and the config file's `[instances]`
 /// table, for credential resolution (see
-/// [`auth::resolve_obs_for_url`]).
+/// [`auth::resolve_for_call`]). Credentials are NOT resolved here:
+/// they resolve once in `run_build`, the same in dry-run and live.
 pub(crate) fn obs_endpoint(
     instance: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), GeectlError> {
@@ -2023,7 +2049,12 @@ pub(crate) fn read_results_across_instances(
         // The flagged endpoint resolves strictly from the alias's
         // own variables: the plain variables must not apply to it
         // just because it is the call's base. The other endpoints
-        // resolve per URL as before.
+        // resolve per URL as before. No absent-alias gate here:
+        // the results read itself requires Basic credentials
+        // (`require_build_credentials`), so an absent alias fails
+        // closed either way — and the strict resolve fails with
+        // the alias-specific guidance, which the generic read
+        // error would not name.
         let credentials = match instance {
             Some(alias) if same_api_url(url, base).unwrap_or(false) => {
                 EnvObsAuth::credentials_for_instance(alias, instances)?
