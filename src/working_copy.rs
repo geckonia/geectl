@@ -3257,12 +3257,9 @@ enum LinkSection {
 /// to a note).
 fn parse_link_baserev(baserev: &str) -> Result<RevisionSpec, GeectlError> {
     match RevisionSpec::parse(baserev)? {
-        RevisionSpec::Sha(_) => Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "the _link baserev {baserev:?} is a git SHA, not an OBS revision number or srcmd5"
-            ),
-        )),
+        RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(&format!(
+            "the _link baserev {baserev:?} must be an OBS revision number or srcmd5"
+        ))),
         pin => Ok(pin),
     }
 }

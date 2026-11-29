@@ -837,9 +837,8 @@ pub(crate) fn filter_history(
     let resolve = |spec: &RevisionSpec| -> Result<u64, GeectlError> {
         match spec {
             RevisionSpec::Rev(number) => Ok(*number),
-            RevisionSpec::Sha(_) => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "a git SHA is not an OBS revision: a history range names revision numbers or md5s",
+            RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(
+                "a history range names revision numbers or md5s",
             )),
             RevisionSpec::Md5(md5) => entries
                 .iter()
@@ -1930,5 +1929,31 @@ mod tests {
         assert_eq!(inner, "<!-- </project> --><title>t</title>");
         // An unclosed root is still malformed, not a shorter inner.
         assert!(meta_envelope("<project name=\"p\"><title>t</title>", "project").is_err());
+    }
+
+    #[test]
+    fn filter_history_refuses_a_sha_range() {
+        // A SHA is not a range bound either: the shared refusal
+        // names the history range, like the `?rev=` leaves name
+        // the pin.
+        let entries = vec![HistoryEntry {
+            rev: 1,
+            vrev: 1,
+            srcmd5: None,
+            version: None,
+            time: None,
+            user: None,
+            comment: None,
+            request_id: None,
+        }];
+        let range = RevisionRange {
+            from: Some(RevisionSpec::Sha("a".repeat(40))),
+            to: None,
+        };
+        let err = filter_history(entries, &range).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(
+            "a git SHA is not an OBS revision: a history range names revision numbers or md5s"
+        ));
     }
 }

@@ -2276,9 +2276,8 @@ fn assert_obs_revision(rev: Option<&RevisionSpec>) -> Result<(), GeectlError> {
         ));
     }
     if let Some(RevisionSpec::Sha(_)) = rev {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "a git SHA is not an OBS revision: pin an OBS revision number or srcmd5",
+        return Err(RevisionSpec::sha_not_obs_revision(
+            "pin an OBS revision number or srcmd5",
         ));
     }
     Ok(())
