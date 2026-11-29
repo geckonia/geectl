@@ -1345,11 +1345,15 @@ pub fn submitted_pull_request_provenance(
     }
 }
 
-/// Split a `owner/repo@branch` record value at its last `@`:
-/// branch names may contain `@`, repos never do.
+/// Split a `owner/repo@branch` record value at its first `@`:
+/// repos never contain `@`, branch names may, so the first `@`
+/// is the separator — `owner/repo@feat@home` is repo
+/// `owner/repo`, branch `feat@home`. Either side empty is a
+/// corrupt record.
 fn split_repo_at_branch(value: &str, key: &str) -> Result<(String, String), GeectlError> {
     value
-        .rsplit_once('@')
+        .split_once('@')
+        .filter(|(repo, branch)| !repo.is_empty() && !branch.is_empty())
         .map(|(repo, branch)| (repo.to_string(), branch.to_string()))
         .ok_or_else(|| {
             GeectlError::new(
@@ -18462,6 +18466,27 @@ mod tests {
             git_config_set(&dir.path, key, value).unwrap();
         }
         assert!(submitted_pull_request_provenance(&dir.path).is_err());
+    }
+
+    #[test]
+    fn split_repo_at_branch_splits_at_the_first_at() {
+        // A branch may contain `@`: the repo ends at the first
+        // one, so `feat@home` stays the branch.
+        let (repo, branch) = split_repo_at_branch("owner/repo@feat@home", "k").unwrap();
+        assert_eq!(repo, "owner/repo");
+        assert_eq!(branch, "feat@home");
+    }
+
+    #[test]
+    fn split_repo_at_branch_rejects_empty_parts() {
+        // No separator, an empty repo, or an empty branch is a
+        // corrupt record, not a guess.
+        for value in ["owner/repo", "@branch", "owner/repo@"] {
+            assert!(
+                split_repo_at_branch(value, "k").is_err(),
+                "{value:?} must fail"
+            );
+        }
     }
 
     #[test]

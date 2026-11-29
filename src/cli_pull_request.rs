@@ -2037,16 +2037,15 @@ fn cleanup_with_gitea(
             dry_run,
         );
     }
-    let pr = client.show(reference)?;
     // The recorded pull request must be the one filed from this
     // checkout, pinned at submit time: the record's provenance —
     // the source repo and branch, the base repo and branch, and
     // the instance — must match the live pull request. A handle
-    // without provenance is unverifiable and refuses; a deleted
-    // fork leaves the head repo empty on the server, so it refuses
-    // too — the record alone no longer authorizes a wipe. The
+    // without provenance is unverifiable and refuses, and the
     // instance must be the client's own: a record filed on
-    // another Gitea host never authorizes a wipe here.
+    // another Gitea host never authorizes a wipe here. Both are
+    // local checks, so they run before the server read: an
+    // unverifiable record fails without the show GETs.
     let provenance = working_copy::submitted_pull_request_provenance(&wc.root)?;
     let Some(provenance) = provenance else {
         return Err(GeectlError::new(
@@ -2056,6 +2055,18 @@ fn cleanup_with_gitea(
             ),
         ));
     };
+    if client.gitea_base_url() != Some(provenance.instance.as_str()) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded pull request {reference} was filed on another Gitea instance ({}); refusing to wipe its build roots",
+                provenance.instance
+            ),
+        ));
+    }
+    let pr = client.show(reference)?;
+    // A deleted fork leaves the head repo empty on the server, so
+    // it refuses too — the record alone no longer authorizes a wipe.
     if pr.source.repository.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2064,9 +2075,16 @@ fn cleanup_with_gitea(
             ),
         ));
     }
-    if pr.source.repository != provenance.source_repo
+    // Gitea owner/repo names are case-insensitive; branches are not.
+    if !pr
+        .source
+        .repository
+        .eq_ignore_ascii_case(&provenance.source_repo)
         || pr.source.branch.as_deref() != Some(provenance.source_branch.as_str())
-        || pr.target.repository != provenance.base_repo
+        || !pr
+            .target
+            .repository
+            .eq_ignore_ascii_case(&provenance.base_repo)
         || pr.target.branch.as_deref() != Some(provenance.base_branch.as_str())
     {
         return Err(GeectlError::new(
@@ -2074,15 +2092,6 @@ fn cleanup_with_gitea(
             format!(
                 "recorded pull request {reference} was not filed from {}/{}; refusing to wipe its build roots",
                 wc.project, wc.package
-            ),
-        ));
-    }
-    if client.gitea_base_url() != Some(provenance.instance.as_str()) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "recorded pull request {reference} was filed on another Gitea instance ({}); refusing to wipe its build roots",
-                provenance.instance
             ),
         ));
     }
@@ -2095,7 +2104,7 @@ fn cleanup_with_gitea(
     if let Some(scmsync) = &wc.scmsync_url {
         let parsed = parse_scmsync_url(scmsync)?;
         let scmsync_repo = format!("{}/{}", parsed.owner, parsed.repo);
-        if pr.source.repository != scmsync_repo {
+        if !pr.source.repository.eq_ignore_ascii_case(&scmsync_repo) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -3937,6 +3946,52 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_with_gitea_matches_provenance_repos_case_insensitively() {
+        // Gitea owner/repo names are case-insensitive: a record
+        // filed with different casing than the live pull request
+        // — and a scmsync URL in yet other casing — still pins
+        // the same repos, so the wipe proceeds.
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/SCARABEUS_IV/Foo");
+        let reference = cleanup_gitea_reference();
+        let provenance = SubmittedProvenance {
+            source_repo: "SCARABEUS_IV/Foo".to_string(),
+            base_repo: "OPENSUSE/Geectl".to_string(),
+            ..cleanup_provenance()
+        };
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&provenance))
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let (payload, _) =
+            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        assert_eq!(payload["roots"][0]["status"], "wiped");
+        assert!(!root.join("stale-output").exists());
+    }
+
+    #[test]
     fn cleanup_with_gitea_wipes_without_a_scmsync_url() {
         let (_dir, wc) = git_parts_checkout(None);
         let reference = cleanup_gitea_reference();
@@ -4162,6 +4217,40 @@ mod tests {
             working_copy::submitted_pull_request(&wc.root).unwrap(),
             Some(reference)
         );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_without_provenance_before_any_server_read() {
+        // The local provenance check runs before the show: a
+        // handle without provenance fails with no server read at
+        // all, so there is no show route to answer.
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(&wc.root, &reference, None).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new();
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("carries no submit-time provenance"));
+        assert!(http.get_calls().is_empty());
+        assert!(root.join("stale-output").exists());
     }
 
     #[test]
