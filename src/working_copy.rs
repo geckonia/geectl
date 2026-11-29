@@ -5787,12 +5787,16 @@ pub fn push(
         record_push_plan(wc, dry_run)?;
         return Ok(None);
     }
-    let auth = gitea_auth.ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::ConfigError,
-            "a git-backed push needs a Gitea token: the push authenticates with it",
-        )
-    })?;
+    // The credential gate is scheme-scoped like commit's: a key-only
+    // credential clears an SSH origin, and an http(s) origin fails
+    // closed naming the missing token instead of failing late on
+    // a 401.
+    let auth = require_gitea_auth_for_origin(
+        gitea_auth,
+        || live_origin_url(wc),
+        "push",
+        "the push authenticates",
+    )?;
     let mut header = String::new();
     let mut key = String::new();
     let env = token_env(auth, &mut header, &mut key);
@@ -5813,7 +5817,13 @@ pub fn push(
             ));
         }
     };
-    git_network(&wc.root, "fetch", &["origin"], &env, auth.ssh_key)?;
+    git_network(
+        &wc.root,
+        "fetch",
+        &["origin"],
+        &env,
+        ssh_key_for_live_origin(wc, auth)?,
+    )?;
     let upstream_after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
         .trim()
         .to_string();
@@ -5908,7 +5918,7 @@ pub fn push(
             "push",
             &["--no-verify", &lease, "origin", &refspec],
             &env,
-            auth.ssh_key,
+            ssh_key_for_live_origin(wc, auth)?,
         )?;
         head
     };
