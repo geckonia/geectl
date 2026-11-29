@@ -17,9 +17,10 @@
 #   4. Uploads the fixture spec as the `geectl-e2e-hello` package's source.
 #   5. Waits for the download-on-demand daemon to recheck this
 #      repository (a forced recheck, proved by the freshness cookie
-#      timestamp passing the fixture creation time), so the buildinfo
-#      poll below never resolves from a payload the daemon has not
-#      revalidated since the fixture was created.
+#      passing the fixture creation marker taken from the backend
+#      clock, or advancing past its pre-creation value), so the
+#      buildinfo poll below never resolves from a payload the
+#      daemon has not revalidated since the fixture was created.
 #   6. Polls the buildinfo until the scheduler resolves it (no
 #      `<error>`, at least one `<bdep>`): the first resolution waits
 #      on the download-on-demand daemon fetching the repository
@@ -79,13 +80,23 @@ fi
 
 auth=(-u "$ADMIN_USER:$ADMIN_PASS")
 
-# The recheck marker is set before the fixture exists: the daemon
-# checks the repository within seconds of the scheduler registering
-# it, which can be before this wait starts. The cookie can only be
-# written by a check of this repository, and the repository only
-# exists once the fixture creates it, so a pre-creation marker still
-# proves a post-creation recheck.
-created_at="$(date +%s)"
+compose_file="$REPO_ROOT/tests/live/docker-compose.yml"
+dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
+# The recheck marker is taken from the backend clock, the same
+# clock that writes the cookie: the host clock can skew against
+# the container clock (macOS rootless), which false-passes a stale
+# cookie or false-fails a real recheck. The marker is set before
+# the fixture exists: the daemon checks the repository within
+# seconds of the scheduler registering it, which can be before
+# this wait starts. The cookie can only be written by a check of
+# this repository, and the repository only exists once the fixture
+# creates it, so a pre-creation marker still proves a
+# post-creation recheck. The cookie value before the fixture
+# exists is captured alongside it: a recheck proves itself by
+# advancing that value, which also covers a recheck landing in
+# the same second as the marker.
+created_at="$($COMPOSE -f "$compose_file" exec -T backend date +%s)"
+cookie_before="$($COMPOSE -f "$compose_file" exec -T backend cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
 
 echo "Creating fixture project $PROJECT on $BASE_URL ..."
 curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
@@ -129,15 +140,17 @@ curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octe
 #     recheck of the matching repository on the daemon's next scan
 #     (it is consumed by the scan, so it is rewritten every poll);
 #   - the recheck updates the `doddata.cookie` timestamp whether it
-#     succeeds or fails, so the cookie epoch passing the fixture
-#     creation time proves a recheck ran, not that it succeeded:
-#     a failed recheck leaves the last-known-good payload and the
-#     daemon retries on its own schedule.
+#     succeeds or fails, so the cookie passing the fixture creation
+#     marker proves a recheck ran, not that it succeeded: a failed
+#     recheck leaves the last-known-good payload and the daemon
+#     retries on its own schedule. The cookie also proves the
+#     recheck by advancing past its pre-creation value, which
+#     covers a recheck landing in the same second as the marker
+#     (the strict `>` alone would miss it) and a backend clock
+#     that skews against the host.
 # The daemon scans at most 10s after the scheduler registers the
 # repository, and the first metadata fetch takes minutes at most.
 DOD_RECHECK_TIMEOUT_SECONDS="${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-1200}"
-dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
-compose_file="$REPO_ROOT/tests/live/docker-compose.yml"
 echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
 deadline=$((SECONDS + DOD_RECHECK_TIMEOUT_SECONDS))
 while true; do
@@ -146,7 +159,7 @@ while true; do
     # this repository).
     printf '%s\n' "$PROJECT/$REPO" | $COMPOSE -f "$compose_file" exec -T backend tee /srv/obs/dods/geectl-e2e.recheck >/dev/null 2>&1 || true
     cookie_epoch="$($COMPOSE -f "$compose_file" exec -T backend cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
-    if [ -n "$cookie_epoch" ] && [ "$cookie_epoch" -gt "$created_at" ] 2>/dev/null; then
+    if [ -n "$cookie_epoch" ] && { [ "$cookie_epoch" -gt "$created_at" ] 2>/dev/null || [ "$cookie_epoch" != "$cookie_before" ]; }; then
         echo "Download-on-demand daemon rechecked $PROJECT/$REPO."
         break
     fi
