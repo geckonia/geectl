@@ -1254,8 +1254,8 @@ impl<'a> PullRequestClient<'a> {
                                 Err(err) if err.kind() == ErrorKind::NotFound => {
                                     skipped_items.push(SkippedSearchItem {
                                         reference: PullRequestRef::Gitea {
-                                            owner: owner.clone(),
-                                            repo: repo.clone(),
+                                            owner,
+                                            repo,
                                             number,
                                         },
                                         kind: err.kind(),
