@@ -22,10 +22,11 @@
 //! credentials; scope with `--backend` when only one is configured. `--repo` needs
 //! `--backend gitea`.
 //!
-//! A dry-run act needs its arm's credentials to build its client,
-//! on both arms: dry-run only skips the mutation, never the
-//! credential requirement. Without them the act fails closed
-//! naming the missing credentials, like a live act does.
+//! Credentials resolve once, the same in dry-run and live: a
+//! half-configured, conflicting, or malformed set fails fast with
+//! a configuration error before any work, and absent credentials
+//! resolve to none — a dry-run act plans without them, while an
+//! operation that needs credentials fails closed without them.
 //!
 //! Coordinate header (design rule 1): every text rendering opens
 //! with one header line echoing the query coordinates — the
@@ -50,7 +51,8 @@ use crate::gitea::{
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::LocalBuild;
 use crate::obs::{
-    AcceptCleanupOutcome, DryRun, ObsClient, RequestAction, RequestState, ReviewTarget,
+    AcceptCleanupOutcome, DryRun, FreshnessOutcome, ObsClient, RequestAction, RequestState,
+    ReviewTarget,
 };
 use crate::pull_request::{
     ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome, PullRequest,
@@ -163,10 +165,8 @@ pub enum PullRequestCommand {
     /// checkout; the leaf reads the state once and wipes the
     /// roots only on `accepted`/`merged`. A request in any other
     /// state, and a checkout with nothing recorded, delete
-    /// nothing. A dry run still needs the recorded arm's
-    /// credentials to build its client — dry-run only skips the
-    /// mutation, never the credential requirement. Dry-run by
-    /// default; mutates only with `--live`.
+    /// nothing. A dry run plans from the local record alone, with
+    /// no server read. Dry-run by default; mutates only with `--live`.
     Cleanup,
 }
 
@@ -448,10 +448,10 @@ pub fn run_pull_request(
             // its filters this way).
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
                     show_with(&PullRequestClient::new(Some(obs), None), &reference)
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
                     show_with(&PullRequestClient::new(None, Some(gitea)), &reference)
                 }),
             }
@@ -472,10 +472,10 @@ pub fn run_pull_request(
                 }
             }
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
                     diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
                     diff_with(&PullRequestClient::new(None, Some(gitea)), &reference, xml)
                 }),
             }
@@ -506,7 +506,7 @@ pub fn run_pull_request(
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comment =
                         client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
@@ -515,7 +515,7 @@ pub fn run_pull_request(
                         comment_text(&reference, &comment, &args.body, &dry_run),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let comment =
                         client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
@@ -541,7 +541,7 @@ pub fn run_pull_request(
                 ));
             }
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_gitea(debug, instance, |gitea| {
+            with_gitea(debug, live, instance, |gitea| {
                 let client = PullRequestClient::new(None, Some(gitea));
                 let pr = client.edit(
                     &reference,
@@ -558,7 +558,7 @@ pub fn run_pull_request(
         PullRequestCommand::Comments { reference } => {
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comments = client.comments(&reference)?;
                     Ok((
@@ -566,7 +566,7 @@ pub fn run_pull_request(
                         comments_text(&reference, &comments),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let comments = client.comments(&reference)?;
                     Ok((
@@ -580,7 +580,7 @@ pub fn run_pull_request(
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let cancelled = client.cancel_review_request(
                         &reference,
@@ -594,7 +594,7 @@ pub fn run_pull_request(
                         cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
                     ))
                 }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
                     let cancelled = client.cancel_review_request(
                         &reference,
@@ -751,14 +751,14 @@ pub fn run_pull_request(
                 ("repo", &repo_values),
             ]);
             match query.backend {
-                Some(PullRequestBackend::Obs) => with_obs(debug, true, instance, |obs| {
+                Some(PullRequestBackend::Obs) => with_obs(debug, instance, |obs| {
                     search_with(
                         &PullRequestClient::new(Some(obs), None),
                         &query,
                         &coordinates,
                     )
                 }),
-                Some(PullRequestBackend::Gitea) => with_gitea(debug, instance, |gitea| {
+                Some(PullRequestBackend::Gitea) => with_gitea(debug, true, instance, |gitea| {
                     search_with(
                         &PullRequestClient::new(None, Some(gitea)),
                         &query,
@@ -792,49 +792,35 @@ pub fn run_pull_request(
 /// Build the OBS client from the effective config and the
 /// environment credentials for the configured base URL (resolved
 /// for the URL from its instance alias — see
-/// `auth::resolve_obs_for_url`), wiring the debug sink
-/// through. The client borrows the transport, so both live in this
-/// scope and the caller runs inside it. Reads pass `live` as true
-/// and fail fast on a credential resolution error; an act in
-/// dry-run needs its credentials like a live act does — dry-run
-/// only skips the mutation, never the credential requirement —
-/// so a dry-run act without OBS credentials fails closed naming
-/// them, like the Gitea arm.
+/// `auth::resolve_for_call`), wiring the debug sink through. The
+/// client borrows the transport, so both live in this scope and
+/// the caller runs inside it. Credentials resolve the same in
+/// dry-run and live: a half-configured, conflicting, or malformed
+/// set fails fast here with a `ConfigError`, and absent
+/// credentials resolve to none — a dry-run plan prints without
+/// them.
 fn with_obs<T>(
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client_from(&http, debug, live, instance)?;
+    let client = obs_client_from(&http, debug, instance)?;
     f(&client)
 }
 
 /// The OBS client build behind `with_obs`: the configured base
-/// URL and its environment credentials. In dry-run the build
-/// fails closed when no credentials are configured, like the
-/// Gitea client build does — there is no client to plan with.
+/// URL and its environment credentials, resolved through the one
+/// mode-independent rule (see `auth::resolve_for_call`). Absent
+/// credentials resolve to none — a dry-run plan prints without
+/// them.
 fn obs_client_from<'a>(
     http: &'a UreqClient,
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
     let (base, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
     let credentials = resolve?;
-    if !live && matches!(credentials, Credentials::None) {
-        // A dry-run act needs the arm's credentials, like the
-        // Gitea arm: dry-run only skips the mutation, never the
-        // credential requirement. Without credentials there is no
-        // client to plan with, so the act fails closed naming
-        // them instead of printing a plan against an account it
-        // cannot use.
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-        ));
-    }
     Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
 
@@ -921,11 +907,12 @@ fn skipped_arm_reason(backend: PullRequestBackend) -> &'static str {
 /// the caller runs inside it.
 fn with_gitea<T>(
     debug: &Debug,
+    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = crate::cli_gitea::gitea_client(&http, debug, instance)?;
+    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
     f(&client)
 }
 
@@ -970,7 +957,7 @@ fn submit(
             // reaches Gitea.
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
-            with_obs(debug, live, instance, |obs| {
+            with_obs(debug, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
                     .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
@@ -999,24 +986,26 @@ fn submit(
             // two can never disagree (a plain-vars client against
             // an alias-vars fetch, or the reverse). The fetch runs
             // only live; in dry-run the token serves the client
-            // alone — a dry-run Gitea act still needs one to build,
-            // like every Gitea act in this group, and the OBS arm
-            // is the same: a dry-run act needs its arm's
-            // credentials to build its client, so there is no
-            // unauthenticated client to plan with — the credential
-            // is a build requirement, not a live-only one.
-            let token = gitea_token_for(&base, &instances, instance)?;
+            // alone, and with none configured the plan builds the
+            // planning client instead — the same rule as the OBS
+            // arm's dry-run plan, which prints without
+            // credentials. A half-configured or malformed token
+            // fails here, in dry-run too.
+            let token = gitea_token_for(&base, &instances, instance, live)?;
             let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let gitea = GiteaClient::with_base(
-                &http,
-                &base,
-                Credentials::Bearer {
-                    token: token.clone(),
-                },
-            )
-            .map(|client| client.with_debug(debug.clone()))?;
+            let gitea = match &token {
+                Some(token) => GiteaClient::with_base(
+                    &http,
+                    &base,
+                    Credentials::Bearer {
+                        token: token.clone(),
+                    },
+                ),
+                None => GiteaClient::with_base_planning(&http, &base),
+            }?
+            .with_debug(debug.clone());
             let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
-            let outcome = client.submit_from_checkout(&wc, &filing, Some(&token), &dry_run)?;
+            let outcome = client.submit_from_checkout(&wc, &filing, token.as_deref(), &dry_run)?;
             record_submitted_pull_request(&wc.root, &outcome.submitted);
             Ok((
                 submit_payload(&outcome.submitted, &dry_run)?,
@@ -1082,20 +1071,26 @@ fn gitea_instance() -> Result<(String, Vec<(String, String)>), GeectlError> {
 /// alias's variables from `[instances]` when one matches, else the
 /// plain variables (see `resolve_gitea_bearer_for_url`). The one
 /// resolution the submit arm shares between its API client and its
-/// pre-filing fetch. A missing token fails closed with the plain
-/// message; the alias-aware error names the alias variables when
-/// an alias matches.
+/// pre-filing fetch.
+/// The Gitea token for the submit: resolved once, alias-aware,
+/// for the API client and the pre-filing fetch. Live, a missing
+/// token fails closed — the fetch authenticates with it. In
+/// dry-run, a missing token resolves to none and the plan builds
+/// the planning client instead; a half-configured or malformed
+/// token fails here, in dry-run too.
 fn gitea_token_for(
     base: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
-) -> Result<String, GeectlError> {
+    live: bool,
+) -> Result<Option<String>, GeectlError> {
     let credentials = match instance {
         Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, instances)?,
         None => EnvGiteaAuth::credentials_for_url(base, base, instances)?,
     };
     match credentials {
-        Credentials::Bearer { token } => Ok(token),
+        Credentials::Bearer { token } => Ok(Some(token)),
+        Credentials::None if !live => Ok(None),
         _ => Err(GeectlError::new(
             ErrorKind::ConfigError,
             "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
@@ -1164,7 +1159,7 @@ fn review_act_with(
     )?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let opinion = act(
                 &client,
@@ -1187,7 +1182,7 @@ fn review_act_with(
                 ),
             ))
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
             let client = PullRequestClient::new(None, Some(gitea));
             let opinion = act(
                 &client,
@@ -1285,7 +1280,7 @@ fn merge_obs(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference = PullRequestRef::Obs(id);
-    with_obs(debug, live, instance, |obs| {
+    with_obs(debug, instance, |obs| {
         let client = PullRequestClient::new(Some(obs), None).with_debug(debug.clone());
         let outcome = client.merge_with_forward(
             &reference,
@@ -1383,7 +1378,7 @@ fn merge_gitea(
     // merge before anything runs.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = merge_obs_client(&http, debug, instance)?;
-    with_gitea(debug, instance, |gitea| {
+    with_gitea(debug, live, instance, |gitea| {
         let client = PullRequestClient::new(obs.as_ref(), Some(gitea)).with_debug(debug.clone());
         let outcome = client.merge_with_forward(
             &reference,
@@ -1582,7 +1577,7 @@ fn level_act_with(
     let reference: PullRequestRef = reference.parse()?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(_) => with_obs(debug, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let outcome = act(&client, &reference, &dry_run)?;
             Ok((
@@ -1590,7 +1585,7 @@ fn level_act_with(
                 level_act_text(present, past, &reference, &outcome, message, &dry_run),
             ))
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
             let client = PullRequestClient::new(None, Some(gitea));
             let outcome = act(&client, &reference, &dry_run)?;
             Ok((
@@ -1822,7 +1817,7 @@ fn cleanup(
         working_copy::open_read(&current_dir()?)
     }?;
     if let Some(id) = working_copy::submitted_request(&wc.root)? {
-        return with_obs(debug, live, instance, |obs| {
+        return with_obs(debug, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
@@ -1833,13 +1828,13 @@ fn cleanup(
         return cleanup_result(&wc.project, &wc.package, None, None, &[], false, &dry_run);
     };
     match &reference {
-        PullRequestRef::Obs(id) => with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(id) => with_obs(debug, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
             cleanup_with(obs, &effective.config, &wc, *id, &dry_run)
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, instance, |gitea| {
+        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
@@ -2306,6 +2301,13 @@ fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Val
             None => Value::Null,
         },
         "dry_run": dry_run.enabled(),
+        "freshness": match submitted {
+            Some(submitted) => match submitted.freshness {
+                Some(freshness) => Value::String(freshness.as_str().to_string()),
+                None => Value::Null,
+            },
+            None => Value::Null,
+        },
     });
     add_plan(&mut payload, dry_run);
     Ok(payload)
@@ -2343,6 +2345,15 @@ fn submit_text(target: &SubmitTarget, submitted: &Option<Submitted>, dry_run: &D
                         .map(ToString::to_string)
                         .collect();
                     text.push_str(&format!(" (supersedes {})", names.join(", ")));
+                }
+                match submitted.freshness {
+                    Some(FreshnessOutcome::SkippedNoToken) => {
+                        text.push_str(" (freshness check skipped: no Gitea token configured)")
+                    }
+                    Some(FreshnessOutcome::SkippedNoClient) => {
+                        text.push_str(" (freshness check skipped: no Gitea client configured)")
+                    }
+                    _ => {}
                 }
                 text
             }
@@ -3505,6 +3516,7 @@ mod tests {
             reference: PullRequestRef::Obs(123),
             superseded: vec![PullRequestRef::Obs(122)],
             provenance: None,
+            freshness: Some(FreshnessOutcome::Checked),
         }
     }
 
@@ -3523,6 +3535,7 @@ mod tests {
                 base_branch: "main".to_string(),
                 instance: "https://src.opensuse.org".to_string(),
             }),
+            freshness: None,
         }
     }
 
@@ -3535,6 +3548,7 @@ mod tests {
         assert_eq!(payload["reference"], "obs:123");
         assert_eq!(payload["superseded"][0], "obs:122");
         assert_eq!(payload["dry_run"], false);
+        assert_eq!(payload["freshness"], "checked");
         assert!(payload.get("plan").is_none());
         let text = submit_text(&target, &submitted, &dry_run);
         assert_eq!(text, "filed obs:123 (supersedes obs:122)");
@@ -3553,6 +3567,28 @@ mod tests {
         assert_eq!(
             text,
             "dry-run: would file a submit request for home:alice/foo to home:devel"
+        );
+    }
+
+    #[test]
+    fn submit_text_names_a_skipped_freshness_check() {
+        // A live OBS filing whose git-backed source could not
+        // be freshness-checked says so in the text as well as
+        // the payload.
+        let target = obs_submit_target_fixture();
+        let submitted = Some(Submitted {
+            reference: PullRequestRef::Obs(123),
+            superseded: vec![PullRequestRef::Obs(122)],
+            provenance: None,
+            freshness: Some(FreshnessOutcome::SkippedNoToken),
+        });
+        let dry_run = DryRun::new(false);
+        let payload = submit_payload(&submitted, &dry_run).unwrap();
+        assert_eq!(payload["freshness"], "skipped_no_token");
+        let text = submit_text(&target, &submitted, &dry_run);
+        assert_eq!(
+            text,
+            "filed obs:123 (supersedes obs:122) (freshness check skipped: no Gitea token configured)"
         );
     }
 
@@ -4399,6 +4435,7 @@ mod tests {
         assert_eq!(payload["reference"], "gitea:owner/repo#7");
         assert_eq!(payload["superseded"], serde_json::json!([]));
         assert_eq!(payload["dry_run"], false);
+        assert_eq!(payload["freshness"], serde_json::Value::Null);
         let text = submit_text(&target, &submitted, &dry_run);
         assert_eq!(text, "filed gitea:owner/repo#7");
 

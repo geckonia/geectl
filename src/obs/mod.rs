@@ -191,6 +191,7 @@ pub use self::payload::ChangeDevelPayload;
 pub use self::payload::DeletePayload;
 pub use self::payload::DeleteTarget;
 pub use self::payload::FiledRequest;
+pub use self::payload::FreshnessOutcome;
 pub use self::payload::MaintainedInstance;
 pub use self::payload::MaintenanceBranchOptions;
 pub use self::payload::MaintenanceBranchResult;

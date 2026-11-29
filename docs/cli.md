@@ -83,27 +83,26 @@ The same rule applies to Gitea: `GEECTL_GITEA_TOKEN_<ALIAS>` (or
 `live`; the plain `GEECTL_GITEA_TOKEN` (or
 `GEECTL_GITEA_TOKEN_FILE`) applies to the configured Gitea URL only.
 
-A half-configured credential pair (username only, or password
-only) is handled per group. `branch`, `maintenance`, and
-`service` fail fast on it before any work — `branch` and `maintenance`
-in dry-run too, since a dry run previews a live run
-(`service`'s trigger is the mutation there; its reads are public
-but resolve credentials up front).
-`request` swallows it in dry-run (a preview performs no write;
-the dropped error goes to the debug channel) — except
-`try-change-state`, which reads the request first and so needs
-credentials like the reads, and `request accept`'s cleanup leg,
-which reads the request first and reports an error in its cleanup
-section without them. With `--instance` the flagged instance's
-credentials are strict, so the error propagates even in dry-run. `meta` fails fast on it on both arms: a dry-run `meta set` needs its arm's credentials to build its client, like a live write does — dry-run only skips the mutation. The Gitea arm resolves its token up front: a dry-run `meta set --repo` reports a missing token as a configuration error, and a dry-run `meta set --project` without OBS credentials reports them the same way. `remote` and `build`
-resolve credentials per command instead: the public reads (see
-Credentials in `docs/architecture.md`) skip credentials, so a half-set
-env leaves them working; a dry-run `remote` mutation
-preview leaves them working too; every other command in those groups
-fails fast on a half-set pair up front. `remote list-files --include-deleted` resolves
-credentials too: the deleted listing reads the authenticated route.
-Setting both a token and a Basic pair for one instance
-is a configuration error at the same resolution points.
+Credentials resolve once, the same in dry-run and live: a
+half-configured pair (username only, or password only), a
+conflicting set (both a token and a Basic pair for one
+instance), or a malformed value fails fast with a
+configuration error before any work, in dry-run too — a dry
+run previews a live run, so it fails on the credentials the
+live run would fail on. Absent credentials resolve to none:
+a dry-run mutation plans without them, while an operation
+that needs credentials fails closed without them — a read, a
+live mutation, `try-change-state` (which reads the request
+first), `request accept`'s cleanup leg (which reads the
+request first). What needs credentials is a property of the
+operation, not of the mode: the public reads (see
+Credentials in `docs/architecture.md`) run credential-free,
+and a dry-run plan step that needs credentials and has none
+reports the skip in the plan payload, not only on the debug
+channel. The same rule applies to the Gitea token: a
+half-configured or malformed token fails fast in dry-run
+too, while a missing token plans without one in dry-run (a
+planning client, public reads only) and fails closed live.
 
 ### `.env` file
 
@@ -343,7 +342,7 @@ without evaluating trust.
 - `geectl pull-request withdraw <REFERENCE>` — Withdraw a pull request; key flags: --comment <COMMENT>
 - `geectl pull-request reopen <REFERENCE>` — Reopen a pull request.
 - `geectl pull-request submit` — File a submission from the working copy in the current directory: an OBS submit request from an OBS-native checkout, a Gitea pull request from a git-backed one; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --description <DESCRIPTION>, --changes-entry <CHANGES_ENTRY>, --title <TITLE>, --body <BODY>, --draft
-- `geectl pull-request cleanup` — Clean the local build roots for the submit request or pull request filed from the working copy in the current directory, when that request is accepted (OBS) or merged (Gitea); a dry run still needs the recorded arm's credentials to build its client.
+- `geectl pull-request cleanup` — Clean the local build roots for the submit request or pull request filed from the working copy in the current directory, when that request is accepted (OBS) or merged (Gitea); a dry run plans from the local record alone, with no server read.
 
 ## `person` — unified person search
 
@@ -427,7 +426,7 @@ geectl service list openSUSE:Factory vim
 geectl service state openSUSE:Factory vim
 geectl --live service trigger openSUSE:Factory vim
 
-# Gitea (needs GEECTL_GITEA_TOKEN, or GEECTL_GITEA_TOKEN_<ALIAS> for an aliased instance, even in dry-run)
+# Gitea (needs GEECTL_GITEA_TOKEN, or GEECTL_GITEA_TOKEN_<ALIAS> for an aliased instance, for private reads and live mutations)
 geectl gitea repo-get pool systemd
 geectl gitea repo-search geectl
 geectl gitea branch-head pool systemd factory

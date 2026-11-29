@@ -4,10 +4,11 @@
 //! unscoped search's skipped arm.
 //!
 //! The builders above this resolver keep their own credential
-//! policies — a dry-run act fails closed without credentials, a
-//! merge's forward carries the absence, an unscoped search skips
-//! the arm — but they all resolve (base, credentials) the same
-//! way, so a change to the resolution, or to the skipped wording,
+//! policies — a dry-run mutation plans without credentials while
+//! a plan step that needs one reports the lack, a merge's
+//! forward carries the absence, an unscoped search skips the
+//! arm — but they all resolve (base, credentials) the same way,
+//! so a change to the resolution, or to the skipped wording,
 //! lands once, not once per command.
 
 use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
@@ -19,17 +20,15 @@ use crate::pull_request::PullRequestBackend;
 /// The configured OBS base URL and the environment credentials
 /// resolution for it: the resolution itself, unjudged — the
 /// caller decides what a failure means. `Ok(Credentials::None)`
-/// is "nothing configured", not an error.
+/// is "nothing configured", not an error. The resolution is the
+/// one mode-independent rule (see `auth::resolve_for_call`).
 pub fn obs_base_and_credentials(
     instance: Option<&str>,
 ) -> Result<(String, Result<Credentials, GeectlError>), GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
-    let resolve = match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance(alias, &file_config.instances),
-        None => EnvObsAuth::credentials_for_url(&base, &base, &file_config.instances),
-    };
+    let resolve = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances);
     Ok((base, resolve))
 }
 

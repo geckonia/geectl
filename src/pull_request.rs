@@ -20,7 +20,8 @@ use crate::obs::request::{
     ReviewState, ReviewTarget,
 };
 use crate::obs::{
-    CveId, DryRun, InstanceBuildResults, ObsClient, ScmHead, ScmHeadResolver, SrFiling, SrPayload,
+    CveId, DryRun, FreshnessOutcome, InstanceBuildResults, ObsClient, ScmHead, ScmHeadResolver,
+    SrFiling, SrPayload,
 };
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
@@ -867,6 +868,10 @@ pub struct Submitted {
     /// verifies against the live request's submit actions instead —
     /// and when the create answer names no repos.
     pub provenance: Option<SubmittedProvenance>,
+    /// The source-freshness check outcome for a live OBS filing:
+    /// `Some` when the OBS arm filed, `None` for the Gitea arm,
+    /// which has no OBS freshness concept.
+    pub freshness: Option<FreshnessOutcome>,
 }
 
 /// The submit-time provenance of a filed Gitea pull request: the
@@ -2228,6 +2233,7 @@ impl<'a> PullRequestClient<'a> {
                     reference: PullRequestRef::Obs(id),
                     superseded,
                     provenance: None,
+                    freshness: Some(filed.freshness),
                 }))
             }
             SubmitTarget::Gitea {
@@ -2264,6 +2270,7 @@ impl<'a> PullRequestClient<'a> {
                     },
                     superseded: Vec::new(),
                     provenance,
+                    freshness: None,
                 }))
             }
         }
@@ -7655,6 +7662,7 @@ please fix this</comment></comments>"#,
                 reference: PullRequestRef::Obs(1400001),
                 superseded: vec![],
                 provenance: None,
+                freshness: Some(FreshnessOutcome::SkippedNoClient),
             })
         );
         let SubmitTarget::Obs(payload) = &outcome.target else {
@@ -7820,6 +7828,7 @@ please fix this</comment></comments>"#,
                     base_branch: "main".to_string(),
                     instance: "https://src.opensuse.org".to_string(),
                 }),
+                freshness: None,
             })
         );
         let SubmitTarget::Gitea {

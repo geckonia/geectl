@@ -861,6 +861,7 @@ fn request_file_live_without_gitea_token_files_with_skip_recorded() {
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(value["id"], json!(1400001));
     assert_eq!(value["dry_run"], false);
+    assert_eq!(value["freshness"], "skipped_no_token");
     // The Gitea stub saw nothing: the client never resolved, so no
     // branch head was read.
     assert!(
@@ -2850,26 +2851,23 @@ fn request_show_with_half_configured_credentials_names_the_misconfiguration() {
 }
 
 #[test]
-fn request_accept_dry_run_with_half_configured_credentials_prints_plan() {
-    // A dry run never touches the server, so the half-configured
-    // credential set above must not fail it.
+fn request_accept_dry_run_with_half_configured_credentials_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .env("GEECTL_OBS_USERNAME", "alice")
         .args(["request", "accept", "42", "--comment", "looks good"])
         .output()
         .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    let err = error_of(&out);
+    assert!(err["error"]["code"].as_str() == Some("config_error"));
     assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(value["comment"], "looks good");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("[dry-run]"),
+        err["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_OBS_USERNAME is set but no password source is"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -3537,9 +3535,9 @@ fn request_file_add_role_live_with_half_configured_credentials_fails_fast() {
 }
 
 #[test]
-fn request_file_add_role_dry_run_with_half_configured_credentials_prints_plan() {
-    // A dry run never touches the server, so the half-configured
-    // credential set above must not fail it.
+fn request_file_add_role_dry_run_with_half_configured_credentials_fails_with_config_error() {
+    // Credentials resolve the same in dry-run and live: a
+    // half-configured set fails fast before any work.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .env("GEECTL_OBS_USERNAME", "alice")
@@ -3557,17 +3555,14 @@ fn request_file_add_role_dry_run_with_half_configured_credentials_prints_plan() 
         ])
         .output()
         .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    let err = error_of(&out);
+    assert!(err["error"]["code"].as_str() == Some("config_error"));
     assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_plan_non_empty(&value);
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("[dry-run]"),
+        err["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("GEECTL_OBS_USERNAME is set but no password source is"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );

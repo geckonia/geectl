@@ -341,20 +341,15 @@ pub fn obs_base_url(instance: Option<&str>, file_config: &Config) -> Result<Stri
 }
 
 /// The OBS base URL and credentials for one call, honouring
-/// `--instance`: with the flag, the alias's URL and strictly the
-/// alias's own credential variables (see
-/// [`crate::auth::resolve_obs_for_instance`]); without it, the
-/// effective URL and the per-URL resolution (see
-/// [`crate::auth::resolve_obs_for_url`]).
+/// `--instance`: the URL from the flag or the effective
+/// config, and the credentials from the one mode-independent
+/// resolver (see [`crate::auth::resolve_for_call`]).
 pub fn obs_endpoint(
     instance: Option<&str>,
     file_config: &Config,
 ) -> Result<(String, Credentials), GeectlError> {
     let base = obs_base_url(instance, file_config)?;
-    let credentials = match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance(alias, &file_config.instances)?,
-        None => EnvObsAuth::credentials_for_url(&base, &base, &file_config.instances)?,
-    };
+    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
     Ok((base, credentials))
 }
 

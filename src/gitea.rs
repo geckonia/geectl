@@ -1425,6 +1425,26 @@ impl<'a> GiteaClient<'a> {
         })
     }
 
+    /// Build a planning client for `base` without a token: public
+    /// reads only, for a dry-run plan. A dry-run Gitea act reads
+    /// the pull request or repository to plan against, and files
+    /// nothing — so the plan needs no credential, the same rule as
+    /// the OBS arm's dry-run plan. The client sends no
+    /// Authorization header: a private repository's read fails at
+    /// the server, honestly, and a mutation through this client is
+    /// a caller bug — every dry-run path guards its sends with
+    /// [`DryRun`], and no live path ever builds one. The base is
+    /// validated exactly as [`with_base`] validates it.
+    pub fn with_base_planning(http: &'a dyn HttpClient, base: &str) -> Result<Self, GeectlError> {
+        validate_gitea_base(base)?;
+        Ok(Self {
+            http,
+            base: base.trim_end_matches('/').to_string(),
+            credentials: Credentials::None,
+            debug: Debug::disabled(),
+        })
+    }
+
     /// Build a client for `base` with the credentials resolved for
     /// that URL: the matching alias's variables from the config
     /// file's `[instances]` table, the plain variables for the
@@ -5991,6 +6011,24 @@ mod tests {
                 Err(err) => assert_eq!(err.kind(), ErrorKind::ConfigError),
             }
         }
+    }
+
+    #[test]
+    fn planning_client_reads_without_a_token_and_sends_none() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd",
+            &repo_json("pool", "systemd", None),
+        );
+        let client = GiteaClient::with_base_planning(&http, BASE).unwrap();
+        let repo = client.repo_get("pool", "systemd").unwrap();
+        assert_eq!(repo.full_name, "pool/systemd");
+        assert_eq!(
+            http.get_bearer_tokens(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd".to_string(),
+                None
+            )]
+        );
     }
 
     #[test]

@@ -942,6 +942,33 @@ pub fn resolve_obs_for_url(
     )
 }
 
+/// One mode-independent credential resolver for a call: the single
+/// rule every command group resolves through, so a dry run and a
+/// live run resolve the same environment the same way.
+///
+/// With `--instance`, strictly the flagged alias's own variables
+/// (see [`resolve_obs_for_instance`]): a missing credential fails
+/// closed. Without it, the per-URL resolution (see
+/// [`resolve_obs_for_url`]): the matching alias's variables when
+/// one matches, else the plain variables for the call's URL —
+/// `url` is both the call URL and its own default here, so the
+/// plain variables belong to it. Absent credentials resolve to
+/// [`Credentials::None`]; half-configured, conflicting, or
+/// malformed credentials are a `ConfigError` — in every mode, so
+/// no group needs its own dry-run leniency branch.
+pub fn resolve_for_call(
+    url: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Credentials, GeectlError> {
+    match instance {
+        Some(alias) => resolve_obs_for_instance(alias, instances, vars, read_file),
+        None => resolve_obs_for_url(url, url, instances, vars, read_file),
+    }
+}
+
 /// The fallback when neither alias nor plain variables apply to
 /// this URL: `None` when nothing is configured at all, else a
 /// `ConfigError` naming what to set (`guidance` — the alias
@@ -1705,6 +1732,24 @@ impl EnvObsAuth {
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
         )
+    }
+
+    /// OBS credentials for one call from the process environment:
+    /// the one mode-independent resolver (see
+    /// [`resolve_for_call`]). With `--instance`, strictly the
+    /// flagged alias's own variables; without it, the per-URL
+    /// resolution for the call's URL. The alias variables for the
+    /// matching alias are snapshotted alongside the plain ones, so
+    /// resolution sees one consistent view of the environment.
+    pub fn credentials_for_call(
+        url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<Credentials, GeectlError> {
+        match instance {
+            Some(alias) => Self::credentials_for_instance(alias, instances),
+            None => Self::credentials_for_url(url, url, instances),
+        }
     }
 }
 
@@ -3653,5 +3698,93 @@ mod tests {
             "https://api.example.org"
         );
         assert!(url_for_alias(&table, "EXAMPLE").is_err());
+    }
+
+    #[test]
+    fn resolve_for_call_is_mode_independent_across_credential_states() {
+        // The one resolver every group uses: the same environment
+        // resolves the same way whether the caller is a dry run or
+        // a live run — the resolver takes no mode, so the table
+        // below is the whole contract. The CLI table test proves
+        // each group actually calls it in both modes.
+        let url = "https://api.example.org";
+        let table = instances(&[("example", "https://api.example.org")]);
+        let files = empty_files();
+        // (vars, instance, expected): absent resolves to
+        // `Credentials::None`; a half-configured, conflicting, or
+        // malformed set is a `ConfigError`; a valid set resolves.
+        // The `--instance` arm is strict: nothing configured fails
+        // closed there, where the URL arm resolves to None.
+        type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>, &'a str);
+        let cases: &[Case] = &[
+            (&[], None, "none"),
+            (&[], Some("example"), "error"),
+            (&[(OBS_USERNAME_VAR, "alice")], None, "error"),
+            (&[(OBS_USERNAME_VAR, "alice")], Some("example"), "error"),
+            (
+                &[
+                    (OBS_APIKEY_VAR, "token"),
+                    (OBS_USERNAME_VAR, "alice"),
+                    (OBS_PASSWORD_VAR, "secret"),
+                ],
+                None,
+                "error",
+            ),
+            (
+                &[("GEECTL_OBS_USERNAME_EXAMPLE", "alice")],
+                Some("example"),
+                "error",
+            ),
+            (
+                &[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "pa\0ss")],
+                None,
+                "error",
+            ),
+            (
+                &[(OBS_USERNAME_VAR, "alice"), (OBS_PASSWORD_VAR, "secret")],
+                None,
+                "basic",
+            ),
+            (&[(OBS_APIKEY_VAR, "token")], None, "bearer"),
+            (
+                &[
+                    ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                    ("GEECTL_OBS_PASSWORD_EXAMPLE", "secret"),
+                ],
+                None,
+                "basic",
+            ),
+            (
+                &[
+                    ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+                    ("GEECTL_OBS_PASSWORD_EXAMPLE", "secret"),
+                ],
+                Some("example"),
+                "basic",
+            ),
+        ];
+        for (pairs, instance, expected) in cases {
+            let map = vars(pairs);
+            let resolved = resolve_for_call(url, *instance, &table, &lookup(&map), &reader(&files));
+            match *expected {
+                "none" => assert!(
+                    matches!(resolved.unwrap(), Credentials::None),
+                    "vars {pairs:?} instance {instance:?} must resolve to None"
+                ),
+                "error" => {
+                    let err = resolved.unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::ConfigError);
+                }
+                "basic" => assert!(
+                    matches!(resolved.unwrap(), Credentials::Basic { .. }),
+                    "vars {pairs:?} instance {instance:?} must resolve to Basic"
+                ),
+                "bearer" => assert!(
+                    matches!(resolved.unwrap(), Credentials::Bearer { .. }),
+                    "vars {pairs:?} instance {instance:?} must resolve to Bearer"
+                ),
+                _ => unreachable!(),
+            }
+        }
     }
 }

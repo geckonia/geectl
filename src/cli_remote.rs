@@ -871,7 +871,10 @@ pub enum RemoteCommand {
 /// rendering. `live` performs the group's mutations; the reads
 /// ignore it.
 ///
-/// Credentials resolve per command (see `docs/cli.md`).
+/// Credentials resolve once, the same in dry-run and live (see
+/// `auth::resolve_for_call`); the command decides only whether the
+/// resolved credentials are used — public reads and dry-run
+/// mutations plan without them.
 pub fn run_remote(
     command: RemoteCommand,
     debug: &Debug,
@@ -880,7 +883,12 @@ pub fn run_remote(
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, instances) = obs_endpoint(instance)?;
-    // Credentials resolve per command (see `docs/cli.md`).
+    // Credentials resolve once, the same in dry-run and live (see
+    // `auth::resolve_for_call`): a half-configured, conflicting, or
+    // malformed set fails fast here. The command decides only
+    // whether the resolved credentials are used — public reads and
+    // dry-run mutations plan without them.
+    let resolved = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
     let credentials = match &command {
         RemoteCommand::Cat { .. }
         | RemoteCommand::Download { .. }
@@ -921,10 +929,7 @@ pub fn run_remote(
         RemoteCommand::Unlock { .. } if !live => Credentials::None,
         RemoteCommand::AddChannels { .. } if !live => Credentials::None,
         RemoteCommand::AddContainers { .. } if !live => Credentials::None,
-        _ => match instance {
-            Some(alias) => EnvObsAuth::credentials_for_instance(alias, &instances)?,
-            None => EnvObsAuth::credentials_for_url(&base, &base, &instances)?,
-        },
+        _ => resolved,
     };
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
@@ -2056,12 +2061,10 @@ pub fn run_remote(
 }
 
 /// The OBS base URL and the config file's `[instances]` table, for
-/// credential resolution (see [`auth::resolve_obs_for_url`]).
-/// Credentials are NOT resolved here: they resolve per command in
-/// `run_remote` (see `docs/cli.md` for which commands those are).
-/// Here the dry-run mutations need none either, but the library proves
-/// it (its dry-run guard runs before the credentials check), so nothing
-/// is swallowed.
+/// credential resolution (see [`auth::resolve_for_call`]).
+/// Credentials are NOT resolved here: they resolve once in
+/// `run_remote`, the same in dry-run and live, and the command
+/// decides only whether they are used.
 pub(crate) fn obs_endpoint(
     instance: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), GeectlError> {

@@ -411,7 +411,7 @@ pub(crate) fn resolve_changelog_identity(
 fn obs_identity(debug: &Debug, instance: Option<&str>) -> Result<Option<Identity>, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
-    let credentials = crate::auth::EnvObsAuth::credentials_for_url(&base, &base, &instances)?;
+    let credentials = crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     identity_from_obs_client(&client)
