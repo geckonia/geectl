@@ -1983,7 +1983,7 @@ fn live_submit_from_checkout_files_a_gitea_pull_request() {
         ..Default::default()
     };
     let outcome = pr_client
-        .submit_from_checkout(&wc, &filing, Some(&token), &DryRun::new(false))
+        .submit_from_checkout(&wc, &filing, Some(&token), None, &DryRun::new(false))
         .expect("submit_from_checkout files the pull request");
     let submitted = outcome
         .submitted
