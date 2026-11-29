@@ -4895,6 +4895,11 @@ fn record_commit_plan(
             // is behind what was last fetched.
             refuse_when_remote_ahead(wc)?;
             refuse_on_conflicts(wc)?;
+            // The live push refuses a checkout whose upstream is
+            // not a branch on origin, so the plan refuses it too
+            // instead of naming a destination the push would
+            // never take.
+            let upstream_branch = push_upstream_branch(wc)?;
             let staged = git(
                 &wc.root,
                 "diff",
@@ -4931,7 +4936,16 @@ fn record_commit_plan(
                 )?
                 .trim()
                 .to_string();
-                dry_run.note(&format!("would push {count} local commit(s) ({head})"));
+                // The plan names the branch the live push lands
+                // on, resolved above.
+                match &upstream_branch {
+                    Some(branch) => dry_run.note(&format!(
+                        "would push {count} local commit(s) ({head}) to origin/{branch} (force-with-lease)"
+                    )),
+                    None => dry_run.note(&format!(
+                        "would push {count} local commit(s) ({head})"
+                    )),
+                }
             }
             Ok(())
         }
@@ -5287,10 +5301,34 @@ fn commit_git(
     let mut header = String::new();
     let mut key = String::new();
     let env = token_env(auth, &mut header, &mut key);
-    // The outdated check: fetch first, then refuse when the
-    // upstream has commits the checkout does not have.
+    // The outdated check: capture the tracking ref before the
+    // fetch, then refuse when it moved — a fetch that moves it
+    // means the remote gained commits the checkout does not
+    // have. A bare `--force-with-lease` after the fetch would
+    // lease against the fetched head and guard nothing, so the
+    // lease below pins the remote at this pre-fetch head. A
+    // checkout with no upstream has no tracking ref to compare:
+    // its push keeps the old shape (see the push below).
+    let upstream_before = git(&wc.root, "rev-parse", &["@{u}"], &[])
+        .ok()
+        .map(|sha| sha.trim().to_string());
     git_network(&wc.root, "fetch", &["origin"], &env)?;
+    if let Some(before) = &upstream_before {
+        let after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
+            .trim()
+            .to_string();
+        if after != *before {
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyOutdated,
+                "the remote has commits the checkout does not have: run update first",
+            ));
+        }
+    }
     refuse_when_remote_ahead(wc)?;
+    // The push lands on the upstream branch on origin, so it is
+    // resolved here, before the gates: a checkout whose upstream
+    // is not a branch on origin has no branch to land on.
+    let upstream_branch = push_upstream_branch(wc)?;
     refuse_on_conflicts(wc)?;
     let staged = git(
         &wc.root,
@@ -5379,8 +5417,52 @@ fn commit_git(
         // The pre-push gate runs after the synthesized commit
         // exists, so it checks every commit the push would send,
         // and before the push: a failed check blocks the push.
+        // The behind-upstream refusal runs under the lock against
+        // the HEAD resolved there: a concurrent reset could rewind
+        // past the checks above, and the lease cannot guard a
+        // rewind — it pins the remote exactly where the rewind
+        // lands.
+        if let Some(before) = &upstream_before {
+            refuse_when_head_behind_upstream(&wc.root, &head, before)?;
+        }
         run_pre_push_gate(&wc.root, &base_head, &head)?;
-        git_network(&wc.root, "push", &["--no-verify", "origin", "HEAD"], &env)?;
+        match (&upstream_before, &upstream_branch) {
+            (Some(before), Some(branch)) => {
+                // The lease pins the remote at the head verified
+                // above: a push that lands after the remote moved
+                // again fails instead of clobbering it. A bare
+                // `--force-with-lease` after the fetch would lease
+                // against the fetched head and guard only the
+                // fetch-to-push race, not the clobber. The refspec
+                // pushes the resolved SHA to the upstream branch
+                // by name, so the leased ref is the pushed ref —
+                // `push origin HEAD` would push to the same-named
+                // branch instead.
+                let remote_ref = format!("refs/heads/{branch}");
+                let lease = format!("--force-with-lease={remote_ref}:{before}");
+                let refspec = format!("{head}:{remote_ref}");
+                git_network(
+                    &wc.root,
+                    "push",
+                    &["--no-verify", &lease, "origin", &refspec],
+                    &env,
+                )?;
+            }
+            // No upstream: the push keeps the old shape — the
+            // checkout has no branch to lease against.
+            (None, None) => {
+                git_network(&wc.root, "push", &["--no-verify", "origin", "HEAD"], &env)?;
+            }
+            // The pair only disagrees under a concurrent upstream
+            // change mid-commit: refuse instead of pushing to a
+            // branch the lease never guarded.
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::WorkingCopyInconsistent,
+                    "the working copy's upstream changed during the commit: run update, then commit again",
+                ));
+            }
+        }
         head
     };
     // The push landed. A pull-request checkout has no OBS side
@@ -6277,6 +6359,87 @@ fn refuse_when_remote_ahead(wc: &WorkingCopy) -> Result<(), GeectlError> {
                 "the remote has commits the checkout does not have: run update first",
             ));
         }
+    }
+    Ok(())
+}
+
+/// The upstream branch name on origin: the upstream's full name
+/// (`refs/remotes/origin/<branch>`) maps to the remote's branch
+/// of the same name. The push goes to that branch, so the leased
+/// ref is the pushed ref.
+fn upstream_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
+    let upstream_name = match git(
+        &wc.root,
+        "rev-parse",
+        &["--symbolic-full-name", "@{u}"],
+        &[],
+    ) {
+        Ok(name) => name.trim().to_string(),
+        Err(_) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the working copy has no upstream branch to push to",
+            ));
+        }
+    };
+    upstream_name
+        .strip_prefix("refs/remotes/origin/")
+        .map(str::to_string)
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("the working copy's upstream {upstream_name} is not a branch on origin"),
+            )
+        })
+}
+
+/// The branch a git-backed push lands on: the upstream branch on
+/// origin, or `None` when the checkout has no upstream — a
+/// checkout with no upstream pushes to the same-named branch, the
+/// way `git push origin HEAD` does. A checkout whose upstream is
+/// not a branch on origin has no branch to land on: refuse.
+fn push_upstream_branch(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
+    match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+        Ok(_) => Ok(Some(upstream_branch(wc)?)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Refuse a push whose local HEAD is strictly behind its upstream:
+/// the given head is an ancestor of the head the checkout last
+/// synced, so the push would rewind the remote branch and discard
+/// the remote-only commits. The lease cannot guard this: it pins
+/// the remote at the synced head, and the rewind lands exactly
+/// there. A rebase flow never trips this — its rewritten HEAD is
+/// not an ancestor of the upstream. An equal head is up to date,
+/// not behind. The `--is-ancestor` exit status is the verdict; a
+/// non-empty stderr is a real git failure, not a "not an ancestor"
+/// (exit 1 prints nothing).
+fn refuse_when_head_behind_upstream(
+    root: &Path,
+    head: &str,
+    upstream_before: &str,
+) -> Result<(), GeectlError> {
+    if head == upstream_before {
+        return Ok(());
+    }
+    let (is_ancestor, _, stderr) = git_status(
+        root,
+        "merge-base",
+        &["--is-ancestor", head, upstream_before],
+        &[],
+    )?;
+    if !stderr.trim().is_empty() {
+        return Err(git_error("merge-base", stderr.as_bytes()));
+    }
+    if is_ancestor {
+        return Err(GeectlError::new(
+            ErrorKind::WorkingCopyOutdated,
+            format!(
+                "refusing to push: the local HEAD ({}) is behind its upstream: the upstream has commits the checkout does not have; run update first",
+                short_sha(head)
+            ),
+        ));
     }
     Ok(())
 }
@@ -14611,6 +14774,224 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
+    }
+
+    #[test]
+    fn commit_git_pushes_to_the_upstream_branch_when_names_differ() {
+        // The lease guards the upstream branch, so the push must
+        // go to that branch too — not to the same-named branch.
+        let dir = TempDirGuard::new("git-commit-other-branch");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git(&wc.root, "checkout", &["-b", "feat"], &[]).unwrap();
+        git(
+            &wc.root,
+            "branch",
+            &["--set-upstream-to=origin/main", "feat"],
+            &[],
+        )
+        .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_git(), Some(head.as_str()));
+        // The upstream branch moved; no stray branch was created.
+        let origin_main = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_main, head);
+        assert!(git(&origin.path, "rev-parse", &["feat"], &[]).is_err());
+    }
+
+    #[test]
+    fn commit_git_refuses_when_the_tracking_ref_moved_but_head_contains_it() {
+        // The remote moves to a commit the checkout already has:
+        // the HEAD-based outdated check passes, so only the
+        // tracking-ref comparison refuses — the checkout must
+        // update first instead of pushing past the remote's new
+        // head.
+        let dir = TempDirGuard::new("git-tracking-moved");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        write_file(&wc.root, "foo.spec", "Name: local two\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change two"]);
+        // The remote moves to the first local commit: the work
+        // clone fetches it from this checkout and pushes it to
+        // the origin, so the checkout's tracking ref still points
+        // at the old head until the commit's fetch moves it.
+        let work = dir.path.join("work");
+        let first = git(&wc.root, "rev-parse", &["HEAD~1"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(
+            &work,
+            &["fetch", "--quiet", wc.root.to_str().unwrap(), "main"],
+        );
+        git_ok(
+            &work,
+            &["push", "--quiet", "origin", &format!("{first}:main")],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
+        assert!(
+            err.to_string().contains("run update first"),
+            "message: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn commit_git_refuses_an_upstream_not_on_origin() {
+        let dir = TempDirGuard::new("git-commit-foreign-upstream");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // Point the branch at a second remote's branch: the
+        // commit only pushes to the recorded origin. The tracking
+        // ref is set directly: a fetch would do the same, without
+        // the network round-trip.
+        git(
+            &wc.root,
+            "remote",
+            &["add", "upstream", origin.url.as_str()],
+            &[],
+        )
+        .unwrap();
+        git(
+            &wc.root,
+            "update-ref",
+            &["refs/remotes/upstream/main", origin.head.as_str()],
+            &[],
+        )
+        .unwrap();
+        git(
+            &wc.root,
+            "branch",
+            &["--set-upstream-to=upstream/main"],
+            &[],
+        )
+        .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains(
+                "the working copy's upstream refs/remotes/upstream/main is not a branch on origin"
+            ),
+            "message: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn commit_git_dry_run_plan_names_the_upstream_branch_when_names_differ() {
+        let dir = TempDirGuard::new("git-commit-plan-other-branch");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git(&wc.root, "checkout", &["-b", "feat"], &[]).unwrap();
+        git(
+            &wc.root,
+            "branch",
+            &["--set-upstream-to=origin/main", "feat"],
+            &[],
+        )
+        .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let dry_run = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            Some(&auth),
+            &dry_run,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|note| note.contains("would push 1 local commit(s)")
+                    && note.contains("to origin/main (force-with-lease)")),
+            "plan: {:?}",
+            dry_run.plan()
+        );
+        let _ = origin;
     }
 
     #[test]
