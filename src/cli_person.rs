@@ -206,24 +206,16 @@ fn try_obs_client<'a>(
     ))
 }
 
-/// A `GiteaClient` for the configured Gitea instance (config file /
-/// env / default) with the environment Bearer token, resolved for
-/// the configured URL from its instance alias like the OBS arm
-/// (the shared `cli_arms` resolution, the same per-URL shape
-/// as the OBS arm), reporting on the debug channel. With
-/// `--instance`, strictly the flagged alias's variables; the host
-/// stays the configured URL. Construction fails closed without a
-/// token.
-/// The same construction as the `gitea` group's, except the
-/// alias-aware resolution.
+/// A `GiteaClient` for the configured Gitea instance: the `gitea`
+/// group's one construction (see [`crate::cli_gitea::gitea_client`]).
+/// Person reads are live reads, so construction fails closed
+/// without a token, as it does for every live Gitea read.
 fn gitea_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<GiteaClient<'a>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    GiteaClient::with_base(http, &base, credentials).map(|client| client.with_debug(debug.clone()))
+    crate::cli_gitea::gitea_client(http, debug, instance, true)
 }
 
 /// Build the Gitea client for an unscoped search, or `None`
