@@ -13,6 +13,14 @@ use std::sync::Mutex;
 /// Serializes the tests that read or mutate the process-wide OBS credential variables.
 pub(crate) static OBS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serializes the tests that read or mutate the process-wide Gitea URL and token
+/// variables: the variables are process-global, so a guard drop in one test would
+/// change what another test's resolver reads mid-call. Any future test that sets a
+/// Gitea variable in the live process environment must take this lock first; tests
+/// that only need fake variables use `test_vars`, which passes a map and touches
+/// no process state.
+pub(crate) static GITEA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// An environment variable restored (or removed) on drop: process-wide variables must not leak into later tests.
 pub(crate) struct RestoreVar(&'static str, Option<std::ffi::OsString>);
 
