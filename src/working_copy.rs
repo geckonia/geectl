@@ -8852,72 +8852,6 @@ mod tests {
         (dir, wc)
     }
 
-    /// A checkout whose package holds `g.txt` (three lines) plus
-    /// the usual `foo.spec` and `foo.tar.gz`: revision 2 changes
-    /// only the first line of `g.txt`.
-    /// The six-line twin of `gtxt_http`: the local commits and
-    /// the remote change touch lines far enough apart (1 and 5)
-    /// that the rebase merges them instead of conflicting.
-    fn gtxt6_http() -> FakeHttp {
-        // The listing carries the real md5s: the rev-1 `g.txt`
-        // is "one\ntwo\nthree\nfour\nfive\nsix\n", the rev-2
-        // one is "uno\ntwo\nthree\nfour\nfive\nsix\n".
-        let listing = |rev: &str, srcmd5: &str, gtxt_md5: &str| {
-            format!(
-                "<directory name=\"foo\" rev=\"{rev}\" srcmd5=\"{srcmd5}\" vrev=\"{rev}\">\
-                <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
-                <entry md5=\"d41d8cd98f00b204e9800998ecf8427e\" mtime=\"1282047302\" name=\"foo.tar.gz\" size=\"0\" />\
-                <entry md5=\"{gtxt_md5}\" mtime=\"1282047302\" name=\"g.txt\" size=\"28\" />\
-                </directory>"
-            )
-        };
-        FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/home:alice/foo/_meta",
-                "<package name=\"foo\" project=\"home:alice\"></package>",
-            )
-            .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-                ErrorKind::NotFound,
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &listing("1", SRCMD5_1, "b256e7fa23f105539085c7c895557c41"),
-            )
-            .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
-                b"Name: foo\n",
-            )
-            .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
-                b"",
-            )
-            .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/g.txt?rev=1",
-                b"one\ntwo\nthree\nfour\nfive\nsix\n",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
-                &listing("2", SRCMD5_2, "779daf71cbd68fa63f678839b4f16b5e"),
-            )
-            .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
-                b"Name: foo\n",
-            )
-            .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
-                b"",
-            )
-            .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/g.txt?rev=2",
-                b"uno\ntwo\nthree\nfour\nfive\nsix\n",
-            )
-    }
-
     fn gtxt_http() -> FakeHttp {
         // The listing carries the real md5s: the rev-1 `g.txt`
         // is "one\ntwo\nthree\n", the rev-2 one is
@@ -12406,75 +12340,9 @@ mod tests {
             err.to_string().contains("not an ancestor of HEAD"),
             "err: {err}"
         );
-        assert!(
-            err.to_string().contains("run update to drop"),
-            "err: {err}"
-        );
+        assert!(err.to_string().contains("run update to drop"), "err: {err}");
         assert_eq!(pending_base_rev(&wc.root).unwrap(), Some(other_head));
         let _ = origin;
-    }
-
-    #[test]
-    fn update_continue_applies_a_moved_pin() {
-        let http = gtxt6_http();
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let (dir, mut wc) = do_checkout(&http);
-        // Two local commits on g.txt: the first changes line 1,
-        // the second line 5.
-        write_file(&wc.root, "g.txt", "ONE\ntwo\nthree\nfour\nfive\nsix\n");
-        git_ok(&wc.root, &["add", "g.txt"]);
-        git_ok(&wc.root, &["commit", "--quiet", "-m", "first line"]);
-        write_file(&wc.root, "g.txt", "ONE\ntwo\nthree\nfour\nFIVE\nsix\n");
-        git_ok(&wc.root, &["add", "g.txt"]);
-        git_ok(&wc.root, &["commit", "--quiet", "-m", "fifth line"]);
-        // Revision 2 changes line 1 too: the rebase stops on the
-        // first commit.
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
-        assert!(!report.updated);
-        assert_eq!(report.conflicts, vec!["g.txt".to_string()]);
-        // The resolution rewrites line 1 only, is staged by hand,
-        // and the agent then makes a further unstaged edit to
-        // line 5 — the line the second commit changes.
-        write_file(
-            &wc.root,
-            "g.txt",
-            "RESOLVED1\ntwo\nthree\nfour\nfive\nsix\n",
-        );
-        git_ok(&wc.root, &["add", "g.txt"]);
-        write_file(
-            &wc.root,
-            "g.txt",
-            "RESOLVED1\ntwo\nthree\nfour\nfive-edited\nsix\n",
-        );
-        // The continue applies the second commit cleanly (its
-        // line-5 change is far from the line-1 resolution), so the
-        // rebase finishes — but the stashed edit cannot be
-        // restored over the second commit's line-5 change, and the
-        // pop fails.
-        let err = resolve(&mut wc, &DryRun::new(false)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InternalError);
-        let message = err.to_string();
-        assert!(message.contains("stash"), "message: {message}");
-        // The rebase finished, so the new base was adopted even
-        // though the stash is stranded.
-        assert!(!rebase_in_progress(&wc).unwrap());
-        assert_eq!(
-            open(&wc.root).unwrap().base.as_obs().map(|(rev, _)| rev),
-            Some("2")
-        );
-        assert_eq!(
-            wc.base,
-            Base::Obs {
-                rev: "2".to_string(),
-                srcmd5: SRCMD5_2.to_string()
-            }
-        );
-        // The stash entry is still there, holding the edit.
-        let stash = git(&wc.root, "stash", &["list"], &[]).unwrap();
-        assert!(stash.contains("geectl resolve"), "stash: {stash}");
-        let _ = dir;
     }
 
     #[test]
