@@ -491,14 +491,12 @@ impl ObsClient<'_> {
     /// mistyped service, fails instead of reporting a clean plan;
     /// the check reads the stored file through the authenticated
     /// endpoints when the client has credentials.
-    /// A stored file that cannot be read at all — a missing
-    /// package, a package that is not publicly readable without
-    /// credentials — defers the check in dry-run: the plan must
-    /// not fail on a read it cannot make. Live still fails on the
-    /// read error. A stored `_service` that cannot be parsed fails
-    /// the validation closed with [`ErrorKind::ServerError`] before
-    /// any POST when live; in dry-run the failed validation is
-    /// deferred and the plan is recorded without the `_service` check.
+    /// Dry-run defers every error the check returns — transport,
+    /// access, and parse failures alike: the read cannot tell a
+    /// hidden package from a missing one, and the plan is
+    /// best-effort. Live still fails on the read error, and a
+    /// stored `_service` that cannot be parsed fails live with
+    /// [`ErrorKind::ServerError`] before any POST.
     ///
     /// The `_project` package is rejected: the server's `runservice`
     /// behaviour on a project's own services is untested.
@@ -534,25 +532,14 @@ impl ObsClient<'_> {
                 ));
             }
         }
-        // Live, the credentials check runs before the `_service`
-        // check: without credentials the public-path read of a
-        // credentials-only package would 404 and mask the
-        // configuration error as not-found. Dry-run skips it —
-        // the plan needs no credentials.
+        // Live only: credentials first, so a hidden package's public 404 cannot mask the configuration error.
         if !dry_run.enabled() && !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 "cannot trigger services without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
-        // The `_service` check runs before the dry-run guard,
-        // with or without a named service: a package with no
-        // `_service` file fails the dry-run plan instead of
-        // passing it and failing only live, and a mistyped
-        // service name does the same. A stored file that
-        // cannot be read at all defers the check in dry-run —
-        // the plan must not fail on a read it cannot make —
-        // and fails live on the read error.
+        // The `_service` check runs before the dry-run guard, so a missing file or mistyped name fails the plan; an unreadable file defers the check in dry-run and fails live.
         match self.list_services_for_trigger(project, package) {
             Ok(None) => {
                 return Err(GeectlError::new(
