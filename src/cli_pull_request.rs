@@ -1774,25 +1774,26 @@ fn edit_text(
     text
 }
 
-/// Record a filed OBS submit request in the checkout at
-/// `root`, for `pull-request cleanup` to watch. Only the OBS arm
-/// files a submit request: a Gitea pull request, or a dry run that
-/// filed nothing, records nothing. A record that fails to write is
-/// a warning, not a failed filing: the request was filed, only the
-/// bookkeeping failed — but the stale record is cleared
-/// best-effort, so a partially written record never authorizes a
-/// wipe after the wrong request was accepted.
+/// Record a filed submit request or pull request in the checkout
+/// at `root`, for `pull-request cleanup` to watch: an OBS id, or a
+/// Gitea handle for `update` (the OBS record stands alongside it).
+/// A dry run that filed nothing records nothing. A record that
+/// fails to write is a warning, not a failed filing: the request
+/// was filed, only the bookkeeping failed — but the stale record is
+/// cleared best-effort, so a partially written record never
+/// authorizes a wipe after the wrong request was accepted.
 fn record_submitted_request(root: &std::path::Path, submitted: &Option<Submitted>) {
-    let Some(Submitted {
-        reference: PullRequestRef::Obs(id),
-        ..
-    }) = submitted
-    else {
+    let Some(inner) = submitted else {
         return;
     };
-    if let Err(err) = working_copy::record_submitted_request(root, *id) {
-        eprintln!("warning: filed obs:{id} but could not record it in the checkout: {err}");
-        let _ = working_copy::clear_submitted_request(root);
+    match &inner.reference {
+        PullRequestRef::Obs(id) => {
+            if let Err(err) = working_copy::record_submitted_request(root, *id) {
+                eprintln!("warning: filed obs:{id} but could not record it in the checkout: {err}");
+                let _ = working_copy::clear_submitted_request(root);
+            }
+        }
+        PullRequestRef::Gitea { .. } => record_submitted_pull_request(root, submitted),
     }
 }
 
@@ -3740,25 +3741,33 @@ mod tests {
     }
 
     #[test]
-    fn record_submitted_request_records_obs_and_ignores_gitea() {
+    fn record_submitted_request_records_obs_and_gitea() {
         let (_dir, wc) = git_parts_checkout(None);
         record_submitted_request(&wc.root, &Some(obs_submitted_fixture()));
         assert_eq!(
             working_copy::submitted_request(&wc.root).unwrap(),
             Some(123)
         );
-        // A Gitea pull request is not a submit request: the
-        // earlier record stands.
+        // A Gitea pull request records its handle for `update`:
+        // the OBS record stands alongside it.
         record_submitted_request(&wc.root, &Some(gitea_submitted_fixture()));
         assert_eq!(
             working_copy::submitted_request(&wc.root).unwrap(),
             Some(123)
+        );
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(gitea_submitted_fixture().reference)
         );
         // A dry run that filed nothing records nothing.
         record_submitted_request(&wc.root, &None);
         assert_eq!(
             working_copy::submitted_request(&wc.root).unwrap(),
             Some(123)
+        );
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(gitea_submitted_fixture().reference)
         );
     }
 
