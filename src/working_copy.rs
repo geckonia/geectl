@@ -5793,12 +5793,20 @@ fn record_update_plan(
             };
             refuse_on_rebase(wc)?;
             // A pinned checkout has no upstream head: the plan
-            // names the obsinfo revision it would rebase onto.
+            // names the obsinfo revision it would rebase onto —
+            // or the `--rev` SHA when one is given, like live.
             if scmsync_pinned_sha(wc).is_some() {
-                let revision = pinned_update_target(wc, client)?;
-                dry_run.note(&format!(
-                    "would fetch origin and rebase onto the obsinfo revision {revision}"
-                ));
+                match pin {
+                    Some(sha) => {
+                        dry_run.note(&format!("would fetch origin and rebase onto {sha}"));
+                    }
+                    None => {
+                        let revision = pinned_update_target(wc, client)?;
+                        dry_run.note(&format!(
+                            "would fetch origin and rebase onto the obsinfo revision {revision}"
+                        ));
+                    }
+                }
                 return Ok(());
             }
             match pin {
@@ -7358,10 +7366,6 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-                ErrorKind::NotFound,
-            )
-            .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
@@ -7388,10 +7392,6 @@ mod tests {
             )
             .with_get_error(
                 "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-                ErrorKind::NotFound,
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get(
@@ -13822,6 +13822,23 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(origin_head, head);
+        // The poll read the obsinfo on the authenticated route:
+        // the public route 404s for a hidden package, so a poll
+        // there would burn the timeout instead of finding the head.
+        assert!(
+            !http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo"),
+            "poll reads: {:?}",
+            http.get_calls()
+        );
+        assert!(
+            http.get_calls().contains(&(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo".to_string(),
+                true
+            )),
+            "poll reads: {:?}",
+            http.get_calls()
+        );
     }
 
     #[test]
@@ -15754,6 +15771,67 @@ mod tests {
         );
         assert!(
             !plan.iter().any(|line| line.contains("upstream head")),
+            "plan: {plan:?}"
+        );
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_git(),
+            Some(main_head.as_str())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_dry_run_names_the_rev_sha_for_a_pinned_checkout() {
+        // A `--rev` SHA on a pinned checkout names the SHA in the
+        // plan, not the obsinfo revision: live rebases onto the
+        // `--rev` SHA (after the ancestor check), so the plan must
+        // name it too. The `--rev` SHA is the checkout's own base
+        // here — an ancestor of the obsinfo revision — so live
+        // would accept it.
+        let dir = TempDirGuard::new("git-update-dry-run-pinned-rev");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let obsinfo_at = |revision: &str| {
+            format!(
+                "mtime: 1774534342\ncommit: {revision}\nurl: {}\nrevision: {revision}\n",
+                origin.url
+            )
+        };
+        let first = obsinfo_at(&main_head);
+        let second = obsinfo_at(&new_head);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &[&first, &second],
+            );
+        let mut wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update(&mut wc, &client, Some(main_head.as_str()), None, &dry_run).unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line
+                    .contains(&format!("would fetch origin and rebase onto {main_head}"))),
+            "plan: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("obsinfo revision")),
             "plan: {plan:?}"
         );
         assert_eq!(
