@@ -72,7 +72,10 @@ flagged alias's URL replaces the configured URL, ahead of the
 `GEECTL_OBS_URL` environment variable and any working-copy state,
 and credentials resolve only from the flagged alias's own variables.
 A call with the flag and no credentials for that alias fails naming
-the variables to set. The Gitea host is unaffected, but the account
+the variables to set. That is the absent case: a half-configured pair
+for the alias is a configuration error at resolution, while resolution
+for a URL returns none for absent credentials — only an operation that
+needs them fails closed. The Gitea host is unaffected, but the account
 every Gitea call uses is selected the same way: with the flag, the
 call authenticates with the flagged alias's
 `GEECTL_GITEA_TOKEN_<ALIAS>` only.
@@ -84,7 +87,10 @@ The same rule applies to Gitea: `GEECTL_GITEA_TOKEN_<ALIAS>` (or
 `GEECTL_GITEA_TOKEN_FILE`) applies to the configured Gitea URL only.
 
 A half-configured credential pair (username only, or password
-only) is handled per group. `branch`, `maintenance`, and
+only) is handled per group. Absent credentials are the other case:
+with nothing configured at all, resolution returns none — the public
+reads proceed without credentials, and an operation that needs
+credentials fails closed without them. `branch`, `maintenance`, and
 `service` fail fast on it before any work — `branch` and `maintenance`
 in dry-run too, since a dry run previews a live run
 (`service`'s trigger is the mutation there; its reads are public
