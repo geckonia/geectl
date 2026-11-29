@@ -3985,6 +3985,7 @@ fn remote_set_project_meta_live_add_person_keeps_scmsync() {
         .collect();
     assert_eq!(puts.len(), 1, "PUT bodies: {puts:?}");
     assert!(puts[0].contains("carol"), "PUT body: {}", puts[0]);
+    assert!(puts[0].contains("<scmsync>"), "PUT body: {}", puts[0]);
 }
 
 #[test]
@@ -4059,6 +4060,7 @@ fn remote_set_package_meta_live_add_person_keeps_scmsync() {
         .collect();
     assert_eq!(puts.len(), 1, "PUT bodies: {puts:?}");
     assert!(puts[0].contains("carol"), "PUT body: {}", puts[0]);
+    assert!(puts[0].contains("<scmsync>"), "PUT body: {}", puts[0]);
 }
 
 #[test]
