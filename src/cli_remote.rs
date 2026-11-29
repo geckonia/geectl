@@ -3061,11 +3061,7 @@ fn validate_json_repository(repository: &Repository, what: &str) -> Result<(), G
         seen_arches.push(lower);
     }
     for (field, value, allowed) in [
-        (
-            "rebuild",
-            &repository.rebuild,
-            "transitive, direct, local",
-        ),
+        ("rebuild", &repository.rebuild, "transitive, direct, local"),
         ("block", &repository.block, "all, local, never"),
         (
             "linkedbuild",

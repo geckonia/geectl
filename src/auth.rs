@@ -1838,7 +1838,6 @@ impl EnvObsAuth {
     }
 }
 
-
 /// Gitea Bearer auth from the process environment. See
 /// [`resolve_gitea_bearer`].
 pub struct EnvGiteaAuth;
@@ -1934,7 +1933,6 @@ impl EnvGiteaAuth {
         )
     }
 }
-
 
 /// Gitea SSH key from the process environment. See
 /// [`resolve_gitea_ssh_key`].

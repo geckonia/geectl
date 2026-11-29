@@ -9040,7 +9040,6 @@ mod tests {
         assert!(http.get_calls().is_empty());
     }
 
-
     #[test]
     fn scm_head_resolver_malformed_config_fails() {
         // A malformed `gitea_url` fails the resolver: the config

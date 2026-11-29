@@ -411,9 +411,7 @@ pub(crate) fn resolve_identity_with_source(
         Ok(Some(identity)) => return Ok((Some(identity.format()), "git")),
         Ok(None) => {}
         Err(err) => {
-            eprintln!(
-                "warning: the git identity lookup failed ({err}); no identity resolved"
-            );
+            eprintln!("warning: the git identity lookup failed ({err}); no identity resolved");
         }
     }
     Ok((None, "none"))
