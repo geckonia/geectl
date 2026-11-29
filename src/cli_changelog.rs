@@ -364,9 +364,11 @@ fn run_validate(
 /// only when the config and env levels yield nothing, so a
 /// half-configured OBS credential never breaks a generate the
 /// config or env already identifies. A failed OBS lookup
-/// propagates only when it is a configuration or authentication
-/// error; any other lookup failure warns on stderr and reads as
-/// no identity at that level, falling through to git. When no
+/// propagates when it is a configuration, authentication, or
+/// input error — a bad base or a bad login is a misconfiguration,
+/// never a missing identity; any other lookup failure warns on
+/// stderr and reads as no identity at that level, falling through
+/// to git. When no
 /// lookup is supplied and the config and env levels miss, the
 /// level reports `"obs (unresolved)"` — OBS might still identify
 /// the author, but resolving it needs the network, so the caller
@@ -377,9 +379,12 @@ fn run_validate(
 /// `VC_REALNAME`/`VC_MAILADDR` pair) propagates here — the strict
 /// funnel fails on it — while the lenient caller
 /// (`show_identity`) passes `Ok(None)` for it and reports the
-/// level itself. This function never refuses: it returns
-/// `(None, "none")` when no level yields an identity, and the
-/// caller decides what that means.
+/// level itself. It refuses when a lookup fails on a real
+/// error — the OBS arm above, and the git arm below, whose
+/// failure is always real (`git_identity` already reads every
+/// benign absence as no identity). It returns `(None, "none")`
+/// only when no level yields an identity and no lookup failed,
+/// and the caller decides what that means.
 pub(crate) fn resolve_identity_with_source(
     config: &Config,
     env_identity: Result<Option<Identity>, GeectlError>,
@@ -396,7 +401,12 @@ pub(crate) fn resolve_identity_with_source(
         Some(lookup) => match lookup() {
             Ok(Some(identity)) => return Ok((Some(identity.format()), "obs")),
             Ok(None) => {}
-            Err(err) if matches!(err.kind(), ErrorKind::ConfigError | ErrorKind::AuthFailed) => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConfigError | ErrorKind::AuthFailed | ErrorKind::InvalidInput
+                ) =>
+            {
                 return Err(err);
             }
             Err(err) => {
@@ -410,9 +420,7 @@ pub(crate) fn resolve_identity_with_source(
     match crate::working_copy::git_identity(dir) {
         Ok(Some(identity)) => return Ok((Some(identity.format()), "git")),
         Ok(None) => {}
-        Err(err) => {
-            eprintln!("warning: the git identity lookup failed ({err}); no identity resolved");
-        }
+        Err(err) => return Err(err),
     }
     Ok((None, "none"))
 }
@@ -521,16 +529,33 @@ pub fn show_identity(
 /// read is an error, not an absence: the caller reports the OBS
 /// level as `"obs (error)"` instead of falling through to git
 /// and misattributing the level — `generate` would fail closed
-/// on the same credential. An unresolvable endpoint still yields
-/// nothing: the show already fails on it before peeking.
+/// on the same credential. An unresolvable endpoint is an error
+/// too, reported the same way. An alias with no token is a
+/// misconfiguration when anything is configured anywhere — the
+/// anywhere gate above already established that — so the show
+/// reports `obs (error)` like `generate` fails closed; only
+/// when nothing is configured anywhere does the alias read as
+/// not configured and fall through to git. A half-set alias
+/// errors either way.
 fn obs_username_available(instance: Option<&str>) -> Result<bool, GeectlError> {
-    let Ok((base, instances)) = crate::cli_remote::obs_endpoint(instance) else {
-        return Ok(false);
-    };
+    let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
         return Ok(false);
     }
-    let resolved = crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+    let resolved = match instance {
+        Some(alias) => {
+            match crate::auth::EnvObsAuth::credentials_for_instance_optional(alias, &instances)? {
+                Some(creds) => creds,
+                // The anywhere gate above already ran, so
+                // something is configured somewhere: an alias
+                // with no token is a misconfiguration here, not
+                // an absence. Resolve strictly so the error names
+                // the alias variables, like `generate` does.
+                None => crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
+            }
+        }
+        None => crate::auth::EnvObsAuth::credentials_for_call(&base, None, &instances)?,
+    };
     Ok(resolved.username().is_some())
 }
 
@@ -974,9 +999,10 @@ mod tests {
 
     #[test]
     fn resolve_identity_obs_error_falls_through_to_git() {
-        // A failing OBS lookup reads as no identity at that level:
-        // the chain falls through to git identity instead of
-        // failing the whole generate.
+        // A genuine lookup failure reads as no identity at that
+        // level: the chain falls through to git identity instead
+        // of failing the whole generate. A misconfiguration does
+        // not fall through (see the InvalidInput test below).
         let dir = tempfile::tempdir().unwrap();
         std::process::Command::new("git")
             .args(["init", "--quiet"])
@@ -995,10 +1021,73 @@ mod tests {
         }
         let author =
             resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
-                Err(GeectlError::new(ErrorKind::InvalidInput, "whois failed"))
+                Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS person response for login \"jane\"",
+                ))
             })
             .unwrap();
         assert_eq!(author, "Git Author <git@example.com>");
+    }
+
+    #[test]
+    fn resolve_identity_obs_invalid_input_propagates() {
+        // A bad base or a bad login in the OBS lookup is a
+        // misconfiguration, not a missing identity: it is reported
+        // instead of falling through to git, so a broken
+        // credential is never silently papered over by the git
+        // author.
+        let dir = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        for (key, value) in [
+            ("user.name", "Git Author"),
+            ("user.email", "git@example.com"),
+        ] {
+            std::process::Command::new("git")
+                .args(["config", "--local", key, value])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        let err =
+            resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
+                Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "invalid OBS login name: \"bad login\"",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("invalid OBS login name"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn resolve_identity_git_failure_propagates() {
+        // A broken git config is an error, not a missing identity:
+        // the funnel reports the git failure instead of refusing
+        // with "no changelog identity found".
+        let dir = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        std::fs::write(dir.path().join(".git").join("config"), "[user\n").unwrap();
+        let err =
+            resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
+                Ok(None)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InternalError);
+        assert!(err.context.contains("bad config"), "{}", err.context);
     }
 
     #[test]
@@ -1104,7 +1193,12 @@ mod tests {
             &Config::default(),
             &HashMap::new(),
             Path::new("/definitely/not/a/real/dir"),
-            || Err(GeectlError::new(ErrorKind::InvalidInput, "whois failed")),
+            || {
+                Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS person response for login \"jane\"",
+                ))
+            },
         )
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
@@ -1113,7 +1207,11 @@ mod tests {
             "{}",
             err.context
         );
-        assert!(!err.context.contains("whois failed"), "{}", err.context);
+        assert!(
+            !err.context.contains("unexpected OBS person response"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]
