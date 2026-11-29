@@ -1114,6 +1114,13 @@ fn gitea_token_for(
     instance: Option<&str>,
     live: bool,
 ) -> Result<Option<String>, GeectlError> {
+    // The alias is validated before the dry-run gate below: an
+    // unknown alias must fail as unknown-instance even when
+    // nothing is configured — otherwise the gate would match
+    // first and plan anonymously against a typoed alias.
+    if let Some(alias) = instance {
+        let _ = crate::auth::url_for_alias(instances, alias)?;
+    }
     // A dry run with no token configured for any scope resolves
     // to none before the strict call: the strict call would fail
     // an aliased plan on the absent alias even though the plan
