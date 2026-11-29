@@ -1288,7 +1288,7 @@ fn file_request(
     // malformed `gitea_url` / instance config never fails an
     // OBS-native filing that never reaches Gitea.
     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, debug.clone());
+    let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
     with_client(debug, live, instance, |client| {
         let filing = SrFiling::new(client, &dry_run)
             .with_debug(debug.clone())
