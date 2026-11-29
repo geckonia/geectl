@@ -7104,9 +7104,9 @@ fn meta_set_obs_dry_run_without_credentials_plans() {
 fn meta_set_from_file_dry_run() {
     // The unified leaf writes a whole OBS project meta from the
     // typed JSON file: description and URL come from the file, and
-    // the plan names the file. The dry-run plan still needs the
-    // arm's credentials to build its client, so the test sets
-    // them.
+    // the plan names the file. The dry-run plan prints without
+    // credentials too; the test sets them so the plan exercises
+    // the credentialed path.
     let dir = TempDir::new();
     let file = dir.0.join("meta.json");
     fs::write(

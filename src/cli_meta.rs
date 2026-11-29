@@ -23,16 +23,15 @@
 //! Gitea arm).
 //!
 //! The write is dry-run by default and mutates only with the
-//! global `--live`. A write on an arm needs that arm's credentials
-//! — OBS credentials for `--project`, the Gitea Bearer <redacted>
-//! for `--repo` — and fails closed naming them when they are
-//! missing. A dry-run write needs its arm's credentials to build
-//! its client, on both arms: dry-run only skips the mutation,
-//! never the credential requirement. The Gitea token resolves per URL — the
-//! matching alias's variables from the config file's `[instances]`
-//! table, else the plain variables — so the leaf works with the
-//! credential resolution on main; it assumes no login scheme
-//! beyond that.
+//! global `--live`. Credentials resolve once, the same in dry-run
+//! and live: absent credentials resolve to none, so a dry-run
+//! write plans without its arm's credentials on both arms, while
+//! a live write fails closed naming them when they are missing.
+//! A half-set or malformed credential fails fast in dry-run too.
+//! The Gitea token resolves per URL — the matching alias's
+//! variables from the config file's `[instances]` table, else the
+//! plain variables — so the leaf works with the credential
+//! resolution on main; it assumes no login scheme beyond that.
 //!
 //! Coordinate header (design rule 1): every text rendering opens
 //! with one header line echoing the query coordinates (`project:
@@ -42,7 +41,7 @@
 //! as `name: value` entries, like the `remote` set-meta leaves;
 //! the JSON payload remains the complete record in every case.
 
-use crate::auth::{Credentials, EnvObsAuth};
+use crate::auth::EnvObsAuth;
 use crate::cli_remote::{read_package_meta_file, read_project_meta_file};
 use crate::config;
 use crate::debug::Debug;
@@ -156,7 +155,7 @@ pub fn run_meta(
                         ));
                     }
                 };
-                let set = with_obs(debug, live, instance, |obs| {
+                let set = with_obs(debug, instance, |obs| {
                     let client = MetaClient::new(Some(obs), None);
                     client.set_whole_meta(&target, whole, &dry_run)
                 })?;
@@ -172,7 +171,7 @@ pub fn run_meta(
                 let field_list = fields.field_list();
                 let set = match &target {
                     MetaTarget::ObsProject { .. } | MetaTarget::ObsPackage { .. } => {
-                        with_obs(debug, live, instance, |obs| {
+                        with_obs(debug, instance, |obs| {
                             let client = MetaClient::new(Some(obs), None);
                             client.set_meta(&target, &fields, &dry_run)
                         })?
@@ -224,15 +223,14 @@ fn set_meta_target(args: &SetMetaArgs) -> Result<MetaTarget, GeectlError> {
 /// for the URL from its instance alias — see
 /// `auth::resolve_obs_for_url`), wiring the debug sink
 /// through. The client borrows the transport, so both live in this
-/// scope and the caller runs inside it. Reads pass `live` as true
-/// and fail fast on a credential resolution error; a write in
-/// dry-run needs its credentials like a live write does — dry-run
-/// only skips the mutation, never the credential requirement —
-/// so a dry-run write without OBS credentials fails closed naming
-/// them, like the Gitea arm.
+/// scope and the caller runs inside it. Credentials resolve once,
+/// the same in dry-run and live: absent credentials resolve to
+/// none and the dry-run plan prints without them, like the Gitea
+/// arm; a half-set or malformed set still fails fast here, in
+/// dry-run too. A live write without credentials fails closed in
+/// the library, naming them.
 fn with_obs<T>(
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
@@ -248,18 +246,6 @@ fn with_obs<T>(
         None => EnvObsAuth::credentials_for_url(&base, &base, &file_config.instances),
     };
     let credentials = resolve?;
-    if !live && matches!(credentials, Credentials::None) {
-        // A dry-run write needs the arm's credentials, like the
-        // Gitea arm: dry-run only skips the mutation, never the
-        // credential requirement. Without credentials there is no
-        // client to plan with, so the write fails closed naming
-        // them instead of printing a plan against an account it
-        // cannot use.
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-        ));
-    }
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)
