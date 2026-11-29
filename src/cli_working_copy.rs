@@ -132,8 +132,9 @@ fn gitea_auth(
 /// when a token is set.
 fn gitea_auth_ref(auth: &Option<(String, String)>) -> Option<working_copy::GiteaAuth<'_>> {
     auth.as_ref().map(|(token, url)| working_copy::GiteaAuth {
-        token: token.as_str(),
+        token: Some(token.as_str()),
         url: url.as_str(),
+        ssh_key: None,
     })
 }
 

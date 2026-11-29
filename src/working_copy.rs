@@ -193,13 +193,15 @@ fn named_remote_repo(
         )
     })?;
     // An SSH remote names its host without a scheme the API client
-    // would use — the fetch runs over SSH, so only the host must
-    // match the instance, not its scheme or port. An `http(s)://`
-    // remote keeps the scheme-sensitive key: the fetch's token
-    // header is scoped to the instance URL, so an `http://` remote
-    // against an `https://` instance must not pass.
+    // would use — the fetch runs over SSH, so the scheme must not
+    // matter, but the port still does when both sides name one:
+    // two deployments on one DNS name, distinguished only by port,
+    // are different forges (see `same_host_and_port`). An
+    // `http(s)://` remote keeps the scheme-sensitive key: the
+    // fetch's token header is scoped to the instance URL, so an
+    // `http://` remote against an `https://` instance must not pass.
     let same_host = if remote_host.starts_with("ssh://") {
-        bare_host(&remote_host) == bare_host(&instance_host)
+        same_host_and_port(&remote_host, &instance_host)
     } else {
         remote_host == instance_host
     };
@@ -347,17 +349,23 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     Some((host, path))
 }
 
-/// The bare host of a `url_host` key: scheme and port stripped, so
-/// an SSH remote's host compares against the instance's host
-/// without its scheme or port (`ssh://host` and `https://host:3000`
-/// are the same host). A trailing numeric segment is a port only
-/// when what precedes it still names a host — the last segment of
-/// a bare IPv6 literal (`::1`) is not stripped.
-fn bare_host(key: &str) -> &str {
+/// The host and explicit port of a `url_host` key: the host
+/// lowercased, the port only when the key names a non-default one
+/// — [`url_host`] folds each scheme's default port in, so a key
+/// with no `:port` segment names the default. Bracketed IPv6 hosts
+/// keep their content, and a trailing numeric segment is a port
+/// only when what precedes it still names a host; the last segment
+/// of a bare IPv6 literal (`::1`) is not a port.
+fn host_and_port(key: &str) -> (String, Option<String>) {
     let after_scheme = key.split_once("://").map_or(key, |(_, rest)| rest);
     if let Some(bracketed) = after_scheme.strip_prefix('[') {
         let end = bracketed.find(']').unwrap_or(bracketed.len());
-        return &bracketed[..end];
+        let host = &bracketed[..end];
+        let port = bracketed[end..]
+            .strip_prefix(']')
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(normalize_port);
+        return (host.to_ascii_lowercase(), port);
     }
     match after_scheme.rsplit_once(':') {
         Some((host, port))
@@ -365,10 +373,36 @@ fn bare_host(key: &str) -> &str {
                 && port.chars().all(|c| c.is_ascii_digit())
                 && host.chars().any(|c| c.is_ascii_alphanumeric()) =>
         {
-            host
+            (host.to_ascii_lowercase(), Some(normalize_port(port)))
         }
-        _ => after_scheme,
+        _ => (after_scheme.to_ascii_lowercase(), None),
     }
+}
+
+/// A numeric port with leading zeros stripped, so `03000` and
+/// `3000` compare equal without parsing: a port too large for any
+/// integer type is still a distinct port, never silently "no
+/// port".
+fn normalize_port(port: &str) -> String {
+    let stripped = port.trim_start_matches('0');
+    if stripped.is_empty() {
+        "0".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Whether two `url_host` keys name the same deployment: the hosts
+/// must match, and when both keys carry a non-default port those
+/// must match too — two deployments on one DNS name, distinguished
+/// only by port, are different forges. When either key carries no
+/// port the host name alone decides: an `https://host` instance
+/// serves its SSH on the default port, so no port on the key means
+/// no port to compare, not a different deployment.
+fn same_host_and_port(a: &str, b: &str) -> bool {
+    let (host_a, port_a) = host_and_port(a);
+    let (host_b, port_b) = host_and_port(b);
+    host_a == host_b && (port_a.is_none() || port_b.is_none() || port_a == port_b)
 }
 
 /// Split a remote URL into its owner and repo: an `http(s)://` or
@@ -556,11 +590,12 @@ fn git_network(
     subcommand: &str,
     args: &[&str],
     extra_env: &[(&str, &str)],
+    ssh_key: Option<&Path>,
 ) -> Result<String, GeectlError> {
     // The ssh command is owned here: the combined environment
     // borrows it, so it outlives the git run below.
     ensure_ssh_dir();
-    let command = ssh_network_command();
+    let command = ssh_network_command(ssh_key);
     let env = network_git_env(extra_env, Some(&command));
     let output = run_git_inner(dir, &[], subcommand, args, &env, git_network_timeout())?;
     if output.success {
@@ -670,6 +705,27 @@ fn ssh_control_dir() -> Option<PathBuf> {
     }
 }
 
+/// Double-quote one value for a shell command line, escaping
+/// quote, backslash, `$` and backtick — the characters the shell
+/// still expands inside double quotes. `!` is deliberately not
+/// escaped: a non-interactive shell performs no history expansion,
+/// and a backslash before `!` inside double quotes is preserved
+/// literally by POSIX sh, which would put a backslash into the
+/// value ssh sees.
+fn shell_double_quote(value: &str) -> String {
+    let quote = char::from(34);
+    let backslash = char::from(92);
+    let mut quoted = String::from(quote);
+    for c in value.chars() {
+        if c == quote || c == backslash || c == '$' || c == '`' {
+            quoted.push(backslash);
+        }
+        quoted.push(c);
+    }
+    quoted.push(quote);
+    quoted
+}
+
 /// Build the sharing command for `dir`: the ssh invocation with
 /// the multiplexing options and the control socket under `dir`.
 /// Split out of `ssh_multiplex_command` so the value is testable
@@ -678,23 +734,8 @@ fn ssh_multiplex_command_for(dir: &Path) -> String {
     // The ControlPath is double-quoted: the temp directory may
     // contain spaces, and git splits GIT_SSH_COMMAND shell-style.
     // `%C` stays literal here — ssh expands it, not the shell.
-    // Inside the quotes the shell still expands `$` and backtick,
-    // so those are backslash-escaped too, alongside quote and
-    // backslash. `!` is deliberately not escaped: a non-interactive
-    // shell performs no history expansion, and a backslash before
-    // `!` inside double quotes is preserved literally by POSIX sh,
-    // which would put a backslash into the socket path ssh sees.
     let path = format!("{}/%C", dir.display());
-    let quote = char::from(34);
-    let backslash = char::from(92);
-    let mut quoted = String::from(quote);
-    for c in path.chars() {
-        if c == quote || c == backslash || c == '$' || c == '`' {
-            quoted.push(backslash);
-        }
-        quoted.push(c);
-    }
-    quoted.push(quote);
+    let quoted = shell_double_quote(&path);
     format!(
         "ssh -o ControlMaster=auto -o ControlPath={quoted} -o ControlPersist={} -o StrictHostKeyChecking=accept-new",
         PRECOMMIT_TIMEOUT_SECS
@@ -730,19 +771,107 @@ fn ssh_multiplex_command() -> Option<String> {
 const SSH_PLAIN_COMMAND: &str = "ssh -o StrictHostKeyChecking=accept-new";
 
 /// The `GIT_SSH_COMMAND` for a network git operation: the sharing
-/// command when available, else a plain ssh. Split out of
-/// `ssh_network_command` so the fallback is testable without
-/// creating the control directory.
-fn ssh_network_command_with(multiplex: Option<String>) -> String {
-    multiplex.unwrap_or_else(|| SSH_PLAIN_COMMAND.to_string())
+/// command when available, else a plain ssh. A configured SSH key
+/// rides along as `-o IdentityFile=<key> -o IdentitiesOnly=yes`,
+/// so an SSH remote authenticates with it; HTTPS remotes ignore
+/// the command. The key arrives pre-scoped by the caller (see
+/// `ssh_key_for_origin`): it is only passed when the checkout's
+/// origin names the configured Gitea host, so a key for one forge
+/// never disables the agent fallback on another host's SSH remote.
+/// Split out of `ssh_network_command` so the fallback is testable
+/// without creating the control directory.
+fn ssh_network_command_with(multiplex: Option<String>, ssh_key: Option<&Path>) -> String {
+    let mut command = multiplex.unwrap_or_else(|| SSH_PLAIN_COMMAND.to_string());
+    if let Some(key) = ssh_key {
+        command.push_str(" -o IdentityFile=");
+        command.push_str(&shell_double_quote(&key.to_string_lossy()));
+        command.push_str(" -o IdentitiesOnly=yes");
+    }
+    command
 }
 
 /// The `GIT_SSH_COMMAND` for a network git operation. Sharing is
 /// best-effort; the host-key provisioning is not — every network
 /// operation runs ssh with `StrictHostKeyChecking=accept-new`,
 /// whether the connection is shared or not.
-fn ssh_network_command() -> String {
-    ssh_network_command_with(ssh_multiplex_command())
+fn ssh_network_command(ssh_key: Option<&Path>) -> String {
+    ssh_network_command_with(ssh_multiplex_command(), ssh_key)
+}
+
+/// The checkout's live `origin` remote URL, read from the local
+/// git config at the moment of the check: the recorded scmsync URL
+/// is written once at checkout, and a later `git remote set-url
+/// origin` leaves it stale — the key allow decision must judge
+/// the remote the fetch/push will actually use, not the one the
+/// checkout was cloned from. A checkout that records no scmsync
+/// URL (a PR checkout records none) still has a live origin to
+/// judge. `Ok(None)` when the checkout has no `origin` remote;
+/// the caller then withholds the key. A stderr on failure means
+/// the config itself is broken, and that is an error, like
+/// `named_remote_repo`.
+fn live_origin_url(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
+    let (success, stdout, stderr) = git_status(
+        &wc.root,
+        "config",
+        &["--local", "--get", "remote.origin.url"],
+        &[],
+    )?;
+    if success {
+        let url = stdout.trim().to_string();
+        Ok(if url.is_empty() { None } else { Some(url) })
+    } else if stderr.trim().is_empty() {
+        Ok(None)
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
+/// The configured SSH key for a network operation against the
+/// checkout's live `origin` remote: the key only when the origin
+/// names the Gitea host the key belongs to (see
+/// `ssh_key_for_origin`). The live remote is read only when a key
+/// is configured — without one there is nothing to scope, and the
+/// read must not fail a fetch that needs no key.
+fn ssh_key_for_live_origin<'a>(
+    wc: &WorkingCopy,
+    auth: &GiteaAuth<'a>,
+) -> Result<Option<&'a Path>, GeectlError> {
+    let Some(key) = auth.ssh_key else {
+        return Ok(None);
+    };
+    let origin_url = live_origin_url(wc)?;
+    Ok(ssh_key_for_origin(
+        Some(key),
+        auth.url,
+        origin_url.as_deref(),
+    ))
+}
+
+/// The configured SSH key for a network operation against
+/// `origin_url`: the key only when the origin names the Gitea host
+/// the key belongs to. The host match compares the port too when
+/// both URLs name one — two deployments on one DNS name,
+/// distinguished only by port, are different forges — and falls
+/// back to the host name alone when either names none (see
+/// `same_host_and_port`). A key for one forge must never ride into
+/// an SSH origin on another — with `IdentitiesOnly=yes` the agent
+/// and the default keys stop authenticating there — so a foreign or
+/// unknown origin runs with the agent and the default keys exactly
+/// as before the key was configured.
+fn ssh_key_for_origin<'a>(
+    key: Option<&'a Path>,
+    gitea_url: &str,
+    origin_url: Option<&str>,
+) -> Option<&'a Path> {
+    let key = key?;
+    let origin = origin_url?;
+    let origin_key = url_host(origin)?;
+    let gitea_key = url_host(gitea_url)?;
+    if same_host_and_port(&origin_key, &gitea_key) {
+        Some(key)
+    } else {
+        None
+    }
 }
 
 /// Ensure the user's `.ssh` directory exists so ssh can store a
@@ -1115,12 +1244,15 @@ fn git_status(
 /// `http.extraHeader`, without putting it in argv: the header is
 /// never logged, and a git error never echoes it. `header` holds
 /// the formatted header line and must outlive the call.
-/// The Gitea credentials for a git-backed operation: the token and
-/// the instance URL it belongs to. The URL scopes the token (see
+/// The Gitea credentials for a git-backed operation: the token
+/// (when one is configured) and the instance URL it belongs to,
+/// plus the SSH key (when one is configured) for checkouts whose
+/// origin is an SSH remote. The URL scopes the token (see
 /// `token_env`): git only sends it to that instance.
 pub struct GiteaAuth<'a> {
-    pub token: &'a str,
+    pub token: Option<&'a str>,
     pub url: &'a str,
+    pub ssh_key: Option<&'a Path>,
 }
 
 /// The git environment carrying the Gitea token, scoped to the
@@ -1128,15 +1260,19 @@ pub struct GiteaAuth<'a> {
 /// under that instance. An unscoped `http.extraHeader` would go to
 /// whatever host the scmsync URL names — a maintainer-controlled
 /// value — leaking the token there, and a bogus token would break a
-/// public clone on a host that needs none.
+/// public clone on a host that needs none. Empty when no token is
+/// configured: a public operation carries no header at all.
 fn token_env<'a>(
     auth: &GiteaAuth<'a>,
     header: &'a mut String,
     key: &'a mut String,
-) -> [(&'a str, &'a str); 3] {
-    *header = format!("Authorization: token {}", auth.token);
+) -> Vec<(&'a str, &'a str)> {
+    let Some(token) = auth.token else {
+        return Vec::new();
+    };
+    *header = format!("Authorization: token {token}");
     *key = format!("http.{}.extraHeader", auth.url);
-    [
+    vec![
         ("GIT_CONFIG_COUNT", "1"),
         ("GIT_CONFIG_KEY_0", key.as_str()),
         ("GIT_CONFIG_VALUE_0", header.as_str()),
@@ -2329,7 +2465,7 @@ fn clone_git(
     let mut header = String::new();
     let mut key = String::new();
     let mut env: Vec<(&str, &str)> = match gitea_auth {
-        Some(auth) => token_env(auth, &mut header, &mut key).to_vec(),
+        Some(auth) => token_env(auth, &mut header, &mut key),
         None => Vec::new(),
     };
     // Belt and braces with the scheme check above: only http(s)
@@ -2352,7 +2488,13 @@ fn clone_git(
     args.push("--");
     args.push(clone_url);
     args.push(&target_str);
-    git_network(dir, "clone", &args, &env)?;
+    git_network(
+        dir,
+        "clone",
+        &args,
+        &env,
+        gitea_auth.and_then(|auth| ssh_key_for_origin(auth.ssh_key, auth.url, Some(clone_url))),
+    )?;
     let head = git(target, "rev-parse", &["HEAD"], &[])?.trim().to_string();
     Ok(head)
 }
@@ -5292,6 +5434,53 @@ fn refuse_pinned(wc: &WorkingCopy, verb: &str, then: &str) -> Result<(), GeectlE
 /// the index, so the commit sends them. The changelog gate runs
 /// after the service gate's outputs are staged, on the final
 /// staged state, before the staged changes become a commit. The
+/// The Gitea credential a git network operation against the
+/// checkout's live `origin` can actually authenticate with: an
+/// `http(s)` origin authenticates with the token header only — the
+/// SSH key is inert there (`GIT_SSH_COMMAND` never runs for an
+/// `http(s)` fetch or push) — so a key-only credential does not
+/// clear the gate for an `http(s)` origin; the call fails here
+/// with a config error naming the missing token, instead of
+/// failing late on a 401. An SSH origin takes either credential,
+/// and an origin whose scheme is unknown (a local path, or no
+/// origin at all) keeps the token-or-key gate. The origin is read
+/// only when a credential is present: a checkout with no
+/// credential fails on the credential first, without spending a
+/// git config read.
+fn require_gitea_auth_for_origin<'a, 'b>(
+    gitea_auth: Option<&'a GiteaAuth<'b>>,
+    origin_url: impl FnOnce() -> Result<Option<String>, GeectlError>,
+    operation: &str,
+    authenticates: &str,
+) -> Result<&'a GiteaAuth<'b>, GeectlError> {
+    let auth = gitea_auth
+        .filter(|auth| auth.token.is_some() || auth.ssh_key.is_some())
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "a git-backed {operation} needs a Gitea token or SSH key: {authenticates} with one of them"
+                ),
+            )
+        })?;
+    // The scheme comes from the canonical `url_host` key, whose
+    // scheme is lowercased: an origin recorded as `HTTPS://...`
+    // is an `https` origin, like git treats it.
+    let http_origin = origin_url()?
+        .as_deref()
+        .and_then(url_host)
+        .is_some_and(|key| key.starts_with("http://") || key.starts_with("https://"));
+    if http_origin && auth.token.is_none() {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
+            ),
+        ));
+    }
+    Ok(auth)
+}
+
 /// pre-push sanity checks run after the synthesized commit, before
 /// the push: a failed check blocks the push.
 fn commit_git(
@@ -5310,12 +5499,12 @@ fn commit_git(
     // strands a local commit on a detached HEAD.
     refuse_pinned(wc, "commit", "commit there")?;
     refuse_git_link(wc)?;
-    let auth = gitea_auth.ok_or_else(|| {
-        GeectlError::new(
-            ErrorKind::ConfigError,
-            "a git-backed commit needs a Gitea token: the push authenticates with it",
-        )
-    })?;
+    let auth = require_gitea_auth_for_origin(
+        gitea_auth,
+        || live_origin_url(wc),
+        "commit",
+        "the push authenticates",
+    )?;
     // The base is the pushed head this commit moves from: bind it
     // once, so the checks below read one value instead of
     // re-matching the base at every use.
@@ -5342,7 +5531,13 @@ fn commit_git(
     let upstream_before = git(&wc.root, "rev-parse", &["@{u}"], &[])
         .ok()
         .map(|sha| sha.trim().to_string());
-    git_network(&wc.root, "fetch", &["origin"], &env)?;
+    git_network(
+        &wc.root,
+        "fetch",
+        &["origin"],
+        &env,
+        ssh_key_for_live_origin(wc, auth)?,
+    )?;
     if let Some(before) = &upstream_before {
         let after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
             .trim()
@@ -5476,12 +5671,19 @@ fn commit_git(
                     "push",
                     &["--no-verify", &lease, "origin", &refspec],
                     &env,
+                    ssh_key_for_live_origin(wc, auth)?,
                 )?;
             }
             // No upstream: the push keeps the old shape — the
             // checkout has no branch to lease against.
             (None, None) => {
-                git_network(&wc.root, "push", &["--no-verify", "origin", "HEAD"], &env)?;
+                git_network(
+                    &wc.root,
+                    "push",
+                    &["--no-verify", "origin", "HEAD"],
+                    &env,
+                    ssh_key_for_live_origin(wc, auth)?,
+                )?;
             }
             // The pair only disagrees under a concurrent upstream
             // change mid-commit: refuse instead of pushing to a
@@ -6263,16 +6465,22 @@ pub fn refuse_not_submittable_git(
         verify_git_submit_target(wc, target)?;
     }
     if !dry_run.enabled() {
-        let auth = gitea_auth.ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ConfigError,
-                "a git-backed submit needs a Gitea token: the fetch authenticates with it",
-            )
-        })?;
+        let auth = require_gitea_auth_for_origin(
+            gitea_auth,
+            || live_origin_url(wc),
+            "submit",
+            "the fetch authenticates",
+        )?;
         let mut header = String::new();
         let mut key = String::new();
         let env = token_env(auth, &mut header, &mut key);
-        git_network(&wc.root, "fetch", &["origin"], &env)?;
+        git_network(
+            &wc.root,
+            "fetch",
+            &["origin"],
+            &env,
+            ssh_key_for_live_origin(wc, auth)?,
+        )?;
     }
     refuse_when_remote_ahead(wc)?;
     refuse_on_conflicts(wc)?;
@@ -6632,10 +6840,17 @@ fn update_git(
     let mut header = String::new();
     let mut key = String::new();
     let env: Vec<(&str, &str)> = match gitea_auth {
-        Some(auth) => token_env(auth, &mut header, &mut key).to_vec(),
+        Some(auth) => token_env(auth, &mut header, &mut key),
         None => Vec::new(),
     };
-    git_network(&wc.root, "fetch", &["origin"], &env)?;
+    // The SSH key is scoped to the live `origin` remote, like the
+    // commit and submit fetches: the recorded scmsync URL is stale
+    // once the remote is re-pointed, and a PR checkout records none.
+    let ssh_key = match gitea_auth {
+        Some(auth) => ssh_key_for_live_origin(wc, auth)?,
+        None => None,
+    };
+    git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
     // A pinned checkout has no upstream branch: the OBS sync's
     // revision is the target instead.
     let upstream = match scmsync_pinned_sha(wc) {
@@ -12489,8 +12704,9 @@ mod tests {
     /// instance.
     fn test_auth() -> GiteaAuth<'static> {
         GiteaAuth {
-            token: "token",
+            token: Some("token"),
             url: "https://src.opensuse.org",
+            ssh_key: None,
         }
     }
 
@@ -12512,8 +12728,9 @@ mod tests {
     #[test]
     fn token_env_scopes_the_header_to_the_gitea_instance() {
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: "https://src.opensuse.org",
+            ssh_key: None,
         };
         let mut header = String::new();
         let mut key = String::new();
@@ -12628,15 +12845,392 @@ mod tests {
     }
 
     #[test]
+    fn token_env_without_a_token_carries_no_header() {
+        let auth = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: None,
+        };
+        let mut header = String::new();
+        let mut key = String::new();
+        let env = token_env(&auth, &mut header, &mut key);
+        assert!(env.is_empty());
+    }
+
+    #[test]
     fn ssh_network_command_falls_back_to_plain_ssh_without_sharing() {
         assert_eq!(
-            ssh_network_command_with(None),
+            ssh_network_command_with(None, None),
             "ssh -o StrictHostKeyChecking=accept-new"
         );
         assert_eq!(
-            ssh_network_command_with(Some("ssh -o ControlMaster=auto".to_string())),
+            ssh_network_command_with(Some("ssh -o ControlMaster=auto".to_string()), None),
             "ssh -o ControlMaster=auto"
         );
+    }
+
+    #[test]
+    fn ssh_network_command_appends_the_configured_key() {
+        let key = Path::new("/home/user/.ssh/id_example");
+        assert_eq!(
+            ssh_network_command_with(None, Some(key)),
+            "ssh -o StrictHostKeyChecking=accept-new -o IdentityFile=\"/home/user/.ssh/id_example\" -o IdentitiesOnly=yes"
+        );
+        assert_eq!(
+            ssh_network_command_with(None, None),
+            "ssh -o StrictHostKeyChecking=accept-new"
+        );
+    }
+
+    #[test]
+    fn ssh_network_command_quotes_a_key_path_with_spaces() {
+        let key = Path::new("/home/user/my keys/id_example");
+        let command = ssh_network_command_with(None, Some(key));
+        assert!(
+            command.contains("-o IdentityFile=\"/home/user/my keys/id_example\""),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn host_and_port_reads_the_host_and_port_from_every_remote_shape() {
+        // The host is lowercased and the port is the non-default
+        // one only: each scheme's default port folds away in the
+        // url_host key, so it reads as no port here.
+        for (url, host, port) in [
+            (
+                "https://src.opensuse.org/adamm/gsl.git",
+                "src.opensuse.org",
+                None,
+            ),
+            (
+                "https://src.opensuse.org:443/adamm/gsl.git#factory",
+                "src.opensuse.org",
+                None,
+            ),
+            (
+                "ssh://git@src.opensuse.org/adamm/gsl.git",
+                "src.opensuse.org",
+                None,
+            ),
+            (
+                "git@src.opensuse.org:adamm/gsl.git",
+                "src.opensuse.org",
+                None,
+            ),
+            (
+                "https://SRC.OPENSUSE.ORG/adamm/gsl.git",
+                "src.opensuse.org",
+                None,
+            ),
+            ("git@[::1]:adamm/gsl.git", "::1", None),
+            ("ssh://git@[::1]:22/adamm/gsl.git", "::1", None),
+            (
+                "https://[::1]:8443/adamm/gsl.git",
+                "::1",
+                Some("8443".to_string()),
+            ),
+            (
+                "https://user:secret@src.opensuse.org/adamm/gsl.git",
+                "src.opensuse.org",
+                None,
+            ),
+            (
+                "https://src.opensuse.org:8443/adamm/gsl.git",
+                "src.opensuse.org",
+                Some("8443".to_string()),
+            ),
+        ] {
+            assert_eq!(
+                host_and_port(&url_host(url).unwrap()),
+                (host.to_string(), port),
+                "{url}"
+            );
+        }
+        // A bracketed IPv6 host survives whole: the scp-like
+        // branch used to split on the first `:` and truncate it
+        // to `[`, and two distinct literals collided there.
+        assert_ne!(
+            host_and_port(&url_host("git@[::1]:adamm/gsl.git").unwrap()),
+            host_and_port(&url_host("git@[::2]:adamm/gsl.git").unwrap())
+        );
+        // A bare IPv6 literal is not a port: the last segment of
+        // `::1` reads as the host, not as a port.
+        assert_eq!(
+            host_and_port("ssh://code.opensuse.org:2222"),
+            ("code.opensuse.org".to_string(), Some("2222".to_string()))
+        );
+        assert_eq!(
+            host_and_port("http://127.0.0.1:3000"),
+            ("127.0.0.1".to_string(), Some("3000".to_string()))
+        );
+        assert_eq!(
+            host_and_port("http://::1:3000"),
+            ("::1".to_string(), Some("3000".to_string()))
+        );
+        assert_eq!(host_and_port("http://::1"), ("::1".to_string(), None));
+        assert_eq!(url_host("/tmp/origin"), None);
+        assert_eq!(url_host("relative/path"), None);
+        assert_eq!(url_host(""), None);
+    }
+
+    #[test]
+    fn ssh_key_for_live_origin_judges_the_live_remote_not_the_record() {
+        let dir = TempDirGuard::new("live-origin");
+        let mut wc = git_submit_checkout(&dir);
+        // The checkout records no scmsync URL (a PR checkout
+        // records none) — the live origin still names the Gitea
+        // host, so the key rides.
+        let key = Path::new("/home/user/.ssh/id_example");
+        let auth = GiteaAuth {
+            ssh_key: Some(key),
+            ..test_auth()
+        };
+        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), Some(key));
+        // A stale record naming a foreign host does not withhold
+        // the key from the live origin.
+        wc.scmsync_url = Some("https://github.com/foreign/repo".to_string());
+        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), Some(key));
+        // Re-pointed at a foreign host: the key stays home,
+        // whatever the checkout recorded.
+        git_ok(
+            &dir.path,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:scarabeusiv/geectl.git",
+            ],
+        );
+        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), None);
+        // Re-pointed back: the key rides again.
+        git_ok(
+            &dir.path,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), Some(key));
+        // No origin remote at all: the key is withheld.
+        git_ok(&dir.path, &["remote", "remove", "origin"]);
+        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), None);
+        // Without a key there is nothing to scope, and no config
+        // read runs: a checkout with no origin still resolves.
+        let no_key = test_auth();
+        assert_eq!(ssh_key_for_live_origin(&wc, &no_key).unwrap(), None);
+    }
+
+    #[test]
+    fn ssh_key_for_origin_scopes_the_key_to_the_gitea_host() {
+        let key = Path::new("/home/user/.ssh/id_example");
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org",
+                Some("git@src.opensuse.org:adamm/gsl.git")
+            ),
+            Some(key)
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org",
+                Some("https://src.opensuse.org/adamm/gsl.git")
+            ),
+            Some(key)
+        );
+        // A foreign origin keeps the agent and the default keys:
+        // the configured key never rides along there.
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org",
+                Some("git@github.com:scarabeusiv/geectl.git")
+            ),
+            None
+        );
+        assert_eq!(
+            ssh_key_for_origin(Some(key), "https://src.opensuse.org", None),
+            None
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                None,
+                "https://src.opensuse.org",
+                Some("git@src.opensuse.org:adamm/gsl.git")
+            ),
+            None
+        );
+        // Two deployments on one DNS name, distinguished only by
+        // port, are different forges: the key rides only when the
+        // ports agree, or when either side names no port.
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org:3000",
+                Some("ssh://git@src.opensuse.org:2222/adamm/gsl.git")
+            ),
+            None
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org:3000",
+                Some("https://src.opensuse.org:3000/adamm/gsl.git")
+            ),
+            Some(key)
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org:3000",
+                Some("git@src.opensuse.org:adamm/gsl.git")
+            ),
+            Some(key)
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://src.opensuse.org",
+                Some("ssh://git@src.opensuse.org:2222/adamm/gsl.git")
+            ),
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn require_gitea_auth_for_origin_scopes_key_only_auth_by_scheme() {
+        // A key-only credential clears the gate for an SSH origin
+        // but not for an http(s) one: the key is inert there, so
+        // the call fails here with a config error instead of
+        // failing late on a 401.
+        let key = Path::new("/home/user/.ssh/id_example");
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(key),
+        };
+        assert!(require_gitea_auth_for_origin(
+            Some(&key_only),
+            || Ok(Some("ssh://git@src.opensuse.org/adamm/gsl.git".to_string())),
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        let err = match require_gitea_auth_for_origin(
+            Some(&key_only),
+            || Ok(Some("https://src.opensuse.org/adamm/gsl.git".to_string())),
+            "commit",
+            "the push authenticates",
+        ) {
+            Ok(_) => panic!("key-only auth must not clear the gate for an http(s) origin"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("needs a Gitea token"),
+            "{}",
+            err.context
+        );
+        // The scheme match is case-insensitive, like git's: an
+        // origin recorded as `HTTPS://...` is still an `https`
+        // origin, so the key-only credential fails here too.
+        assert!(matches!(
+            require_gitea_auth_for_origin(
+                Some(&key_only),
+                || Ok(Some("HTTPS://src.opensuse.org/adamm/gsl.git".to_string())),
+                "commit",
+                "the push authenticates",
+            ),
+            Err(err) if err.kind() == ErrorKind::ConfigError
+        ));
+        // A token clears the gate for either scheme, and no
+        // credential at all fails for either.
+        let with_token = GiteaAuth {
+            token: Some("abc"),
+            url: "https://src.opensuse.org",
+            ssh_key: None,
+        };
+        assert!(require_gitea_auth_for_origin(
+            Some(&with_token),
+            || Ok(Some("https://src.opensuse.org/adamm/gsl.git".to_string())),
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        // With no credential at all the origin is never read: the
+        // call fails on the credential first.
+        assert!(require_gitea_auth_for_origin(
+            None,
+            || panic!("the origin must not be read without a credential"),
+            "commit",
+            "the push authenticates",
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn git_network_passes_the_configured_key_to_ssh() {
+        // A fake `ssh` on PATH records its argv: the fetch must
+        // reach it with the configured key, and without a key the
+        // options must be absent. The fetch itself fails (no
+        // server) — the log is the assertion. The key path need
+        // not exist: it is only ever passed to ssh as an option.
+        let dir = TempDirGuard::new("git-network-ssh-key");
+        let bin = dir.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.path.join("ssh-argv.log");
+        std::fs::write(
+            bin.join("ssh"),
+            format!("#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        init_repo(&dir.path);
+        git(
+            &dir.path,
+            "remote",
+            &["add", "origin", "ssh://git@127.0.0.1:22/owner/repo"],
+            &[],
+        )
+        .unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let key = dir.path.join("id_example");
+        let _ = git_network(
+            &dir.path,
+            "fetch",
+            &["origin"],
+            &[("PATH", path.as_str())],
+            Some(&key),
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(logged.contains("-o IdentityFile="), "{logged}");
+        assert!(
+            logged.contains(&key.to_string_lossy().into_owned()),
+            "{logged}"
+        );
+        assert!(logged.contains("-o IdentitiesOnly=yes"), "{logged}");
+        // And without a key, neither option appears.
+        std::fs::remove_file(&log).unwrap();
+        let _ = git_network(
+            &dir.path,
+            "fetch",
+            &["origin"],
+            &[("PATH", path.as_str())],
+            None,
+        );
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!logged.contains("IdentityFile"), "{logged}");
+        assert!(!logged.contains("IdentitiesOnly"), "{logged}");
     }
 
     #[test]
@@ -12720,8 +13314,9 @@ mod tests {
             ),
         );
         let auth = GiteaAuth {
-            token: "SECRET-TOKEN-123",
+            token: Some("SECRET-TOKEN-123"),
             url: "https://src.opensuse.org",
+            ssh_key: None,
         };
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let _ = checkout(
@@ -12751,8 +13346,9 @@ mod tests {
             ),
         );
         let auth = GiteaAuth {
-            token: "SECRET-TOKEN-123",
+            token: Some("SECRET-TOKEN-123"),
             url: &format!("http://127.0.0.1:{port}"),
+            ssh_key: None,
         };
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let _ = checkout(
@@ -13680,8 +14276,9 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap();
@@ -13728,8 +14325,9 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "test-token",
+            token: Some("test-token"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let (payload, text) = crate::cli_working_copy::checkout_pr_with(
             &client,
@@ -13776,8 +14374,9 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap();
@@ -13829,8 +14428,9 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "pr-update-fixture",
+            token: Some("pr-update-fixture"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap();
@@ -13997,8 +14597,9 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         // The target already exists — an empty directory, which
         // a bare clone would otherwise adopt.
@@ -14030,8 +14631,9 @@ mod tests {
         );
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let err = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap_err();
@@ -14063,8 +14665,9 @@ mod tests {
             FakeHttp::new().with_get(&pr_url, &pr_checkout_json_for("bob/foo", "fix#1", &head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap();
@@ -14082,8 +14685,9 @@ mod tests {
         let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
         let (client, gitea) = pr_clients(&http, &origin.base);
         let auth = GiteaAuth {
-            token: "SECRET",
+            token: Some("SECRET"),
             url: origin.base.as_str(),
+            ssh_key: None,
         };
         let mut wc =
             checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
@@ -20777,19 +21381,6 @@ mod tests {
         assert_eq!(split_scp_like("C:\\repo"), None);
         assert_eq!(split_scp_like("c:\\Users\\repo"), None);
         assert_eq!(split_scp_like("c:repo"), Some(("c", "repo")));
-    }
-
-    #[test]
-    fn bare_host_cases() {
-        assert_eq!(bare_host("ssh://code.opensuse.org"), "code.opensuse.org");
-        assert_eq!(
-            bare_host("ssh://code.opensuse.org:2222"),
-            "code.opensuse.org"
-        );
-        assert_eq!(bare_host("https://src.opensuse.org"), "src.opensuse.org");
-        assert_eq!(bare_host("http://127.0.0.1:3000"), "127.0.0.1");
-        assert_eq!(bare_host("http://::1:3000"), "::1");
-        assert_eq!(bare_host("http://::1"), "::1");
     }
 
     #[test]
