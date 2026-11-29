@@ -3105,7 +3105,7 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 mod tests {
     use super::*;
     use crate::obs::payload::change_devel_command;
-    use crate::obs::{parse_comments, parse_request};
+    use crate::obs::{parse_comments, parse_request, FreshnessOutcome};
     use clap::Parser;
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -4415,6 +4415,7 @@ mod tests {
             id: "123".to_string(),
             superseded: vec!["122".to_string()],
             no_recorded_devel: None,
+            freshness: FreshnessOutcome::SkippedNoClient,
         };
         let value = file_request_json(Some("123"), Some(&filed), &file, &cves, None);
         assert_eq!(value["id"], json!(123));
@@ -4425,6 +4426,7 @@ mod tests {
             id: "123".to_string(),
             superseded: vec![],
             no_recorded_devel: None,
+            freshness: FreshnessOutcome::SkippedNoClient,
         };
         assert_eq!(
             file_request_json(Some("123"), Some(&empty), &file, &cves, None)["superseded"],
@@ -4448,6 +4450,7 @@ mod tests {
             id: "123".to_string(),
             superseded: vec![],
             no_recorded_devel: Some(data),
+            freshness: FreshnessOutcome::SkippedNoClient,
         };
         assert_eq!(
             file_request_json(

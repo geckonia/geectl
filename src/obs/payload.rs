@@ -1659,6 +1659,37 @@ impl NoRecordedDevel {
     }
 }
 
+/// The outcome of the source-freshness check on a filing: the check
+/// ran, the source is not git-backed so there is nothing to check,
+/// or the check was skipped because no Gitea client or token was
+/// available to check with. A skip is reported in the filing
+/// result, not only on the debug channel: a live filing whose
+/// git-backed source could not be freshness-checked says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshnessOutcome {
+    /// The source is git-backed and the OBS side carries the git head.
+    Checked,
+    /// The source meta carries no `<scmsync>`: not git-backed.
+    NotGitBacked,
+    /// The source is git-backed but no Gitea token is configured.
+    SkippedNoToken,
+    /// No Gitea client is wired into the filing path at all.
+    SkippedNoClient,
+}
+
+impl FreshnessOutcome {
+    /// The payload spelling: `checked`, `not_git_backed`,
+    /// `skipped_no_token`, `skipped_no_client`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FreshnessOutcome::Checked => "checked",
+            FreshnessOutcome::NotGitBacked => "not_git_backed",
+            FreshnessOutcome::SkippedNoToken => "skipped_no_token",
+            FreshnessOutcome::SkippedNoClient => "skipped_no_client",
+        }
+    }
+}
+
 /// The result of filing a submit request: the new request id, and
 /// the open submit requests it superseded, in the order they were
 /// superseded. Empty when nothing was open. The scope is the
@@ -1679,6 +1710,8 @@ pub struct FiledRequest {
     /// recorded no devel project. `None` otherwise. New in this release:
     /// downstream struct literals name this field.
     pub no_recorded_devel: Option<NoRecordedDevel>,
+    /// The source-freshness check outcome for this filing.
+    pub freshness: FreshnessOutcome,
 }
 
 /// Quote one word for a shell command: single-quote it, escaping
@@ -2080,7 +2113,7 @@ impl<'a> SrFiling<'a> {
         // live check would refuse -- where both clients are
         // available. The Factory check already ran above, on both
         // paths.
-        self.check_source_freshness(payload)?;
+        let freshness = self.check_source_freshness(payload)?;
         for old_id in extra {
             self.validate_refile_old_id(payload, old_id)?;
         }
@@ -2114,6 +2147,7 @@ impl<'a> SrFiling<'a> {
             id,
             superseded,
             no_recorded_devel,
+            freshness,
         }))
     }
 
@@ -2150,9 +2184,11 @@ impl<'a> SrFiling<'a> {
     /// decides whether a wired reader resolves — and the filing
     /// proceeds exactly as before, like `refuse_when_remote_ahead`
     /// skipping a checkout with no upstream: the comparison cannot
-    /// be made, so it is not made; the debug channel records the
-    /// skip.
-    fn check_source_freshness(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+    /// be made, so it is not made. The outcome — checked, not
+    /// git-backed, or skipped for want of a client or a token —
+    /// rides into the filing result, so a skip is visible there,
+    /// not only on the debug channel.
+    fn check_source_freshness(&self, payload: &SrPayload) -> Result<FreshnessOutcome, GeectlError> {
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
         // Without a reader to resolve — neither an explicit reader
@@ -2164,7 +2200,7 @@ impl<'a> SrFiling<'a> {
             self.debug.emit(&format!(
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for {source}"
             ));
-            return Ok(());
+            return Ok(FreshnessOutcome::SkippedNoClient);
         }
         let meta = self
             .obs
@@ -2175,7 +2211,7 @@ impl<'a> SrFiling<'a> {
             &payload.source_package,
         )?
         else {
-            return Ok(());
+            return Ok(FreshnessOutcome::NotGitBacked);
         };
         // The source is git-backed: only now does the expected head
         // resolve. An explicit reader wins; otherwise the wired
@@ -2193,7 +2229,7 @@ impl<'a> SrFiling<'a> {
             (Some(head), _) => head.expected_head_for_scmsync(&scmsync)?,
             (None, Some(resolver)) => match resolver(&scmsync)? {
                 Some(head) => head,
-                None => return Ok(()),
+                None => return Ok(FreshnessOutcome::SkippedNoToken),
             },
             // Unreachable: the early return above already skipped
             // the check when neither reader is wired in, so the
@@ -2223,7 +2259,7 @@ impl<'a> SrFiling<'a> {
             },
         };
         match parse_obsinfo_commit(&obsinfo) {
-            Some(synced) if synced == expected => Ok(()),
+            Some(synced) if synced == expected => Ok(FreshnessOutcome::Checked),
             Some(synced) => Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -3394,6 +3430,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // The open-request search ran first, then the filing POST.
@@ -3444,6 +3481,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // The devel check read the target meta first, then the
@@ -3485,6 +3523,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -3610,6 +3649,7 @@ mod tests {
                     "openSUSE:Factory",
                     "foo",
                 )),
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -3735,6 +3775,7 @@ mod tests {
                     "openSUSE:Factory",
                     "foo",
                 )),
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -3978,6 +4019,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -4199,6 +4241,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::Checked,
             })
         );
         assert_eq!(http.get_calls().len(), 3);
@@ -4236,6 +4279,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::Checked,
             })
         );
         assert_eq!(
@@ -4284,6 +4328,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::NotGitBacked,
             })
         );
         assert_eq!(http.get_calls().len(), 3);
@@ -4314,6 +4359,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert_eq!(http.get_calls().len(), 1);
@@ -4355,6 +4401,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::NotGitBacked,
             })
         );
         assert!(!resolved.get());
@@ -4423,6 +4470,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
         assert_eq!(http.get_calls().len(), 2);
@@ -4582,6 +4630,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::Checked,
             })
         );
         // Source meta, obsinfo, open-request search — no branch
@@ -4624,6 +4673,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1398492".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // The open-request search ran first, then the filing POST,
@@ -4678,6 +4728,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1398492".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // The search ran against the hop-scoped URL, then the
@@ -4728,6 +4779,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1398492".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // The search ran against the hop-scoped URL, then the
@@ -4789,6 +4841,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // Only the filing POST: nothing was superseded.
@@ -4922,6 +4975,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1397357".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // The old-request read first, then the hop-scoped
@@ -4980,6 +5034,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1397357".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert_eq!(http.post_calls().len(), 2);
@@ -5026,6 +5081,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1397357".to_string(), "1398492".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // Filing POST first, then both supersedes in order — file
@@ -6039,6 +6095,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         let got: Vec<String> = lines.lock().unwrap().clone();
@@ -6082,6 +6139,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1398492".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         let got: Vec<String> = lines.lock().unwrap().clone();
@@ -6119,6 +6177,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec![],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         assert!(lines.lock().unwrap().is_empty());
