@@ -5656,6 +5656,344 @@ fn record_pushed_head(wc: &mut WorkingCopy, head: &str, context: &str) -> Result
 /// the index, so the commit sends them. The changelog gate runs
 /// after the service gate's outputs are staged, on the final
 /// staged state, before the staged changes become a commit. The
+/// The report of a `push`: whether commits went out, the head
+/// that is now the base, and the branch it went to.
+pub struct PushReport {
+    /// Whether the push sent commits: false when the branch was
+    /// already up to date with its upstream.
+    pub pushed: bool,
+    /// The pushed head SHA (the branch head, pushed or already there).
+    pub head: String,
+    /// The pushed local branch.
+    pub branch: String,
+    /// The remote the branch went to.
+    pub remote: String,
+    /// The upstream branch on origin the push went to — usually
+    /// the same as `branch`.
+    pub upstream_branch: String,
+    /// Whether the OBS sync was waited for and matched. False for
+    /// a pull-request checkout, which has no OBS side to sync.
+    pub synced: bool,
+}
+
+/// Refuse a push whose local HEAD is strictly behind its upstream:
+/// the given head is an ancestor of the head the checkout last
+/// synced, so the push would rewind the remote branch and discard
+/// the remote-only commits. The lease cannot guard this: it pins
+/// the remote at the synced head, and the rewind lands exactly
+/// there. A rebase flow never trips this — its rewritten HEAD is
+/// not an ancestor of the upstream. An equal head is up to date,
+/// not behind. The `--is-ancestor` exit status is the verdict; a
+/// non-empty stderr is a real git failure, not a "not an ancestor"
+/// (exit 1 prints nothing).
+fn refuse_when_head_behind_upstream(
+    root: &Path,
+    head: &str,
+    upstream_before: &str,
+) -> Result<(), GeectlError> {
+    if head == upstream_before {
+        return Ok(());
+    }
+    let (is_ancestor, _, stderr) = git_status(
+        root,
+        "merge-base",
+        &["--is-ancestor", head, upstream_before],
+        &[],
+    )?;
+    if !stderr.trim().is_empty() {
+        return Err(git_error("merge-base", stderr.as_bytes()));
+    }
+    if is_ancestor {
+        return Err(GeectlError::new(
+            ErrorKind::WorkingCopyOutdated,
+            format!(
+                "refusing to push: the local HEAD ({}) is behind its upstream: the upstream has commits the checkout does not have; run update first",
+                short_sha(head)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The push preflight: the checks a push refuses on before any
+/// credential is resolved — the checkout must be git-backed and
+/// on a branch. The CLI runs it before resolving the Gitea token,
+/// so a push that cannot run refuses without credentials.
+pub fn push_preflight(wc: &WorkingCopy) -> Result<String, GeectlError> {
+    // A push sends commits to a git remote: an OBS-native checkout
+    // has none, and its changes go out through `commit` instead.
+    if wc.backend != Backend::Git {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "push needs a git-backed working copy: {}/{} is OBS-native; send its changes with commit",
+                wc.project, wc.package
+            ),
+        ));
+    }
+    // Detached HEAD first: no branch to push, and no fetch or
+    // token resolution for a checkout that cannot push.
+    push_branch(wc)
+}
+
+/// Push the working copy's branch to its origin: the leaf that
+/// completes a rebase (`update`, then `resolve`, then `push`). A
+/// rebase rewrites commits the remote already has, so the push
+/// forces — with a lease, never plain `--force`. The lease pins
+/// the remote at the head the checkout last synced, and the push
+/// goes to the upstream branch by name, so the leased ref is the
+/// pushed ref. The behind-upstream refusal, the pre-push gate,
+/// and the push run under the commit lock against the HEAD
+/// resolved there.
+/// The OBS sync is waited for unless the checkout is a
+/// pull-request checkout: a pull-request head has no OBS side to
+/// sync, and a checkout recorded before `scmsync-url` existed is
+/// still OBS/scmsync-backed, so the gate is the pull-request
+/// identity, not the scmsync URL.
+pub fn push(
+    wc: &mut WorkingCopy,
+    client: &ObsClient,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+    dry_run: &DryRun,
+) -> Result<Option<PushReport>, GeectlError> {
+    // The preflight refuses before anything is resolved: an
+    // OBS-native checkout or a detached HEAD needs no token, and
+    // resolving one first would fail those with a credential
+    // error. A pinned checkout has no branch to push to, so it
+    // refuses here too, with the pinned diagnostic instead of
+    // the generic no-upstream error.
+    let branch = push_preflight(wc)?;
+    refuse_pinned(wc, "push", "push there")?;
+    // The client must be the checkout's own instance before the
+    // plan reads the server or the push moves the base.
+    wc.check_apiurl(&client.base)?;
+    if !dry_run.allow(&format!("push working copy {}/{}", wc.project, wc.package)) {
+        record_push_plan(wc, dry_run)?;
+        return Ok(None);
+    }
+    let auth = gitea_auth.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            "a git-backed push needs a Gitea token: the push authenticates with it",
+        )
+    })?;
+    let mut header = String::new();
+    let mut key = String::new();
+    let env = token_env(auth, &mut header, &mut key);
+    // The outdated check: the remote must not have moved since
+    // the checkout last synced it. A rebase rewrites the branch,
+    // so the remote head is never an ancestor of the new HEAD —
+    // the HEAD-based check `commit` uses would refuse every
+    // rebase. The marker is the tracking ref instead: the value
+    // it had before the fetch is the head the checkout last saw,
+    // and a fetch that moves it means the remote gained commits
+    // the checkout does not have.
+    let upstream_before = match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
+        Ok(sha) => sha.trim().to_string(),
+        Err(_) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the working copy has no upstream branch to push to",
+            ));
+        }
+    };
+    git_network(&wc.root, "fetch", &["origin"], &env, auth.ssh_key)?;
+    let upstream_after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
+        .trim()
+        .to_string();
+    if upstream_after != upstream_before {
+        return Err(GeectlError::new(
+            ErrorKind::WorkingCopyOutdated,
+            "the remote has commits the checkout does not have: run update first",
+        ));
+    }
+    refuse_on_conflicts(wc)?;
+    let upstream_branch = upstream_branch(wc)?;
+    let mut head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
+        .trim()
+        .to_string();
+    let mut up_to_date = head == upstream_before;
+    let mut synced = false;
+    if up_to_date && Some(head.as_str()) != wc.base.as_git() {
+        // The push landed on an earlier run but the sync poll
+        // timed out before the base record moved: adopt the head
+        // as the new base instead of reporting the pushed commit
+        // as still-unpushed local work — but only after the OBS
+        // side confirms it synced the head. Adopting on the
+        // timed-out poll alone would mark unsynced content as
+        // the base. The poll waits on the server, so it runs
+        // outside the commit lock; the adoption write re-reads
+        // HEAD under the lock, and a HEAD that moved while the
+        // adoption waited is pushed below instead of adopted over.
+        // The gate is the pull-request identity, not the scmsync
+        // URL: a checkout recorded before `scmsync-url` existed is
+        // still OBS/scmsync-backed, and skipping its poll would
+        // adopt a head the OBS side never synced. A pull-request
+        // checkout has no OBS side to sync, so it adopts without
+        // polling.
+        if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
+            poll_scmsync_head(client, wc, &head)?;
+            synced = true;
+        }
+        let moved = {
+            let _commit_lock = acquire_commit_lock(&wc.root)?;
+            let current = git(&wc.root, "rev-parse", &["HEAD"], &[])?
+                .trim()
+                .to_string();
+            if current == head {
+                record_pushed_head(wc, &head, "the branch is up to date")?;
+                None
+            } else {
+                Some(current)
+            }
+        };
+        if let Some(current) = moved {
+            head = current;
+            up_to_date = false;
+            synced = false;
+        }
+    }
+    if up_to_date {
+        return Ok(Some(PushReport {
+            pushed: false,
+            head,
+            branch,
+            remote: "origin".to_string(),
+            upstream_branch: upstream_branch.clone(),
+            synced,
+        }));
+    }
+    // The lease pins the remote at the head verified above: a
+    // push that lands after the remote moved again fails instead
+    // of clobbering it. A bare `--force-with-lease` after the
+    // fetch would lease against the fetched head and guard only
+    // the fetch-to-push race, not the clobber.
+    let remote_ref = format!("refs/heads/{upstream_branch}");
+    let lease = format!("--force-with-lease={remote_ref}:{upstream_before}");
+    // The behind-upstream refusal, the pre-push gate, and the
+    // push run under the checkout's commit lock against the HEAD
+    // resolved there. A HEAD sampled before the lock and a
+    // refspec pushing mutable HEAD would let a concurrent commit
+    // skip the gate and still be pushed, and a concurrent reset
+    // could rewind past the refusal. The refspec pushes the
+    // resolved SHA, not HEAD, so the lease guards the ref that
+    // is pushed — `push origin HEAD` would push to the
+    // same-named branch instead.
+    let head = {
+        let _commit_lock = acquire_commit_lock(&wc.root)?;
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
+            .trim()
+            .to_string();
+        refuse_when_head_behind_upstream(&wc.root, &head, &upstream_before)?;
+        run_pre_push_gate(&wc.root, wc.base.as_git().unwrap_or(""), &head)?;
+        let refspec = format!("{head}:{remote_ref}");
+        git_network(
+            &wc.root,
+            "push",
+            &["--no-verify", &lease, "origin", &refspec],
+            &env,
+            auth.ssh_key,
+        )?;
+        head
+    };
+    // The push landed; the OBS side picks it up through scmsync.
+    // The gate is the pull-request identity, not the scmsync URL
+    // (see the adoption above): a checkout recorded before
+    // `scmsync-url` existed is still OBS/scmsync-backed, and
+    // skipping its poll would report success without verifying
+    // synchronization. A pull-request checkout has no OBS side, so
+    // it returns once the push lands instead of polling a sync
+    // that never arrives.
+    let synced = if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
+        poll_scmsync_head(client, wc, &head)?;
+        true
+    } else {
+        false
+    };
+    record_pushed_head(wc, &head, "the push landed")?;
+    Ok(Some(PushReport {
+        pushed: true,
+        head,
+        branch,
+        remote: "origin".to_string(),
+        upstream_branch,
+        synced,
+    }))
+}
+
+/// The working copy's branch, with a detached HEAD reported in
+/// push's own words: the detached state is read as a value
+/// (`current_branch_name` returns `None`), not matched out of
+/// `current_branch`'s message, so a reword there cannot leak
+/// "--head" phrasing into push.
+fn push_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
+    match current_branch_name(wc)? {
+        Some(branch) => Ok(branch),
+        None => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "the checkout is on a detached HEAD: check out a branch first",
+        )),
+    }
+}
+
+/// The upstream branch name on origin: the upstream's full name
+/// (`refs/remotes/origin/<branch>`) maps to the remote's branch
+/// of the same name. The push goes to that branch, so the leased
+/// ref is the pushed ref.
+fn upstream_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
+    let upstream_name = match git(
+        &wc.root,
+        "rev-parse",
+        &["--symbolic-full-name", "@{u}"],
+        &[],
+    ) {
+        Ok(name) => name.trim().to_string(),
+        Err(_) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "the working copy has no upstream branch to push to",
+            ));
+        }
+    };
+    upstream_name
+        .strip_prefix("refs/remotes/origin/")
+        .map(str::to_string)
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("the working copy's upstream {upstream_name} is not a branch on origin"),
+            )
+        })
+}
+
+/// The dry-run plan for a push: the branch it would push to its
+/// upstream branch on origin. The plan refuses a push the live
+/// path would refuse (a rebase in progress, conflicts in the
+/// tree, no upstream branch on origin); the upstream SHA is not
+/// named, because the plan does not fetch.
+fn record_push_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlError> {
+    refuse_on_conflicts(wc)?;
+    let branch = push_branch(wc)?;
+    let upstream_branch = upstream_branch(wc)?;
+    // The plan refuses what the live push refuses: HEAD behind
+    // its upstream is readable from the local refs alone, with
+    // no fetch — the same check the live path runs after its
+    // fetch, against the head the checkout last synced.
+    let upstream_before = git(&wc.root, "rev-parse", &["@{u}"], &[])?
+        .trim()
+        .to_string();
+    let head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
+        .trim()
+        .to_string();
+    if head != upstream_before {
+        refuse_when_head_behind_upstream(&wc.root, &head, &upstream_before)?;
+    }
+    dry_run.note(&format!(
+        "would push {branch} to origin/{upstream_branch} (force-with-lease)"
+    ));
+    Ok(())
+}
+
 /// pre-push sanity checks run after the synthesized commit, before
 /// the push: a failed check blocks the push.
 fn commit_git(
