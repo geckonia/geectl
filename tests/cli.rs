@@ -8581,6 +8581,59 @@ fn pull_request_submit_obs_live_aliased_filing_uses_the_flagged_token_on_the_eff
 }
 
 #[test]
+fn pull_request_submit_obs_live_aliased_filing_without_the_alias_token_skips_freshness() {
+    // --instance with no alias token skips the freshness check
+    // instead of failing on the missing token: the filing lands
+    // with freshness skipped_no_token, and no Gitea read happens.
+    let (gitea_addr, gitea_seen) = serve_gitea_branch();
+    let (obs_addr, obs_seen) = serve_obs_aliased_submit(gitea_addr);
+    let dir = TempDir::new();
+    write_instances_config(
+        &dir,
+        &format!("[instances]\nexample = \"http://{obs_addr}\"\n"),
+    );
+    let checkout = obs_submit_checkout(&dir, &format!("http://{obs_addr}"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args([
+            "--live",
+            "--instance",
+            "example",
+            "pull-request",
+            "submit",
+            "--target-project",
+            "home:devel",
+            "--description",
+            "Update foo",
+            "--changes-entry",
+            "- Update to 1.1.",
+        ])
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env_remove("GEECTL_GITEA_TOKEN")
+        .env_remove("GEECTL_GITEA_TOKEN_EXAMPLE")
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .env("GEECTL_OBS_PASSWORD_EXAMPLE", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["reference"], "obs:1400001");
+    assert_eq!(value["freshness"], "skipped_no_token");
+    let gitea_seen = gitea_seen.lock().unwrap();
+    assert!(gitea_seen.is_empty(), "gitea requests: {gitea_seen:?}");
+    let obs_seen = obs_seen.lock().unwrap();
+    assert!(
+        obs_seen.iter().any(|r| r.contains("cmd=create")),
+        "obs requests: {obs_seen:?}"
+    );
+}
+
+#[test]
 fn pull_request_merge_gitea_live_forwards_after_merge() {
     let (gitea_addr, gitea_seen) = serve_gitea_merge_forward();
     let (obs_addr, obs_seen) = serve_obs_gitea_merge_forward(gitea_addr);
