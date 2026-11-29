@@ -2000,10 +2000,10 @@ fn resolve_echoed_rev(
     client: &ObsClient,
     project: &str,
     package: &str,
-    rev_number: &mut String,
+    rev_text: String,
     srcmd5: &str,
-) -> Result<RevisionSpec, GeectlError> {
-    match RevisionSpec::parse(rev_number).map_err(|_| {
+) -> Result<(RevisionSpec, String), GeectlError> {
+    match RevisionSpec::parse(&rev_text).map_err(|_| {
         GeectlError::new(
             ErrorKind::ServerError,
             format!("the server returned an invalid revision for {project}/{package}"),
@@ -2019,10 +2019,9 @@ fn resolve_echoed_rev(
                     ),
                 ));
             }
-            *rev_number = rev.to_string();
-            Ok(RevisionSpec::Rev(rev))
+            Ok((RevisionSpec::Rev(rev), rev.to_string()))
         }
-        spec => Ok(spec),
+        spec => Ok((spec, rev_text)),
     }
 }
 
@@ -2049,8 +2048,8 @@ fn checkout_file_plan(
     package: &str,
     rev: Option<&RevisionSpec>,
 ) -> Result<(String, String, Vec<CheckoutFile>), GeectlError> {
-    let (listing, (rev_number, _, srcmd5)) = client.directory_listing_rev(project, package, rev)?;
-    let rev_number = rev_number.ok_or_else(|| {
+    let (listing, (rev_text, _, srcmd5)) = client.directory_listing_rev(project, package, rev)?;
+    let rev_text = rev_text.ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ServerError,
             format!("the server did not return a revision for {project}/{package}"),
@@ -2062,8 +2061,7 @@ fn checkout_file_plan(
             format!("the server did not return a source md5 for {project}/{package}"),
         )
     })?;
-    let mut rev_number = rev_number;
-    let own_pin = resolve_echoed_rev(client, project, package, &mut rev_number, &srcmd5)?;
+    let (own_pin, rev_number) = resolve_echoed_rev(client, project, package, rev_text, &srcmd5)?;
     // The levels, outermost first: the own listing, then each
     // link target's listing in turn.
     let mut levels: Vec<(String, String, DirectoryListing, RevisionSpec)> =
@@ -5558,9 +5556,9 @@ fn record_update_plan(
                 Some(rev) => Some(RevisionSpec::parse(rev)?),
                 None => None,
             };
-            let (listing, (rev_number, _, srcmd5)) =
+            let (listing, (rev_text, _, srcmd5)) =
                 client.directory_listing_rev(&wc.project, &wc.package, spec.as_ref())?;
-            let rev_number = rev_number.ok_or_else(|| {
+            let rev_text = rev_text.ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::ServerError,
                     format!(
@@ -5578,8 +5576,8 @@ fn record_update_plan(
                     ),
                 )
             })?;
-            let mut rev_number = rev_number;
-            resolve_echoed_rev(client, &wc.project, &wc.package, &mut rev_number, &srcmd5)?;
+            let (_, rev_number) =
+                resolve_echoed_rev(client, &wc.project, &wc.package, rev_text, &srcmd5)?;
             dry_run.note(&format!(
                 "would update {}/{} to revision {} ({})",
                 wc.project, wc.package, rev_number, srcmd5
@@ -6015,9 +6013,9 @@ fn update_obs(
         Some(rev) => Some(RevisionSpec::parse(rev)?),
         None => None,
     };
-    let (listing, (rev_number, _, srcmd5)) =
+    let (listing, (rev_text, _, srcmd5)) =
         client.directory_listing_rev(&wc.project, &wc.package, spec.as_ref())?;
-    let rev_number = rev_number.ok_or_else(|| {
+    let rev_text = rev_text.ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ServerError,
             format!(
@@ -6035,8 +6033,8 @@ fn update_obs(
             ),
         )
     })?;
-    let mut rev_number = rev_number;
-    let pinned = resolve_echoed_rev(client, &wc.project, &wc.package, &mut rev_number, &srcmd5)?;
+    let (pinned, rev_number) =
+        resolve_echoed_rev(client, &wc.project, &wc.package, rev_text, &srcmd5)?;
     if wc.base.as_obs() == Some((rev_number.as_str(), srcmd5.as_str())) {
         return Ok(UpdateReport {
             updated: false,
@@ -8452,7 +8450,7 @@ mod tests {
 
     #[test]
     fn checkout_with_an_md5_revision_records_the_numeric_revision_as_the_base() {
-        // The checkout resolves the echoed md5 to the numeric revision it names.
+        // The base records the numeric revision, not the md5: later updates compare the recorded rev textually.
         let listing = format!(
             "<directory name=\"foo\" rev=\"{SRCMD5_1}\" srcmd5=\"{SRCMD5_1}\">\
             <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
@@ -10079,7 +10077,7 @@ mod tests {
 
     #[test]
     fn update_to_an_md5_revision_records_the_numeric_revision_as_the_base() {
-        // The update resolves the echoed md5 to the numeric revision it names.
+        // The new base records the numeric revision, not the md5.
         let listing = format!(
             "<directory name=\"foo\" rev=\"{SRCMD5_2}\" srcmd5=\"{SRCMD5_2}\">\
             <entry md5=\"d3fed47ff119d916236560718c57971c\" mtime=\"1282047303\" name=\"foo.spec\" size=\"13\" />\
@@ -10224,8 +10222,27 @@ mod tests {
     }
 
     #[test]
+    fn resolve_echoed_rev_refuses_when_the_history_md5_differs_from_the_listing() {
+        // The history entry for the echoed md5 carries another srcmd5
+        // than the listing: the resolve fails closed instead of
+        // recording a base the two disagree on.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_history",
+            "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = resolve_echoed_rev(&client, "home:alice", "foo", SRCMD5_1.to_string(), SRCMD5_2)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("carries source md5"),
+            "error: {err}"
+        );
+    }
+
+    #[test]
     fn update_dry_run_plan_names_the_numeric_revision_for_an_md5_target() {
-        // The plan names the numeric revision the md5 target resolves to.
+        // The plan shows the revision the update would record, not the md5 the user typed.
         let listing = format!(
             "<directory name=\"foo\" rev=\"{SRCMD5_2}\" srcmd5=\"{SRCMD5_2}\">\
             <entry md5=\"d3fed47ff119d916236560718c57971c\" mtime=\"1282047303\" name=\"foo.spec\" size=\"13\" />\
