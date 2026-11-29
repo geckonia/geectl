@@ -123,12 +123,18 @@ fn git_pr_origin(dir: &Path) -> PrOrigin {
     );
     write_file(&work, "foo.spec", "Name: foo\n");
     git(&work, &["add", "-A"]);
-    git(&work, &["commit", "--quiet", "-m", "initial"]);
+    git(
+        &work,
+        &["commit", "--quiet", "--no-verify", "-m", "initial"],
+    );
     git(&work, &["push", "--quiet", "origin", "main"]);
     git(&work, &["checkout", "-b", "feature"]);
     write_file(&work, "feature.txt", "feature\n");
     git(&work, &["add", "-A"]);
-    git(&work, &["commit", "--quiet", "-m", "feature"]);
+    git(
+        &work,
+        &["commit", "--quiet", "--no-verify", "-m", "feature"],
+    );
     git(&work, &["push", "--quiet", "origin", "feature"]);
     let head = git_out(&work, &["rev-parse", "HEAD"]);
     PrOrigin { head }

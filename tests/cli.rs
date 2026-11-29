@@ -9461,6 +9461,7 @@ fn obs_submit_checkout(dir: &TempDir, apiurl: &str) -> std::path::PathBuf {
         &[
             "commit",
             "--quiet",
+            "--no-verify",
             "-m",
             "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ],
@@ -9493,7 +9494,10 @@ fn git_submit_checkout(dir: &TempDir) -> std::path::PathBuf {
     );
     std::fs::write(checkout.join("foo.spec"), "Name: foo\n").unwrap();
     git_in(&checkout, &["add", "-A"]);
-    git_in(&checkout, &["commit", "--quiet", "-m", "initial"]);
+    git_in(
+        &checkout,
+        &["commit", "--quiet", "--no-verify", "-m", "initial"],
+    );
     let head = String::from_utf8(
         Command::new("git")
             .current_dir(&checkout)
@@ -13990,7 +13994,7 @@ fn bump_version_service_verification_is_per_service() {
             "git add: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let out = git_wt(&["commit", "--quiet", "-m", "fixture _service"]);
+        let out = git_wt(&["commit", "--quiet", "--no-verify", "-m", "fixture _service"]);
         assert!(
             out.status.success(),
             "git commit: {}",
@@ -14095,6 +14099,7 @@ fn obs_native_checkout(dir: &TempDir) -> std::path::PathBuf {
         &[
             "commit",
             "--quiet",
+            "--no-verify",
             "-m",
             "geectl base 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ],
