@@ -515,13 +515,14 @@ fn checkout_pr_with_instance_authenticates_the_clone_as_the_alias() {
     );
 }
 
-/// Under `--instance`, an existing leaf resolves the Gitea token
-/// strictly from the flagged alias's variables: a plain token set
-/// in the environment is never borrowed. `checkout --live` reaches
-/// `gitea_auth` before any network, so the refusal names the alias
-/// variables with no server behind it.
+/// Under `--instance`, a checkout without an alias token
+/// proceeds without one: a plain token set in the environment is
+/// never borrowed, and the missing alias token is not a refusal —
+/// the clone runs anonymously. With no server behind the alias
+/// URL the checkout fails on the network, never on the
+/// credential.
 #[test]
-fn checkout_with_instance_needs_the_alias_token() {
+fn checkout_with_instance_proceeds_without_the_alias_token() {
     let dir = TempDir::new();
     let home = dir.0.join("home");
     let work = dir.0.join("work");
@@ -553,21 +554,22 @@ fn checkout_with_instance_needs_the_alias_token() {
         !out.status.success(),
         "checkout succeeded without an alias token"
     );
-    assert_eq!(
+    // Not a config error, and no refusal naming the alias token
+    // variables: the missing token is not what fails the checkout.
+    assert_ne!(
         out.status.code(),
         Some(9),
         "exit code: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("no Gitea token configured for instance"),
-        "output: {combined}"
+        !String::from_utf8_lossy(&out.stderr).contains("GEECTL_GITEA_TOKEN_FOO"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        combined.contains("GEECTL_GITEA_TOKEN_FOO"),
-        "output: {combined}"
+        !String::from_utf8_lossy(&out.stderr).contains("plain-token"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

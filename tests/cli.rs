@@ -966,11 +966,10 @@ fn debug_config_line_reports_alias_credentials() {
 #[test]
 fn debug_config_line_reports_the_flagged_obs_auth() {
     // With `--instance`, the debug config line resolves OBS auth
-    // with the same strict resolver as `config show`: alias-only
-    // credentials read as `basic` for the flagged host, not `none`.
-    // The Gitea host stays the effective one; the Gitea side reads
-    // `error` here because no alias token is set and the strict
-    // resolver requires one.
+    // with the same per-instance resolver as `config show`:
+    // alias-only credentials read as `basic` for the flagged host,
+    // not `none`. The Gitea host stays the effective one; the
+    // Gitea side reads `none` here because no alias token is set.
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
     let out = geectl_isolated(&dir)
@@ -982,7 +981,7 @@ fn debug_config_line_reports_the_flagged_obs_auth() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(
-        "config: obs api.example.org (auth: basic), gitea src.opensuse.org (auth: error)"
+        "config: obs api.example.org (auth: basic), gitea src.opensuse.org (auth: none)"
     ));
     assert!(!stderr.contains("alias-secret"));
 }
@@ -14080,10 +14079,11 @@ fn instance_flag_selects_the_gitea_account_not_the_host_in_config_show() {
 #[test]
 fn config_show_with_instance_never_borrows_the_plain_obs_credentials() {
     // The flagged alias names the default OBS URL, so a lenient
-    // per-URL status would match the plain credentials. The strict
-    // per-instance path reports the flagged alias as an error
-    // instead, naming its own variables — and no plain credential
-    // value leaks into the output.
+    // per-URL status would match the plain credentials. The
+    // per-instance path reports the flagged alias as not configured
+    // instead — it reads only the alias's own variables, never the
+    // plain ones — and no plain credential value leaks into the
+    // output.
     let dir = TempDir::new();
     write_instances_config(
         &dir,
@@ -14102,15 +14102,7 @@ fn config_show_with_instance_never_borrows_the_plain_obs_credentials() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(value["obs_auth"]["status"], "error");
-    assert!(
-        value["obs_auth"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("GEECTL_OBS_USERNAME_EXAMPLE"),
-        "obs_auth: {}",
-        value["obs_auth"]
-    );
+    assert_eq!(value["obs_auth"]["status"], "not_configured");
     assert!(!stdout.contains("plain-user"));
     assert!(!stdout.contains("plain-secret"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("plain-secret"));

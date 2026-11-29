@@ -1492,6 +1492,10 @@ impl<'a> GiteaClient<'a> {
     /// default token must never serve an aliased operation. The flag
     /// selects the account, never the host: the alias's URL is the
     /// OBS host in the dual-host world, never the Gitea base.
+    /// An alias with no token variables reads as no token, like the
+    /// no-flag path when nothing is configured — the freshness check
+    /// is off, not an error. A set-but-misconfigured alias token
+    /// still fails closed.
     /// Without it, the effective URL with the per-URL resolution.
     pub fn try_from_config_for(
         http: &'a dyn HttpClient,
@@ -1511,7 +1515,15 @@ impl<'a> GiteaClient<'a> {
         // performs. With `--instance` the flag selects the account:
         // strictly the alias's own token variables.
         let credentials = match instance {
-            Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, &file_config.instances)?,
+            Some(alias) => {
+                match EnvGiteaAuth::credentials_for_instance_optional(
+                    alias,
+                    &file_config.instances,
+                )? {
+                    Some(credentials) => credentials,
+                    None => Credentials::None,
+                }
+            }
             None => EnvGiteaAuth::credentials_for_url(&base, &base, &file_config.instances)?,
         };
         if matches!(credentials, Credentials::None) {
@@ -1533,7 +1545,7 @@ impl<'a> GiteaClient<'a> {
     /// token is configured: the freshness check is off without a
     /// reader. With `--instance`, strictly the flagged alias's
     /// token variables (see [`Self::try_from_config_for`]) — a missing
-    /// alias token fails the call instead of borrowing the plain
+    /// alias token reads as no token instead of borrowing the plain
     /// token, so an aliased filing resolves its head as the alias.
     pub fn scm_head_resolver(
         http: &'a dyn HttpClient,

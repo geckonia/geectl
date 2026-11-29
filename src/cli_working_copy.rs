@@ -114,8 +114,8 @@ struct GiteaCredentials {
 
 /// The Gitea credentials for the configured instance. `None` when
 /// neither a token nor a key is configured: a public git-backed
-/// checkout needs neither, and the push is what fails closed
-/// without a token. The URL scopes the token (see
+/// checkout needs neither, and the push is what fails closed with
+/// neither configured. The URL scopes the token (see
 /// `working_copy::GiteaAuth`): git only sends it to that
 /// instance. The URL is the effective Gitea URL, not the flagged
 /// alias's URL: the working-copy leaves are dual-backend — the
@@ -123,14 +123,17 @@ struct GiteaCredentials {
 /// lives on the Gitea host — so the alias URL as the base would
 /// scope the token to the OBS host and withhold the SSH key from
 /// the real origin. With `--instance`, strictly the flagged
-/// alias's variables (see `resolve_gitea_for_instance`), like the
-/// Gitea client — the clone authenticates as the same alias the
-/// API calls use, and a missing alias token fails the call instead
-/// of borrowing the plain token or cloning anonymously. The key
-/// follows the same instance (see `gitea_ssh_key_path`), but it is
-/// additive only: it authenticates the git transport, it does not
-/// replace the token, so an alias with a key but no token still
-/// fails on the missing token before the key is ever consulted.
+/// alias's variables (see `resolve_gitea_for_instance_optional`),
+/// like the Gitea client — the clone authenticates as the same
+/// alias the API calls use, and a missing alias token reads as no
+/// token instead of borrowing the plain token or cloning
+/// anonymously. The key follows the same instance (see
+/// `gitea_ssh_key_path`), and it is additive only: it
+/// authenticates the git transport, it does not replace the token,
+/// so an alias with a key but no token yields a key-only
+/// credential — the push authenticates with the key, while an
+/// `http(s)` origin still needs a token (see the commit gate in
+/// `working_copy`).
 fn gitea_auth(
     endpoints: &Endpoints,
     instance: Option<&str>,
@@ -141,10 +144,12 @@ fn gitea_auth(
         .clone()
         .unwrap_or_else(|| DEFAULT_GITEA_URL.to_string());
     let token = match instance {
-        Some(alias) => match EnvGiteaAuth::credentials_for_instance(alias, &endpoints.instances)? {
-            Credentials::Bearer { token } => Some(token),
-            _ => None,
-        },
+        Some(alias) => {
+            match EnvGiteaAuth::credentials_for_instance_optional(alias, &endpoints.instances)? {
+                Some(Credentials::Bearer { token }) => Some(token),
+                _ => None,
+            }
+        }
         None => match EnvGiteaAuth::credentials_for_url(&url, &url, &endpoints.instances)? {
             Credentials::Bearer { token } => Some(token),
             _ => None,

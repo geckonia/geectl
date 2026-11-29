@@ -211,17 +211,19 @@ fn startup_line(argv: &[String]) -> String {
 /// resolution (alias, else plain for the default), strictly the
 /// flagged alias's variables with `--instance` — the same resolver
 /// [`obs_auth_status`] uses for `config show`, so the debug line
-/// never reports `none` for an alias-only setup while every
-/// command authenticates fine. `basic`, `bearer`, `ssh`, `none`,
-/// or `error`. Never a username, never a value — the channel is
-/// stricter than `config show`.
+/// reports what the commands would actually use: an alias-only
+/// setup reads as its kind, an alias with no credentials reads as
+/// `none`, a misconfiguration reads as `error`. `basic`, `bearer`,
+/// `ssh`, `none`, or `error`. Never a username, never a value —
+/// the channel is stricter than `config show`.
 fn obs_auth_kind(
     url: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> &'static str {
     let resolved = match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance(alias, instances),
+        Some(alias) => EnvObsAuth::credentials_for_instance_optional(alias, instances)
+            .map(|creds| creds.unwrap_or(Credentials::None)),
         None => EnvObsAuth::credentials_for_url(url, url, instances),
     };
     match resolved {
@@ -241,16 +243,18 @@ fn obs_auth_kind(
 /// when `gitea_url` is named in `[instances]`, the plain variables
 /// otherwise — so an alias-only setup does not read as
 /// unauthenticated here. With `--instance`, strictly the flagged
-/// alias's variables (see `resolve_gitea_for_instance`); the key
-/// follows the same instance, the alias variable winning when set,
-/// else the plain key.
+/// alias's variables (see `resolve_gitea_for_instance_optional`):
+/// an alias with no token reads as `none`, a misconfiguration as
+/// `error`. The key follows the same instance, the alias variable
+/// winning when set, else the plain key.
 fn gitea_auth_kind(
     gitea_url: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> &'static str {
     let bearer = match instance {
-        Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, instances),
+        Some(alias) => EnvGiteaAuth::credentials_for_instance_optional(alias, instances)
+            .map(|creds| creds.unwrap_or(Credentials::None)),
         None => EnvGiteaAuth::credentials_for_url(gitea_url, gitea_url, instances),
     };
     let key = match instance {
@@ -378,12 +382,13 @@ fn config_show_payload(
     // alias's variables when the URL is named in `[instances]`,
     // the plain variables otherwise — not the plain-only status.
     // With `--instance`, strictly the flagged alias's variables
-    // (see `resolve_gitea_for_instance`).
+    // (see `resolve_gitea_for_instance_optional`): an alias with
+    // no token reads as not configured.
     let gitea_auth = match instance {
-        Some(alias) => credentials_status(EnvGiteaAuth::credentials_for_instance(
-            alias,
-            &effective.config.instances,
-        )),
+        Some(alias) => credentials_status(
+            EnvGiteaAuth::credentials_for_instance_optional(alias, &effective.config.instances)
+                .map(|creds| creds.unwrap_or(Credentials::None)),
+        ),
         None => credentials_status(EnvGiteaAuth::credentials_for_url(
             &gitea_url,
             &gitea_url,
@@ -433,18 +438,20 @@ fn config_show_payload(
 }
 
 /// The OBS credential status for one URL: with `--instance`,
-/// strictly the flagged alias's variables; without it, the
-/// matching instance alias's variables win, else the plain
-/// variables when it is the configured default — so `config show`
-/// reports what the commands would actually use, instead of the
-/// plain variables only.
+/// strictly the flagged alias's variables — an alias with no
+/// credentials reads as not configured, a misconfiguration as
+/// `error`; without it, the matching instance alias's variables
+/// win, else the plain variables when it is the configured default
+/// — so `config show` reports what the commands would actually
+/// use, instead of the plain variables only.
 fn obs_auth_status(
     url: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> serde_json::Value {
     credentials_status(match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance(alias, instances),
+        Some(alias) => EnvObsAuth::credentials_for_instance_optional(alias, instances)
+            .map(|creds| creds.unwrap_or(Credentials::None)),
         None => EnvObsAuth::credentials_for_url(url, url, instances),
     })
 }
