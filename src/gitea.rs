@@ -1504,6 +1504,14 @@ impl<'a> GiteaClient<'a> {
         })
     }
 
+    /// True when a Gitea token is configured. Reads whose 404 is
+    /// meaningful only when authenticated (the fork existence
+    /// check in cleanup-forks: an anonymous read 404s for a
+    /// private fork too) check this first.
+    pub(crate) fn has_auth(&self) -> bool {
+        matches!(self.credentials, Credentials::Bearer { .. })
+    }
+
     /// Build a client for `base` with the credentials resolved for
     /// that URL: the matching alias's variables from the config
     /// file's `[instances]` table, the plain variables for the
@@ -4597,7 +4605,10 @@ impl<'a> GiteaClient<'a> {
     /// The fork check and delete for a project whose marker parsed
     /// and names this project: a live fork is kept, a gone fork is
     /// cleaned up, a project fork is reported (it has no single home
-    /// package to delete).
+    /// package to delete). A 404 counts as gone only on an
+    /// authenticated read — an anonymous read 404s for a private
+    /// fork too, so without a token the check fails instead of
+    /// deleting a fork that may still be live.
     fn cleanup_fork_marker(
         &self,
         obs: &ObsClient,
@@ -4605,16 +4616,28 @@ impl<'a> GiteaClient<'a> {
         marker: &BranchMarker,
         dry_run: &DryRun,
     ) -> CleanupForkOutcome {
+        // A 404 means "gone" only on an authenticated read: an
+        // anonymous read 404s for a private fork too, so without a
+        // token the check reports failed instead of cleaning up a
+        // fork that may still be live.
         if marker.target_package == "_project" {
             return match self.repo_get(&marker.fork_owner, &marker.fork_repo) {
                 Ok(_) => CleanupForkOutcome::ProjectFork {
                     fork: marker.fork(),
                     fork_obsolete: false,
                 },
-                Err(err) if err.kind() == ErrorKind::NotFound => CleanupForkOutcome::ProjectFork {
-                    fork: marker.fork(),
-                    fork_obsolete: true,
-                },
+                Err(err) if err.kind() == ErrorKind::NotFound && self.has_auth() => {
+                    CleanupForkOutcome::ProjectFork {
+                        fork: marker.fork(),
+                        fork_obsolete: true,
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    CleanupForkOutcome::ForkCheckFailed {
+                        reason: "cannot tell whether the fork exists without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private fork too"
+                            .to_string(),
+                    }
+                }
                 Err(err) => CleanupForkOutcome::ForkCheckFailed {
                     reason: err.to_string(),
                 },
@@ -4624,12 +4647,18 @@ impl<'a> GiteaClient<'a> {
             Ok(_) => CleanupForkOutcome::Live {
                 fork: marker.fork(),
             },
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.kind() == ErrorKind::NotFound && self.has_auth() => {
                 let (package, project_step) =
                     obs.delete_branch_home(project, &marker.target_package, dry_run);
                 CleanupForkOutcome::Deleted {
                     package,
                     project: project_step,
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                CleanupForkOutcome::ForkCheckFailed {
+                    reason: "cannot tell whether the fork exists without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private fork too"
+                        .to_string(),
                 }
             }
             Err(err) => CleanupForkOutcome::ForkCheckFailed {
@@ -16112,6 +16141,54 @@ mod tests {
             deleted[1].0,
             "https://api.opensuse.org/source/home:scarabeus_iv:branches:games"
         );
+    }
+
+    #[test]
+    fn cleanup_forks_without_a_token_never_deletes_on_an_anonymous_404() {
+        // A planning client reads anonymously: a 404 there cannot
+        // tell a deleted fork from a private one, so the entry
+        // reports the check failed and nothing is deleted.
+        let gitea_http = FakeHttp::new()
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/fbui/descent3",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/adamm/gsl",
+                &repo_json_branch("adamm", "gsl", Some(("pool", "gsl")), "factory", false),
+            );
+        let obs_http = FakeHttp::new()
+            .with_get(CLEANUP_LIST_URL, &cleanup_list_body())
+            .with_get(
+                &cleanup_fork_meta_url(CLEANUP_GAMES_PROJECT),
+                &branch_project_meta(
+                    CLEANUP_GAMES_PROJECT,
+                    &cleanup_fork_description(CLEANUP_GAMES_MARKER),
+                ),
+            )
+            .with_get(
+                &cleanup_fork_meta_url(CLEANUP_SCIENCE_PROJECT),
+                &branch_project_meta(
+                    CLEANUP_SCIENCE_PROJECT,
+                    &cleanup_fork_description(CLEANUP_SCIENCE_MARKER),
+                ),
+            );
+        let planning = GiteaClient::with_base_planning(&gitea_http, BASE).unwrap();
+        let result = planning
+            .cleanup_forks(&obs_client(&obs_http), None, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(result.projects.len(), 2);
+        assert!(matches!(
+            result.projects[0].outcome,
+            CleanupForkOutcome::ForkCheckFailed { .. }
+        ));
+        assert_eq!(
+            result.projects[1].outcome,
+            CleanupForkOutcome::Live {
+                fork: "adamm/gsl#factory".to_string(),
+            }
+        );
+        assert!(obs_http.delete_calls().is_empty());
     }
 
     #[test]
