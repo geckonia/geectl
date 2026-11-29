@@ -1717,6 +1717,61 @@ mod tests {
     }
 
     #[test]
+    fn push_result_live_carries_the_pushed_head() {
+        let wc = wc();
+        let report = PushReport {
+            pushed: true,
+            head: "abc123".to_string(),
+            branch: "feat".to_string(),
+            remote: "origin".to_string(),
+            upstream_branch: "main".to_string(),
+            synced: true,
+        };
+        let (payload, text) = push_result(&wc, Some(&report), false, None);
+        assert_eq!(payload["pushed"], json!(true));
+        assert_eq!(payload["head"], json!("abc123"));
+        assert_eq!(payload["branch"], json!("feat"));
+        assert_eq!(payload["remote"], json!("origin"));
+        assert_eq!(payload["upstream_branch"], json!("main"));
+        assert_eq!(payload["synced"], json!(true));
+        assert!(text.contains("pushed abc123 to origin/main"));
+    }
+
+    #[test]
+    fn push_result_up_to_date_names_the_upstream() {
+        let wc = wc();
+        let report = PushReport {
+            pushed: false,
+            head: "abc123".to_string(),
+            branch: "feat".to_string(),
+            remote: "origin".to_string(),
+            upstream_branch: "main".to_string(),
+            synced: false,
+        };
+        let (_, text) = push_result(&wc, Some(&report), false, None);
+        assert!(text.contains("already up to date on origin/main"));
+    }
+
+    #[test]
+    fn push_result_dry_run_carries_the_plan() {
+        let wc = wc();
+        let plan = vec!["would push home:alice/foo".to_string()];
+        let (payload, text) = push_result(&wc, None, true, Some(plan));
+        assert_eq!(payload["project"], json!("home:alice"));
+        assert_eq!(payload["package"], json!("foo"));
+        assert!(text.contains("dry-run: would push home:alice/foo"));
+    }
+
+    #[test]
+    fn resolve_result_names_an_adopted_parked_target() {
+        let (_, text) = resolve_result(&wc(), Some(&[]), true, false, None);
+        assert!(text.contains("adopted the parked update target in home:alice/foo"));
+        let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), true, false, None);
+        assert!(text
+            .contains("resolved foo.spec in home:alice/foo and adopted the parked update target"));
+    }
+
+    #[test]
     fn resolve_result_names_the_resolved_files() {
         let (_, text) = resolve_result(&wc(), Some(&["foo.spec".to_string()]), false, false, None);
         assert!(text.contains("resolved foo.spec in home:alice/foo"));
