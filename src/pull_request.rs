@@ -5725,6 +5725,21 @@ mod tests {
     }
 
     #[test]
+    fn comment_obs_blank_body_fails_before_any_read() {
+        // A whitespace-only body fails like an empty one, before
+        // the baseline read: no network read runs for a comment
+        // that says nothing.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .comment(&obs_ref(), "   ", None, &DryRun::new(false))
+            .expect_err("a blank comment must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn comment_obs_bad_parent_fails_before_any_read() {
         // A malformed parent fails in validation, before the
         // baseline read: no network read runs for a reply that
@@ -5871,6 +5886,20 @@ mod tests {
         let err = act_client(None, Some(&gitea))
             .comment(&gitea_ref(), "", None, &DryRun::new(false))
             .expect_err("an empty comment must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn comment_gitea_blank_body_fails_before_any_post() {
+        // A whitespace-only body fails like an empty one, before
+        // the post: no network call runs for a comment that says
+        // nothing.
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .comment(&gitea_ref(), "  \n\t ", None, &DryRun::new(false))
+            .expect_err("a blank comment must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
     }
