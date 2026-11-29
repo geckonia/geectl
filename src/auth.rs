@@ -864,6 +864,56 @@ pub fn resolve_obs_for_instance(
     }
 }
 
+/// Resolve OBS credentials strictly for one named instance,
+/// when the alias carries credentials at all — the optional
+/// form of [`resolve_obs_for_instance`]. `None` when no alias
+/// credential variable is set: a status display reads the alias
+/// as unconfigured, like the no-flag path when nothing is
+/// configured at all. A set-but-misconfigured alias still fails
+/// closed, and an unknown alias fails naming the known aliases.
+pub fn resolve_obs_for_instance_optional(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<Credentials>, GeectlError> {
+    let _ = url_for_alias(instances, alias)?;
+    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+        obs_alias_vars(alias);
+    if vars(&username_var).is_none()
+        && vars(&password_var).is_none()
+        && vars(&password_file_var).is_none()
+        && vars(&apikey_var).is_none()
+        && vars(&apikey_file_var).is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(resolve_obs_for_instance(
+        alias, instances, vars, read_file,
+    )?))
+}
+
+/// Whether any credential variable is set for one named instance —
+/// the `--instance` presence check. "Set" means exactly what the
+/// resolver means by it: the variable is present in the lookup,
+/// whatever its value. Nothing set at all reads as absent; any one
+/// variable set reads as present, and resolution then decides
+/// whether the set is well-formed — so a missing credential and a
+/// half-set one differ here, without touching the resolver.
+pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
+    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+        obs_alias_vars(alias);
+    [
+        username_var,
+        password_var,
+        password_file_var,
+        apikey_var,
+        apikey_file_var,
+    ]
+    .iter()
+    .any(|name| vars(name).is_some())
+}
+
 /// Resolve OBS credentials — an API token (Bearer) or a
 /// username/password pair (Basic) — for one API URL.
 ///
@@ -940,6 +990,33 @@ pub fn resolve_obs_for_url(
         vars,
         read_file,
     )
+}
+
+/// One mode-independent credential resolver for a call: the single
+/// rule every command group resolves through, so a dry run and a
+/// live run resolve the same environment the same way.
+///
+/// With `--instance`, strictly the flagged alias's own variables
+/// (see [`resolve_obs_for_instance`]): a missing credential fails
+/// closed. Without it, the per-URL resolution (see
+/// [`resolve_obs_for_url`]): the matching alias's variables when
+/// one matches, else the plain variables for the call's URL —
+/// `url` is both the call URL and its own default here, so the
+/// plain variables belong to it. Absent credentials resolve to
+/// [`Credentials::None`]; half-configured, conflicting, or
+/// malformed credentials are a `ConfigError` — in every mode, so
+/// no group needs its own dry-run leniency branch.
+pub fn resolve_for_call(
+    url: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Credentials, GeectlError> {
+    match instance {
+        Some(alias) => resolve_obs_for_instance(alias, instances, vars, read_file),
+        None => resolve_obs_for_url(url, url, instances, vars, read_file),
+    }
 }
 
 /// The fallback when neither alias nor plain variables apply to
@@ -1125,9 +1202,10 @@ pub fn gitea_alias_vars(alias: &str) -> (String, String) {
 /// `ConfigError` naming the variables to set — it fails closed
 /// even when nothing is configured anywhere, unlike
 /// [`resolve_gitea_bearer_for_url`], which returns
-/// [`Credentials::None`] in that case. The alias's URL is not
-/// used: the flag selects the account, not the host — the Gitea
-/// host stays the configured one.
+/// [`Credentials::None`] in that case. This resolves only the
+/// token: the flag selects the account, never the host — the
+/// caller pairs the token with the effective Gitea URL (see
+/// [`crate::config::gitea_base_url`]), not the alias's URL.
 pub fn resolve_gitea_for_instance(
     alias: &str,
     instances: &[(String, String)],
@@ -1145,6 +1223,29 @@ pub fn resolve_gitea_for_instance(
         )),
         creds => Ok(creds),
     }
+}
+
+/// Resolve Gitea credentials strictly for one named instance,
+/// when the alias carries a token at all — the optional-token
+/// form of [`resolve_gitea_for_instance`]. `None` when neither
+/// alias token variable is set: a public operation proceeds
+/// without one, like the no-flag path when nothing is configured
+/// at all. A set-but-misconfigured alias token still fails
+/// closed, and an unknown alias fails naming the known aliases.
+pub fn resolve_gitea_for_instance_optional(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    read_file: FileReader<'_>,
+) -> Result<Option<Credentials>, GeectlError> {
+    let _ = url_for_alias(instances, alias)?;
+    let (token_var, token_file_var) = gitea_alias_vars(alias);
+    if vars(&token_var).is_none() && vars(&token_file_var).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(resolve_gitea_for_instance(
+        alias, instances, vars, read_file,
+    )?))
 }
 
 /// Resolve the Gitea API token for one Gitea URL.
@@ -1252,21 +1353,27 @@ fn resolve_gitea_unmatched_url(
 /// public key passed as a private key, is a misconfiguration, not a
 /// key. The key authenticates git operations only; the HTTP client
 /// refuses it.
-pub fn resolve_gitea_ssh_key(
-    vars: VarLookup<'_>,
+/// The SSH key variable for one instance alias: the alias as
+/// written in the config, uppercased (env vars are conventionally
+/// uppercase).
+pub fn gitea_ssh_key_alias_vars(alias: &str) -> String {
+    format!("{GITEA_SSH_KEY_VAR}_{}", alias.to_ascii_uppercase())
+}
+
+/// Validate one SSH key file and return it as a credential: the
+/// file must be a regular file no other user can read, holding a
+/// PEM private-key block.
+fn validate_gitea_ssh_key(
+    path: &Path,
     open_file: SecretFileOpener<'_>,
 ) -> Result<Credentials, GeectlError> {
-    let Some(path) = vars(GITEA_SSH_KEY_VAR) else {
-        return Ok(Credentials::None);
-    };
-    let path = PathBuf::from(path);
     // One open for the mode and the content: the mode is of the file
     // that was opened, so the type and permission checks and the read
     // are on the same file — no second path resolution in between.
     // A key other users can read is a misconfiguration, and it should
     // not even be read — hence the permission check before the PEM
     // validation below.
-    let (mode, content) = open_file(&path).map_err(|e| {
+    let (mode, content) = open_file(path).map_err(|e| {
         GeectlError::new(
             ErrorKind::ConfigError,
             format!("cannot read SSH key {}: {e}", path.display()),
@@ -1316,7 +1423,56 @@ pub fn resolve_gitea_ssh_key(
             ),
         ));
     }
-    Ok(Credentials::SshKey { path })
+    Ok(Credentials::SshKey {
+        path: path.to_path_buf(),
+    })
+}
+
+/// Resolve the Gitea SSH private key from the environment
+/// (`GEECTL_GITEA_SSH_KEY`, a path). Returns [`Credentials::None`]
+/// when it is not set. The key must exist and be a regular file, must
+/// not be readable by group or other (unix mode `& 0o077` must be
+/// zero), and must look like a PEM private key (`-----BEGIN ...
+/// PRIVATE KEY-----`). Any of those failing is a `ConfigError` naming
+/// the path and the fix — a private key other users can read, or a
+/// public key passed as a private key, is a misconfiguration, not a
+/// key. The key authenticates git operations only; the HTTP client
+/// refuses it.
+pub fn resolve_gitea_ssh_key(
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Credentials, GeectlError> {
+    let Some(path) = vars(GITEA_SSH_KEY_VAR) else {
+        return Ok(Credentials::None);
+    };
+    validate_gitea_ssh_key(Path::new(&path), open_file)
+}
+
+/// Resolve the Gitea SSH key for one named instance — the
+/// `--instance` path. The alias's own variable
+/// (`GEECTL_GITEA_SSH_KEY_<ALIAS>`) wins when set, else the plain
+/// variable: the key is a git-transport credential, not an API
+/// credential, so an alias without its own key keeps using the
+/// single configured git key — ssh falls back to the agent and the
+/// default keys, and the alias form exists so different instances
+/// can have different deploy keys. `None` when neither is set. A
+/// set-but-misconfigured key fails closed, never falling back to
+/// the other variable, and an unknown alias fails naming the known
+/// aliases.
+pub fn resolve_gitea_ssh_key_for_instance(
+    alias: &str,
+    instances: &[(String, String)],
+    vars: VarLookup<'_>,
+    open_file: SecretFileOpener<'_>,
+) -> Result<Option<Credentials>, GeectlError> {
+    let _ = url_for_alias(instances, alias)?;
+    let path = vars(&gitea_ssh_key_alias_vars(alias))
+        .or_else(|| vars(GITEA_SSH_KEY_VAR))
+        .map(PathBuf::from);
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    Ok(Some(validate_gitea_ssh_key(&path, open_file)?))
 }
 
 /// The `.env` file name, looked up in the current working directory
@@ -1706,6 +1862,112 @@ impl EnvObsAuth {
             &read_secret_file_production,
         )
     }
+    /// OBS credentials strictly for one named instance from the
+    /// process environment, when the alias carries credentials at
+    /// all — the `--instance` path for credentials that are
+    /// optional. `None` when no alias credential variable is set:
+    /// a status display reads the alias as unconfigured, like the
+    /// no-flag path when nothing is configured at all. A
+    /// set-but-misconfigured alias still fails closed, like
+    /// [`credentials_for_instance`], and an unknown alias fails
+    /// naming the known aliases.
+    pub fn credentials_for_instance_optional(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<Credentials>, GeectlError> {
+        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+            obs_alias_vars(alias);
+        let names = [
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+        ];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_obs_for_instance_optional(
+            alias,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// Whether any credential variable is set for one named instance
+    /// from the process environment — the `--instance` presence
+    /// check (see [`obs_instance_vars_set`]). The alias variables
+    /// are the same variable set [`credentials_for_instance`]
+    /// resolves, snapshotted again for this check. Callers that
+    /// fall through when nothing is set (the changelog identity
+    /// chain) use this; the resolver itself still fails closed on
+    /// a missing credential.
+    pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
+        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+            obs_alias_vars(alias);
+        let names = [
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+        ];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        Ok(obs_instance_vars_set(alias, &|name| env.get(name).cloned()))
+    }
+
+    /// Whether any OBS credential variable is set anywhere in the
+    /// process environment — the plain variables or any configured
+    /// alias's — the absent-vs-misconfigured split for the
+    /// `--instance` gates: nothing set anywhere is absent, and a
+    /// dry-run plan or public read proceeds with none; anything
+    /// set anywhere means the flagged alias's absence is a
+    /// misconfiguration, and the strict resolve fails closed
+    /// naming the alias's variables. One snapshot over the plain
+    /// variables and every configured alias's, so `.env`-merged
+    /// values count as set and a non-UTF-8 value fails here as
+    /// it would in resolution.
+    pub fn obs_has_any_credential(instances: &[(String, String)]) -> Result<bool, GeectlError> {
+        let mut names = vec![
+            OBS_USERNAME_VAR.to_string(),
+            OBS_PASSWORD_VAR.to_string(),
+            OBS_PASSWORD_FILE_VAR.to_string(),
+            OBS_APIKEY_VAR.to_string(),
+            OBS_APIKEY_FILE_VAR.to_string(),
+        ];
+        for (alias, _) in instances {
+            let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+                obs_alias_vars(alias);
+            names.extend([
+                username_var,
+                password_var,
+                password_file_var,
+                apikey_var,
+                apikey_file_var,
+            ]);
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(!snapshot_env(&refs)?.is_empty())
+    }
+
+    /// OBS credentials for one call from the process environment:
+    /// the one mode-independent resolver (see
+    /// [`resolve_for_call`]). With `--instance`, strictly the
+    /// flagged alias's own variables; without it, the per-URL
+    /// resolution for the call's URL. The alias variables for the
+    /// matching alias are snapshotted alongside the plain ones, so
+    /// resolution sees one consistent view of the environment.
+    pub fn credentials_for_call(
+        url: &str,
+        instance: Option<&str>,
+        instances: &[(String, String)],
+    ) -> Result<Credentials, GeectlError> {
+        match instance {
+            Some(alias) => Self::credentials_for_instance(alias, instances),
+            None => Self::credentials_for_url(url, url, instances),
+        }
+    }
 }
 
 /// Gitea Bearer auth from the process environment. See
@@ -1777,6 +2039,51 @@ impl EnvGiteaAuth {
             &read_secret_file_production,
         )
     }
+    /// Gitea credentials strictly for one named instance from the
+    /// process environment, when the alias carries a token at all —
+    /// the `--instance` path for a token that is optional. `None`
+    /// when neither alias token variable is set: a public operation
+    /// proceeds without one, like the no-flag path when nothing is
+    /// configured at all. A set-but-misconfigured alias token (both
+    /// variables set, an unreadable token file) still fails closed,
+    /// like [`credentials_for_instance`], and an unknown alias fails
+    /// naming the known aliases.
+    pub fn credentials_for_instance_optional(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Option<Credentials>, GeectlError> {
+        let (token_var, token_file_var) = gitea_alias_vars(alias);
+        let names = [token_var, token_file_var];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        resolve_gitea_for_instance_optional(
+            alias,
+            instances,
+            &|name| env.get(name).cloned(),
+            &read_secret_file_production,
+        )
+    }
+
+    /// Whether any Gitea token variable is set anywhere in the
+    /// process environment — the plain variables or any configured
+    /// alias's — the same absent-vs-misconfigured split as the
+    /// OBS side, for the `gitea` group's dry-run planning client:
+    /// nothing set anywhere plans with none; anything set
+    /// anywhere means the flagged alias's absence is a
+    /// misconfiguration, and the strict resolve fails closed
+    /// naming the alias's variables.
+    pub fn gitea_has_any_token(instances: &[(String, String)]) -> Result<bool, GeectlError> {
+        let mut names = vec![
+            GITEA_TOKEN_VAR.to_string(),
+            GITEA_TOKEN_FILE_VAR.to_string(),
+        ];
+        for (alias, _) in instances {
+            let (token_var, token_file_var) = gitea_alias_vars(alias);
+            names.extend([token_var, token_file_var]);
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(!snapshot_env(&refs)?.is_empty())
+    }
 }
 
 /// Gitea SSH key from the process environment. See
@@ -1789,10 +2096,36 @@ impl AuthProvider for GiteaSshKey {
         resolve_gitea_ssh_key(&|name| env.get(name).cloned(), &open_secret_file_production)
     }
 }
+impl GiteaSshKey {
+    /// The Gitea SSH key for one named instance from the process
+    /// environment — the `--instance` path. See
+    /// [`resolve_gitea_ssh_key_for_instance`]: the alias's own
+    /// variable wins when set, else the plain one, and a
+    /// set-but-misconfigured key fails closed. The alias and plain
+    /// variables are snapshotted so resolution sees one consistent
+    /// view of the environment. `Credentials::None` when neither
+    /// variable is set.
+    pub fn credentials_for_instance(
+        alias: &str,
+        instances: &[(String, String)],
+    ) -> Result<Credentials, GeectlError> {
+        let alias_var = gitea_ssh_key_alias_vars(alias);
+        let names = [alias_var.as_str(), GITEA_SSH_KEY_VAR];
+        let env = snapshot_env(&names)?;
+        Ok(resolve_gitea_ssh_key_for_instance(
+            alias,
+            instances,
+            &|name| env.get(name).cloned(),
+            &open_secret_file_production,
+        )?
+        .unwrap_or(Credentials::None))
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::test_support::{RestoreVar, OBS_ENV_LOCK};
 
     #[test]
     fn no_auth_supplies_no_credentials() {
@@ -2119,6 +2452,54 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("missing"));
         assert!(err.context.contains("example"));
+    }
+    #[test]
+    fn optional_instance_token_is_none_when_the_alias_sets_nothing() {
+        // The public-operation form: neither alias variable set
+        // reads as no token, even with a plain token configured —
+        // the plain token belongs to the default instance and is
+        // never borrowed for the flagged alias.
+        let map = vars(&[(GITEA_TOKEN_VAR, "plain-token")]);
+        let creds = resolve_gitea_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(creds.is_none());
+    }
+
+    #[test]
+    fn optional_instance_token_resolves_the_alias_token_when_set() {
+        let map = vars(&[("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token")]);
+        let creds = resolve_gitea_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Some(Credentials::Bearer { ref token }) if token == "alias-token"));
+    }
+
+    #[test]
+    fn optional_instance_token_fails_closed_on_a_misconfigured_alias() {
+        // Both alias variables set is a misconfiguration, not an
+        // absence: the optional form fails like the strict one.
+        let map = vars(&[
+            ("GEECTL_GITEA_TOKEN_EXAMPLE", "alias-token"),
+            ("GEECTL_GITEA_TOKEN_FILE_EXAMPLE", "/tmp/token"),
+        ]);
+        let err = resolve_gitea_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("GEECTL_GITEA_TOKEN_EXAMPLE"));
     }
 
     #[test]
@@ -2580,6 +2961,104 @@ mod tests {
             matches!(creds, Credentials::SshKey { ref path } if path == Path::new(SSH_KEY_PATH))
         );
     }
+    const SSH_KEY_ALIAS_PATH: &str = "/home/user/.ssh/id_example";
+
+    fn ssh_key_instances() -> Vec<(String, String)> {
+        instances(&[("example", "https://gitea.example.org")])
+    }
+
+    #[test]
+    fn gitea_ssh_key_alias_var_wins_over_the_plain_key() {
+        let alias_var = gitea_ssh_key_alias_vars("example");
+        let map = vars(&[
+            (alias_var.as_str(), SSH_KEY_ALIAS_PATH),
+            (GITEA_SSH_KEY_VAR, SSH_KEY_PATH),
+        ]);
+        let files = files(&[
+            (SSH_KEY_ALIAS_PATH, SSH_KEY_PEM),
+            (SSH_KEY_PATH, SSH_KEY_PEM),
+        ]);
+        let creds = resolve_gitea_ssh_key_for_instance(
+            "example",
+            &ssh_key_instances(),
+            &lookup(&map),
+            &opener(&files, Some(0o100600)),
+        )
+        .unwrap();
+        assert!(
+            matches!(creds, Some(Credentials::SshKey { ref path }) if path == Path::new(SSH_KEY_ALIAS_PATH))
+        );
+    }
+
+    #[test]
+    fn gitea_ssh_key_alias_falls_back_to_the_plain_key() {
+        let map = vars(&[(GITEA_SSH_KEY_VAR, SSH_KEY_PATH)]);
+        let files = files(&[(SSH_KEY_PATH, SSH_KEY_PEM)]);
+        let creds = resolve_gitea_ssh_key_for_instance(
+            "example",
+            &ssh_key_instances(),
+            &lookup(&map),
+            &opener(&files, Some(0o100600)),
+        )
+        .unwrap();
+        assert!(
+            matches!(creds, Some(Credentials::SshKey { ref path }) if path == Path::new(SSH_KEY_PATH))
+        );
+    }
+
+    #[test]
+    fn gitea_ssh_key_for_instance_unconfigured_is_none() {
+        let map = vars(&[]);
+        let creds = resolve_gitea_ssh_key_for_instance(
+            "example",
+            &ssh_key_instances(),
+            &lookup(&map),
+            &opener(&empty_files(), None),
+        )
+        .unwrap();
+        assert!(creds.is_none());
+    }
+
+    #[test]
+    fn gitea_ssh_key_alias_misconfigured_fails_closed() {
+        // A group-readable alias key fails naming the alias path —
+        // it never falls back to the valid plain key.
+        let alias_var = gitea_ssh_key_alias_vars("example");
+        let map = vars(&[
+            (alias_var.as_str(), SSH_KEY_ALIAS_PATH),
+            (GITEA_SSH_KEY_VAR, SSH_KEY_PATH),
+        ]);
+        let files = files(&[
+            (SSH_KEY_ALIAS_PATH, SSH_KEY_PEM),
+            (SSH_KEY_PATH, SSH_KEY_PEM),
+        ]);
+        let err = resolve_gitea_ssh_key_for_instance(
+            "example",
+            &ssh_key_instances(),
+            &lookup(&map),
+            &opener(&files, Some(0o100644)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(SSH_KEY_ALIAS_PATH));
+        assert!(!err.context.contains(SSH_KEY_PATH));
+    }
+
+    #[test]
+    fn gitea_ssh_key_unknown_alias_names_the_known_aliases() {
+        let map = vars(&[(GITEA_SSH_KEY_VAR, SSH_KEY_PATH)]);
+        let files = files(&[(SSH_KEY_PATH, SSH_KEY_PEM)]);
+        let err = resolve_gitea_ssh_key_for_instance(
+            "other",
+            &ssh_key_instances(),
+            &lookup(&map),
+            &opener(&files, Some(0o100600)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("other"));
+        assert!(err.context.contains("example"));
+    }
 
     #[test]
     fn gitea_ssh_key_unconfigured_is_none() {
@@ -2803,6 +3282,83 @@ mod tests {
         let err = open_secret_file_production(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn obs_has_any_credential_sees_plain_and_other_alias_variables() {
+        // The absent-vs-misconfigured split: nothing set anywhere
+        // reads as absent; a plain variable or another alias's
+        // variable reads as configured, so the flagged alias's
+        // absence fails closed instead of planning anonymously.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
+        let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _example_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
+        let _example_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
+        let _example_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
+        let _example_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
+        let _example_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
+        let _other_user = RestoreVar::remove("GEECTL_OBS_USERNAME_OTHER");
+        let _other_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_OTHER");
+        let _other_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_OTHER");
+        let _other_key = RestoreVar::remove("GEECTL_OBS_APIKEY_OTHER");
+        let _other_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_OTHER");
+        let instances = vec![
+            ("example".to_string(), "https://api.example.org".to_string()),
+            ("other".to_string(), "https://other.example.org".to_string()),
+        ];
+        assert!(!EnvObsAuth::obs_has_any_credential(&instances).unwrap());
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        assert!(EnvObsAuth::obs_has_any_credential(&instances).unwrap());
+        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _other_user = RestoreVar::set("GEECTL_OBS_USERNAME_OTHER", "carol");
+        assert!(EnvObsAuth::obs_has_any_credential(&instances).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn obs_instance_has_any_credential_fails_on_a_non_utf8_alias_variable() {
+        // The presence check sees what the resolver sees: a
+        // non-UTF-8 alias variable fails here instead of reading
+        // as present (raw var_os) or absent.
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let var = "GEECTL_OBS_USERNAME_EXAMPLE";
+        let _guard = RestoreVar::remove(var);
+        std::env::set_var(var, OsStr::from_bytes(b"\xff"));
+        let err = EnvObsAuth::obs_instance_has_any_credential("example").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn gitea_has_any_token_sees_plain_and_other_alias_tokens() {
+        // Same split as the OBS side: nothing set anywhere reads
+        // as absent; a plain token or another alias's token reads
+        // as configured.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _plain = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _plain_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
+        let _example = RestoreVar::remove("GEECTL_GITEA_TOKEN_EXAMPLE");
+        let _example_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE");
+        let _other = RestoreVar::remove("GEECTL_GITEA_TOKEN_OTHER");
+        let _other_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_OTHER");
+        let instances = vec![
+            (
+                "example".to_string(),
+                "https://gitea.example.org".to_string(),
+            ),
+            ("other".to_string(), "https://other.example.org".to_string()),
+        ];
+        assert!(!EnvGiteaAuth::gitea_has_any_token(&instances).unwrap());
+        let _plain = RestoreVar::set("GEECTL_GITEA_TOKEN", "tok");
+        assert!(EnvGiteaAuth::gitea_has_any_token(&instances).unwrap());
+        let _plain = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _other = RestoreVar::set("GEECTL_GITEA_TOKEN_OTHER", "tok");
+        assert!(EnvGiteaAuth::gitea_has_any_token(&instances).unwrap());
     }
 
     #[test]
@@ -3628,6 +4184,55 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("example"));
         assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
+    }
+
+    #[test]
+    fn optional_instance_credentials_are_none_when_the_alias_sets_nothing() {
+        // The status-display form: no alias variable set reads as
+        // unconfigured, even with plain credentials configured —
+        // the plain credentials belong to the default instance and
+        // are never borrowed for the flagged alias.
+        let map = vars(&[(OBS_APIKEY_VAR, "plain-token")]);
+        let creds = resolve_obs_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(creds.is_none());
+    }
+
+    #[test]
+    fn optional_instance_credentials_resolve_the_alias_token_when_set() {
+        let map = vars(&[("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token")]);
+        let creds = resolve_obs_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Some(Credentials::Bearer { ref token }) if token == "alias-token"));
+    }
+
+    #[test]
+    fn optional_instance_credentials_fail_closed_on_a_misconfigured_alias() {
+        // Both credential kinds set is a misconfiguration, not an
+        // absence: the optional form fails like the strict one.
+        let map = vars(&[
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+        ]);
+        let err = resolve_obs_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("GEECTL_OBS_APIKEY_EXAMPLE"));
     }
 
     #[test]
