@@ -11953,6 +11953,126 @@ fn changelog_identity_instance_flag_resolves_the_author_on_the_flagged_instance(
 }
 
 #[test]
+fn changelog_identity_instance_without_credentials_falls_through_to_git() {
+    // #640: with `--instance` and no credential configured for the
+    // named instance, the OBS level yields nothing and the chain
+    // falls through to git identity — the same as no `--instance`
+    // with nothing configured. The fake server answers the whois
+    // route, so the git author proves the OBS lookup was skipped,
+    // not merely failed.
+    let addr = serve_routes(&[("/person/Admin", ADMIN_PERSON_BODY)]);
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    git_in(&pkg, &["init", "--quiet"]);
+    git_in(&pkg, &["config", "--local", "user.name", "Git Author"]);
+    git_in(
+        &pkg,
+        &["config", "--local", "user.email", "git@example.com"],
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "changelog", "identity", "."])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["author"], "Git Author <git@example.com>");
+}
+
+#[test]
+fn changelog_identity_instance_half_set_credential_still_errors() {
+    // #640: a half-set credential for the named instance is still
+    // a configuration error — it is reported, never silently
+    // papered over by the git author. Git identity is present, so
+    // falling through would succeed; the failure proves the
+    // half-set credential was reported instead.
+    let addr = serve_routes(&[("/person/Admin", ADMIN_PERSON_BODY)]);
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    git_in(&pkg, &["init", "--quiet"]);
+    git_in(&pkg, &["config", "--local", "user.name", "Git Author"]);
+    git_in(
+        &pkg,
+        &["config", "--local", "user.email", "git@example.com"],
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&pkg)
+        .args(["--instance", "example", "changelog", "identity", "."])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "Admin")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("VC_REALNAME")
+        .env_remove("VC_MAILADDR")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(9));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("GEECTL_OBS_PASSWORD_EXAMPLE"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn changelog_validate_target_read_with_missing_instance_credentials() {
+    // #640: the target read takes no credentials, so a missing
+    // instance credential never breaks it: the fake server
+    // answers nothing, the target 404s and reads as a new
+    // package, and the local fixture still validates clean.
+    let addr = serve_routes(&[]);
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        false,
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "changelog", "validate"])
+        .arg(&pkg)
+        .args([
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["verdict"], "pass");
+}
+
+#[test]
 fn changelog_generate_message_hotfix_skips_news() {
     // The hotfix shape with upstream NEWS: the version is
     // unchanged, so no NEWS is extracted — no highlights slot, no

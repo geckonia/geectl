@@ -864,6 +864,27 @@ pub fn resolve_obs_for_instance(
     }
 }
 
+/// Whether any credential variable is set for one named instance —
+/// the `--instance` presence check. "Set" means exactly what the
+/// resolver means by it: the variable is present in the lookup,
+/// whatever its value. Nothing set at all reads as absent; any one
+/// variable set reads as present, and resolution then decides
+/// whether the set is well-formed — so a missing credential and a
+/// half-set one differ here, without touching the resolver.
+pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
+    let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+        obs_alias_vars(alias);
+    [
+        username_var,
+        password_var,
+        password_file_var,
+        apikey_var,
+        apikey_file_var,
+    ]
+    .iter()
+    .any(|name| vars(name).is_some())
+}
+
 /// Resolve OBS credentials — an API token (Bearer) or a
 /// username/password pair (Basic) — for one API URL.
 ///
@@ -1732,6 +1753,29 @@ impl EnvObsAuth {
             &|name| env.get(name).cloned(),
             &read_secret_file_production,
         )
+    }
+
+    /// Whether any credential variable is set for one named instance
+    /// from the process environment — the `--instance` presence
+    /// check (see [`obs_instance_vars_set`]). The alias variables
+    /// are the same variable set [`credentials_for_instance`]
+    /// resolves, snapshotted again for this check. Callers that
+    /// fall through when nothing is set (the changelog identity
+    /// chain) use this; the resolver itself still fails closed on
+    /// a missing credential.
+    pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
+        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
+            obs_alias_vars(alias);
+        let names = [
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+        ];
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let env = snapshot_env(&refs)?;
+        Ok(obs_instance_vars_set(alias, &|name| env.get(name).cloned()))
     }
 
     /// OBS credentials for one call from the process environment:
@@ -3673,6 +3717,44 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("example"));
         assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
+    }
+
+    #[test]
+    fn instance_presence_check_distinguishes_missing_from_half_set() {
+        // #640: the changelog identity chain falls through to git
+        // when the named instance has no credential configured at
+        // all, but a half-set credential still fails in the
+        // resolver. The presence check is the distinction: nothing
+        // set reads as absent, any one alias variable set reads as
+        // present — plain variables and another alias's variables
+        // never count for this instance.
+        let absent = vars(&[]);
+        assert!(!obs_instance_vars_set("example", &lookup(&absent)));
+        let plain_only = vars(&[
+            (OBS_USERNAME_VAR, "plain-user"),
+            (OBS_PASSWORD_VAR, "plain-secret"),
+        ]);
+        assert!(!obs_instance_vars_set("example", &lookup(&plain_only)));
+        let other_alias = vars(&[("GEECTL_OBS_USERNAME_OTHER", "other-user")]);
+        assert!(!obs_instance_vars_set("example", &lookup(&other_alias)));
+        for (name, value) in [
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
+            ("GEECTL_OBS_PASSWORD_EXAMPLE", "secret"),
+            ("GEECTL_OBS_PASSWORD_FILE_EXAMPLE", "/run/secrets/pw"),
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "token"),
+            ("GEECTL_OBS_APIKEY_FILE_EXAMPLE", "/run/secrets/token"),
+            // An empty value still counts as set: presence is
+            // about the variable, not its content — the resolver
+            // then rejects the empty credential.
+            ("GEECTL_OBS_USERNAME_EXAMPLE", ""),
+            ("GEECTL_OBS_APIKEY_FILE_EXAMPLE", ""),
+        ] {
+            let map = vars(&[(name, value)]);
+            assert!(
+                obs_instance_vars_set("example", &lookup(&map)),
+                "{name} set must read as present"
+            );
+        }
     }
 
     #[test]

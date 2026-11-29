@@ -366,9 +366,13 @@ fn run_validate(
 /// never breaks a generate the config or env already identifies;
 /// a failed OBS lookup reads as no identity at that level: the
 /// chain falls through to git identity, warning on stderr, and
-/// refuses only when no level yields one. A configuration or
-/// authentication error in the lookup is the exception: it is
-/// reported, never silently papered over by the git author.
+/// refuses only when no level yields one. A missing credential
+/// for the named instance is not a failure at all: the OBS level
+/// yields nothing and the chain falls through to git, the same as
+/// no `--instance` with nothing configured. A configuration or
+/// authentication error in the lookup — a half-set or malformed
+/// credential — is the exception: it is reported, never silently
+/// papered over by the git author.
 /// `env` is a snapshot
 /// (see [`snapshot_env`]).
 pub(crate) fn resolve_changelog_identity(
@@ -407,10 +411,20 @@ pub(crate) fn resolve_changelog_identity(
 /// The OBS-account level of the identity chain: the authenticated
 /// user's real name and email from `whois`. No username in the
 /// credentials (API-key auth carries none) yields nothing — the
-/// chain falls through to git.
+/// chain falls through to git. With `--instance`, no credential
+/// configured for the named instance yields nothing the same way
+/// (#640): the chain falls through to git, like no `--instance`
+/// with nothing configured. A half-set or malformed credential is
+/// still a configuration error: it fails in the resolver below,
+/// never silently papered over by the git author.
 fn obs_identity(debug: &Debug, instance: Option<&str>) -> Result<Option<Identity>, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
+    if let Some(alias) = instance {
+        if !crate::auth::EnvObsAuth::obs_instance_has_any_credential(alias)? {
+            return Ok(None);
+        }
+    }
     let credentials = crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
