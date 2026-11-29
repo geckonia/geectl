@@ -5604,7 +5604,7 @@ fn parse_legacy_maintainership(
 /// `trackingbranch` value may carry an encoded branch name). A
 /// malformed sequence is left as-is rather than failing the whole
 /// parse — the branch is validated again by the server.
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
