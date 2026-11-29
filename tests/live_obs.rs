@@ -1464,10 +1464,14 @@ fn live_list_files_and_packages_read_back() {
         )
         .expect("upload b.spec on the live instance");
     let public = live_client(&base);
-    let files = public
+    let listing = public
         .list_files(&source_project, &package, None, false)
         .expect("list the package files on the live instance");
-    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    let names: Vec<&str> = listing
+        .entries
+        .iter()
+        .map(|file| file.name.as_str())
+        .collect();
     assert!(
         names.contains(&"a.spec") && names.contains(&"b.spec"),
         "the listing must hold both uploaded files; got {names:?}"
@@ -1518,6 +1522,7 @@ fn live_list_files_at_revision() {
         public
             .list_files(&source_project, &package, rev, false)
             .expect("list the package files on the live instance")
+            .entries
             .iter()
             .map(|file| file.name.clone())
             .collect::<Vec<String>>()
@@ -1585,7 +1590,7 @@ fn live_list_files_include_deleted_reads_a_deleted_package() {
         .list_files(&source_project, &package, None, false)
         .expect("list the live package files on the live instance");
     assert!(
-        live.iter().any(|file| file.name == "a.spec"),
+        live.entries.iter().any(|file| file.name == "a.spec"),
         "the live listing must hold the uploaded file; got {live:?}"
     );
     authed
@@ -1610,7 +1615,7 @@ fn live_list_files_include_deleted_reads_a_deleted_package() {
         .list_files(&source_project, &package, None, true)
         .expect("list the deleted package files on the live instance");
     assert!(
-        deleted.iter().any(|file| file.name == "a.spec"),
+        deleted.entries.iter().any(|file| file.name == "a.spec"),
         "the deleted listing must hold the uploaded file; got {deleted:?}"
     );
 }

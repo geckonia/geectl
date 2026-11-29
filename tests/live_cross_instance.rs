@@ -450,10 +450,12 @@ fn live_cross_instance_copy() {
     // md5s — and nothing else (no `_link`, no `_service:` output).
     let src_files = source
         .list_files(&src_project, "foo", None, false)
-        .expect("list the source package on instance A");
+        .expect("list the source package on instance A")
+        .entries;
     let tgt_files = target
         .list_files(&tgt_project, "foo", None, false)
-        .expect("list the copied package on instance B");
+        .expect("list the copied package on instance B")
+        .entries;
     let tgt_pairs = files_by_name(tgt_files);
     assert_eq!(
         files_by_name(src_files),
@@ -527,7 +529,8 @@ fn live_cross_instance_copy() {
     assert_eq!(link_result.skipped_files, 0);
     let link_files = target
         .list_files(&tgt_project, "linkcopy", None, false)
-        .expect("list the copied link package on instance B");
+        .expect("list the copied link package on instance B")
+        .entries;
     let link_pairs = files_by_name(link_files);
     assert_eq!(
         link_pairs
@@ -539,7 +542,8 @@ fn live_cross_instance_copy() {
     );
     let src_pairs = source
         .list_files(&src_project, "foo", None, false)
-        .expect("list the source package on instance A");
+        .expect("list the source package on instance A")
+        .entries;
     assert_eq!(
         files_by_name(src_pairs),
         link_pairs,

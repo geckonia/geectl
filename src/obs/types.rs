@@ -392,7 +392,7 @@ pub struct CommitFilelistResponse {
 /// A parsed OBS source directory listing: the files plus the link
 /// target, when the package links another package.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DirectoryListing {
+pub struct DirectoryListing {
     /// The files in the listing, in server order.
     pub entries: Vec<SourceFile>,
     /// `(project, package)` from `<linkinfo project package/>`, when
