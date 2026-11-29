@@ -1249,7 +1249,9 @@ const MAX_LIST_PAGES: u32 = 10;
 
 /// The page bound on the instance-wide pull-request search: past
 /// this many full pages the search fails as `SearchTooBroad`
-/// instead of reading unboundedly. Mirrors the OBS arm's 100-page
+/// instead of reading unboundedly, and a search of exactly this
+/// many full pages is returned — the read fetches one more page
+/// to prove the search is longer before failing. Mirrors the OBS arm's 100-page
 /// bound on its paged re-read; 100 pages of 50 rows is 5,000
 /// issues, and the endpoint read is bounded independently of
 /// the 1,000 read-back cap.
@@ -2979,7 +2981,9 @@ impl<'a> GiteaClient<'a> {
     /// Paginates internally, bounded at `GITEA_SEARCH_PAGE_CAP`
     /// full pages: past the bound the search fails as
     /// `SearchTooBroad` naming the search to narrow, like the OBS
-    /// arm bounds its paged re-read. The
+    /// arm bounds its paged re-read; a search of exactly the
+    /// bound is returned, since the read fetches one more page
+    /// to prove it is longer. The
     /// token needs the `read:issue` scope: the server gates the
     /// issues search on it (403 without it).
     /// Search pull requests across the instance, unscoped: the
@@ -3792,10 +3796,12 @@ impl<'a> GiteaClient<'a> {
     /// Read every page of a paged endpoint (`page`/`limit` query)
     /// into one typed list, fetching each page through
     /// `fetch_page`, bounded at `max_pages` full pages: a page
-    /// shorter than the page size ends the list, and a full page
-    /// at the bound fails as `SearchTooBroad` naming `scope` and
-    /// the search to narrow, instead of reading unboundedly or
-    /// silently truncating. The instance-wide pull-request search
+    /// shorter than the page size ends the list, and at the bound
+    /// one more page is fetched: an empty next page proves the
+    /// search is exactly at the bound and is returned, a non-empty
+    /// one fails as `SearchTooBroad` naming `scope` and the search
+    /// to narrow, instead of reading unboundedly or silently
+    /// truncating. The instance-wide pull-request search
     /// uses it — its endpoint read is bounded like the read-back
     /// cap bounds the per-item reads, and like the OBS arm bounds
     /// its paged re-read.
@@ -3804,6 +3810,10 @@ impl<'a> GiteaClient<'a> {
         max_pages: u32,
         scope: &str,
     ) -> Result<Vec<T>, GeectlError> {
+        debug_assert!(
+            max_pages > 0,
+            "read_paged_capped needs a positive page bound"
+        );
         let mut items = Vec::new();
         let mut page = 1;
         loop {
@@ -3814,6 +3824,18 @@ impl<'a> GiteaClient<'a> {
                 return Ok(items);
             }
             if page >= max_pages {
+                // At the bound: one more read decides — an empty
+                // next page proves the search is exactly at the
+                // bound and is complete, so it is returned;
+                // anything on it proves more than the bound, and
+                // only then does the search fail. Without this
+                // read a search of exactly `max_pages` full pages
+                // would fail on an unproven "more than the bound",
+                // like `read_paged` proves with its page-11 read.
+                let page_items = fetch_page(page + 1)?;
+                if page_items.is_empty() {
+                    return Ok(items);
+                }
                 return Err(GeectlError::new(
                     ErrorKind::SearchTooBroad,
                     format!(
@@ -7400,6 +7422,62 @@ mod tests {
             .unwrap();
         assert_eq!(items.len(), 501);
         assert_eq!(items[500].number, 500);
+    }
+
+    #[test]
+    fn pr_search_exactly_at_the_page_cap_is_returned() {
+        // One hundred full pages (5,000 issues) and page 101 is
+        // empty: the search is exactly at the bound, not past it,
+        // so it is returned — the page-101 read is what proves it,
+        // like the page-11 read proves a list is exactly at its
+        // bound.
+        let page = format!("[{}]", fifty_issues().join(","));
+        let mut http = FakeHttp::new();
+        for n in 1..=100 {
+            http = http.with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page={n}&limit=50"),
+                &page,
+            );
+        }
+        http = http.with_get(
+            "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=101&limit=50",
+            "[]",
+        );
+        let items = client(&http)
+            .pr_search(GiteaPullRequestState::Open)
+            .unwrap();
+        assert_eq!(items.len(), 5000);
+        assert_eq!(http.get_calls().len(), 101);
+    }
+
+    #[test]
+    fn pr_search_past_the_page_cap_fails() {
+        // One hundred full pages (5,000 issues) and page 101 still
+        // has one more: the search fails as `SearchTooBroad`
+        // naming the search to narrow, instead of silently
+        // returning the first 5,000.
+        let page = format!("[{}]", fifty_issues().join(","));
+        let mut http = FakeHttp::new();
+        for n in 1..=100 {
+            http = http.with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page={n}&limit=50"),
+                &page,
+            );
+        }
+        http = http.with_get(
+            "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=101&limit=50",
+            &format!("[{}]", issue_json(5000, "open", false)),
+        );
+        let err = client(&http)
+            .pr_search(GiteaPullRequestState::Open)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
+        assert!(
+            err.to_string()
+                .contains("exceeds the bounded read of 100 pages"),
+            "the bound error must name the bound; got {err}"
+        );
+        assert_eq!(http.get_calls().len(), 101);
     }
 
     /// A user-search JSON body, shaped like Gitea 1.24.7 answers
