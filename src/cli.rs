@@ -197,6 +197,13 @@ pub enum Command {
         /// git-backed package. The latest when omitted.
         #[arg(long)]
         rev: Option<String>,
+        /// Continue a stopped rebase: stage the resolved files and
+        /// finish the rebase.
+        #[arg(long = "continue", conflicts_with_all = ["rev", "abort"])]
+        continue_: bool,
+        /// Abandon a stopped rebase: restore the pre-rebase tree.
+        #[arg(long, conflicts_with_all = ["rev", "continue_"])]
+        abort: bool,
     },
     /// Show the working copy's state against the base.
     Status,
@@ -244,6 +251,11 @@ pub enum Command {
     Pull,
     /// Stage the resolved files and continue a stopped rebase.
     Resolve,
+    /// Push the working copy's branch to its origin: the leaf
+    /// that completes a rebase (`update`, then `update
+    /// --continue`, then `push`). Lease-guarded: a rebase rewrites commits the
+    /// remote already has, so the push forces with a lease.
+    Push,
     /// OBS only. Read, validate and clean a project's prjconf.
     Prjconf {
         #[command(subcommand)]
