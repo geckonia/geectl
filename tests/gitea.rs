@@ -45,7 +45,9 @@ use geectl::gitea::{
 };
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::DryRun;
-use geectl::pull_request::{OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus};
+use geectl::pull_request::{
+    OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus, SubmitFiling,
+};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -1857,6 +1859,173 @@ fn gitea_pull_request_read_round_trip() {
         "a missing PR must map to NotFound; got {err:?}"
     );
     let _ = repo_guard.delete();
+}
+
+/// `submit_from_checkout` files a real Gitea pull request from
+/// a git-backed checkout on the live instance: the parent repo is
+/// created and seeded, forked into a fresh org, cloned, committed
+/// on a feature branch, and filed — and the filed PR reads back
+/// from the server with the title, head, and base the filing
+/// named. The fork flow is the one `submit_from_checkout` accepts:
+/// the checkout's origin must be a fork of the target, never the
+/// target itself. The fork lives in an org, not under the same
+/// user: a same-owner head (`user:feature`) is unresolvable on
+/// Gitea 1.24.7 — the PR create 404s with "The target couldn't
+/// be found" — while an org-owned fork files. The recorded base
+/// is the feature head, so the checkout is clean against it.
+#[test]
+fn live_submit_from_checkout_files_a_gitea_pull_request() {
+    use base64::Engine as _;
+    let Some(base) = gitea_url() else {
+        eprintln!("skipping Gitea live test: GEECTL_GITEA_URL is not set");
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let user = gitea_user();
+    let token = match EnvGiteaAuth
+        .credentials()
+        .expect("reading the Gitea token from the environment")
+    {
+        Credentials::Bearer { token } => token,
+        _ => panic!("the provisioned Gitea token must resolve to a Bearer"),
+    };
+    // The parent repo, seeded on main, then forked into a fresh
+    // org under a new name: a self-fork onto the source name would
+    // collide (409), and a same-owner fork files no PR (see the
+    // doc comment above).
+    let parent = unique_repo_name();
+    let _parent_guard = LiveRepo::new(&client, &user, &parent);
+    create_repo_typed(&client, &parent, "main");
+    let at = RepoAddr {
+        base: &base,
+        owner: &user,
+        repo: &parent,
+    };
+    let main_sha = create_commit_raw(&http, &at, "README.md", "live test\n", "main", None);
+    let org = create_org_raw(&http, &base);
+    let fork = unique_repo_name();
+    let _fork_guard = LiveRepo::new(&client, &org, &fork);
+    let forked = fork_live(
+        &client,
+        &user,
+        &parent,
+        &ForkRepoOptions {
+            new_name: Some(fork.clone()),
+            organization: Some(org.clone()),
+        },
+    );
+    assert_eq!(forked.full_name, format!("{org}/{fork}"));
+    // Clone the fork with the token as a Basic auth header: the
+    // header travels with the clone and the push, and no credential
+    // lands in the clone's config. The header value is never
+    // printed: assertions name only the command and its status.
+    let auth_header = format!(
+        "Authorization: Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"))
+    );
+    let dir = TempDir::new();
+    let git_in = |dir: &PathBuf, args: &[&str]| {
+        Command::new("git")
+            .arg("-c")
+            .arg(format!("http.extraHeader={auth_header}"))
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git")
+    };
+    let run = |dir: &PathBuf, args: &[&str]| {
+        let out = git_in(dir, args);
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run(
+        &dir.0,
+        &["clone", &format!("{base}/{org}/{fork}.git"), "checkout"],
+    );
+    let root = dir.0.join("checkout");
+    run(&root, &["config", "--local", "user.name", "geectl"]);
+    run(
+        &root,
+        &["config", "--local", "user.email", "geectl@localhost"],
+    );
+    run(&root, &["checkout", "-b", "feature"]);
+    fs::write(root.join("FEATURE.md"), "live test\n").expect("write the feature file");
+    run(&root, &["add", "-A"]);
+    run(&root, &["commit", "--quiet", "-m", "Add feature"]);
+    run(&root, &["push", "--quiet", "-u", "origin", "feature"]);
+    let head = String::from_utf8(run(&root, &["rev-parse", "HEAD"]).stdout).expect("HEAD is UTF-8");
+    let head = head.trim().to_string();
+    // The checkout record, mirroring the library's git-backed
+    // submit fixture: the base is the feature head, so the
+    // checkout is clean against it.
+    for (key, value) in [
+        ("geectl.apiurl", "https://api.opensuse.org"),
+        ("geectl.project", "home:alice"),
+        ("geectl.package", "foo"),
+        ("geectl.backend", "git"),
+        ("geectl.base-rev", head.as_str()),
+        ("geectl.base-srcmd5", ""),
+    ] {
+        run(&root, &["config", "--local", key, value]);
+    }
+    let wc = geectl::working_copy::open(&root).expect("open the git-backed checkout");
+    let pr_client = PullRequestClient::new(None, Some(&client));
+    let filing = SubmitFiling {
+        repo: Some(format!("{user}/{parent}")),
+        base: Some("main".to_string()),
+        title: Some("Add live submit fixture".to_string()),
+        body: Some("Filed by submit_from_checkout on the live instance.".to_string()),
+        ..Default::default()
+    };
+    let outcome = pr_client
+        .submit_from_checkout(&wc, &filing, Some(&token), &DryRun::new(false))
+        .expect("submit_from_checkout files the pull request");
+    let submitted = outcome
+        .submitted
+        .expect("a live filing returns the submission");
+    let PullRequestRef::Gitea {
+        owner,
+        repo,
+        number,
+    } = &submitted.reference
+    else {
+        panic!(
+            "a Gitea filing files a Gitea handle; got {}",
+            submitted.reference
+        );
+    };
+    assert_eq!(owner, &user);
+    assert_eq!(repo, &parent);
+    assert!(*number > 0);
+    let provenance = submitted
+        .provenance
+        .as_ref()
+        .expect("a Gitea filing records its provenance");
+    assert_eq!(provenance.source_repo, format!("{org}/{fork}"));
+    assert_eq!(provenance.source_branch, "feature");
+    assert_eq!(provenance.base_repo, format!("{user}/{parent}"));
+    assert_eq!(provenance.base_branch, "main");
+    assert_eq!(provenance.instance, base);
+    // The filed PR reads back from the server with the title,
+    // head, and base the filing named.
+    let pr = pr_client
+        .show(&submitted.reference)
+        .expect("show reads the filed pull request");
+    assert_eq!(pr.title, "Add live submit fixture");
+    assert_eq!(pr.status, PullRequestStatus::Open);
+    assert_eq!(pr.source.repository, format!("{org}/{fork}"));
+    assert_eq!(pr.source.branch.as_deref(), Some("feature"));
+    assert_eq!(pr.source.commit.as_deref(), Some(head.as_str()));
+    assert_eq!(pr.target.repository, format!("{user}/{parent}"));
+    assert_eq!(pr.target.branch.as_deref(), Some("main"));
+    assert_eq!(pr.target.commit.as_deref(), Some(main_sha.as_str()));
+    let _ = _fork_guard.delete();
+    let _ = _parent_guard.delete();
 }
 
 /// `pr_create` through the typed client opens a real pull request
