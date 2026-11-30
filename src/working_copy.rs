@@ -5421,7 +5421,8 @@ fn commit_obs(
         // until it settles, since it can create a new revision
         // after the commit. A failed run refuses the base refresh:
         // the committed revision is not the settled state.
-        let deadline = Instant::now() + POLL_TIMEOUT;
+        let timeout = poll_timeout();
+        let deadline = Instant::now() + timeout;
         loop {
             // A read failure inside the poll names the landed
             // revision too: the commit is on the server even
@@ -5442,7 +5443,8 @@ fn commit_obs(
                         return Err(GeectlError::new(
                             ErrorKind::Timeout,
                             format!(
-                                "the commit landed as revision {new_rev}, but the server-side service run did not settle within 60 seconds; run update, then check status"
+                                "the commit landed as revision {new_rev}, but the server-side service run did not settle within {} seconds; run update, then check status",
+                                timeout.as_secs()
                             ),
                         ));
                     }
@@ -11734,6 +11736,90 @@ mod tests {
             open(&wc.root).unwrap().base.as_obs().map(|(rev, _)| rev),
             Some("1")
         );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_settle_timeout_names_the_landed_revision() {
+        // The final pass lands revision 2 and reports a
+        // server-side service run still in progress; the settle
+        // poll keeps reading a running service, so it runs to its
+        // deadline — shrunk to 2 s for the test, one poll
+        // interval. The error names the landed revision: the
+        // content is already on the server, and the checkout must
+        // update before committing again.
+        set_poll_timeout_for_test(Some(Duration::from_secs(2)));
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1";
+        let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv";
+        let listing_running = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+            <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+            <entry md5=\"d41d8cd98f00b204e9800998ecf8427e\" mtime=\"1282047302\" name=\"foo.tar.gz\" size=\"0\" />\
+            <serviceinfo code=\"running\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" lsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                &listing_running,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                b"Name: foo\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                b"",
+            )
+            .with_post(validate_url, "<directory name=\"foo\" />")
+            .with_post(
+                final_url,
+                &format!(
+                    "<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\"><serviceinfo code=\"running\"/></directory>"
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDirGuard::new("settle-timeout");
+        let mut wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        let message = err.to_string();
+        assert!(message.contains("revision 2"), "message: {message}");
+        assert!(message.contains("within 2 seconds"), "message: {message}");
+        // The base is unrefreshed: the commit did not complete.
+        assert_eq!(
+            open(&wc.root).unwrap().base.as_obs().map(|(rev, _)| rev),
+            Some("1")
+        );
+        set_poll_timeout_for_test(None);
         let _ = dir;
     }
 
