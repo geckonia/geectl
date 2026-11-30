@@ -226,7 +226,8 @@ impl<'a> ObsClient<'a> {
     /// branched and None is returned. The branch project defaults to
     /// `home:<user>:branches:OBS_Maintained:<package>` (the attribute,
     /// with `:` → `_`); pass a target project in `options` to override
-    /// it. Requires credentials; an unexpected response is an error.
+    /// it; a target naming a maintained product is refused.
+    /// Requires credentials; an unexpected response is an error.
     /// The server refuses to branch a package whose sources live in
     /// scmsync ("Fork it instead") — that refusal surfaces as the
     /// server's error.
@@ -241,6 +242,13 @@ impl<'a> ObsClient<'a> {
                 ErrorKind::InvalidInput,
                 format!("invalid OBS package name: {package:?}"),
             ));
+        }
+        // A maintained product is never branched into directly,
+        // not even via the target override: the route is the
+        // default branch project plus a maintenance incident
+        // request.
+        if let Some(target) = &options.target_project {
+            refuse_maintained_product_target(target, "maintenance-branch")?;
         }
         let what = match &options.target_project {
             Some(target) => format!("branch maintained package {package} to {target}"),
@@ -488,6 +496,29 @@ mod tests {
                 .target_project,
             "home:alice:branches:custom".to_string()
         );
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_a_maintained_product_target_without_http() {
+        // The target override is a write like any other: a
+        // maintained product is refused live and dry-run alike,
+        // before any request.
+        let options = MaintenanceBranchOptions::new()
+            .with_target_project("openSUSE:Leap:15.6:Update")
+            .unwrap();
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .maintenance_branch("foo", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        let dry = DryRun::new(true);
+        let err = client
+            .maintenance_branch("foo", &options, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
     }
 
     #[test]

@@ -330,7 +330,7 @@ impl ErrorKind {
                 "split the repositories across smaller projects"
             }
             ErrorKind::MaintainedProductWrite => {
-                "branch the package with maintenance maintenance-branch and file a maintenance incident instead of writing into the maintained product"
+                "branch the package with maintenance maintenance-branch and file it with request file-maintenance-incident instead of writing into the maintained product"
             }
         }
     }

@@ -9,6 +9,12 @@
 /// never a maintained product, even when its name carries the
 /// maintenance branch infix.
 pub fn is_maintained_product(project: &str) -> bool {
+    // A `home:` project is a user's own namespace, never a released
+    // product — including a `home:` branch of an `:Update` project
+    // (the server default branch target).
+    if project.starts_with("home:") {
+        return false;
+    }
     project.ends_with(":Update")
         || project == "openSUSE:Maintenance"
         || project.starts_with("openSUSE:Maintenance:")
@@ -66,7 +72,11 @@ mod tests {
         }
         for project in [
             "home:alice",
+            "home:alice:Update",
+            "home:alice:branches:openSUSE:Leap:15.6:Update",
             "home:alice:branches:OBS_Maintained:foo",
+            "home:alice:branches:openSUSE:Maintenance",
+            "home:alice:branches:openSUSE:Maintenance:1234",
             "openSUSE:Factory",
             "openSUSE:Leap:15.6",
             "openSUSE:MaintenanceFoo",

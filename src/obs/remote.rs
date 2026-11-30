@@ -10699,6 +10699,10 @@ mod tests {
                 .upload_file(project, "foo", "foo.spec", "x", &dry)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+            let err = client
+                .upload_file_bytes(project, "foo", "foo.spec", b"x", &dry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         }
         assert!(http.put_calls().is_empty());
     }
