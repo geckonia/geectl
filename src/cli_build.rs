@@ -8,6 +8,10 @@
 //! the `(payload, text)` pair the #52 design requires: the JSON
 //! payload and a human rendering of the same data.
 //!
+//! `check-sonames` is the exception: it reads local RPM files,
+//! not the OBS API — the soname audit needs built RPMs, and a
+//! local read is what the skill's script did.
+//!
 //! Two shape notes. `download-binary` returns raw bytes, which cannot
 //! ride the JSON payload: it writes them to the `--output` path and
 //! the payload names the written file; with `--all` it writes every
@@ -48,6 +52,7 @@ use crate::config;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
+use crate::local_build::default_cache_dir;
 use crate::obs::{
     parse_build_log_url, results_across_instances, summarize_build_log, valid_obs_filename,
     BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
@@ -56,6 +61,7 @@ use crate::obs::{
     WipeCode,
 };
 use crate::obs_name::valid_obs_name;
+use crate::rpm;
 use clap::{Args, Subcommand};
 use fs2::FileExt;
 use serde_json::{json, Value};
@@ -412,6 +418,24 @@ pub enum BuildCommand {
         /// The project to read.
         project: String,
     },
+    /// Audit built RPMs for the cross-version soname trap: a
+    /// versioned symlink whose name is not the SONAME. With
+    /// `--against`, also report paths owned by packages in both
+    /// sets: the actual install conflict.
+    CheckSonames {
+        /// RPM files to audit. Without `--build-root`, the newest
+        /// local-build root's built RPMs are audited instead.
+        rpms: Vec<PathBuf>,
+        /// Audit the built RPMs of this build root instead of
+        /// explicit files.
+        #[arg(long, conflicts_with = "rpms")]
+        build_root: Option<PathBuf>,
+        /// A second RPM set to compare file lists against: files
+        /// or directories (a directory is scanned like a build
+        /// root). Paths owned by packages in both sets conflict.
+        #[arg(long)]
+        against: Vec<PathBuf>,
+    },
 }
 
 /// The build-results query filters, shared by `results` and
@@ -540,10 +564,11 @@ fn build_log_header(project: &str, package: &str, repository: &str, arch: &str) 
 /// Run one `build` subcommand: build the OBS client from the
 /// effective config and credentials, call the library operation, and
 /// return the `(payload, text)` pair. Every build command except
-/// `list-repositories` requires OBS credentials and fails
-/// loudly without them (the library's `require_build_credentials`),
-/// except that the three control mutations resolve no credentials
-/// in dry-run, like the `remote` mutations.
+/// `list-repositories` and `check-sonames` requires OBS credentials
+/// and fails loudly without them (the library's
+/// `require_build_credentials`), except that the three control
+/// mutations resolve no credentials in dry-run, like the `remote`
+/// mutations.
 /// Credentials resolve once, the same in dry-run and live (see
 /// `auth::resolve_for_call`); the command decides only whether
 /// the resolved credentials are used. `list-repositories` is a
@@ -559,12 +584,18 @@ pub fn run_build(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    // Credentials resolve once, the same in dry-run and live (see
-    // `auth::resolve_for_call`); the command decides only whether
-    // the resolved credentials are used. The resolution runs after
-    // the build-log coordinates below, so a coordinate error beats
-    // a credentials error.
-    let (base, instances) = obs_endpoint(instance)?;
+    // `check-sonames` is a local read: it never loads the endpoint
+    // or any credentials, and auto-detect falls back to the default
+    // cache dir when the config cannot be loaded, so a malformed
+    // config or a half-set pair cannot break it. The deliberate
+    // two-configs guard is the exception: it stays loud. Every
+    // other command resolves the endpoint up front.
+    let local_only = matches!(command, BuildCommand::CheckSonames { .. });
+    let (base, instances) = if local_only {
+        (String::new(), Vec::new())
+    } else {
+        obs_endpoint(instance)?
+    };
     // The build-log coordinates resolve before credentials: a pasted
     // URL or a half-given coordinate set fails with its own typed
     // error instead of a credentials error, and the header below
@@ -590,7 +621,8 @@ pub fn run_build(
     // Credentials resolve once, before the command runs (see
     // `auth::resolve_for_call`): a half-configured, conflicting, or
     // malformed set fails fast here — except for `list-repositories`
-    // (a public read, resolved never) and `results --all-instances`,
+    // (a public read, resolved never), `check-sonames` (a local read,
+    // resolved never), and `results --all-instances`,
     // which resolves per instance inside the merged read, so a
     // half-set pair for one instance surfaces as that instance's
     // error instead of failing the run before the other instances
@@ -600,9 +632,11 @@ pub fn run_build(
     // on a credential it would throw away (the dry-run control
     // mutations) or on one the read itself refuses without
     // (the library's `require_build_credentials`).
-    let dry_run_unconfigured = !live && !EnvObsAuth::obs_has_any_credential(&instances)?;
+    let dry_run_unconfigured =
+        !local_only && !live && !EnvObsAuth::obs_has_any_credential(&instances)?;
     let resolved = match &command {
         BuildCommand::ListRepositories { .. }
+        | BuildCommand::CheckSonames { .. }
         | BuildCommand::Results {
             all_instances: true,
             ..
@@ -611,7 +645,9 @@ pub fn run_build(
         _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
     };
     let credentials = match &command {
-        BuildCommand::ListRepositories { .. } => Credentials::None,
+        BuildCommand::ListRepositories { .. } | BuildCommand::CheckSonames { .. } => {
+            Credentials::None
+        }
         // `results --all-instances` resolves credentials per
         // instance inside the merged read: a half-set pair for one
         // instance surfaces as that instance's error instead of
@@ -630,8 +666,13 @@ pub fn run_build(
         }
         _ => resolved,
     };
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
+    // The local-only read never calls OBS; the client exists only
+    // because the dispatch below shares one binding.
+    let client = if local_only {
+        ObsClient::new(&http).with_debug(debug.clone())
+    } else {
+        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone())
+    };
     // The coordinate header (design rule 1) is computed from the
     // command before the match moves it — except `build-log`, whose
     // header comes from the resolved coordinates above, so a pasted
@@ -1214,7 +1255,223 @@ pub fn run_build(
                 with_header(&header, render_repositories_text(&repositories)),
             ))
         }
+        BuildCommand::CheckSonames {
+            rpms,
+            build_root,
+            against,
+        } => {
+            let (candidate_paths, source) = resolve_soname_inputs(&rpms, build_root.as_deref())?;
+            let against_paths = resolve_soname_against(&against);
+            if !against.is_empty() && against_paths.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "nothing to compare against (no RPMs under --against)",
+                ));
+            }
+            let against_display = if against.is_empty() {
+                None
+            } else {
+                Some(
+                    against
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            };
+            let audit = rpm::audit_rpm_sets(&candidate_paths, &against_paths);
+            if audit.checked() == 0 {
+                // An empty resolved set is not unreadable input: the
+                // root held no RPMs at all, as the script says.
+                let mut message = if candidate_paths.is_empty() {
+                    format!("no RPMs to check under {source}")
+                } else {
+                    "nothing could be checked (unreadable or non-RPM inputs)".to_string()
+                };
+                let detail = skipped_reasons(&audit.skipped, &candidate_paths);
+                if !detail.is_empty() {
+                    message.push_str(":\n");
+                    message.push_str(&detail);
+                }
+                return Err(GeectlError::new(ErrorKind::InvalidInput, message));
+            }
+            if !against.is_empty() && audit.against.is_empty() {
+                let mut message =
+                    "nothing could be compared against (unreadable or non-RPM --against inputs)"
+                        .to_string();
+                let detail = skipped_reasons(&audit.skipped, &against_paths);
+                if !detail.is_empty() {
+                    message.push_str(":\n");
+                    message.push_str(&detail);
+                }
+                return Err(GeectlError::new(ErrorKind::InvalidInput, message));
+            }
+            if audit.has_findings() {
+                let lines: Vec<String> = audit
+                    .findings
+                    .iter()
+                    .map(|finding| finding.line())
+                    .collect();
+                let mut message = format!("{} finding(s):\n{}", lines.len(), lines.join("\n"));
+                // Skipped inputs are part of the failure, not just
+                // the success output: a skipped RPM may have held
+                // further findings, and a skipped --against input
+                // leaves the comparison partial.
+                let detail = skipped_reasons(&audit.skipped, &candidate_paths);
+                let against_detail = skipped_reasons(&audit.skipped, &against_paths);
+                if !detail.is_empty() || !against_detail.is_empty() {
+                    message.push_str("\nskipped inputs:\n");
+                    let mut parts = Vec::new();
+                    if !detail.is_empty() {
+                        parts.push(detail);
+                    }
+                    if !against_detail.is_empty() {
+                        parts.push(against_detail);
+                    }
+                    message.push_str(&parts.join("\n"));
+                }
+                return Err(GeectlError::new(ErrorKind::ValidationFailed, message));
+            }
+            let payload = check_sonames_payload(&audit, &source, against_display.as_deref());
+            let text = check_sonames_text(&audit, &source);
+            Ok((payload, with_header(&header, text)))
+        }
     }
+}
+
+/// Resolve the candidate RPM set for `check-sonames`: explicit
+/// files, a build root, or — with neither — the newest local-build
+/// root's built RPMs. The display names the directory or files
+/// actually scanned, not the query form.
+fn resolve_soname_inputs(
+    rpms: &[PathBuf],
+    build_root: Option<&Path>,
+) -> Result<(Vec<PathBuf>, String), GeectlError> {
+    if let Some(root) = build_root {
+        let dir = if rpm::is_build_root(root) {
+            rpm::rpmdir_of_or_root(root)
+        } else {
+            root.to_path_buf()
+        };
+        return Ok((rpm::rpms_in_dir(&dir), dir.display().to_string()));
+    }
+    if !rpms.is_empty() {
+        return Ok((
+            rpms.to_vec(),
+            rpms.iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ));
+    }
+    // Auto-detect reads the config only for `build_cache_dir`, and
+    // a config that cannot be loaded must not break this local-only
+    // read: each candidate file is tried on its own, so a malformed
+    // file never discards a valid sibling, and when neither can be
+    // read the default cache dir governs instead. Two readable
+    // files is still the two-configs error, which stays loud.
+    let config = config::load_config_lenient()?;
+    let cache_dir = match &config.build_cache_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => default_cache_dir()?,
+    };
+    match rpm::newest_build_root(&cache_dir) {
+        Some(dir) => {
+            let display = dir.display().to_string();
+            Ok((rpm::rpms_in_dir(&dir), display))
+        }
+        None => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "no build root found; pass RPMs explicitly",
+        )),
+    }
+}
+
+/// Resolve the compared-against set: each entry is an RPM file or a
+/// directory scanned like a build root.
+fn resolve_soname_against(against: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in against {
+        if entry.is_dir() {
+            out.extend(rpm::rpms_in_build_root(entry));
+        } else {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+/// The `check-sonames` payload: the checked packages with their
+/// recorded SONAMEs, the advisories, and the skipped inputs. The
+/// findings are never in the payload: any finding fails the run
+/// with `ValidationFailed` instead.
+fn check_sonames_payload(audit: &rpm::SonameAudit, source: &str, against: Option<&str>) -> Value {
+    json!({
+        "source": source,
+        "against": against,
+        "checked": audit.checked(),
+        "against_checked": audit.against.len(),
+        "packages": audit
+            .packages
+            .iter()
+            .map(|package| json!({
+                "name": package.name,
+                "path": package.path.to_string_lossy(),
+                "sonames": package.sonames,
+            }))
+            .collect::<Vec<_>>(),
+        "advisories": audit
+            .advisories
+            .iter()
+            .map(|advisory| json!({
+                "package": advisory.package,
+                "message": advisory.message,
+            }))
+            .collect::<Vec<_>>(),
+        "skipped": audit
+            .skipped
+            .iter()
+            .map(|skipped| json!({
+                "path": skipped.path.to_string_lossy(),
+                "reason": skipped.reason,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// The skip reasons for the inputs under `paths`, one per line:
+/// the reason already names the path. Used by the refusal errors so
+/// a refused run says why each input was skipped.
+fn skipped_reasons(skipped: &[rpm::SkippedInput], paths: &[PathBuf]) -> String {
+    skipped
+        .iter()
+        .filter(|entry| paths.contains(&entry.path))
+        .map(|entry| entry.reason.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `check-sonames` text: the resolved source, the advisories and
+/// the skipped inputs, then the checked/finding counts.
+fn check_sonames_text(audit: &rpm::SonameAudit, source: &str) -> String {
+    let mut lines = vec![format!("source: {source}")];
+    for advisory in &audit.advisories {
+        lines.push(format!("ADVISORY {}", advisory.message));
+    }
+    for skipped in &audit.skipped {
+        lines.push(format!("SKIP {}", skipped.reason));
+    }
+    if !audit.against.is_empty() {
+        lines.push(format!(
+            "against: {} package(s) compared",
+            audit.against.len()
+        ));
+    }
+    lines.push(format!(
+        "# checked {} package(s); 0 finding(s)",
+        audit.checked()
+    ));
+    lines.join("\n")
 }
 
 /// One header line echoing the query coordinates (design rule 1):
@@ -1400,6 +1657,33 @@ fn coordinates_header(command: &BuildCommand) -> String {
             }
             if let Some(arch) = arch {
                 coords.push(format!("arch: {arch}"));
+            }
+        }
+        BuildCommand::CheckSonames {
+            rpms,
+            build_root,
+            against,
+        } => {
+            match build_root {
+                Some(root) => coords.push(format!("build-root: {}", root.display())),
+                None if rpms.is_empty() => coords.push("build-root: auto-detect".to_string()),
+                None => coords.push(format!(
+                    "rpms: {}",
+                    rpms.iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )),
+            }
+            if !against.is_empty() {
+                coords.push(format!(
+                    "against: {}",
+                    against
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
             }
         }
         BuildCommand::ListRepositories { project } => {
@@ -3595,6 +3879,559 @@ mod tests {
                 "/tmp/dir",
             ])
             .is_err());
+    }
+
+    #[test]
+    fn check_sonames_parses_rpm_build_root_and_against_forms() {
+        match parse_build(&["check-sonames", "a.rpm", "b.rpm"]) {
+            BuildCommand::CheckSonames {
+                rpms,
+                build_root,
+                against,
+            } => {
+                assert_eq!(rpms, vec![PathBuf::from("a.rpm"), PathBuf::from("b.rpm")]);
+                assert_eq!(build_root, None);
+                assert!(against.is_empty());
+            }
+            _ => panic!("wrong variant"),
+        }
+        match parse_build(&[
+            "check-sonames",
+            "--build-root",
+            "/tmp/root",
+            "--against",
+            "old.rpm",
+        ]) {
+            BuildCommand::CheckSonames {
+                rpms,
+                build_root,
+                against,
+            } => {
+                assert!(rpms.is_empty());
+                assert_eq!(build_root, Some(PathBuf::from("/tmp/root")));
+                assert_eq!(against, vec![PathBuf::from("old.rpm")]);
+            }
+            _ => panic!("wrong variant"),
+        }
+        // --build-root conflicts with explicit RPMs.
+        assert!(build_command()
+            .try_get_matches_from([
+                "build",
+                "check-sonames",
+                "a.rpm",
+                "--build-root",
+                "/tmp/root",
+            ])
+            .is_err());
+    }
+
+    /// Write one fixture RPM: the mupdf shape, a real SONAME file
+    /// plus the truncated `libmupdf.so.28` symlink beside it.
+    fn write_mupdf_rpm(dir: &Path, name: &str, version: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.rpm"));
+        let soname = format!("libmupdf.so.{version}");
+        let provide = format!("{soname}()(64bit)");
+        std::fs::write(
+            &path,
+            crate::rpm::build_rpm(
+                name,
+                &[&provide],
+                &[
+                    (&format!("/usr/lib64/libmupdf.so.{version}"), 0o100755, ""),
+                    (
+                        "/usr/lib64/libmupdf.so.28",
+                        0o120777,
+                        &format!("libmupdf.so.{version}"),
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn check_sonames_run_passes_a_clean_rpm() {
+        let dir =
+            std::env::temp_dir().join(format!("geectl-check-sonames-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clean = dir.join("libmupdf28_1.rpm");
+        std::fs::write(
+            &clean,
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[
+                    ("/usr/lib64/libmupdf.so.28.1.0", 0o100755, ""),
+                    (
+                        "/usr/lib64/libmupdf.so.28.1",
+                        0o120777,
+                        "libmupdf.so.28.1.0",
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let (payload, text) = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![clean],
+                build_root: None,
+                against: vec![],
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["checked"], 1);
+        assert_eq!(payload["packages"][0]["name"], "libmupdf28_1");
+        assert!(text.contains("# checked 1 package(s); 0 finding(s)"));
+    }
+
+    #[test]
+    fn check_sonames_run_fails_a_hazard_and_proves_the_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-hazard-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = write_mupdf_rpm(&dir, "libmupdf28_0", "28.0");
+        let new = write_mupdf_rpm(&dir, "libmupdf28_1", "28.1");
+        let error = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![new],
+                build_root: None,
+                against: vec![old],
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValidationFailed);
+        let message = error.to_string();
+        assert!(
+            message.contains(
+                "CONFLICT-HAZARD libmupdf28_1: /usr/lib64/libmupdf.so.28 -> libmupdf.so.28.1"
+            ),
+            "hazard line missing: {message}"
+        );
+        assert!(
+            message.contains(
+                "CONFLICT /usr/lib64/libmupdf.so.28 owned by libmupdf28_0 and libmupdf28_1"
+            ),
+            "cross-conflict line missing: {message}"
+        );
+    }
+
+    #[test]
+    fn check_sonames_run_refuses_nothing_to_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-refuse-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"not an rpm").unwrap();
+        let error = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![plain],
+                build_root: None,
+                against: vec![],
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn check_sonames_run_refuses_an_unreadable_against_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-against-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clean = dir.join("libmupdf28_1.rpm");
+        std::fs::write(
+            &clean,
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[
+                    ("/usr/lib64/libmupdf.so.28.1.0", 0o100755, ""),
+                    (
+                        "/usr/lib64/libmupdf.so.28.1",
+                        0o120777,
+                        "libmupdf.so.28.1.0",
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let error = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![clean],
+                build_root: None,
+                against: vec![dir.join("does-not-exist.rpm")],
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("compared against"), "{message}");
+        assert!(message.contains("does-not-exist.rpm"), "{message}");
+        // The OS reason for the missing file differs per platform
+        // (Unix "No such file or directory", Windows "The system
+        // cannot find the file specified"), so derive it from the OS
+        // instead of pinning one platform's text. Raw code 2 is the
+        // not-found error on both (ENOENT / ERROR_FILE_NOT_FOUND).
+        let not_found = std::io::Error::from_raw_os_error(2).to_string();
+        assert!(message.contains(&not_found), "{message}");
+    }
+
+    #[test]
+    fn check_sonames_run_reports_skipped_inputs_with_findings() {
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-skipped-findings-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hazard = write_mupdf_rpm(&dir, "libmupdf28_1", "28.1");
+        let bad = dir.join("bad.rpm");
+        std::fs::write(&bad, [0u8; 100]).unwrap();
+        let error = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![hazard, bad],
+                build_root: None,
+                against: vec![],
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValidationFailed);
+        let message = error.to_string();
+        assert!(message.contains("CONFLICT-HAZARD"), "{message}");
+        assert!(message.contains("not an RPM file"), "{message}");
+    }
+
+    #[test]
+    fn check_sonames_run_names_an_empty_build_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-empty-root-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![],
+                build_root: Some(dir.clone()),
+                against: vec![],
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("no RPMs to check"), "{message}");
+    }
+
+    #[test]
+    fn check_sonames_run_names_a_positional_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-positional-dir-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![dir.clone()],
+                build_root: None,
+                against: vec![],
+            },
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("is a directory"), "{message}");
+    }
+
+    /// Serializes the soname auto-detect tests that mutate the
+    /// process-wide config and cache variables. It coordinates
+    /// only its own holders: other modules' tests mutate the same
+    /// variables without taking it (the pre-existing `guard_home`
+    /// pattern), so it does not make the mutation race-free — it
+    /// only keeps the soname tests from racing each other.
+    static SONAME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn check_sonames_auto_detect_falls_back_to_the_default_cache_dir_on_a_malformed_config() {
+        use crate::obs::test_support::RestoreVar;
+        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-malformed-config-{}",
+            std::process::id()
+        ));
+        let config_home = dir.join("config");
+        let cache_home = dir.join("cache");
+        let home = dir.join("home");
+        std::fs::create_dir_all(config_home.join("geectl")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(config_home.join("geectl").join("config.toml"), "[broken").unwrap();
+        let _config_home = RestoreVar::set("XDG_CONFIG_HOME", config_home.to_str().unwrap());
+        let _cache_home = RestoreVar::set("XDG_CACHE_HOME", cache_home.to_str().unwrap());
+        // Pin HOME too: the machine running the suite may hold a
+        // real config under `~/.config`, which would make the load
+        // fail on the two-configs guard instead of the malformed
+        // parse this test is about.
+        let _home = RestoreVar::set("HOME", home.to_str().unwrap());
+        let rpms = cache_home
+            .join("geectl")
+            .join("build-roots")
+            .join("proj")
+            .join("pkg")
+            .join("root")
+            .join(".build.packages")
+            .join("RPMS");
+        std::fs::create_dir_all(&rpms).unwrap();
+        let rpm = rpms.join("libmupdf28_1.rpm");
+        std::fs::write(
+            &rpm,
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[
+                    ("/usr/lib64/libmupdf.so.28.1.0", 0o100755, ""),
+                    (
+                        "/usr/lib64/libmupdf.so.28.1",
+                        0o120777,
+                        "libmupdf.so.28.1.0",
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let (paths, source) = resolve_soname_inputs(&[], None).unwrap();
+        assert_eq!(paths, vec![rpm]);
+        assert_eq!(source, rpms.display().to_string());
+    }
+
+    #[test]
+    fn check_sonames_auto_detect_keeps_the_two_configs_guard_loud() {
+        use crate::obs::test_support::RestoreVar;
+        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-two-configs-{}",
+            std::process::id()
+        ));
+        let config_home = dir.join("config");
+        let home = dir.join("home");
+        std::fs::create_dir_all(config_home.join("geectl")).unwrap();
+        std::fs::write(
+            config_home.join("geectl").join("config.toml"),
+            "[build]\ncache_dir = \"/nonexistent-xdg\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".config").join("geectl")).unwrap();
+        std::fs::write(
+            home.join(".config").join("geectl").join("config.toml"),
+            "[build]\ncache_dir = \"/nonexistent-home\"\n",
+        )
+        .unwrap();
+        let _config_home = RestoreVar::set("XDG_CONFIG_HOME", config_home.to_str().unwrap());
+        let _home = RestoreVar::set("HOME", home.to_str().unwrap());
+        let err = resolve_soname_inputs(&[], None).unwrap_err();
+        assert!(
+            err.context.contains("two geectl config files found"),
+            "got: {}",
+            err.context
+        );
+    }
+
+    /// A clean RPM under `<cache>/build-roots/proj/pkg/root`, the
+    /// shape auto-detect resolves: returns the RPM path and its
+    /// RPMS dir.
+    fn write_soname_fixture_rpm(cache_dir: &Path) -> (PathBuf, PathBuf) {
+        let rpms = cache_dir
+            .join("build-roots")
+            .join("proj")
+            .join("pkg")
+            .join("root")
+            .join(".build.packages")
+            .join("RPMS");
+        std::fs::create_dir_all(&rpms).unwrap();
+        let rpm = rpms.join("libmupdf28_1.rpm");
+        std::fs::write(
+            &rpm,
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[
+                    ("/usr/lib64/libmupdf.so.28.1.0", 0o100755, ""),
+                    (
+                        "/usr/lib64/libmupdf.so.28.1",
+                        0o120777,
+                        "libmupdf.so.28.1.0",
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        (rpm, rpms)
+    }
+
+    #[test]
+    fn check_sonames_auto_detect_uses_the_valid_sibling_config() {
+        // XDG malformed, HOME valid: the valid sibling governs.
+        use crate::obs::test_support::RestoreVar;
+        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-valid-sibling-{}",
+            std::process::id()
+        ));
+        let config_home = dir.join("config");
+        let home = dir.join("home");
+        let custom_cache = dir.join("custom-cache");
+        std::fs::create_dir_all(config_home.join("geectl")).unwrap();
+        std::fs::write(config_home.join("geectl").join("config.toml"), "[broken").unwrap();
+        std::fs::create_dir_all(home.join(".config").join("geectl")).unwrap();
+        std::fs::write(
+            home.join(".config").join("geectl").join("config.toml"),
+            format!(
+                "[build]\ncache_dir = {:?}\n",
+                custom_cache.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let (rpm, rpms) = write_soname_fixture_rpm(&custom_cache);
+        let _config_home = RestoreVar::set("XDG_CONFIG_HOME", config_home.to_str().unwrap());
+        let _home = RestoreVar::set("HOME", home.to_str().unwrap());
+        let (paths, source) = resolve_soname_inputs(&[], None).unwrap();
+        assert_eq!(paths, vec![rpm]);
+        assert_eq!(source, rpms.display().to_string());
+    }
+
+    #[test]
+    fn check_sonames_auto_detect_uses_the_xdg_config_when_home_is_malformed() {
+        use crate::obs::test_support::RestoreVar;
+        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-xdg-sibling-{}",
+            std::process::id()
+        ));
+        let config_home = dir.join("config");
+        let home = dir.join("home");
+        let custom_cache = dir.join("custom-cache");
+        std::fs::create_dir_all(config_home.join("geectl")).unwrap();
+        std::fs::write(
+            config_home.join("geectl").join("config.toml"),
+            format!(
+                "[build]\ncache_dir = {:?}\n",
+                custom_cache.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".config").join("geectl")).unwrap();
+        std::fs::write(
+            home.join(".config").join("geectl").join("config.toml"),
+            "[broken",
+        )
+        .unwrap();
+        let (rpm, rpms) = write_soname_fixture_rpm(&custom_cache);
+        let _config_home = RestoreVar::set("XDG_CONFIG_HOME", config_home.to_str().unwrap());
+        let _home = RestoreVar::set("HOME", home.to_str().unwrap());
+        let (paths, source) = resolve_soname_inputs(&[], None).unwrap();
+        assert_eq!(paths, vec![rpm]);
+        assert_eq!(source, rpms.display().to_string());
+    }
+
+    #[test]
+    fn check_sonames_auto_detect_falls_back_when_both_configs_are_malformed() {
+        use crate::obs::test_support::RestoreVar;
+        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-both-malformed-{}",
+            std::process::id()
+        ));
+        let config_home = dir.join("config");
+        let cache_home = dir.join("cache");
+        let home = dir.join("home");
+        std::fs::create_dir_all(config_home.join("geectl")).unwrap();
+        std::fs::write(config_home.join("geectl").join("config.toml"), "[broken").unwrap();
+        std::fs::create_dir_all(home.join(".config").join("geectl")).unwrap();
+        std::fs::write(
+            home.join(".config").join("geectl").join("config.toml"),
+            "[broken",
+        )
+        .unwrap();
+        let (rpm, rpms) = write_soname_fixture_rpm(&cache_home.join("geectl"));
+        let _config_home = RestoreVar::set("XDG_CONFIG_HOME", config_home.to_str().unwrap());
+        let _cache_home = RestoreVar::set("XDG_CACHE_HOME", cache_home.to_str().unwrap());
+        let _home = RestoreVar::set("HOME", home.to_str().unwrap());
+        let (paths, source) = resolve_soname_inputs(&[], None).unwrap();
+        assert_eq!(paths, vec![rpm]);
+        assert_eq!(source, rpms.display().to_string());
+    }
+
+    #[test]
+    fn check_sonames_run_scans_an_osc_chroot_root() {
+        // An osc chroot root: a build log, RPMs under
+        // home/abuild/rpmbuild/RPMS, no .build.packages tree.
+        // The replaced script's `find` covered this; the port
+        // must not answer "nothing could be checked".
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-check-sonames-osc-root-{}",
+            std::process::id()
+        ));
+        let root = dir.join("root");
+        let rpms = root
+            .join("home")
+            .join("abuild")
+            .join("rpmbuild")
+            .join("RPMS");
+        std::fs::create_dir_all(&rpms).unwrap();
+        std::fs::write(root.join(".build.log"), "building\n").unwrap();
+        std::fs::write(
+            rpms.join("libmupdf28_1.rpm"),
+            crate::rpm::build_rpm(
+                "libmupdf28_1",
+                &["libmupdf.so.28.1()(64bit)"],
+                &[
+                    ("/usr/lib64/libmupdf.so.28.1.0", 0o100755, ""),
+                    (
+                        "/usr/lib64/libmupdf.so.28.1",
+                        0o120777,
+                        "libmupdf.so.28.1.0",
+                    ),
+                ],
+            ),
+        )
+        .unwrap();
+        let (payload, _) = run_build(
+            &Debug::disabled(),
+            BuildCommand::CheckSonames {
+                rpms: vec![],
+                build_root: Some(root),
+                against: vec![],
+            },
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["checked"], 1);
+        assert_eq!(payload["packages"][0]["name"], "libmupdf28_1");
     }
 
     #[test]

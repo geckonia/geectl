@@ -93,6 +93,7 @@ pub mod path_encoding;
 pub mod periodic;
 pub mod person;
 pub mod pull_request;
+pub mod rpm;
 pub mod url;
 pub mod working_copy;
 

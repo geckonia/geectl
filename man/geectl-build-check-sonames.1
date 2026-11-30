@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-build-check-sonames 1  "geectl-build-check-sonames 0.3.1" 
+.SH NAME
+geectl\-build\-check\-sonames \- Audit built RPMs for the cross\-version soname trap: a versioned symlink whose name is not the SONAME. With `\-\-against`, also report paths owned by packages in both sets: the actual install conflict
+.SH SYNOPSIS
+\fBgeectl build check\-sonames\fR [\fB\-\-build\-root\fR] [\fB\-\-against\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIRPMS\fR] 
+.SH DESCRIPTION
+Audit built RPMs for the cross\-version soname trap: a versioned symlink whose name is not the SONAME. With `\-\-against`, also report paths owned by packages in both sets: the actual install conflict
+.SH OPTIONS
+.TP
+\fB\-\-build\-root\fR \fI<BUILD_ROOT>\fR
+Audit the built RPMs of this build root instead of explicit files
+.TP
+\fB\-\-against\fR \fI<AGAINST>\fR
+A second RPM set to compare file lists against: files or directories (a directory is scanned like a build root). Paths owned by packages in both sets conflict
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIRPMS\fR]
+RPM files to audit. Without `\-\-build\-root`, the newest local\-build root\*(Aqs built RPMs are audited instead
+.SH VERSION
+v0.3.1

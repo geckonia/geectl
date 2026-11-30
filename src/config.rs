@@ -482,6 +482,48 @@ pub fn load_config() -> Result<Config, GeectlError> {
     load_config_at(&path)
 }
 
+/// Load the config for a local-only read, one candidate file at a
+/// time: each existing candidate is tried on its own, so a malformed
+/// file never discards a valid sibling — the valid one governs, and
+/// when neither can be read the empty config governs instead (the
+/// caller falls back on it). Two readable files is still the
+/// two-configs error: with both live there is no single answer, and
+/// silently picking one would hide it.
+pub(crate) fn load_config_lenient() -> Result<Config, GeectlError> {
+    let env = snapshot_env(&[
+        "XDG_CONFIG_HOME",
+        "HOME",
+        #[cfg(windows)]
+        "USERPROFILE",
+    ])?;
+    let xdg = env.get("XDG_CONFIG_HOME").map(String::as_str);
+    let home = home_dir(
+        env.get("HOME").map(String::as_str),
+        env.get("USERPROFILE").map(String::as_str),
+    );
+    let (xdg_path, default_path) = candidate_paths(xdg, home);
+    let mut candidates: Vec<PathBuf> = [xdg_path, default_path].into_iter().flatten().collect();
+    candidates.dedup();
+    let mut parsed = Vec::new();
+    for path in &candidates {
+        if path.exists() {
+            if let Ok(config) = load_config_at(path) {
+                parsed.push(config);
+            }
+        }
+    }
+    match parsed.len() {
+        0 => Ok(Config::default()),
+        1 => Ok(parsed.pop().unwrap()),
+        _ => match resolve_config_path(xdg, home, true, true) {
+            // Both files exist and differ here, so this errors with
+            // the two-configs message; the Ok arm is unreachable.
+            Err(error) => Err(error),
+            Ok(_) => Ok(parsed.pop().unwrap()),
+        },
+    }
+}
+
 /// Load the config file at `path` (a missing file is an empty config).
 /// The file must be a regular file: a FIFO or device at the path is
 /// refused, not read. The largest config file accepted (64 KiB, the

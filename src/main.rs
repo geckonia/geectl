@@ -178,15 +178,56 @@ fn resolve_format(flag: Option<Format>) -> Result<(Format, &'static str), Geectl
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
-    // effective_config validates the value, so this match is
-    // exhaustive by construction; the fallback is only for the type,
-    // never expected to fire.
+    // effective_config validates the value, so the unexpected arm
+    // is unreachable by construction — but it errors like the
+    // local-only resolution instead of defaulting, so the two
+    // resolutions agree on an invalid value.
     let format = match effective.config.format.as_deref() {
         Some("json") => Format::Json,
         Some("text") => Format::Text,
-        _ => Format::Json,
+        Some(value) => {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "config file: invalid output format {value:?}; expected \"json\" or \"text\""
+                ),
+            ));
+        }
+        None => Format::Json,
     };
     Ok((format, effective.format_source))
+}
+
+/// Resolve the output format for a local-only command: the
+/// `--format` flag wins, then the `GEECTL_FORMAT` environment
+/// variable (the real environment first, else the `.env` file),
+/// then `json`. The config file is never read, so a malformed
+/// config cannot break a read that needs nothing from it. An
+/// invalid environment value still fails, like the strict path.
+fn resolve_format_local_only(
+    flag: Option<Format>,
+    dotenv: &Option<std::collections::HashMap<String, String>>,
+) -> Result<(Format, &'static str), GeectlError> {
+    if let Some(format) = flag {
+        return Ok((format, "flag"));
+    }
+    let from_env = std::env::var(config::FORMAT_VAR).ok().or_else(|| {
+        dotenv
+            .as_ref()
+            .and_then(|map| map.get(config::FORMAT_VAR).cloned())
+    });
+    match from_env.as_deref() {
+        Some("json") => Ok((Format::Json, "environment")),
+        Some("text") => Ok((Format::Text, "environment")),
+        Some(value) => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{}: invalid output format {value:?}; expected \"json\" or \"text\"",
+                config::FORMAT_VAR
+            ),
+        )),
+        None => Ok((Format::Json, "default")),
+    }
 }
 
 /// Resolve the debug channel from the `--debug` / `--debug-body`
@@ -950,12 +991,30 @@ fn real_main() -> ExitCode {
     // The format is resolved before `run` moves `cli`: the error
     // path needs it to render in the selected format. A resolution
     // failure (malformed config, invalid GEECTL_FORMAT) is a JSON
-    // error — no format was selected yet.
-    let (format, format_source) = match resolve_format(cli.format) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            write_error(&err, Format::Json);
-            return ExitCode::from(err.exit_code() as u8);
+    // error — no format was selected yet. The local-only build
+    // check-sonames read never touches the config file, so it
+    // resolves leniently instead of failing on a malformed config.
+    let local_only = matches!(
+        cli.command,
+        Some(Command::Build {
+            command: geectl::cli_build::BuildCommand::CheckSonames { .. }
+        })
+    );
+    let (format, format_source) = if local_only {
+        match resolve_format_local_only(cli.format, &dotenv) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                write_error(&err, Format::Json);
+                return ExitCode::from(err.exit_code() as u8);
+            }
+        }
+    } else {
+        match resolve_format(cli.format) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                write_error(&err, Format::Json);
+                return ExitCode::from(err.exit_code() as u8);
+            }
         }
     };
     let code = match run(cli, &debug, format, format_source) {
