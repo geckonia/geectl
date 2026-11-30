@@ -310,6 +310,107 @@ fn dotenv_credentials_resolve_like_environment_variables() {
 }
 
 #[test]
+fn request_forward_check_mine_reads_the_account_from_dotenv() {
+    // The account fallback reads the environment snapshot, so a
+    // GEECTL_OBS_USERNAME supplied via .env names the account
+    // for token credentials, like one from the process
+    // environment. The token lives on the alias scope and the
+    // username on the plain scope: credential resolution takes
+    // the alias Bearer <redacted> (the alias scope wins once any alias
+    // variable is set) and the fallback takes the plain
+    // username as the identity label — the two scopes are not
+    // checked against each other. The stub answers the --mine
+    // search with an empty collection, so the run succeeds with
+    // no pairs; with the old direct process-env read it failed
+    // "cannot determine account".
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[(
+            "GET",
+            "/search/request",
+            &[(200, "<collection matches=\"0\"></collection>")],
+        )],
+    );
+    let dir = TempDir::new();
+    write_instances_config(&dir, &format!("[instances]\nother = \"http://{addr}\"\n"));
+    write_dotenv(
+        &dir,
+        "GEECTL_OBS_USERNAME=dotenv-user\nGEECTL_OBS_APIKEY_OTHER=test-token\n",
+    );
+    let out = geectl_isolated(&dir)
+        .env("GEECTL_DOTENV", "1")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .args(["request", "forward-check", "--mine"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["count"], 0);
+    // The account the verdicts are judged for travels as the
+    // search creator: the stub answers every search the same,
+    // so only the captured request shows which account the run
+    // judged for.
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target.starts_with("/search/request")
+                && target.contains("dotenv-user")),
+        "the search names dotenv-user as creator: {requests:?}"
+    );
+}
+
+#[test]
+fn request_forward_check_under_instance_refuses_the_plain_username() {
+    // Under --instance the plain username is never borrowed for
+    // another instance: with an alias token and only the plain
+    // username set, the run refuses instead of judging the
+    // verdicts for the default instance's account. The refusal
+    // names the --instance flag, not a variable to set — no
+    // alias username variable can fix this run (set alongside
+    // the token it is a credential conflict; set alone it is a
+    // half-configured credential), so --user is the way out.
+    // The stub is never reached — the refusal happens before
+    // any search — but it stands so a run that wrongly
+    // proceeded would succeed and fail this test instead of
+    // passing silently.
+    let addr = serve_routes(&[("/search/request", "<collection matches=\"0\"></collection>")]);
+    let dir = TempDir::new();
+    write_instances_config(&dir, &format!("[instances]\nother = \"http://{addr}\"\n"));
+    write_dotenv(
+        &dir,
+        "GEECTL_OBS_USERNAME=plain-user\nGEECTL_OBS_APIKEY_OTHER=test-token\n",
+    );
+    let out = geectl_isolated(&dir)
+        .env("GEECTL_DOTENV", "1")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .args(["--instance", "other", "request", "forward-check", "--mine"])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(9));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(
+        context.contains("cannot determine account under --instance other"),
+        "refusal names the instance: {context}"
+    );
+    assert!(
+        context.contains("pass --user"),
+        "refusal names --user: {context}"
+    );
+}
+
+#[test]
 fn real_environment_overrides_dotenv() {
     let dir = TempDir::new();
     write_dotenv(&dir, "GEECTL_OBS_URL=https://file.example.com\n");
