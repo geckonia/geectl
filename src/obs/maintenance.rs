@@ -9,8 +9,30 @@ use super::MaintenanceBranchResult;
 use super::ObsClient;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{is_maintained_product, valid_obs_name};
 use crate::url::build_url;
+
+/// Refuse a write into a maintained product: the target project
+/// is a released product (`*:Update`) or a maintenance project
+/// (`openSUSE:Maintenance*`), so a write that succeeded would
+/// land in a released product. The route is `maintenance
+/// maintenance-branch` plus a maintenance incident request, never
+/// a direct write. `operation` names the refused leaf (`commit`,
+/// `upload-file`, `copy-package`, `branch-package`).
+pub(crate) fn refuse_maintained_product_target(
+    project: &str,
+    operation: &str,
+) -> Result<(), GeectlError> {
+    if is_maintained_product(project) {
+        return Err(GeectlError::new(
+            ErrorKind::MaintainedProductWrite,
+            format!(
+                "refusing to {operation} into maintained product {project}: the write would land in a released product"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// The maintained instances in a dry-run branch report:
 /// `<collection><package project package><devel project package/>?
@@ -567,5 +589,17 @@ mod tests {
                 .contains("branch the package from the :Update project instead"),
             "error names the :Update fallback: {err}",
         );
+    }
+
+    #[test]
+    fn maintained_product_target_refusal_names_the_operation() {
+        for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance:1234"] {
+            let err = refuse_maintained_product_target(project, "upload-file").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+            assert!(err.to_string().contains(project));
+            assert!(err.to_string().contains("upload-file"));
+        }
+        assert!(refuse_maintained_product_target("home:alice", "commit").is_ok());
+        assert!(refuse_maintained_product_target("openSUSE:Factory", "commit").is_ok());
     }
 }

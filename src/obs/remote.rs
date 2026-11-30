@@ -5,6 +5,7 @@ use super::common::{parse_obsinfo_commit, parse_obsinfo_scmsync};
 use super::element_text;
 use super::elements;
 use super::filter_history;
+use super::maintenance::refuse_maintained_product_target;
 use super::meta_envelope;
 use super::meta_roles;
 use super::parse_search_matches;
@@ -2727,6 +2728,10 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS filename: {filename:?}"),
             ));
         }
+        // A maintained product is never written into directly: the
+        // refusal runs before the dry-run plan, so the plan refuses
+        // an upload the live path would refuse.
+        refuse_maintained_product_target(project, "upload-file")?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
@@ -2783,6 +2788,10 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS filename: {filename:?}"),
             ));
         }
+        // A maintained product is never written into directly: the
+        // refusal runs before the dry-run plan, so the plan refuses
+        // an upload the live path would refuse.
+        refuse_maintained_product_target(project, "upload-file")?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
@@ -10666,6 +10675,32 @@ mod tests {
             dry.plan(),
             vec!["[dry-run] would: upload file home:alice/foo/foo.spec"]
         );
+    }
+
+    #[test]
+    fn upload_file_refuses_a_maintained_product_target_without_http() {
+        // The refusal runs before any request, live and dry-run: no
+        // canned responses exist, so reaching the HTTP client would
+        // error differently.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let dry = DryRun::default();
+        for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance:1234"] {
+            let err = client
+                .upload_file(project, "foo", "foo.spec", "x", &live)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+            let err = client
+                .upload_file_bytes(project, "foo", "foo.spec", b"x", &live)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+            let err = client
+                .upload_file(project, "foo", "foo.spec", "x", &dry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        }
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
