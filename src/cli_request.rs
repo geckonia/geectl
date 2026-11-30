@@ -749,9 +749,7 @@ pub fn run(
             // configured.
             let wanted: Vec<(String, String)> = match &batch {
                 Some(path) => read_forward_check_batch(path)?,
-                None if !packages.is_empty() => {
-                    parse_forward_check_pairs(&packages, "arguments")?
-                }
+                None if !packages.is_empty() => parse_forward_check_pairs(&packages, "arguments")?,
                 None => Vec::new(),
             };
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -3328,9 +3326,7 @@ fn parse_forward_check_pairs(
     for word in words {
         let (project, package) = match word.split_once('/') {
             Some((project, package))
-                if !project.is_empty()
-                    && !package.is_empty()
-                    && !package.contains('/') =>
+                if !project.is_empty() && !package.is_empty() && !package.contains('/') =>
             {
                 (project, package)
             }
@@ -3345,10 +3341,7 @@ fn parse_forward_check_pairs(
 /// separated, or prj/pkg; blank lines and # comments skipped.
 fn read_forward_check_batch(path: &str) -> Result<Vec<(String, String)>, GeectlError> {
     let text = std::fs::read_to_string(path).map_err(|err| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("--batch {path}: {err}"),
-        )
+        GeectlError::new(ErrorKind::InvalidInput, format!("--batch {path}: {err}"))
     })?;
     let mut out = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -3363,7 +3356,10 @@ fn read_forward_check_batch(path: &str) -> Result<Vec<(String, String)>, GeectlE
             ));
         }
         out.extend(parse_forward_check_pairs(
-            &words.iter().map(|word| word.to_string()).collect::<Vec<_>>(),
+            &words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>(),
             &format!("--batch {path}:{}", index + 1),
         )?);
     }

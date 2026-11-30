@@ -10,6 +10,7 @@ use super::CveId;
 use super::DryRun;
 use super::ObsClient;
 use super::RequestAction;
+use super::RequestSearch;
 use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::debug::Debug;
@@ -1853,6 +1854,65 @@ impl<'a> SrFiling<'a> {
         )
     }
 
+    /// Refuse a forward when an identical one is already open
+    /// from someone else: the server refuses the duplicate with a
+    /// 403, so refuse here instead, naming the open request, so
+    /// the filer can look at it first. Own open forwards are not
+    /// refused — the filing below supersedes them. With token
+    /// credentials the username is unknown, so any open forward
+    /// refuses: failing closed beats filing a duplicate the server
+    /// rejects. The search scopes source/target/type/state
+    /// server-side, and the hop is re-checked per action
+    /// client-side, so a multi-action request cannot match by
+    /// spreading the hop across actions.
+    fn refuse_foreign_open_forward(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+        let search = RequestSearch::new()
+            .source_projects(vec![payload.source_project.clone()])
+            .source_packages(vec![payload.source_package.clone()])
+            .target_projects(vec![payload.target_project.clone()])
+            .target_packages(vec![payload.target_package.clone()])
+            .types(vec!["submit".to_string()])
+            .states(vec![RequestState::New, RequestState::Review]);
+        let open = self.obs.search_requests(&search)?;
+        let mine = self.obs.credentials().username();
+        for request in open {
+            let names_hop = request.actions.iter().any(|action| match action {
+                RequestAction::Submit {
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                    ..
+                } => {
+                    source_project == &payload.source_project
+                        && source_package == &payload.source_package
+                        && target_project.as_deref() == Some(payload.target_project.as_str())
+                        && target_package.as_deref() == Some(payload.target_package.as_str())
+                }
+                _ => false,
+            });
+            if !names_hop {
+                continue;
+            }
+            if Some(request.creator.as_str()) == mine {
+                continue;
+            }
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot file a forward from {}/{} to {}/{}: open forward {} by {} already exists for the same hop; file against it or wait for it to resolve instead of filing a duplicate",
+                    payload.source_project,
+                    payload.source_package,
+                    payload.target_project,
+                    payload.target_package,
+                    request.id,
+                    request.creator,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// File `payload` for a forward: like [`SrFiling::file`], but the
     /// supersede is scoped to the payload's hop — source and target
     /// in one action — so an earlier forward for the same hop is
@@ -1862,6 +1922,13 @@ impl<'a> SrFiling<'a> {
     /// unscoped supersede-all would close unrelated requests on
     /// every accept.
     pub fn file_forward(&self, payload: &SrPayload) -> Result<Option<FiledRequest>, GeectlError> {
+        // A forward filed while an identical one is already open
+        // is refused by the server with a 403; refuse it here
+        // instead, naming the open request. The guard runs
+        // live-only: a dry-run plan still prints "would file".
+        if self.dry_run.live() {
+            self.refuse_foreign_open_forward(payload)?;
+        }
         let supersede_note = format!(
             "would: supersede the open forward from {}/{} to {}/{} with the new request",
             payload.source_project,
@@ -4759,6 +4826,9 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                &forward_guard_search_url(), "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 &search_url,
                 "<collection matches=\"3\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:other\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -4782,10 +4852,12 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The search ran against the hop-scoped URL, then the
-        // filing POST, then the one supersede POST.
-        assert_eq!(http.get_calls().len(), 1);
-        assert_eq!(http.get_calls()[0].0, search_url);
+        // The guard search ran first, then the supersede search
+        // against the hop-scoped URL, then the filing POST, then
+        // the one supersede POST.
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls()[0].0, forward_guard_search_url());
+        assert_eq!(http.get_calls()[1].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
@@ -6244,5 +6316,186 @@ mod tests {
             ["decision: open maintenance_incident request(s) 1399001 already target openSUSE:Maintenance for foo; refusing to file"
                 .to_string()]
         );
+    }
+
+    /// The search URL the duplicate-forward guard sends for the
+    /// test payload's hop, built from the same search: the guard
+    /// scopes source/target/type/state server-side.
+    fn forward_guard_search_url() -> String {
+        let search = RequestSearch::new()
+            .source_projects(vec!["home:scarabeus_iv".to_string()])
+            .source_packages(vec!["foo".to_string()])
+            .target_projects(vec!["devel:languages:python".to_string()])
+            .target_packages(vec!["foo".to_string()])
+            .types(vec!["submit".to_string()])
+            .states(vec![RequestState::New, RequestState::Review]);
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", &search.match_expr().unwrap())],
+        )
+    }
+
+    /// One open submit request for a hop, as the search returns it.
+    fn forward_request_xml(
+        id: u64,
+        creator: &str,
+        source_project: &str,
+        target_project: &str,
+    ) -> String {
+        format!(
+            "<request creator=\"{creator}\" id=\"{id}\"><action type=\"submit\"><source package=\"foo\" project=\"{source_project}\" /><target package=\"foo\" project=\"{target_project}\" /></action><state name=\"new\" when=\"2026-11-30T00:00:00\" who=\"{creator}\" /></request>"
+        )
+    }
+
+    #[test]
+    fn forward_guard_match_expr_scopes_the_hop() {
+        // The exact match the guard sends: source and target in
+        // one action, open states only, submit actions only.
+        let search = RequestSearch::new()
+            .source_projects(vec!["home:scarabeus_iv".to_string()])
+            .source_packages(vec!["foo".to_string()])
+            .target_projects(vec!["devel:languages:python".to_string()])
+            .target_packages(vec!["foo".to_string()])
+            .types(vec!["submit".to_string()])
+            .states(vec![RequestState::New, RequestState::Review]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "source[@project='home:scarabeus_iv'] and source[@package='foo'] and target[@project='devel:languages:python'] and target[@package='foo'] and state[@name='new' or @name='review'] and action[@type='submit']"
+        );
+    }
+
+    #[test]
+    fn file_forward_refuses_a_foreign_open_forward() {
+        // The python-torch case: a forward filed while an
+        // identical one was already open, refused by the server
+        // with a 403 — refused here instead, naming the request,
+        // before anything is filed.
+        let http = FakeHttp::new().with_get(
+            &forward_guard_search_url(),
+            &format!(
+                "<collection matches=\"1\">{}</collection>",
+                forward_request_xml(
+                    1365356,
+                    "alice",
+                    "home:scarabeus_iv",
+                    "devel:languages:python"
+                )
+            ),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file_forward(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1365356"), "{}", err.context);
+        assert!(err.context.contains("alice"), "{}", err.context);
+        // The guard search ran; nothing was filed.
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_forward_dry_run_ignores_a_foreign_open_forward() {
+        // The guard runs live-only: a dry-run plan still prints
+        // "would file" for a filing the live guard would refuse.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry.plan().iter().any(|line| line.contains(
+                "would: supersede the open forward from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
+            )),
+            "plan: {:?}",
+            dry.plan()
+        );
+    }
+
+    #[test]
+    fn refuse_foreign_open_forward_fails_closed_without_a_username() {
+        // Token credentials carry no username, so any open forward
+        // refuses: failing closed beats filing a duplicate the
+        // server rejects.
+        let http = FakeHttp::new().with_get(
+            &forward_guard_search_url(),
+            &format!(
+                "<collection matches=\"1\">{}</collection>",
+                forward_request_xml(
+                    1365356,
+                    "alice",
+                    "home:scarabeus_iv",
+                    "devel:languages:python"
+                )
+            ),
+        );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refuse_foreign_open_forward(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1365356"), "{}", err.context);
+    }
+
+    #[test]
+    fn refuse_foreign_open_forward_allows_an_own_open_forward() {
+        // An own open forward is not refused: the filing below
+        // supersedes it.
+        let http = FakeHttp::new().with_get(
+            &forward_guard_search_url(),
+            &format!(
+                "<collection matches=\"1\">{}</collection>",
+                forward_request_xml(
+                    1365357,
+                    "scarabeus_iv",
+                    "home:scarabeus_iv",
+                    "devel:languages:python"
+                )
+            ),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
+    }
+
+    #[test]
+    fn refuse_foreign_open_forward_allows_an_empty_search() {
+        let http = FakeHttp::new().with_get(
+            &forward_guard_search_url(),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
+    }
+
+    #[test]
+    fn refuse_foreign_open_forward_ignores_a_request_for_another_hop() {
+        // The search cannot narrow by one action, so the guard
+        // re-checks the hop per action: a request whose actions
+        // spread the hop across two actions, or name another hop
+        // outright, does not block the filing.
+        let spread = "<request creator=\"alice\" id=\"1365358\"><action type=\"submit\"><source package=\"foo\" project=\"home:scarabeus_iv\" /><target package=\"foo\" project=\"devel:other\" /></action><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"devel:languages:python\" /></action><state name=\"new\" when=\"2026-11-30T00:00:00\" who=\"alice\" /></request>"
+            .to_string();
+        let other = forward_request_xml(1365359, "alice", "home:alice", "devel:languages:python");
+        let http = FakeHttp::new().with_get(
+            &forward_guard_search_url(),
+            &format!("<collection matches=\"2\">{spread}{other}</collection>"),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
     }
 }
