@@ -52,6 +52,9 @@ use crate::path_encoding::encode_path_segment;
 use crate::pull_request::{
     PullRequestClient, PullRequestRef, PullRequestStatus, SubmittedProvenance,
 };
+use crate::source_binaries::{
+    evaluate, parse_exceptions, render, scan_bytes, ExternalTools, MatchState, Scan, Verdict,
+};
 use crate::url::{build_url, normalize_repo_url};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
@@ -4103,6 +4106,79 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     ))
 }
 
+/// The prebuilt-binary gate: the staged files the commit sends
+/// are scanned for prebuilt binaries, and a hit the specs do not
+/// except, a malformed exception line in a sent spec, or a sent
+/// file that cannot be read refuses the commit — the same way the
+/// changelog gate refuses a bad `.changes` entry. A violation in
+/// a file the commit does not touch is pre-existing state, not
+/// this commit's: only sent files are scanned, and only sent
+/// specs' exception lines can refuse.
+fn run_source_binaries_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
+    let changed = index_file_list(wc)?;
+    let sent: std::collections::HashSet<&str> = changed.iter().map(String::as_str).collect();
+    let stage0 = ls_files_stage0_entries(wc)?;
+    // the files the commit sends: changed, top-level, regular,
+    // in the index at stage 0 (a symlink is not a file)
+    let mut scan = Scan::default();
+    let mut scanned = 0usize;
+    for (name, mode, _) in &stage0 {
+        if !sent.contains(name.as_str())
+            || name.contains('/')
+            || (mode != "100644" && mode != "100755")
+        {
+            continue;
+        }
+        scanned += 1;
+        let bytes = index_content(wc, name)?;
+        let s = scan_bytes(name, &bytes, &ExternalTools::from_path());
+        scan.hits.extend(s.hits);
+        scan.unknown.extend(s.unknown);
+        scan.members += s.members;
+    }
+    if scanned == 0 {
+        return Ok(());
+    }
+    // exception lines from every index .spec file, not only the
+    // sent ones: a sent file may be excepted by an older spec
+    let mut spec_texts = Vec::new();
+    for (name, mode, _) in &stage0 {
+        if name.ends_with(".spec") && !name.contains('/') && (mode == "100644" || mode == "100755")
+        {
+            spec_texts.push((
+                name.clone(),
+                String::from_utf8_lossy(&index_content(wc, name)?).into_owned(),
+            ));
+        }
+    }
+    let (exceptions, bad) = parse_exceptions(&spec_texts);
+    // a malformed line refuses only when its spec is sent
+    let malformed: Vec<String> = bad
+        .into_iter()
+        .filter(|b| sent.contains(b.spec.as_str()))
+        .map(|b| b.text)
+        .collect();
+    let outcome = evaluate(
+        &scan,
+        scanned,
+        &exceptions,
+        malformed,
+        Vec::new(),
+        Vec::new(),
+        MatchState::default(),
+    );
+    if outcome.verdict == Verdict::Ok {
+        return Ok(());
+    }
+    Err(GeectlError::new(
+        ErrorKind::ValidationFailed,
+        format!(
+            "commit refused:\n{}",
+            render(&outcome, None, false).join("\n")
+        ),
+    ))
+}
+
 /// The pre-push gate: the git sanity checks for a git-backed
 /// commit, run after the synthesized commit exists and before
 /// the push, so every commit the push would send is checked.
@@ -5302,6 +5378,7 @@ fn commit_obs(
     // the service gate staged its outputs — and before anything
     // is filed.
     run_changelog_gate(wc)?;
+    run_source_binaries_gate(wc)?;
     // The commit's inputs are snapshotted after staging, on the
     // final staged state: any edit past this point — worktree, or
     // re-staged — refuses before the next send instead of landing
@@ -6076,6 +6153,7 @@ fn commit_git(
     // the service gate staged its outputs — and before the
     // staged changes become a commit.
     run_changelog_gate(wc)?;
+    run_source_binaries_gate(wc)?;
     // Staged changes become one synthesized commit. Unstaged
     // worktree changes are not sent: the commit sends the index
     // state plus the local commits, never the worktree.
@@ -21659,6 +21737,123 @@ mod tests {
         let wc = git_submit_checkout(&dir);
         assert_eq!(wc.scmsync_url, None);
         assert_eq!(wc.scmsync_branch, None);
+    }
+
+    /// A git-backed checkout whose base commit already holds a
+    /// loose ELF: pre-existing state the gate must not refuse.
+    fn sb_checkout_with_binary(dir: &TempDirGuard) -> WorkingCopy {
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        std::fs::write(
+            dir.path.join("esbuild"),
+            b"\x7fELF\x02\x01\x01\x00rest of a binary",
+        )
+        .unwrap();
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(&dir.path, &["commit", "--quiet", "-m", "initial"]);
+        let head = git(&dir.path, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/scarabeus_iv/foo",
+            ],
+        );
+        write_record(
+            &dir.path,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            &Base::Git { head: head.clone() },
+            None,
+            None,
+        )
+        .unwrap();
+        open(&dir.path).unwrap()
+    }
+
+    #[test]
+    fn source_binaries_gate_refuses_a_staged_binary() {
+        let dir = TempDirGuard::new("sb-gate-refuse");
+        let wc = git_submit_checkout(&dir);
+        std::fs::write(
+            dir.path.join("esbuild"),
+            b"\x7fELF\x02\x01\x01\x00rest of a binary",
+        )
+        .unwrap();
+        git_ok(&dir.path, &["add", "esbuild"]);
+        let err = run_source_binaries_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert!(err.to_string().contains("commit refused"), "err: {err}");
+        assert!(err.to_string().contains("HIT esbuild: ELF"), "err: {err}");
+    }
+
+    #[test]
+    fn source_binaries_gate_passes_an_excepted_binary() {
+        let dir = TempDirGuard::new("sb-gate-excepted");
+        let wc = git_submit_checkout(&dir);
+        std::fs::write(
+            dir.path.join("esbuild"),
+            b"\x7fELF\x02\x01\x01\x00rest of a binary",
+        )
+        .unwrap();
+        let spec = read_file(&dir.path, "foo.spec");
+        write_file(
+            &dir.path,
+            "foo.spec",
+            &format!(
+                "{spec}# Source-Binary-Exception: esbuild -- bootstrap: the go compiler is written in go and needs a previous go build to compile itself\n"
+            ),
+        );
+        git_ok(&dir.path, &["add", "esbuild", "foo.spec"]);
+        run_source_binaries_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn source_binaries_gate_ignores_a_binary_it_does_not_send() {
+        let dir = TempDirGuard::new("sb-gate-untouched");
+        let wc = sb_checkout_with_binary(&dir);
+        write_file(&dir.path, "foo.spec", "Name: foo\nVersion: 2\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        run_source_binaries_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn source_binaries_gate_refuses_a_malformed_exception_line() {
+        let dir = TempDirGuard::new("sb-gate-malformed");
+        let wc = git_submit_checkout(&dir);
+        let spec = read_file(&dir.path, "foo.spec");
+        write_file(
+            &dir.path,
+            "foo.spec",
+            &format!("{spec}# Source-Binary-Exception: esbuild because I said so\n"),
+        );
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        let err = run_source_binaries_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert!(
+            err.to_string().contains("MALFORMED foo.spec:"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn source_binaries_gate_refuses_an_unreadable_file() {
+        let dir = TempDirGuard::new("sb-gate-unknown");
+        let wc = git_submit_checkout(&dir);
+        std::fs::write(dir.path.join("legacy.7z"), b"7z\xbc\xaf\x27\x1crest").unwrap();
+        git_ok(&dir.path, &["add", "legacy.7z"]);
+        let err = run_source_binaries_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert!(
+            err.to_string().contains("UNKNOWN legacy.7z: a 7z archive"),
+            "err: {err}"
+        );
     }
 
     #[test]

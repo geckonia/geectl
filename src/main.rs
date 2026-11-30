@@ -104,6 +104,9 @@ fn run(
         Some(Command::Changelog { command }) => {
             geectl::cli_changelog::run_changelog(command, debug, cli.live, instance)?
         }
+        Some(Command::Check { command }) => {
+            geectl::cli_check::run_check(command, debug, cli.live, instance)?
+        }
         Some(Command::Checkout {
             project,
             package,

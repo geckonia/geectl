@@ -5,8 +5,8 @@
 //! completions can never drift from the CLI.
 
 use crate::{
-    cli_branch, cli_build, cli_changelog, cli_gitea, cli_local_build, cli_meta, cli_person,
-    cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service, maintenance,
+    cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_meta,
+    cli_person, cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service, maintenance,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -166,6 +166,12 @@ pub enum Command {
     Changelog {
         #[command(subcommand)]
         command: cli_changelog::ChangelogCommand,
+    },
+    /// Check a package directory for prebuilt binaries in its
+    /// sources.
+    Check {
+        #[command(subcommand)]
+        command: cli_check::CheckCommand,
     },
     /// Check out a package into a git working copy, under the
     /// current directory. Without a package, every package in the

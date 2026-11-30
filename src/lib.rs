@@ -68,6 +68,7 @@ pub mod cli_arms;
 pub mod cli_branch;
 pub mod cli_build;
 pub mod cli_changelog;
+pub mod cli_check;
 pub mod cli_gitea;
 pub mod cli_local_build;
 pub mod cli_meta;
