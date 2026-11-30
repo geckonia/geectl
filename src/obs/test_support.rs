@@ -47,6 +47,10 @@ impl Drop for RestoreVar {
     }
 }
 
+/// One recorded `get_with_headers` call: the URL, and the
+/// (name, value) header pairs it carried.
+type HeaderCall = (String, Vec<(String, String)>);
+
 /// A fake HTTP client with canned responses, for fixtures. GET,
 /// POST, PATCH, and DELETE are keyed separately by URL; a URL with
 /// no canned response is a transport error. Calls are recorded so
@@ -67,6 +71,7 @@ pub(crate) struct FakeHttp {
     puts: Mutex<HashMap<String, String>>,
     put_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     get_calls: Mutex<Vec<(String, bool)>>,
+    get_with_headers_calls: Mutex<Vec<HeaderCall>>,
     get_bearer_tokens: Mutex<Vec<(String, Option<String>)>>,
     get_bytes: Mutex<HashMap<String, Vec<u8>>>,
     get_bytes_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
@@ -116,6 +121,7 @@ impl FakeHttp {
             puts: Mutex::new(HashMap::new()),
             put_errors: Mutex::new(HashMap::new()),
             get_calls: Mutex::new(Vec::new()),
+            get_with_headers_calls: Mutex::new(Vec::new()),
             get_bearer_tokens: Mutex::new(Vec::new()),
             get_bytes: Mutex::new(HashMap::new()),
             get_bytes_error_sequences: Mutex::new(HashMap::new()),
@@ -443,6 +449,12 @@ impl FakeHttp {
         self.get_calls.lock().unwrap().clone()
     }
 
+    /// The `get_with_headers` calls in order: (url, headers). A
+    /// test that a JSON fetch identifies itself asserts here.
+    pub(crate) fn get_with_headers_calls(&self) -> Vec<HeaderCall> {
+        self.get_with_headers_calls.lock().unwrap().clone()
+    }
+
     /// The Bearer token each GET carried, in call order: (url,
     /// token). The `bool` in `get_calls` only says whether any
     /// auth was sent, so a test that two instances send different
@@ -609,6 +621,17 @@ impl HttpClient for FakeHttp {
                 format!("no canned GET response for {url}"),
             )
         })
+    }
+
+    fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
+        self.get_with_headers_calls.lock().unwrap().push((
+            url.to_string(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        ));
+        self.get(url)
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
