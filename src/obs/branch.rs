@@ -2254,7 +2254,8 @@ impl<'a> ObsClient<'a> {
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the detach is recorded in the
     /// plan and nothing is detached — the guard runs before the
-    /// credentials check, like `create_package`. Returns the new
+    /// credentials check, like `create_package`. A project naming a
+    /// maintained product is refused up front. Returns the new
     /// revision, or None in dry-run — and None when the link is
     /// dropped instead of copied, because the file delete reports
     /// only status-ok and no revision.
@@ -3596,6 +3597,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
         assert!(dry.plan().is_empty());
     }
 

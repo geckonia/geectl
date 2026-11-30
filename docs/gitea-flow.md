@@ -6,7 +6,7 @@ Issue: https://github.com/scarabeusiv/geectl/issues/23 — the git vs OBS workfl
 
 | geectl command | OBS flow | Gitea flow |
 |---|---|---|
-| `geectl --live branch create` | Home test project created under `home:<user>:branches:<project>`; source project repositories copied in, Factory repo included; only the Factory build blocks | Repo forked; home package tracks the fork branch through scmsync |
+| `geectl --live branch create` | Home test project created under `home:<user>:branches:<project>`; source project repositories copied in, Factory repo included; only the Factory build blocks; a maintained-product target is refused, exit 40 | Repo forked; home package tracks the fork branch through scmsync |
 | `git push` (local-build pre-push step planned, on by default) | scmsync syncs the pushed branch into the home package; OBS rebuilds | Branch head advances; PR diff updates |
 | `geectl --live gitea build-comment <reference> --project <project> --package <package>` | Build results read from the home test project | PR comment links the OBS build results; the reviewer checks the build when accepting/merging |
 | `geectl --live pull-request merge <reference>` (forwards after merge; `--no-forward` skips it) | scmsync syncs the merged branch into the devel project package; forward SR filed from the devel package to its link parent; devel check (recorded project and package) runs first; home package deleted, and the test project when it holds no other package | PR merges; accepting the PR files the Factory submit automatically; a refused forward reports, the merge stands |

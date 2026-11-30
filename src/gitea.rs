@@ -46,6 +46,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::http::HttpClient;
+use crate::obs::maintenance::refuse_maintained_product_target;
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
 use crate::obs::DeleteProjectOptions;
@@ -4183,6 +4184,13 @@ impl<'a> GiteaClient<'a> {
                     format!("invalid OBS target package name: {target:?}"),
                 ));
             }
+        }
+        // A maintained product is never forked into directly: the
+        // composite refuses up front, before the dry-run plan and
+        // before the Gitea fork and the target-project creation —
+        // a refused fork must litter nothing.
+        if let Some(target) = &options.target_project {
+            refuse_maintained_product_target(target, "branch create")?;
         }
         // The dry-run guard: in dry-run the fork is recorded in the
         // plan and nothing is created — not even the meta read
@@ -10670,6 +10678,45 @@ mod tests {
     /// the copy rewriting them.
     fn factory_codestream_repos() -> &'static str {
         "<repository name=\"openSUSE_Factory\" rebuild=\"local\" block=\"all\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><repository name=\"openSUSE_Tumbleweed\" block=\"never\"><arch>x86_64</arch><path project=\"openSUSE:Tumbleweed\" repository=\"standard\"/></repository>"
+    }
+
+    #[test]
+    fn branch_refuses_a_maintained_product_target_without_http() {
+        // The composite refuses up front, before the dry-run plan
+        // and before the Gitea fork and the target-project
+        // creation: no fork is littered, no project is made.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        let options = ForkOptions {
+            target_project: Some("openSUSE:Leap:15.6:Update".to_string()),
+            ..ForkOptions::default()
+        };
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "openSUSE:Factory",
+                "systemd",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        let dry_run = DryRun::new(true);
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "openSUSE:Factory",
+                "systemd",
+                &options,
+                &dry_run,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(dry_run.plan().is_empty());
     }
 
     #[test]
