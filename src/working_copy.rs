@@ -5121,12 +5121,17 @@ pub fn commit(
 /// different project (the existing tool branches); the agent
 /// decides, and the error names the `branch_package` it needs —
 /// the link target branched into this project and package.
+///
+/// A branch link is the exception: its patches carry a
+/// `<branch/>` entry, which means the package already is the
+/// branch of the link target in this project — committing to it
+/// commits to the branch, not to another project.
 fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if !index_has(wc, "_link")? {
         return Ok(());
     }
     let (link_project, link_package) = read_link_target(wc)?;
-    if link_project != wc.project {
+    if link_project != wc.project && !link_is_branch(wc)? {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -5136,6 +5141,21 @@ fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
         ));
     }
     Ok(())
+}
+
+/// True when the indexed `_link` carries a `<branch/>` entry
+/// inside `<patches>`: the link is a branch link — the package
+/// holding it already is the branch of the link target, so a
+/// commit to it commits to the branch, not to another project.
+fn link_is_branch(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    let link_content = index_content(wc, "_link")?;
+    let link_text = String::from_utf8_lossy(&link_content);
+    let doc = XmlDoc::parse(&link_text)?;
+    let Some(patches) = doc.child("patches") else {
+        return Ok(false);
+    };
+    let patches = XmlDoc::parse(&patches)?;
+    Ok(patches.child_names().contains(&"branch"))
 }
 
 /// Refuse a git-backed checkout carrying a `_link` in its index:
@@ -11392,6 +11412,42 @@ mod tests {
             b"<link project=\"openSUSE:Factory\" baserev=\"dddddddddddddddddddddddddddddddd\"/>",
             "9fcfe040129182326a9537ad6ad68685",
             77,
+        );
+        let (_dir, wc) = link_diff_checkout(&http);
+        let err = refuse_link_to_other_project(&wc).unwrap_err();
+        assert!(
+            err.context
+                .contains("branch_package openSUSE:Factory/foo into home:alice/foo"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn commit_accepts_a_branch_link_to_another_project() {
+        // A `_link` whose patches carry `<branch/>` is a branch
+        // link: the package already is the branch of the link
+        // target in this project, so the commit-time check
+        // accepts it instead of refusing with the
+        // branch_package hint.
+        let http = package_less_link_http(
+            b"<link project=\"openSUSE:Factory\" baserev=\"dddddddddddddddddddddddddddddddd\"><patches><branch/></patches></link>",
+            "01aff538493fd832e889e534dc61a37a",
+            111,
+        );
+        let (_dir, wc) = link_diff_checkout(&http);
+        assert!(refuse_link_to_other_project(&wc).is_ok());
+    }
+
+    #[test]
+    fn commit_refuses_a_patched_link_without_a_branch_marker() {
+        // Patches alone do not make a branch link: a `_link`
+        // whose patches carry an apply entry but no `<branch/>`
+        // still points at another project, so the commit-time
+        // check refuses it with the branch_package hint.
+        let http = package_less_link_http(
+            b"<link project=\"openSUSE:Factory\" baserev=\"dddddddddddddddddddddddddddddddd\"><patches><apply name=\"foo.patch\"/></patches></link>",
+            "31ad86e194b864943c5b93de9894a51a",
+            127,
         );
         let (_dir, wc) = link_diff_checkout(&http);
         let err = refuse_link_to_other_project(&wc).unwrap_err();
