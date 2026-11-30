@@ -3032,6 +3032,47 @@ impl<'a> ObsClient<'a> {
         parse_directory_rev(&body)
     }
 
+    /// Read the revision of package `package` in project `project`
+    /// (`GET /public/source/<project>/<package>`) plus the expanded
+    /// md5s the listing carries: the linkinfo's `xsrcmd5` and the
+    /// serviceinfo's `xsrcmd5`/`lsrcmd5`. A link pins its expanded
+    /// srcmd5, a server-side _service its result's, so a pin that
+    /// is one of those compares fresh in the one call instead of
+    /// falling through to the file-set comparison. A public read:
+    /// no credentials.
+    pub(crate) fn directory_rev_with_expanded(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<(DirectoryRev, Vec<String>), GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        let url = build_url(&self.base, &["public", "source", project, package], &[]);
+        let body = self.http.get_with(&url, &Credentials::None)?;
+        let rev = parse_directory_rev(&body)?;
+        let mut expanded = Vec::new();
+        if let Some(link) = parse_linkinfo(&body)? {
+            if let Some(xsrcmd5) = link.xsrcmd5 {
+                expanded.push(xsrcmd5);
+            }
+        }
+        if let Some(service) = parse_directory(&body)?.serviceinfo {
+            if let Some(xsrcmd5) = service.xsrcmd5 {
+                expanded.push(xsrcmd5);
+            }
+            if let Some(lsrcmd5) = service.lsrcmd5 {
+                expanded.push(lsrcmd5);
+            }
+        }
+        Ok((rev, expanded))
+    }
+
     /// List the files of package `package` in project `project` at
     /// revision `rev` (`GET /public/source/<project>/<package>?rev=…`):
     /// the revision-carrying form of
@@ -3065,6 +3106,39 @@ impl<'a> ObsClient<'a> {
         let listing = parse_directory(&body)?;
         let rev = parse_directory_rev(&body)?;
         Ok((listing, rev))
+    }
+
+    /// List the expanded files of package `package` in project
+    /// `project` at revision `rev` (`GET
+    /// /public/source/<project>/<package>?expand=1[&rev=...]`): the
+    /// link-expanded form of
+    /// [`ObsClient::directory_listing_rev`], for comparing a pinned
+    /// revision's files with the current ones. `None` reads the
+    /// latest revision. A public read: no credentials. The `rev`
+    /// is a revision number or a srcmd5; a git SHA is refused,
+    /// never sent as `?rev=`.
+    pub(crate) fn directory_listing_expanded_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        assert_obs_revision(rev)?;
+        let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
+        let rev_text;
+        if let Some(rev) = rev {
+            rev_text = rev.to_string();
+            query.push(("rev", &rev_text));
+        }
+        self.public_directory(&[project, package], &query)
     }
 
     /// List the files of package `package` in project `project` with
@@ -4659,7 +4733,7 @@ impl<'a> ObsClient<'a> {
     /// file of the same name has it hidden from diffs too. Scoping
     /// the skip to git-backed packages would cost a meta read per
     /// diff, so the by-name skip stands.
-    fn is_scmsync_internal_file(name: &str) -> bool {
+    pub(crate) fn is_scmsync_internal_file(name: &str) -> bool {
         matches!(name, "_scmsync.obsinfo" | "build.specials.obscpio")
     }
 
@@ -10502,6 +10576,58 @@ mod tests {
                 Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string()),
             )
         );
+    }
+
+    #[test]
+    fn directory_rev_with_expanded_reads_link_and_service_md5s() {
+        // The revision read carries the expanded md5s too: the
+        // link's xsrcmd5 and the service's xsrcmd5/lsrcmd5.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><linkinfo project=\"devel:example\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let (rev, expanded) = client
+            .directory_rev_with_expanded("home:alice", "foo")
+            .unwrap();
+        assert_eq!(
+            rev,
+            (
+                Some("43".to_string()),
+                Some("2".to_string()),
+                Some("cccccccccccccccccccccccccccccccc".to_string()),
+            )
+        );
+        assert_eq!(
+            expanded,
+            vec![
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn directory_rev_with_expanded_empty_without_link_or_service() {
+        // A plain package carries no expanded md5s.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let (rev, expanded) = client
+            .directory_rev_with_expanded("home:alice", "foo")
+            .unwrap();
+        assert_eq!(
+            rev,
+            (
+                Some("42".to_string()),
+                Some("1".to_string()),
+                Some("ffffffffffffffffffffffffffffffff".to_string()),
+            )
+        );
+        assert!(expanded.is_empty());
     }
 
     #[test]

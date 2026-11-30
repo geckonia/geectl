@@ -211,7 +211,7 @@ directory's `.env` only.
 
 ## `request` — submit requests
 
-- `geectl request show <ID>` — Show one submit request: source/target/message, reviews, history.
+- `geectl request show <ID>` — Show one submit request: source/target/message, reviews, history, and the source-staleness report (payload + text, with the refile command when a stale source has a refile path).
 - `geectl request log <ID>` — Show one submit request's history: creation, then each state change.
 - `geectl request search` — List the submit requests matching the filters: a typed search; key flags: --creator <CREATOR>, --reviewer <REVIEWER>, --state <STATE>, --project <PROJECT>, --package <PACKAGE>, --type <TYPES>, --since <SINCE>, --limit <LIMIT>
 - `geectl request list` — Deprecated: use `request search`. List submit requests: the same search, with the states still awaiting action (new, review) as the default; key flags: --project <PROJECT>, --package <PACKAGE>, --state <STATE>, --since <SINCE>, --limit <LIMIT>

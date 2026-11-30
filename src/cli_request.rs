@@ -48,7 +48,12 @@
 //! omitted there, and stay in the JSON payload and in
 //! `request show <id>`. In `show`, the accepted revision renders but
 //! the acceptinfo hashes and origin project/package do not — they stay
-//! in the JSON payload. `--with-history` enriches the JSON payload
+//! in the JSON payload. `show` also reports the request's staleness:
+//! whether each submit action's pinned source still matches its
+//! source's current files, with the `geectl request refile ...`
+//! command when a source moved on and a refile path exists. The
+//! staleness `current_srcmd5` stays in the JSON payload, like the
+//! acceptinfo hashes. `--with-history` enriches the JSON payload
 //! only; the table never renders history. Action texts are one-line
 //! summaries naming the id and the outcome; the full result is the
 //! JSON payload. The `file` / `refile` filing texts carry the CVE
@@ -69,8 +74,9 @@ use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledRequest, ForwardActionResult, ForwardResult,
     FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request,
-    RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestState,
-    RequestStateInfo, ReviewState, ReviewTarget, SrFiling, SrPayload,
+    RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestStaleness,
+    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling,
+    SrPayload,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -523,7 +529,15 @@ pub fn run(
     match command {
         RequestCommand::Show { id } => with_client(debug, instance, |client| {
             let request = client.show_request(&id)?;
-            Ok((request_json(&request), render_request_text(&request)))
+            let staleness = client.request_staleness(&request);
+            let mut payload = request_json(&request);
+            payload["staleness"] = staleness_json(&staleness);
+            let text = format!(
+                "{}\n{}",
+                render_request_text(&request),
+                render_staleness_text(&staleness)
+            );
+            Ok((payload, text))
         }),
         RequestCommand::Log { id } => with_client(debug, instance, |client| {
             let history = client.request_log(&id)?;
@@ -2305,6 +2319,29 @@ fn comment_json(comment: &RequestComment) -> Value {
     })
 }
 
+/// The staleness object of `request show`: the overall verdict plus
+/// one entry per submit action that carries a source.
+fn staleness_json(staleness: &RequestStaleness) -> Value {
+    json!({
+        "verdict": staleness.verdict.as_str(),
+        "reason": staleness.reason,
+        "actions": staleness
+            .actions
+            .iter()
+            .map(|action| json!({
+                "source_project": action.source_project,
+                "source_package": action.source_package,
+                "pinned_rev": action.pinned_rev,
+                "current_rev": action.current_rev,
+                "current_srcmd5": action.current_srcmd5,
+                "verdict": action.verdict.as_str(),
+                "reason": action.reason,
+                "refile": action.refile,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 // ---------- Text renderers ----------
 // One line per value, `key: value`; lists are tables with a header
 // and space-aligned columns, never truncated; empty results print an
@@ -2312,7 +2349,8 @@ fn comment_json(comment: &RequestComment) -> Value {
 // appears in the text rendering of `show`, `log` and `list-comments` —
 // except the acceptinfo hashes (`srcmd5`, `osrcmd5`, `xsrcmd5`,
 // `oxsrcmd5`) and origin (`oproject`, `opackage`) in `show`, which
-// stay in the JSON payload (see the module docs);
+// stay in the JSON payload (see the module docs), and the staleness
+// `current_srcmd5`, which stays there with them;
 // `diff` is a content command (verbatim text, coordinates in JSON);
 // an empty diff prints `no diff for request <id>` instead of empty
 // stdout (design rule 5) — a request with no submit action has no
@@ -2386,6 +2424,54 @@ fn render_request_text(request: &Request) -> String {
     }
     for (index, entry) in request.history.iter().enumerate() {
         lines.push(format!("history {}: {}", index + 1, history_text(entry)));
+    }
+    lines.join("\n")
+}
+
+/// The staleness lines of `request show`: the overall verdict, then
+/// one line per submit action that carries a source — the pinned and
+/// current revisions, and the refile command when the source moved
+/// on and a refile path exists.
+fn render_staleness_text(staleness: &RequestStaleness) -> String {
+    let mut lines = vec![match staleness.verdict {
+        RequestStalenessVerdict::NotChecked => match &staleness.reason {
+            Some(reason) => format!("staleness: not checked ({reason})"),
+            None => "staleness: not checked".to_string(),
+        },
+        verdict => format!("staleness: {}", verdict.as_str()),
+    }];
+    for action in &staleness.actions {
+        let coords = format!("{}/{}", action.source_project, action.source_package);
+        let mut line = match action.verdict {
+            RequestStalenessVerdict::Unknown => {
+                let reason = action.reason.as_deref().unwrap_or("lookup failed");
+                match (&action.pinned_rev, &action.current_rev) {
+                    (Some(pinned), Some(current)) => format!(
+                        "staleness {coords}: unknown (pinned rev {pinned}, current rev {current}; {reason})"
+                    ),
+                    (Some(pinned), None) => {
+                        format!("staleness {coords}: unknown (pinned rev {pinned}; {reason})")
+                    }
+                    (None, _) => format!("staleness {coords}: unknown ({reason})"),
+                }
+            }
+            _ => {
+                let Some(pinned) = &action.pinned_rev else {
+                    lines.push(format!("staleness {coords}: fresh (no pinned revision)"));
+                    continue;
+                };
+                let current = action.current_rev.as_deref().unwrap_or("?");
+                let mut detail = format!("pinned rev {pinned}, current rev {current}");
+                if let Some(reason) = &action.reason {
+                    detail.push_str(&format!("; {reason}"));
+                }
+                format!("staleness {coords}: {} ({detail})", action.verdict.as_str())
+            }
+        };
+        if let Some(refile) = &action.refile {
+            line.push_str(&format!(": {refile}"));
+        }
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -3085,7 +3171,8 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 mod tests {
     use super::*;
     use crate::obs::payload::change_devel_command;
-    use crate::obs::{parse_comments, parse_request, FreshnessOutcome};
+    use crate::obs::request::refile_command;
+    use crate::obs::{parse_comments, parse_request, ActionStaleness, FreshnessOutcome};
     use clap::Parser;
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -3169,6 +3256,178 @@ mod tests {
                 "text missing {expected:?}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn staleness_json_and_text_agree_for_stale_request() {
+        // The show payload carries the verdict, the pinned and
+        // current revisions, and the refile command; the text
+        // carries the same values.
+        // The refile command comes from the real generator, so
+        // the golden can never drift from what `request show`
+        // emits for these inputs (a plain home:<user> source
+        // keeps the source: --without-cleanup).
+        let refile = refile_command(42, "home:alice", "foo", Some("devel:example"), Some("foo"))
+            .expect("fixture has a refile path");
+        let staleness = RequestStaleness {
+            verdict: RequestStalenessVerdict::Stale,
+            actions: vec![ActionStaleness {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                pinned_rev: Some("42".to_string()),
+                current_rev: Some("43".to_string()),
+                current_srcmd5: Some("cccccccccccccccccccccccccccccccc".to_string()),
+                verdict: RequestStalenessVerdict::Stale,
+                reason: None,
+                refile: Some(refile.clone()),
+            }],
+            reason: None,
+        };
+        let payload = staleness_json(&staleness);
+        assert_eq!(payload["verdict"], "stale");
+        assert_eq!(payload["actions"][0]["pinned_rev"], "42");
+        assert_eq!(payload["actions"][0]["current_rev"], "43");
+        assert_eq!(
+            payload["actions"][0]["current_srcmd5"],
+            "cccccccccccccccccccccccccccccccc"
+        );
+        assert_eq!(payload["actions"][0]["verdict"], "stale");
+        assert_eq!(payload["actions"][0]["refile"], refile.as_str());
+        let text = render_staleness_text(&staleness);
+        for expected in [
+            "staleness: stale",
+            "staleness home:alice/foo: stale (pinned rev 42, current rev 43)",
+            refile.as_str(),
+        ] {
+            assert!(
+                text.contains(expected),
+                "text missing {expected:?}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn staleness_json_refile_is_null_without_refile_command() {
+        // A fresh action carries no refile command: the payload
+        // still names the key, with null, rather than dropping
+        // it — a consumer reading the key never sees it missing.
+        let staleness = RequestStaleness {
+            verdict: RequestStalenessVerdict::Fresh,
+            actions: vec![ActionStaleness {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                pinned_rev: Some("42".to_string()),
+                current_rev: Some("42".to_string()),
+                current_srcmd5: Some("ffffffffffffffffffffffffffffffff".to_string()),
+                verdict: RequestStalenessVerdict::Fresh,
+                reason: None,
+                refile: None,
+            }],
+            reason: None,
+        };
+        let payload = staleness_json(&staleness);
+        assert!(payload["actions"][0]["refile"].is_null());
+    }
+
+    #[test]
+    fn staleness_text_for_fresh_and_not_checked() {
+        let fresh = RequestStaleness {
+            verdict: RequestStalenessVerdict::Fresh,
+            actions: vec![ActionStaleness {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                pinned_rev: Some("42".to_string()),
+                current_rev: Some("42".to_string()),
+                current_srcmd5: Some("ffffffffffffffffffffffffffffffff".to_string()),
+                verdict: RequestStalenessVerdict::Fresh,
+                reason: None,
+                refile: None,
+            }],
+            reason: None,
+        };
+        assert_eq!(
+            render_staleness_text(&fresh),
+            "staleness: fresh\nstaleness home:alice/foo: fresh (pinned rev 42, current rev 42)"
+        );
+        let not_checked = RequestStaleness {
+            verdict: RequestStalenessVerdict::NotChecked,
+            actions: Vec::new(),
+            reason: Some("request is accepted".to_string()),
+        };
+        assert_eq!(
+            render_staleness_text(&not_checked),
+            "staleness: not checked (request is accepted)"
+        );
+    }
+
+    #[test]
+    fn staleness_text_for_unknown_action_carries_pinned_and_current_rev() {
+        // An unknown action still names the pinned and current
+        // revisions, like the stale and fresh lines do; when the
+        // current revision was never read, only the pinned one.
+        let staleness = RequestStaleness {
+            verdict: RequestStalenessVerdict::Unknown,
+            actions: vec![ActionStaleness {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                pinned_rev: Some("42".to_string()),
+                current_rev: Some("43".to_string()),
+                current_srcmd5: Some("cccccccccccccccccccccccccccccccc".to_string()),
+                verdict: RequestStalenessVerdict::Unknown,
+                reason: Some("source lookup failed".to_string()),
+                refile: None,
+            }],
+            reason: None,
+        };
+        assert_eq!(
+            render_staleness_text(&staleness),
+            "staleness: unknown\nstaleness home:alice/foo: unknown (pinned rev 42, current rev 43; source lookup failed)"
+        );
+        let gone = RequestStaleness {
+            verdict: RequestStalenessVerdict::Unknown,
+            actions: vec![ActionStaleness {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                pinned_rev: Some("42".to_string()),
+                current_rev: None,
+                current_srcmd5: None,
+                verdict: RequestStalenessVerdict::Unknown,
+                reason: Some("source gone: home:alice/foo".to_string()),
+                refile: None,
+            }],
+            reason: None,
+        };
+        assert_eq!(
+            render_staleness_text(&gone),
+            "staleness: unknown\nstaleness home:alice/foo: unknown (pinned rev 42; source gone: home:alice/foo)"
+        );
+    }
+
+    #[test]
+    fn staleness_text_for_stale_action_with_reason_is_one_parenthetical() {
+        // The no-refile reason joins the revisions in the one
+        // parenthetical, not a second one after it.
+        let staleness = RequestStaleness {
+            verdict: RequestStalenessVerdict::Stale,
+            actions: vec![ActionStaleness {
+                source_project: "home:alice".to_string(),
+                source_package: "foo".to_string(),
+                pinned_rev: Some("42".to_string()),
+                current_rev: Some("43".to_string()),
+                current_srcmd5: Some("cccccccccccccccccccccccccccccccc".to_string()),
+                verdict: RequestStalenessVerdict::Stale,
+                reason: Some(
+                    "source is not a home: branch; a refile would also forward other people's commits there"
+                        .to_string(),
+                ),
+                refile: None,
+            }],
+            reason: None,
+        };
+        assert_eq!(
+            render_staleness_text(&staleness),
+            "staleness: stale\nstaleness home:alice/foo: stale (pinned rev 42, current rev 43; source is not a home: branch; a refile would also forward other people's commits there)"
+        );
     }
 
     #[test]
@@ -4285,6 +4544,46 @@ mod tests {
                         assert_eq!(target_project, data.target_project);
                         assert_eq!(target_package, data.target_package);
                         assert_eq!(description, expected_description);
+                    }
+                    other => panic!("unexpected request command: {other:?}"),
+                },
+                other => panic!("unexpected top-level command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_refile_command_parses_as_refile() {
+        // The exact argv the staleness refile renders parses with
+        // the real top-level clap definition — including the global
+        // `--live` trailing the subcommand — and yields the
+        // coordinates it was rendered from. A plain home:<user>
+        // source keeps the source; a branch subproject cleans up.
+        for (source_project, without_cleanup) in
+            [("home:alice", true), ("home:alice:branches:foo", false)]
+        {
+            let command = refile_command(
+                42,
+                source_project,
+                "foo",
+                Some("devel:example"),
+                Some("foo"),
+            )
+            .expect("refile path exists");
+            let argv = shell_split(&command);
+            let cli = crate::cli::Cli::try_parse_from(argv).expect("rendered command parses");
+            assert!(cli.live, "rendered command carries --live");
+            match cli.command {
+                Some(crate::cli::Command::Request { command }) => match *command {
+                    RequestCommand::Refile { file, supersede } => {
+                        assert_eq!(file.source_project, source_project);
+                        assert_eq!(file.source_package, "foo");
+                        assert_eq!(file.target_project, "devel:example");
+                        assert_eq!(file.target_package, "foo");
+                        assert_eq!(file.description, "MSG");
+                        assert_eq!(file.changes_entry, "MSG");
+                        assert_eq!(file.without_cleanup, without_cleanup);
+                        assert_eq!(supersede, "42");
                     }
                     other => panic!("unexpected request command: {other:?}"),
                 },

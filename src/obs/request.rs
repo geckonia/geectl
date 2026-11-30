@@ -6,16 +6,18 @@ use super::parse_search_matches;
 use super::parse_status_ok;
 use super::parse_submit_request_ids;
 use super::parse_submit_request_ids_for_forward_hop;
-use super::payload::{change_devel_remediation, NoRecordedDevel};
+use super::payload::{change_devel_remediation, shell_quote, NoRecordedDevel};
 use super::remote::is_md5;
 use super::remote::parse_linkinfo;
 use super::ActionShape;
 use super::ActionTarget;
 use super::DeletePackageOptions;
 use super::DeleteProjectOptions;
+use super::DirectoryListing;
 use super::DryRun;
 use super::MaintenanceIncidentPayload;
 use super::ObsClient;
+use super::RevisionSpec;
 use super::SourceUpdate;
 use super::SrFiling;
 use super::SrPayload;
@@ -28,6 +30,7 @@ use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Validate an OBS request id: a non-empty run of ASCII digits that
@@ -335,6 +338,209 @@ impl ReviewState {
             "obsoleted" => Some(ReviewState::Obsoleted),
             _ => None,
         }
+    }
+}
+
+/// Whether a request's pinned source still matches its source's
+/// current files: the verdict `request show` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestStalenessVerdict {
+    /// The pinned revision is the source's current revision, or
+    /// its files match the current files.
+    Fresh,
+    /// The source changed after the pinned revision.
+    Stale,
+    /// Nothing was checked: the request is closed, or it carries
+    /// no submit action.
+    NotChecked,
+    /// A lookup failed, so freshness is unknown: never read as
+    /// fresh.
+    Unknown,
+}
+
+impl RequestStalenessVerdict {
+    /// The verdict's spelling in the JSON payload.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::NotChecked => "not_checked",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One submit action's staleness: the pinned revision against the
+/// source's current revision, and the refile command when the
+/// source moved on and a refile path exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionStaleness {
+    /// The project the change comes from.
+    pub source_project: String,
+    /// The package in the source project.
+    pub source_package: String,
+    /// The revision the request pins, when it pins one.
+    pub pinned_rev: Option<String>,
+    /// The source's current revision number, when it was read.
+    pub current_rev: Option<String>,
+    /// The source's current srcmd5, when it was read.
+    pub current_srcmd5: Option<String>,
+    /// This action's verdict.
+    pub verdict: RequestStalenessVerdict,
+    /// Why this action is not fresh, when it is not: the lookup
+    /// that failed, or the refile path that does not exist.
+    pub reason: Option<String>,
+    /// The `geectl request refile ...` command that refiles this
+    /// action's source over the request, when the action is stale
+    /// and a refile path exists.
+    pub refile: Option<String>,
+}
+
+/// A request's staleness: the overall verdict plus one entry per
+/// submit action that carries a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestStaleness {
+    /// The overall verdict: stale when any action is stale,
+    /// unknown when any action is unknown and none is stale.
+    pub verdict: RequestStalenessVerdict,
+    /// One entry per submit action that carries a source, in
+    /// request order.
+    pub actions: Vec<ActionStaleness>,
+    /// Why nothing was checked, when the verdict is `not_checked`.
+    pub reason: Option<String>,
+}
+
+/// The expanded file set of a listing as (name, md5) pairs,
+/// without the internal scmsync files: their content changes (the
+/// tracking branch moves) while the sources stay the same commit.
+/// The filter is [`ObsClient::is_scmsync_internal_file`], the same
+/// predicate the scmsync diffs use: `_scmsync.obsinfo` records the
+/// synced commit and `build.specials.obscpio` is the synced tree —
+/// neither is package content.
+fn expanded_files(listing: &DirectoryListing) -> BTreeSet<(String, Option<String>)> {
+    listing
+        .entries
+        .iter()
+        .filter(|entry| !ObsClient::is_scmsync_internal_file(&entry.name))
+        .map(|entry| (entry.name.clone(), entry.md5.clone()))
+        .collect()
+}
+
+/// Whether two expanded file sets prove the sources unchanged:
+/// the same names, every md5 present, and every md5 equal. A
+/// missing md5 is not equality — two listings that only share
+/// names may still differ in content.
+fn expanded_files_match(
+    head: &BTreeSet<(String, Option<String>)>,
+    pinned: &BTreeSet<(String, Option<String>)>,
+) -> bool {
+    head == pinned && head.iter().all(|(_, md5)| md5.is_some())
+}
+
+/// Whether two expanded file sets prove the sources changed: a
+/// name added or removed, or a shared name with a present md5 on
+/// both sides that differs. A missing md5 proves nothing on its
+/// own.
+fn expanded_files_certainly_differ(
+    head: &BTreeSet<(String, Option<String>)>,
+    pinned: &BTreeSet<(String, Option<String>)>,
+) -> bool {
+    let head_by_name: BTreeMap<&str, &Option<String>> = head
+        .iter()
+        .map(|(name, md5)| (name.as_str(), md5))
+        .collect();
+    let pinned_by_name: BTreeMap<&str, &Option<String>> = pinned
+        .iter()
+        .map(|(name, md5)| (name.as_str(), md5))
+        .collect();
+    if head_by_name.keys().collect::<BTreeSet<_>>()
+        != pinned_by_name.keys().collect::<BTreeSet<_>>()
+    {
+        return true;
+    }
+    head_by_name.iter().any(|(name, md5)| {
+        md5.is_some()
+            && pinned_by_name
+                .get(name)
+                .is_some_and(|pinned_md5| pinned_md5.is_some() && pinned_md5 != md5)
+    })
+}
+
+/// Whether two expanded file sets cannot be compared: the same
+/// names, but a shared name carries no md5 on one side, so the
+/// contents may or may not match. A name added or removed is a
+/// certain change, not uncertainty.
+fn expanded_files_uncertain(
+    head: &BTreeSet<(String, Option<String>)>,
+    pinned: &BTreeSet<(String, Option<String>)>,
+) -> bool {
+    let head_names: BTreeSet<&str> = head.iter().map(|(name, _)| name.as_str()).collect();
+    let pinned_names: BTreeSet<&str> = pinned.iter().map(|(name, _)| name.as_str()).collect();
+    head_names == pinned_names
+        && head
+            .iter()
+            .chain(pinned.iter())
+            .any(|(_, md5)| md5.is_none())
+}
+
+/// The `geectl request refile ...` command that refiles a stale
+/// action's source over the request, when a refile path exists:
+/// the source is a home: branch and the target is not Factory.
+/// A refile over a devel project would also forward other
+/// people's commits there, and filing to openSUSE:Factory needs
+/// the source to be the recorded devel project and package. The
+/// target package defaults to the source package when the action
+/// names none. A source in a plain `home:<user>` project keeps
+/// the source on accept: only a `home:<user>:...` branch is
+/// cleaned up.
+pub(crate) fn refile_command(
+    request_id: u64,
+    source_project: &str,
+    source_package: &str,
+    target_project: Option<&str>,
+    target_package: Option<&str>,
+) -> Option<String> {
+    if !source_project.starts_with("home:") {
+        return None;
+    }
+    let target_project = target_project?;
+    if target_project == FACTORY_PROJECT {
+        return None;
+    }
+    let target_package = target_package.unwrap_or(source_package);
+    let without_cleanup = if source_project
+        .strip_prefix("home:")
+        .is_some_and(|rest| !rest.contains(':'))
+    {
+        " --without-cleanup"
+    } else {
+        ""
+    };
+    Some(format!(
+        "geectl request refile --source-project {} --source-package {} --target-project {} --target-package {} --description MSG --changes-entry MSG --supersede {request_id}{without_cleanup} --live",
+        shell_quote(source_project),
+        shell_quote(source_package),
+        shell_quote(target_project),
+        shell_quote(target_package),
+    ))
+}
+
+/// Why no refile command is given for a stale action.
+fn refile_unavailable_reason(source_project: &str, target_project: Option<&str>) -> String {
+    if !source_project.starts_with("home:") {
+        "source is not a home: branch; a refile would also forward other people's commits there"
+            .to_string()
+    } else if target_project == Some(FACTORY_PROJECT) {
+        "the refile has no path: filing to openSUSE:Factory needs the source to be the recorded devel project and package"
+            .to_string()
+    } else if target_project.is_none() {
+        "the submit action names no target project".to_string()
+    } else {
+        // `refile_command` returns `None` exactly for the three
+        // cases above, and this function is only called when it
+        // returned `None`: a home: source with a non-Factory
+        // target always has a refile command.
+        unreachable!("home: source with a non-Factory target has a refile path")
     }
 }
 
@@ -3405,6 +3611,224 @@ impl<'a> ObsClient<'a> {
     /// backend.
     pub fn show_request(&self, id: &str) -> Result<Request, GeectlError> {
         self.fetch_request(id)
+    }
+
+    /// Whether a request's pinned source still matches its source's
+    /// current files, one entry per submit action that carries a
+    /// source. Only open requests (new or review) are checked: a
+    /// closed request's source has moved on by design and there is
+    /// nothing to refile. A lookup failure reads as `unknown`,
+    /// never as fresh, and never fails the read — so `request
+    /// show` still renders the request when a source lookup
+    /// fails.
+    ///
+    /// The pinned revision is compared with the source's current
+    /// revision first: one call when nothing changed. The
+    /// comparison covers the current revision, the current srcmd5,
+    /// and the expanded md5s the listing carries — a link pins
+    /// its expanded srcmd5, a server-side service its result's.
+    /// A pin that matches none of those falls through to the
+    /// expanded file sets: the link-expanded listings at the
+    /// pinned revision and at head, compared as (name, md5) pairs
+    /// without `_scmsync.obsinfo`, whose content changes while
+    /// the sources stay the same commit.
+    pub fn request_staleness(&self, request: &Request) -> RequestStaleness {
+        if !matches!(request.state.name, RequestState::New | RequestState::Review) {
+            return RequestStaleness {
+                verdict: RequestStalenessVerdict::NotChecked,
+                actions: Vec::new(),
+                reason: Some(format!("request is {}", request.state.name.as_str())),
+            };
+        }
+        let mut actions = Vec::new();
+        for action in &request.actions {
+            let RequestAction::Submit {
+                source_project,
+                source_package,
+                source_rev,
+                target_project,
+                target_package,
+                ..
+            } = action
+            else {
+                continue;
+            };
+            let Some(pinned) = source_rev else {
+                // No pin: the request tracks the latest source.
+                actions.push(ActionStaleness {
+                    source_project: source_project.clone(),
+                    source_package: source_package.clone(),
+                    pinned_rev: None,
+                    current_rev: None,
+                    current_srcmd5: None,
+                    verdict: RequestStalenessVerdict::Fresh,
+                    reason: None,
+                    refile: None,
+                });
+                continue;
+            };
+            actions.push(self.submit_action_staleness(
+                request.id,
+                source_project,
+                source_package,
+                pinned,
+                target_project.as_deref(),
+                target_package.as_deref(),
+            ));
+        }
+        if actions.is_empty() {
+            return RequestStaleness {
+                verdict: RequestStalenessVerdict::NotChecked,
+                actions,
+                reason: Some("no submit actions".to_string()),
+            };
+        }
+        let verdict = if actions
+            .iter()
+            .any(|action| action.verdict == RequestStalenessVerdict::Stale)
+        {
+            RequestStalenessVerdict::Stale
+        } else if actions
+            .iter()
+            .any(|action| action.verdict == RequestStalenessVerdict::Unknown)
+        {
+            RequestStalenessVerdict::Unknown
+        } else {
+            RequestStalenessVerdict::Fresh
+        };
+        RequestStaleness {
+            verdict,
+            actions,
+            reason: None,
+        }
+    }
+
+    /// The reason for a source the public directory read 404s on:
+    /// the authenticated meta decides whether the source is really
+    /// gone or merely hidden from the public route — a hidden source
+    /// still answers there, so the reason says gone only for a
+    /// source that is absent for this caller. Without credentials
+    /// there is no deciding read (the authenticated read refuses
+    /// before any request), so the reason says only that the source
+    /// is not readable; any other probe failure reads the same way
+    /// rather than as gone.
+    fn source_not_found_reason(&self, source_project: &str, source_package: &str) -> String {
+        match self.package_meta_authenticated(source_project, source_package) {
+            Ok(_) => format!("source not readable: {source_project}/{source_package}"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                format!("source gone: {source_project}/{source_package}")
+            }
+            Err(_) => format!("source not readable: {source_project}/{source_package}"),
+        }
+    }
+
+    /// One submit action's staleness: the pinned revision against
+    /// the source's current revision — the current revision, the
+    /// current srcmd5, and the listing's expanded md5s — falling
+    /// through to the expanded file sets when the pin matches
+    /// none of those.
+    fn submit_action_staleness(
+        &self,
+        request_id: u64,
+        source_project: &str,
+        source_package: &str,
+        pinned: &str,
+        target_project: Option<&str>,
+        target_package: Option<&str>,
+    ) -> ActionStaleness {
+        let base = ActionStaleness {
+            source_project: source_project.to_string(),
+            source_package: source_package.to_string(),
+            pinned_rev: Some(pinned.to_string()),
+            current_rev: None,
+            current_srcmd5: None,
+            verdict: RequestStalenessVerdict::Unknown,
+            reason: None,
+            refile: None,
+        };
+        let ((current_rev, _vrev, current_srcmd5), expanded_md5s) =
+            match self.directory_rev_with_expanded(source_project, source_package) {
+                Ok(rev) => rev,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return ActionStaleness {
+                        reason: Some(self.source_not_found_reason(source_project, source_package)),
+                        ..base
+                    };
+                }
+                Err(_) => {
+                    return ActionStaleness {
+                        reason: Some("source lookup failed".to_string()),
+                        ..base
+                    };
+                }
+            };
+        let mut action = ActionStaleness {
+            current_rev: current_rev.clone(),
+            current_srcmd5: current_srcmd5.clone(),
+            ..base
+        };
+        if Some(pinned) == current_rev.as_deref()
+            || Some(pinned) == current_srcmd5.as_deref()
+            || expanded_md5s.iter().any(|md5| md5 == pinned)
+        {
+            action.verdict = RequestStalenessVerdict::Fresh;
+            return action;
+        }
+        let spec = match RevisionSpec::parse(pinned) {
+            Ok(RevisionSpec::Sha(_)) | Err(_) => {
+                action.reason = Some("pinned revision is not an OBS revision".to_string());
+                return action;
+            }
+            Ok(spec) => spec,
+        };
+        let head = match self.directory_listing_expanded_rev(source_project, source_package, None) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                action.reason = Some(self.source_not_found_reason(source_project, source_package));
+                return action;
+            }
+            Err(_) => {
+                action.reason = Some("source lookup failed".to_string());
+                return action;
+            }
+        };
+        let pinned_listing = match self.directory_listing_expanded_rev(
+            source_project,
+            source_package,
+            Some(&spec),
+        ) {
+            Ok(listing) => listing,
+            Err(_) => {
+                action.reason = Some("pinned revision lookup failed".to_string());
+                return action;
+            }
+        };
+        let head_files = expanded_files(&head);
+        let pinned_files = expanded_files(&pinned_listing);
+        if expanded_files_match(&head_files, &pinned_files) {
+            action.verdict = RequestStalenessVerdict::Fresh;
+            return action;
+        }
+        if !expanded_files_certainly_differ(&head_files, &pinned_files)
+            && expanded_files_uncertain(&head_files, &pinned_files)
+        {
+            action.reason = Some("expanded file list is missing md5s".to_string());
+            return action;
+        }
+        action.verdict = RequestStalenessVerdict::Stale;
+        match refile_command(
+            request_id,
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+        ) {
+            Some(command) => action.refile = Some(command),
+            None => {
+                action.reason = Some(refile_unavailable_reason(source_project, target_project));
+            }
+        }
+        action
     }
 
     /// Forward an accepted submit request to the next project of
@@ -6957,6 +7381,1274 @@ description</description>
         format!(
             "<request creator=\"creator\" id=\"42\">\n  {action_xml}\n  <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"creator\" />\n</request>"
         )
+    }
+
+    /// A request carrying the given actions in the given state,
+    /// for the staleness tests.
+    fn staleness_request(state: RequestState, actions: Vec<RequestAction>) -> Request {
+        Request {
+            id: 42,
+            creator: "creator".to_string(),
+            title: None,
+            description: String::new(),
+            actions,
+            priority: None,
+            state: RequestStateInfo {
+                name: state,
+                who: "creator".to_string(),
+                when: "2010-12-13T13:02:03".to_string(),
+                created: None,
+                superseded_by: None,
+                approver: None,
+                comment: String::new(),
+            },
+            reviews: Vec::new(),
+            history: Vec::new(),
+            accept_at: None,
+        }
+    }
+
+    fn submit_action(
+        source_project: &str,
+        source_package: &str,
+        source_rev: Option<&str>,
+        target_project: Option<&str>,
+        target_package: Option<&str>,
+    ) -> RequestAction {
+        RequestAction::Submit {
+            source_project: source_project.to_string(),
+            source_package: source_package.to_string(),
+            source_rev: source_rev.map(str::to_string),
+            target_project: target_project.map(str::to_string),
+            target_package: target_package.map(str::to_string),
+            sourceupdate: None,
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        }
+    }
+
+    #[test]
+    fn staleness_fresh_when_pinned_rev_is_current() {
+        // One call when nothing changed: the pinned revision is
+        // the source's current revision, so no listing is read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions.len(), 1);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions[0].current_rev.as_deref(), Some("42"));
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_fresh_when_pinned_srcmd5_is_current() {
+        // A pin that is the current srcmd5 is fresh too, still
+        // one call.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::Review,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("ffffffffffffffffffffffffffffffff"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_stale_when_files_changed() {
+        // The pin moved past: the expanded file sets differ, so
+        // the action is stale and carries the refile command.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some("geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live")
+        );
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_fresh_when_files_unchanged_despite_rev_move() {
+        // A link pins its expanded srcmd5: this pin is an old one,
+        // neither the current revision, the current srcmd5, nor
+        // the current expanded md5s, but the expanded file sets
+        // match — fresh. `_scmsync.obsinfo` differs between the
+        // listings and must not count.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_unknown_when_expanded_files_lack_md5s() {
+        // The same names on both sides with no md5 anywhere is
+        // not fresh: the contents may or may not match, so the
+        // verdict is unknown rather than fresh.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("expanded file list is missing md5s")
+        );
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_unknown_when_expanded_md5_missing_on_one_side() {
+        // The same name with an md5 on one side and none on the
+        // other is not stale either: the contents may be identical,
+        // so the verdict is unknown rather than stale.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("expanded file list is missing md5s")
+        );
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_stale_when_one_file_differs_despite_missing_md5_elsewhere() {
+        // A shared name with present md5s that differ is a certain
+        // change, even when another file carries no md5: the
+        // verdict is stale with its refile, not unknown.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry mtime=\"1\" name=\"bar.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry mtime=\"1\" name=\"bar.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert!(staleness.actions[0].refile.is_some());
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_unknown_when_expanded_md5_missing_on_head_side() {
+        // Mirror of the one-side case: the md5 is missing on the
+        // head side and present on the pinned side — still unknown,
+        // not stale.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("expanded file list is missing md5s")
+        );
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_fresh_when_obscpio_differs_between_listings() {
+        // `build.specials.obscpio` is the synced tree, not package
+        // content: like `_scmsync.obsinfo` its churn must not count,
+        // so listings that differ only there are fresh.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"11111111111111111111111111111111\" mtime=\"1\" name=\"build.specials.obscpio\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"22222222222222222222222222222222\" mtime=\"1\" name=\"build.specials.obscpio\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_fresh_when_obscpio_only_on_one_side() {
+        // The internal-file filter applies per side: an obscpio
+        // present in only one listing is still bookkeeping, not a
+        // file added or removed.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"11111111111111111111111111111111\" mtime=\"1\" name=\"build.specials.obscpio\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_unknown_when_source_unreadable_without_credentials() {
+        // A 404 on the source is unknown with the source named,
+        // never fresh. Without credentials there is no deciding
+        // read — the authenticated meta refuses before any request
+        // — so the reason says only that the source is not
+        // readable, never that it is gone.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source not readable: home:alice/foo")
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_unknown_when_source_hidden_but_existing() {
+        // A 404 on the public route is not proof the source is
+        // gone: with credentials the authenticated meta answers
+        // for a hidden-but-existing source, so the reason says
+        // not readable rather than gone.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source not readable: home:alice/foo")
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_meta".to_string(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_when_source_gone_with_credentials() {
+        // With credentials the authenticated meta decides: a 404
+        // there means the source is really gone, so the reason
+        // keeps the gone wording.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source gone: home:alice/foo")
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_when_pinned_lookup_fails() {
+        // The current revision moved on, but the pinned revision
+        // cannot be read: unknown, not stale.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("pinned revision lookup failed")
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_when_pin_is_a_git_sha() {
+        // A git SHA is not an OBS revision: the pin cannot be
+        // compared, so the verdict is unknown.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("0123456789abcdef0123456789abcdef01234567"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("pinned revision is not an OBS revision")
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_not_checked_for_accepted_request() {
+        // A closed request's source has moved on by design: nothing
+        // is checked and no read is made.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::Accepted,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::NotChecked);
+        assert_eq!(staleness.reason.as_deref(), Some("request is accepted"));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_not_checked_without_submit_actions() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![RequestAction::Delete {
+                target_project: "deleteme".to_string(),
+                target_package: None,
+                target_repository: None,
+            }],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::NotChecked);
+        assert_eq!(staleness.reason.as_deref(), Some("no submit actions"));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_unpinned_action_is_fresh_without_reads() {
+        // No pin: the request tracks the latest source.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                None,
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions[0].pinned_rev, None);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_overall_stale_when_one_action_stale() {
+        // Two submit actions: one fresh, one stale — the request
+        // is stale.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                "<directory name=\"bar\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar?expand=1",
+                "<directory name=\"bar\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"bar.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar?expand=1&rev=42",
+                "<directory name=\"bar\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"bar.spec\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::Review,
+            vec![
+                submit_action(
+                    "home:alice",
+                    "foo",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("foo"),
+                ),
+                submit_action(
+                    "home:alice",
+                    "bar",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("bar"),
+                ),
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(staleness.actions[1].verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn staleness_stale_without_refile_for_non_home_source() {
+        // A stale source outside home: has no refile path: a refile
+        // would also forward other people's commits there.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/devel:tools/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/devel:tools/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/devel:tools/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "devel:tools",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source is not a home: branch; a refile would also forward other people's commits there")
+        );
+    }
+
+    #[test]
+    fn staleness_stale_without_refile_for_factory_target() {
+        // A stale source targeting Factory has no refile path:
+        // filing there needs the source to be the recorded devel.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("openSUSE:Factory"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("the refile has no path: filing to openSUSE:Factory needs the source to be the recorded devel project and package")
+        );
+    }
+
+    #[test]
+    fn staleness_fresh_when_pinned_is_link_expanded_md5() {
+        // A link pins its expanded srcmd5: the pin is the current
+        // linkinfo xsrcmd5, so the action is fresh in one call.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><linkinfo project=\"devel:example\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_fresh_when_pinned_is_service_expanded_md5() {
+        // A server-side _service pins its result's srcmd5: the pin
+        // is the current serviceinfo lsrcmd5, so the action is
+        // fresh in one call.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_unknown_when_source_lookup_fails() {
+        // A non-404 failure on the source is unknown, never fresh.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            ErrorKind::ServerError,
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source lookup failed")
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_when_head_listing_fails() {
+        // The current revision moved on, but the head listing
+        // cannot be read: unknown, not stale.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                ErrorKind::ServerError,
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source lookup failed")
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_when_head_listing_gone_with_credentials() {
+        // The head listing 404s after the initial read succeeded:
+        // the source vanished between the reads, so the reason
+        // probes the authenticated meta — a 404 there means the
+        // source is really gone.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source gone: home:alice/foo")
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo?expand=1".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/_meta".to_string(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn staleness_unknown_when_head_listing_hidden_with_credentials() {
+        // The head listing 404s but the authenticated meta answers:
+        // the source exists and is merely hidden from the public
+        // route, so the reason says not readable rather than gone.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source not readable: home:alice/foo")
+        );
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn staleness_unknown_when_head_listing_gone_without_credentials() {
+        // The head listing 404s and there are no credentials to
+        // decide with: the reason says only that the source is not
+        // readable, never that it is gone.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("source not readable: home:alice/foo")
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn staleness_unknown_when_pin_is_garbage() {
+        // A pin that is neither a revision number, an md5, nor a
+        // SHA is not an OBS revision: unknown, in one call.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("abc"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("pinned revision is not an OBS revision")
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staleness_overall_unknown_when_one_action_unknown() {
+        // Two submit actions: one fresh, one unknown — the request
+        // is unknown, not fresh and not stale.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::Review,
+            vec![
+                submit_action(
+                    "home:alice",
+                    "foo",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("foo"),
+                ),
+                submit_action(
+                    "home:alice",
+                    "bar",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("bar"),
+                ),
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Unknown);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Fresh);
+        assert_eq!(
+            staleness.actions[1].verdict,
+            RequestStalenessVerdict::Unknown
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn staleness_overall_stale_when_one_action_stale_and_one_unknown() {
+        // Stale beats unknown: one stale action makes the request
+        // stale even when another cannot be checked.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::Review,
+            vec![
+                submit_action(
+                    "home:alice",
+                    "foo",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("foo"),
+                ),
+                submit_action(
+                    "home:alice",
+                    "bar",
+                    Some("42"),
+                    Some("devel:example"),
+                    Some("bar"),
+                ),
+            ],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(
+            staleness.actions[1].verdict,
+            RequestStalenessVerdict::Unknown
+        );
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn staleness_not_checked_for_declined_request() {
+        // A declined request is closed: nothing is checked and no
+        // read is made.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::Declined,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::NotChecked);
+        assert_eq!(staleness.reason.as_deref(), Some("request is declined"));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staleness_stale_refile_keeps_plain_home_source() {
+        // A stale source in a plain home:<user> project is not a
+        // branch: the refile keeps it on accept.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some("geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live")
+        );
+    }
+
+    #[test]
+    fn staleness_stale_refile_cleans_up_branch_subproject() {
+        // A stale source in a home:<user>:... branch subproject is
+        // a branch: the refile cleans it up on accept.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice:branches:foo/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice:branches:foo/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice:branches:foo/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice:branches:foo",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some("geectl request refile --source-project 'home:alice:branches:foo' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --live")
+        );
+    }
+
+    #[test]
+    fn staleness_stale_refile_uses_source_package_when_target_package_missing() {
+        // A submit action that names no target package submits to
+        // the package of the same name: the refile names it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                Some("devel:example"),
+                None,
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(
+            staleness.actions[0].refile.as_deref(),
+            Some("geectl request refile --source-project 'home:alice' --source-package 'foo' --target-project 'devel:example' --target-package 'foo' --description MSG --changes-entry MSG --supersede 42 --without-cleanup --live")
+        );
+    }
+
+    #[test]
+    fn staleness_stale_without_refile_when_target_project_missing() {
+        // A submit action that names no target project has no
+        // refile path, and the reason names the missing piece.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
+            );
+        let client = ObsClient::new(&http);
+        let request = staleness_request(
+            RequestState::New,
+            vec![submit_action(
+                "home:alice",
+                "foo",
+                Some("42"),
+                None,
+                Some("foo"),
+            )],
+        );
+        let staleness = client.request_staleness(&request);
+        assert_eq!(staleness.verdict, RequestStalenessVerdict::Stale);
+        assert_eq!(staleness.actions[0].refile, None);
+        assert_eq!(
+            staleness.actions[0].reason.as_deref(),
+            Some("the submit action names no target project")
+        );
     }
 
     #[test]
