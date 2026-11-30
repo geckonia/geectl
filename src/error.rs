@@ -129,6 +129,11 @@ pub enum ErrorKind {
     /// repository and refuse past the bound instead of spinning
     /// unboundedly. The context names the count and the bound.
     TooManyRepositories,
+    /// A write into a maintained product was refused: the target
+    /// project is a released product (`*:Update`) or a maintenance
+    /// project (`openSUSE:Maintenance`, or an incident project `openSUSE:Maintenance:<id>`). The context names the
+    /// refused target and the operation.
+    MaintainedProductWrite,
 }
 
 impl ErrorKind {
@@ -172,6 +177,7 @@ impl ErrorKind {
             ErrorKind::CommitInputsChanged => "commit_inputs_changed",
             ErrorKind::NoGit => "no_git",
             ErrorKind::TooManyRepositories => "too_many_repositories",
+            ErrorKind::MaintainedProductWrite => "maintained_product_write",
         }
     }
 
@@ -223,6 +229,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories => {
                 "the project has more repositories than the operation supports"
             }
+            ErrorKind::MaintainedProductWrite => "writing into a maintained product is refused",
         }
     }
 
@@ -322,6 +329,9 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories => {
                 "split the repositories across smaller projects"
             }
+            ErrorKind::MaintainedProductWrite => {
+                "branch the package with maintenance maintenance-branch and file a maintenance incident instead of writing into the maintained product"
+            }
         }
     }
 
@@ -370,6 +380,7 @@ impl ErrorKind {
             ErrorKind::NoGit => 31,
             ErrorKind::TooManyRepositories => 32,
             ErrorKind::UnsupportedOs => 33,
+            ErrorKind::MaintainedProductWrite => 40,
         }
     }
 
@@ -413,6 +424,7 @@ impl ErrorKind {
             ErrorKind::NoGit,
             ErrorKind::TooManyRepositories,
             ErrorKind::UnsupportedOs,
+            ErrorKind::MaintainedProductWrite,
         ]
     }
 }
@@ -642,7 +654,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 37);
+        assert_eq!(ErrorKind::all().len(), 38);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

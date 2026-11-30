@@ -1,3 +1,19 @@
+/// True when `project` is a maintained product: a released
+/// product (`*:Update`, e.g. `openSUSE:Leap:15.6:Update`) or a
+/// maintenance project (`openSUSE:Maintenance`, or an incident
+/// project `openSUSE:Maintenance:<id>`). A write into such a
+/// project would land in a released product, or bypass the
+/// maintenance incident process, so the write leaves refuse
+/// it — the route is `maintenance maintenance-branch` plus a
+/// maintenance incident request. A `home:` branch project is
+/// never a maintained product, even when its name carries the
+/// maintenance branch infix.
+pub fn is_maintained_product(project: &str) -> bool {
+    project.ends_with(":Update")
+        || project == "openSUSE:Maintenance"
+        || project.starts_with("openSUSE:Maintenance:")
+}
+
 /// True when `name` is a valid OBS package or project name
 /// (`[A-Za-z0-9_.+-:]`, and not `.` or `..`). Anything else is
 /// rejected rather than quoted into a URL or an XPath literal, where
@@ -32,5 +48,39 @@ mod tests {
         assert!(!valid_obs_name(".."));
         assert!(valid_obs_name("..."));
         assert!(valid_obs_name("15.6"));
+    }
+
+    #[test]
+    fn is_maintained_product_matches_update_and_maintenance_projects() {
+        for project in [
+            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Backports:SLE-15-SP7:Update",
+            "SUSE:SLE-15-SP6:Update",
+            "openSUSE:Maintenance",
+            "openSUSE:Maintenance:1234",
+        ] {
+            assert!(
+                is_maintained_product(project),
+                "{project} is a maintained product"
+            );
+        }
+        for project in [
+            "home:alice",
+            "home:alice:branches:OBS_Maintained:foo",
+            "openSUSE:Factory",
+            "openSUSE:Leap:15.6",
+            "openSUSE:MaintenanceFoo",
+            // openSUSE:MaintenanceIncidents is not a project on the
+            // openSUSE instance (the public API answers unknown_project);
+            // incident sources land in openSUSE:Maintenance:<id>, which
+            // the pattern covers.
+            "openSUSE:MaintenanceIncidents",
+            "Update",
+        ] {
+            assert!(
+                !is_maintained_product(project),
+                "{project} is not a maintained product"
+            );
+        }
     }
 }

@@ -5098,6 +5098,11 @@ pub fn commit(
             "commit needs a non-empty --message",
         ));
     }
+    // A maintained product is never written into directly: the
+    // route is `maintenance maintenance-branch` plus a maintenance
+    // incident request. The refusal runs before the dry-run plan,
+    // so the plan refuses a commit the live path would refuse.
+    crate::obs::maintenance::refuse_maintained_product_target(&wc.project, "commit")?;
     if !dry_run.allow(&format!(
         "commit working copy {}/{}: {message}",
         wc.project, wc.package
@@ -10458,6 +10463,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_refuses_a_maintained_product_checkout_before_any_server_read() {
+        // The guard runs before any server read: the checkout
+        // fixture needs no canned responses past the checkout
+        // itself, so reaching the HTTP client would error
+        // differently.
+        let http = checkout_http();
+        let (dir, mut wc) = do_checkout(&http);
+        wc.project = "openSUSE:Leap:15.6:Update".to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         let _ = dir;
     }
 

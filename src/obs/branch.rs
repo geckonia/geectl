@@ -1,5 +1,6 @@
 use super::common::map_maintenance_permission_denied;
 use super::element_text;
+use super::maintenance::refuse_maintained_product_target;
 use super::parse_directory;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
@@ -483,6 +484,18 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // A maintained product is never branched into directly:
+        // the route is `maintenance maintenance-branch` plus a
+        // maintenance incident request. The `--maintenance` flag
+        // names that route, so it is exempt; without it, an
+        // explicit target naming a maintained product is refused.
+        // No explicit target means the server default (a `home:`
+        // branch project), which is never a maintained product.
+        if !options.maintenance {
+            if let Some(target) = &options.target_project {
+                refuse_maintained_product_target(target, "branch-package")?;
+            }
+        }
         // The dry-run guard: in dry-run the branch is recorded in the
         // plan and nothing is branched — not even the credentials
         // check runs. The target is named when it is known: the
@@ -754,6 +767,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // A maintained product is never written into directly:
+        // the route is `maintenance maintenance-branch` plus a
+        // maintenance incident request.
+        refuse_maintained_product_target(target_project, "copy-package")?;
         // A self-copy with nothing to copy from: the server dies
         // with "need a revision to copy", so refuse it here with the
         // reason instead of failing on the server.
@@ -901,6 +918,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // A maintained product is never written into directly:
+        // the route is `maintenance maintenance-branch` plus a
+        // maintenance incident request.
+        refuse_maintained_product_target(target_project, "copy-package")?;
         // The server-side copy options have no meaning for a
         // client-side copy: refuse them with the reason instead of
         // silently dropping a flag the caller explicitly set.
@@ -3451,6 +3472,129 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_refuses_a_maintained_product_target_without_http() {
+        // The refusal runs before any request, live and dry-run: no
+        // canned responses exist, so reaching the HTTP client would
+        // error differently.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let dry = DryRun::default();
+        for target in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance"] {
+            let err = client
+                .copy_package(
+                    "test:factory",
+                    "test-pkgA",
+                    target,
+                    "test-pkgA",
+                    &CopyOptions::default(),
+                    &live,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+            let err = client
+                .copy_package(
+                    "test:factory",
+                    "test-pkgA",
+                    target,
+                    "test-pkgA",
+                    &CopyOptions::default(),
+                    &dry,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        }
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_refuses_a_maintained_product_target() {
+        // The guard runs before the target-credentials check: the
+        // target client carries no credentials, so reaching it would
+        // error differently.
+        let http = FakeHttp::new();
+        let source = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let target = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.org",
+            Credentials::None,
+        )
+        .unwrap();
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "openSUSE:Leap:15.6:Update",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_refuses_an_explicit_maintained_product_target_without_http() {
+        // The refusal runs before any request: no canned responses
+        // exist, so reaching the HTTP client would error
+        // differently.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BranchOptions {
+            target_project: Some("openSUSE:Maintenance:1234".to_string()),
+            ..BranchOptions::default()
+        };
+        let err = client
+            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_maintenance_flag_exempts_the_incident_route() {
+        // `--maintenance` IS the incident route: the server creates
+        // the incident in openSUSE:Maintenance, so the guard must
+        // not refuse it — the branch lands with the incident as its
+        // target.
+        let body = r#"<status code="ok"><summary>Ok</summary>
+            <data name="target_project">openSUSE:Maintenance:1234</data>
+            <data name="target_package">test-pkgA</data>
+            <data name="project">test:factory</data>
+            <data name="package">test-pkgA</data></status>"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                r#"<package name="test-pkgA" project="test:factory"><title>Test package</title></package>"#,
+            )
+            .with_get_error("https://api.opensuse.org/source/test:factory/test-pkgA/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_post(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch&maintenance=1",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BranchOptions {
+            maintenance: true,
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(
+            result,
+            Some(BranchResult {
+                source_project: "test:factory".to_string(),
+                source_package: "test-pkgA".to_string(),
+                target_project: "openSUSE:Maintenance:1234".to_string(),
+                target_package: "test-pkgA".to_string(),
+            })
+        );
     }
 
     #[test]
