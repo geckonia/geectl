@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-changelog-validate 1  "geectl-changelog-validate 0.3.1" 
 .SH NAME
-geectl\-changelog\-validate \- Validate the `.changes` entries in a package directory against the V1–V12 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries) run against the target\*(Aqs current files. Exits non\-zero naming the failing rule
+geectl\-changelog\-validate \- Validate the `.changes` entries in a package directory against the V1–V13 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries, V13 release coverage) run against the target\*(Aqs current files. V13 fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. Exits non\-zero naming the failing rule
 .SH SYNOPSIS
 \fBgeectl changelog validate\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-entries\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIDIR\fR] 
 .SH DESCRIPTION
-Validate the `.changes` entries in a package directory against the V1–V12 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries) run against the target\*(Aqs current files. Exits non\-zero naming the failing rule
+Validate the `.changes` entries in a package directory against the V1–V13 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries, V13 release coverage) run against the target\*(Aqs current files. V13 fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. Exits non\-zero naming the failing rule
 .SH OPTIONS
 .TP
 \fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
