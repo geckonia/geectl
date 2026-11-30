@@ -823,8 +823,9 @@ fn update_abort(debug: &Debug, live: bool) -> Result<(Value, String), GeectlErro
     }
 }
 
-/// The `update` result: the old and new base, and the conflicts a
-/// stopped rebase left.
+/// The `update` result: the old and new base, the conflicts a
+/// stopped rebase left, and the files the continue staged from
+/// those conflicts.
 fn update_result(
     wc: &WorkingCopy,
     report: Option<&UpdateReport>,
@@ -841,6 +842,7 @@ fn update_result(
                 "old_base": report.old_base.to_json(),
                 "new_base": report.new_base.to_json(),
                 "conflicts": report.conflicts,
+                "resolved": report.resolved,
                 "stash_remaining": report.stash_remaining,
             });
             let mut result_line = if !report.conflicts.is_empty() {
@@ -848,6 +850,25 @@ fn update_result(
                     "update stopped with conflicts in: {}",
                     report.conflicts.join(", ")
                 )
+            } else if !report.resolved.is_empty() {
+                if report.updated {
+                    format!(
+                        "resolved {} in {}/{}; updated {}/{} to base {}",
+                        report.resolved.join(", "),
+                        wc.project,
+                        wc.package,
+                        wc.project,
+                        wc.package,
+                        report.new_base.display()
+                    )
+                } else {
+                    format!(
+                        "resolved {} in {}/{}",
+                        report.resolved.join(", "),
+                        wc.project,
+                        wc.package
+                    )
+                }
             } else if report.updated {
                 format!(
                     "updated {}/{} to base {}",
@@ -864,9 +885,17 @@ fn update_result(
                 )
             };
             if report.stash_remaining {
-                result_line.push_str(
-                    "; stashed changes remain in the stash (resolve the conflicts, then run update --continue to restore them)",
-                );
+                if !report.conflicts.is_empty() {
+                    result_line.push_str(
+                        "; stashed changes remain in the stash (resolve the conflicts, then run update --continue to restore them)",
+                    );
+                } else {
+                    // Conflicts are resolved: a second update --continue
+                    // would be refused, so point at resolve instead.
+                    result_line.push_str(
+                        "; stashed changes remain in the stash (run resolve to restore them)",
+                    );
+                }
             }
             mutation_result(payload, header, result_line, dry_run, plan)
         }
@@ -1590,6 +1619,7 @@ mod tests {
                 srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
             },
             conflicts: Vec::new(),
+            resolved: Vec::new(),
             stash_remaining: false,
         };
         let (_, text) = update_result(&wc(), Some(&report), false, None);
@@ -1605,6 +1635,7 @@ mod tests {
                 srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
             },
             conflicts: vec!["foo.spec".to_string()],
+            resolved: Vec::new(),
             stash_remaining: false,
         };
         let (_, text) = update_result(&wc(), Some(&conflicted), false, None);
@@ -1620,6 +1651,7 @@ mod tests {
                 srcmd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             },
             conflicts: Vec::new(),
+            resolved: Vec::new(),
             stash_remaining: false,
         };
         let (_, text) = update_result(&wc(), Some(&current), false, None);
@@ -1929,11 +1961,55 @@ mod tests {
                 srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
             },
             conflicts: vec!["foo.spec".to_string()],
+            resolved: Vec::new(),
             stash_remaining: true,
         };
         let (payload, text) = update_result(&wc(), Some(&report), false, None);
         assert_eq!(payload["stash_remaining"], json!(true));
         assert!(text.contains("stashed changes remain in the stash"));
+        assert!(text.contains("run update --continue to restore them"));
+    }
+
+    #[test]
+    fn update_result_names_the_resolved_files() {
+        let report = UpdateReport {
+            updated: true,
+            old_base: Base::Git {
+                head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            },
+            new_base: Base::Git {
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            },
+            conflicts: Vec::new(),
+            resolved: vec!["foo.spec".to_string()],
+            stash_remaining: false,
+        };
+        let (payload, text) = update_result(&wc(), Some(&report), false, None);
+        assert_eq!(payload["resolved"], json!(["foo.spec"]));
+        assert_eq!(payload["stash_remaining"], json!(false));
+        assert!(text.contains("resolved foo.spec in home:alice/foo"));
+        assert!(text
+            .contains("updated home:alice/foo to base bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn update_result_names_the_resolved_files_without_an_update() {
+        let report = UpdateReport {
+            updated: false,
+            old_base: Base::Git {
+                head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            },
+            new_base: Base::Git {
+                head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            },
+            conflicts: Vec::new(),
+            resolved: vec!["foo.spec".to_string()],
+            stash_remaining: false,
+        };
+        let (payload, text) = update_result(&wc(), Some(&report), false, None);
+        assert_eq!(payload["resolved"], json!(["foo.spec"]));
+        assert!(text.contains("resolved foo.spec in home:alice/foo"));
+        assert!(!text.contains("updated home:alice/foo"));
     }
 
     #[test]
