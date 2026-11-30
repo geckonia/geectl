@@ -3,7 +3,7 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (public reads,
-//! no credentials). `validate` runs the V1–V12 rules; `generate`
+//! no credentials). `validate` runs the V1–V13 rules; `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
 //! complete. Neither command files anything. `commit` runs the
 //! changelog gate on the staged `.changes` entries, before anything
@@ -21,11 +21,12 @@ use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::generate::{generate, message_bullets, prepend_entry, version_is_new};
 use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
 use crate::changelog::spec::parse_spec;
-use crate::changelog::validate::{validate, PackageSnapshot, ValidateOptions};
+use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
+use crate::changelog::validate::{has_version_delta, validate, PackageSnapshot, ValidateOptions};
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
-use crate::http::{Timeout, UreqClient};
+use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{ObsClient, Person};
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -37,10 +38,14 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
-    /// against the V1–V12 rules. Local-only by default; with
+    /// against the V1–V13 rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
-    /// rules (V2, V4, V5 newest-vs-target, V11 older entries) run
-    /// against the target's current files. Exits non-zero naming
+    /// rules (V2, V4, V5 newest-vs-target, V11 older entries, V13
+    /// release coverage) run against the target's current files.
+    /// V13 fetches the upstream release list for the local spec's
+    /// forge or registry, only when a spec's Version moved up to a
+    /// non-snapshot release; a failed fetch skips the rule with a
+    /// reason instead of failing the validate. Exits non-zero naming
     /// the failing rule.
     Validate {
         /// The package directory (default: the current directory).
@@ -276,6 +281,68 @@ fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Opt
     }
 }
 
+/// What the first spec names for the V13 fetch: the fetch runs
+/// once, for the first spec's upstream, and every pair is ranged
+/// against that list.
+#[derive(Debug)]
+enum FirstUpstream {
+    /// No spec in the snapshot: no fetch, no list.
+    NoSpec,
+    /// A spec, but it names no forge or registry.
+    NoUpstream,
+    /// The upstream to fetch for the whole check.
+    Source(UpstreamSource),
+}
+
+fn first_upstream(dir: &Path, local: &PackageSnapshot) -> FirstUpstream {
+    let spec_names = local.spec_names();
+    let Some(spec_name) = spec_names.first() else {
+        return FirstUpstream::NoSpec;
+    };
+    let spec_text = &local.files[*spec_name];
+    let service_text = std::fs::read_to_string(dir.join("_service")).ok();
+    match detect_source(spec_text, service_text.as_deref()) {
+        Some(source) => FirstUpstream::Source(source),
+        None => FirstUpstream::NoUpstream,
+    }
+}
+
+/// The upstream release list for the V13 rule, when the local
+/// spec names a forge or registry. Runs only when a target is
+/// given and some pair needs a release list: a same-version,
+/// downgrade, or snapshot validate resolves without one, so no
+/// network call — none of them burns anonymous quota. A failed
+/// fetch is not an error here — the rule reports it as a skip with
+/// the reason, so an offline validate still exits clean when the
+/// rest is clean.
+fn lookup_releases(dir: &Path, local: &PackageSnapshot) -> Option<UpstreamReleases> {
+    let source = match first_upstream(dir, local) {
+        FirstUpstream::NoSpec => return None,
+        FirstUpstream::NoUpstream => return Some(UpstreamReleases::NoUpstream),
+        FirstUpstream::Source(source) => source,
+    };
+    // The client is built only after the cheap exits: a package
+    // with no spec or no upstream never constructs one.
+    let client = match UreqClient::new(Timeout::default()) {
+        Ok(client) => client,
+        Err(err) => return Some(UpstreamReleases::LookupFailed(err.to_string())),
+    };
+    lookup_releases_with(&client, &source)
+}
+
+fn lookup_releases_with(
+    client: &dyn HttpClient,
+    source: &UpstreamSource,
+) -> Option<UpstreamReleases> {
+    match list_releases(client, source) {
+        Ok(releases) => Some(UpstreamReleases::Fetched {
+            releases,
+            tag_prefix: source.tag_prefix.clone(),
+        }),
+        Err(reason) => Some(UpstreamReleases::LookupFailed(reason)),
+    }
+}
+
 fn run_validate(
     dir: &Path,
     target_project: Option<String>,
@@ -290,6 +357,10 @@ fn run_validate(
         Some((project, package)) => fetch_target(debug, project, package, instance)?,
         None => None,
     };
+    let releases = match &target_snapshot {
+        Some(target) if has_version_delta(&local, target) => lookup_releases(dir, &local),
+        _ => None,
+    };
     let (news, news_error) = lookup_news(dir, &local);
     // The lookup failure is not a V9 skip: V9 runs whether or not
     // news was found. Name it on the debug channel so a corrupt or
@@ -302,6 +373,7 @@ fn run_validate(
     let options = ValidateOptions {
         entries,
         news_section: news.as_ref().map(|section| section.text.as_str()),
+        releases,
         ..Default::default()
     };
     let report = validate(&local, target_snapshot.as_ref(), &options);
@@ -909,6 +981,8 @@ fn run_generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changelog::upstream::UpstreamKind;
+    use crate::obs::test_support::FakeHttp;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -1565,5 +1639,82 @@ mod tests {
             "{}",
             err.context
         );
+    }
+
+    #[test]
+    fn first_upstream_picks_the_first_specs_upstream() {
+        // Two specs: the fetch goes to the first spec's upstream
+        // (spec names sort, so `aaa` first) and never to the
+        // second's — every pair is ranged against that one list.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("aaa.spec"),
+            "Name:           aaa\nVersion:        2.0\nURL:            https://github.com/someone/thing\nSource0:        https://github.com/someone/thing/archive/v%{version}.tar.gz\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("zzz.spec"),
+            "Name:           zzz\nVersion:        2.0\nURL:            https://github.com/other/other2\nSource0:        https://github.com/other/other2/archive/v%{version}.tar.gz\n",
+        )
+        .unwrap();
+        let local = PackageSnapshot::from_dir(dir.path()).unwrap();
+        match first_upstream(dir.path(), &local) {
+            FirstUpstream::Source(source) => {
+                assert!(matches!(source.kind, UpstreamKind::GitHub));
+                assert_eq!(source.host.as_deref(), Some("someone"));
+                assert_eq!(source.name, "thing");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lookup_releases_with_fetches_the_upstream() {
+        let source = UpstreamSource {
+            kind: UpstreamKind::GitHub,
+            host: Some("someone".to_string()),
+            name: "thing".to_string(),
+            tag_prefix: Some("v".to_string()),
+        };
+        let client = FakeHttp::new()
+            .with_get(
+                "https://api.github.com/repos/someone/thing/releases?per_page=100&page=1",
+                r#"[{"tag_name": "v1.0", "published_at": "2026-01-01T00:00:00Z"}, {"tag_name": "v2.0", "published_at": "2026-05-20T00:00:00Z"}]"#,
+            )
+            .with_get(
+                "https://api.github.com/repos/someone/thing/tags?per_page=100&page=1",
+                "[]",
+            );
+        let releases = lookup_releases_with(&client, &source).expect("a release list");
+        match releases {
+            UpstreamReleases::Fetched { releases, .. } => {
+                assert_eq!(releases.len(), 2, "releases: {releases:?}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let calls = client.get_with_headers_calls();
+        let urls: Vec<&str> = calls.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://api.github.com/repos/someone/thing/releases?per_page=100&page=1",
+                "https://api.github.com/repos/someone/thing/tags?per_page=100&page=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn first_upstream_reports_no_upstream_without_fetching() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nURL:            https://example.com/foo\nSource0:        foo-%{version}.tar.gz\n",
+        )
+        .unwrap();
+        let local = PackageSnapshot::from_dir(dir.path()).unwrap();
+        assert!(matches!(
+            first_upstream(dir.path(), &local),
+            FirstUpstream::NoUpstream
+        ));
     }
 }
