@@ -5138,6 +5138,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1397357".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         // Only the same-hop supersede was posted: the other-hop
@@ -5223,6 +5224,7 @@ mod tests {
                 id: "1400001".to_string(),
                 superseded: vec!["1397357".to_string()],
                 no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
         let posted = http.post_calls();

@@ -5692,45 +5692,6 @@ pub struct PushReport {
     pub synced: bool,
 }
 
-/// Refuse a push whose local HEAD is strictly behind its upstream:
-/// the given head is an ancestor of the head the checkout last
-/// synced, so the push would rewind the remote branch and discard
-/// the remote-only commits. The lease cannot guard this: it pins
-/// the remote at the synced head, and the rewind lands exactly
-/// there. A rebase flow never trips this — its rewritten HEAD is
-/// not an ancestor of the upstream. An equal head is up to date,
-/// not behind. The `--is-ancestor` exit status is the verdict; a
-/// non-empty stderr is a real git failure, not a "not an ancestor"
-/// (exit 1 prints nothing).
-fn refuse_when_head_behind_upstream(
-    root: &Path,
-    head: &str,
-    upstream_before: &str,
-) -> Result<(), GeectlError> {
-    if head == upstream_before {
-        return Ok(());
-    }
-    let (is_ancestor, _, stderr) = git_status(
-        root,
-        "merge-base",
-        &["--is-ancestor", head, upstream_before],
-        &[],
-    )?;
-    if !stderr.trim().is_empty() {
-        return Err(git_error("merge-base", stderr.as_bytes()));
-    }
-    if is_ancestor {
-        return Err(GeectlError::new(
-            ErrorKind::WorkingCopyOutdated,
-            format!(
-                "refusing to push: the local HEAD ({}) is behind its upstream: the upstream has commits the checkout does not have; run update first",
-                short_sha(head)
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// The push preflight: the checks a push refuses on before any
 /// credential is resolved — the checkout must be git-backed and
 /// on a branch. The CLI runs it before resolving the Gitea token,
@@ -5960,36 +5921,6 @@ fn push_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
             "the checkout is on a detached HEAD: check out a branch first",
         )),
     }
-}
-
-/// The upstream branch name on origin: the upstream's full name
-/// (`refs/remotes/origin/<branch>`) maps to the remote's branch
-/// of the same name. The push goes to that branch, so the leased
-/// ref is the pushed ref.
-fn upstream_branch(wc: &WorkingCopy) -> Result<String, GeectlError> {
-    let upstream_name = match git(
-        &wc.root,
-        "rev-parse",
-        &["--symbolic-full-name", "@{u}"],
-        &[],
-    ) {
-        Ok(name) => name.trim().to_string(),
-        Err(_) => {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the working copy has no upstream branch to push to",
-            ));
-        }
-    };
-    upstream_name
-        .strip_prefix("refs/remotes/origin/")
-        .map(str::to_string)
-        .ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("the working copy's upstream {upstream_name} is not a branch on origin"),
-            )
-        })
 }
 
 /// The dry-run plan for a push: the branch it would push to its
@@ -7437,16 +7368,21 @@ fn resolve_git_update_target(
         let gitea = GiteaClient::with_base(client.http, auth.url, Credentials::Bearer { token })?;
         let pr = PullRequestClient::new(None, Some(&gitea)).show(&reference)?;
         if pr.status == PullRequestStatus::Open {
-            let sha = pr
-                .target
-                .commit
-                .filter(|sha| !sha.is_empty())
-                .ok_or_else(|| {
-                    GeectlError::new(
+            // The base commit is a SHA, never a ref: a server
+            // answering with a branch name would pass the
+            // presence check (`main^{commit}` resolves) and be
+            // rebased onto and recorded as the base — pairing
+            // the git backend with a moving ref. The 40/64-hex
+            // gate is the same one the tree and pin reads use.
+            let sha = match pr.target.commit {
+                Some(sha) if looks_like_commit_sha(&sha) => sha,
+                other => {
+                    return Err(GeectlError::new(
                         ErrorKind::ServerError,
-                        format!("the pull request {reference} names no base commit"),
-                    )
-                })?;
+                        format!("the pull request {reference} names no base commit SHA: {other:?}"),
+                    ));
+                }
+            };
             let branch = pr
                 .target
                 .branch
@@ -7596,7 +7532,12 @@ fn update_git(
                         validate_git_branch_name_for_clone(&branch)?;
                         let base_repo = format!("{base_name}.git");
                         let base_url = build_url(auth.url, &[base_owner, &base_repo], &[]);
-                        git_network(&wc.root, "fetch", &[&base_url, &branch], &env, None)?;
+                        // The full ref, never the bare branch: the
+                        // branch is server-named, and a leading `-`
+                        // would parse as a git option (`--upload-pack=...`
+                        // runs a command on a local transport).
+                        let base_ref = format!("refs/heads/{branch}");
+                        git_network(&wc.root, "fetch", &[&base_url, &base_ref], &env, None)?;
                         verify_commit_present(
                             wc,
                             &sha,
@@ -24008,6 +23949,40 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_refuses_a_pr_with_a_non_sha_base_commit() {
+        // A server answering with a ref name instead of a SHA
+        // must fail closed here, not pass the presence check
+        // (`main^{commit}` resolves) and be rebased onto.
+        let dir = TempDirGuard::new("git-update-pr-non-sha-commit");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "open", false, "main", "main", &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("alice/foo#7"));
         let _ = origin;
     }
 

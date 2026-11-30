@@ -7101,6 +7101,101 @@ fn meta_set_obs_dry_run_without_credentials_plans() {
 }
 
 #[test]
+fn meta_set_obs_dry_run_with_flagged_instance_plans() {
+    // The flagged instance plans without credentials too: with
+    // `[instances] example` configured and no variables anywhere,
+    // the dry-run gate resolves none and the plan prints.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--description",
+            "A project",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: set project meta of home:alice"
+    );
+}
+
+#[test]
+fn meta_set_obs_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
+    // A half-set alias pair fails fast in dry-run too: the flagged
+    // instance stays strict whenever anything is configured anywhere.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--description",
+            "A project",
+        ])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn meta_set_obs_dry_run_with_unknown_instance_fails_closed() {
+    // An unknown alias fails closed in dry-run: no plan, a
+    // configuration error, exit 9.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "missing",
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--description",
+            "A project",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
 fn meta_set_from_file_dry_run() {
     // The unified leaf writes a whole OBS project meta from the
     // typed JSON file: description and URL come from the file, and
