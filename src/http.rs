@@ -64,6 +64,12 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// single attempt end to end (DNS, connect, TLS, headers, body), so a
 /// slow drip that keeps resetting the per-read timeout still ends.
 pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Event-stream read timeout: 90 seconds. A server-sent event
+/// feed idles between events, so the per-read timeout must exceed
+/// the idle gaps, and a long-lived stream has no global deadline:
+/// the 30 s read / 60 s total defaults would cut it mid-wait and
+/// the flag would degrade to plain polling.
+const EVENT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum response body accepted: 100 MiB. A body over this fails with
 /// `ServerError` instead of growing the process without bound.
 pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
@@ -370,6 +376,30 @@ pub trait HttpClient: Sync {
             "this HTTP client cannot stream downloads to disk",
         ))
     }
+
+    /// GET a URL and return the response body as a streaming
+    /// reader, for server-sent event feeds: a single attempt, no
+    /// retries, no body cap — the caller reads until the stream
+    /// ends or it stops listening. The response must be 2xx with
+    /// a `text/event-stream` content type. The open is bounded by
+    /// `open_timeout`: a stream that does not answer within it
+    /// fails with a timeout, so a stalled feed never holds the
+    /// caller past its deadline; the returned reader keeps its
+    /// own per-read timeout once the stream is open. The default
+    /// implementation refuses: a client that only reads text
+    /// cannot stream an event feed. [`UreqClient`] overrides it.
+    fn get_event_stream(
+        &self,
+        url: &str,
+        open_timeout: Duration,
+    ) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
+        let _ = (url, open_timeout);
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "this HTTP client cannot stream an event feed",
+        ))
+    }
+
     /// GET a URL and stream the response body to a file, following a
     /// bounded redirect chain: the mirror-download counterpart of
     /// [`HttpClient::get_to_file`]. Unlike `get_to_file` it is
@@ -529,6 +559,62 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
     ureq::Proxy::try_from_env()
 }
 
+/// Build an agent from explicit timeouts: the shared config for
+/// every agent (no redirects, error statuses as responses, no
+/// credential forwarding, proxy from the environment). The event
+/// stream passes no global deadline and a 90 s per-read timeout:
+/// a server-sent event feed idles between events, so the 30 s
+/// read / 60 s total defaults would cut it mid-wait.
+/// Without a global deadline, the stream agent also bounds its
+/// open with `resolve` (hostname lookup) and `recv_response`
+/// (response headers): a stalled DNS lookup or a slow drip of
+/// header bytes must not leave a detached open thread waiting
+/// forever.
+fn build_agent(
+    connect: Duration,
+    read: Duration,
+    total: Option<Duration>,
+    proxy: Option<ureq::Proxy>,
+    resolve: Option<Duration>,
+    recv_response: Option<Duration>,
+) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(connect))
+        .timeout_per_read(Some(read))
+        .timeout_global(total)
+        .timeout_resolve(resolve)
+        .timeout_recv_response(recv_response)
+        // Never follow a redirect automatically: a redirect
+        // would send the request (path, query) to a host geectl
+        // never validated. A 3xx is an error instead (see
+        // redirect_error); the caller retries or reports it.
+        // With max_redirects(0) ureq returns the 3xx as
+        // Ok(response), so get()/post_json() must refuse it
+        // explicitly — reading the body would return the
+        // redirect body as a success.
+        .max_redirects(0)
+        // Error statuses arrive as responses, not errors: the
+        // body of a 4xx/5xx carries the real cause (a 403 from a
+        // search that exceeded the server's result limit names
+        // the limit; a genuine auth failure does not), and the
+        // status mapping needs the body to tell them apart.
+        // Every call site maps a non-2xx response explicitly, so
+        // no error status is ever read as a success.
+        .http_status_as_error(false)
+        // Never forward the Authorization header on a redirect.
+        // The ureq default is already `Never`, but it is set
+        // explicitly so a future ureq default change cannot
+        // silently start leaking credentials to the redirect
+        // target (which may be a different host entirely).
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        // Honour the process proxy environment (see the module
+        // docs): without this, ureq connects directly even
+        // behind a proxy.
+        .proxy(proxy)
+        .build()
+        .into()
+}
+
 impl UreqClient {
     pub fn new(timeout: Timeout) -> Result<Self, GeectlError> {
         UreqClient::with_auth(timeout, None)
@@ -555,39 +641,14 @@ impl UreqClient {
         // here too: an invalid timeout would otherwise compile to an
         // immediate deadline at the first request.
         timeout.validate()?;
-        let config = ureq::Agent::config_builder()
-            .timeout_connect(Some(timeout.connect))
-            .timeout_per_read(Some(timeout.read))
-            .timeout_global(Some(timeout.total))
-            // Never follow a redirect automatically: a redirect
-            // would send the request (path, query) to a host geectl
-            // never validated. A 3xx is an error instead (see
-            // redirect_error); the caller retries or reports it.
-            // With max_redirects(0) ureq returns the 3xx as
-            // Ok(response), so get()/post_json() must refuse it
-            // explicitly — reading the body would return the
-            // redirect body as a success.
-            .max_redirects(0)
-            // Error statuses arrive as responses, not errors: the
-            // body of a 4xx/5xx carries the real cause (a 403 from a
-            // search that exceeded the server's result limit names
-            // the limit; a genuine auth failure does not), and the
-            // status mapping needs the body to tell them apart.
-            // Every call site maps a non-2xx response explicitly, so
-            // no error status is ever read as a success.
-            .http_status_as_error(false)
-            // Never forward the Authorization header on a redirect.
-            // The ureq default is already `Never`, but it is set
-            // explicitly so a future ureq default change cannot
-            // silently start leaking credentials to the redirect
-            // target (which may be a different host entirely).
-            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-            // Honour the process proxy environment (see the module
-            // docs): without this, ureq connects directly even
-            // behind a proxy.
-            .proxy(proxy)
-            .build();
-        let agent: ureq::Agent = config.into();
+        let agent = build_agent(
+            timeout.connect,
+            timeout.read,
+            Some(timeout.total),
+            proxy,
+            None,
+            None,
+        );
         Ok(UreqClient {
             agent,
             auth,
@@ -2233,6 +2294,57 @@ pub fn is_loopback_url(url: &str) -> bool {
     matches!(host.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
 }
 
+/// Open one event stream on a ready agent: one attempt, the
+/// response must be 2xx with a `text/event-stream` content type.
+/// The agent's own timeouts bound the open; the caller bounds
+/// the wait for it (see [`HttpClient::get_event_stream`]).
+fn open_event_stream(
+    agent: ureq::Agent,
+    url: &str,
+) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
+    let response = agent
+        .get(url)
+        .header("Accept", "text/event-stream")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Timeout(_) => GeectlError::new(
+                ErrorKind::Timeout,
+                format!("request to {} timed out", sanitize_url_for_error(url)),
+            ),
+            ureq::Error::Io(e) => GeectlError::new(ErrorKind::NetworkError, e.to_string()),
+            ureq::Error::Tls(msg) => {
+                GeectlError::new(ErrorKind::TlsError, format!("TLS error: {msg}"))
+            }
+            ureq::Error::Rustls(e) => {
+                GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}"))
+            }
+            ureq::Error::Pem(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
+            e => GeectlError::new(ErrorKind::ServerError, e.to_string()),
+        })?;
+    let status = response.status();
+    if !(200..300).contains(&status.as_u16()) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("event feed {url} returned HTTP {}", status.as_u16()),
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !content_type.starts_with("text/event-stream") {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("event feed {url} returned content type {content_type}"),
+        ));
+    }
+    Ok(Box::new(std::io::BufReader::new(
+        response.into_body().into_reader(),
+    )))
+}
+
 impl HttpClient for UreqClient {
     fn get(&self, url: &str) -> Result<String, GeectlError> {
         // Resolve credentials once per call, not once per retry
@@ -2361,6 +2473,54 @@ impl HttpClient for UreqClient {
                 .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
             Ok(bytes)
         })
+    }
+
+    fn get_event_stream(
+        &self,
+        url: &str,
+        open_timeout: Duration,
+    ) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
+        // The stream runs on its own agent, not the shared one:
+        // a server-sent event feed idles between events, past the
+        // shared 30 s per-read timeout, and has
+        // no end, past the shared 60 s total deadline. The open
+        // runs on its own thread, so a stalled stream never holds
+        // the caller past `open_timeout`: the caller waits at most
+        // that long for the stream to answer, then falls back to
+        // polling. The thread owns the stream agent and is never
+        // joined — it dies on its own when the socket times out
+        // or the response arrives: the agent bounds every phase
+        // of the open (hostname lookup, connect, response
+        // headers), so the thread's lifetime is bounded even when
+        // the caller has already given up on it. The returned
+        // reader keeps the
+        // 90 s per-read timeout, so the feed can idle between
+        // events once it is open.
+        let stream_agent = build_agent(
+            DEFAULT_CONNECT_TIMEOUT,
+            EVENT_STREAM_READ_TIMEOUT,
+            None,
+            proxy_from_env(),
+            Some(DEFAULT_CONNECT_TIMEOUT),
+            Some(open_timeout),
+        );
+        let url = url.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_url = url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_event_stream(stream_agent, &thread_url));
+        });
+        match rx.recv_timeout(open_timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
+                ErrorKind::Timeout,
+                format!("event feed {url} did not answer within {open_timeout:?}"),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GeectlError::new(
+                ErrorKind::NetworkError,
+                format!("event feed {url} open failed"),
+            )),
+        }
     }
 
     fn get_to_file_mirror(

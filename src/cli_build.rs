@@ -57,13 +57,14 @@ use crate::obs::{
     parse_build_log_url, results_across_instances, summarize_build_log, valid_obs_filename,
     BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
     BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry,
-    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, WipeBinariesOptions,
-    WipeCode,
+    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome,
+    VerdictScope, WipeBinariesOptions, WipeCode,
 };
 use crate::obs_name::valid_obs_name;
 use crate::rpm;
 use clap::{Args, Subcommand};
 use fs2::FileExt;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,54 @@ pub enum BuildCommand {
         /// Deadline in seconds: the wait fails with a timeout past it.
         #[arg(long)]
         deadline_secs: u64,
+    },
+    /// Judge one package's build verdict over the judged scope:
+    /// the plain build and each multibuild flavour on Tumbleweed
+    /// and Leap 16 by default, x86_64 and aarch64. GREEN needs a
+    /// green build from the current sources and no red that is
+    /// this change's failure. Polls while the verdict is PENDING
+    /// until the deadline passes. The verdict is in the JSON
+    /// payload's `verdict` field; the process exits 0 for any
+    /// verdict. A deadline timeout exits 5 and means the verdict
+    /// is still PENDING, never BLOCKED-UPSTREAM.
+    Verdict {
+        /// The project the package is in.
+        project: String,
+        /// The package to judge.
+        package: String,
+        /// Judge only this repository, unscoped (no link-origin
+        /// comparison). Cannot combine with `--repos` or `--all`.
+        #[arg(long, conflicts_with_all = ["repos", "all"])]
+        repo: Option<String>,
+        /// Judge only this architecture, unscoped (no link-origin
+        /// comparison). Cannot combine with `--arches` or `--all`.
+        #[arg(long, conflicts_with_all = ["arches", "all"])]
+        arch: Option<String>,
+        /// Widen the judged repositories with this regex. Cannot
+        /// combine with `--repo` or `--all`.
+        #[arg(long, conflicts_with_all = ["repo", "all"])]
+        repos: Option<String>,
+        /// Widen the judged architectures with this regex. Cannot
+        /// combine with `--arch` or `--all`.
+        #[arg(long, conflicts_with_all = ["arch", "all"])]
+        arches: Option<String>,
+        /// Judge every repository/architecture cell, unscoped (no
+        /// link-origin comparison).
+        #[arg(long)]
+        all: bool,
+        /// The submit target: when it is openSUSE:Factory or a
+        /// Factory staging target, Leap 16 repositories drop out of
+        /// the judged scope.
+        #[arg(long)]
+        target: Option<String>,
+        /// Deadline in seconds: the wait fails with a timeout past
+        /// it while the verdict is PENDING. Zero judges once and
+        /// returns the outcome even when it is PENDING.
+        #[arg(long, default_value_t = 80)]
+        deadline_secs: u64,
+        /// Wake the wait on the OBS event bus between polls.
+        #[arg(long)]
+        event_bus: bool,
     },
     /// Read the build log for a package.
     BuildLog {
@@ -722,6 +771,26 @@ pub fn run_build(
             Ok((
                 results_payload(&results),
                 with_header(&header, render_results_text(&results)),
+            ))
+        }
+        BuildCommand::Verdict {
+            project,
+            package,
+            repo,
+            arch,
+            repos,
+            arches,
+            all,
+            target,
+            deadline_secs,
+            event_bus,
+        } => {
+            let scope = verdict_scope(repo, arch, repos, arches, all, target)?;
+            let outcome =
+                client.build_verdict(&project, &package, &scope, deadline_secs, event_bus)?;
+            Ok((
+                verdict_payload(&project, &package, &outcome),
+                with_header(&header, render_verdict_text(&outcome)),
             ))
         }
         BuildCommand::BuildLog {
@@ -1493,6 +1562,12 @@ fn coordinates_header(command: &BuildCommand) -> String {
                 coords.push(format!("package: {package}"));
             }
         }
+        BuildCommand::Verdict {
+            project, package, ..
+        } => {
+            coords.push(format!("project: {project}"));
+            coords.push(format!("package: {package}"));
+        }
         BuildCommand::Buildinfo {
             project,
             package,
@@ -2224,6 +2299,99 @@ pub(crate) fn results_payload(results: &BuildResults) -> Value {
                 "details": status.details,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
+    })
+}
+
+/// The `verdict` JSON payload: the verdict, its human line, and
+/// the classified cells.
+fn verdict_payload(project: &str, package: &str, outcome: &VerdictOutcome) -> Value {
+    json!({
+        "project": project,
+        "package": package,
+        "verdict": outcome.verdict.code(),
+        "line": outcome.line,
+        "green": outcome.green,
+        "red": outcome
+            .red
+            .iter()
+            .map(|(code, label, detail)| {
+                json!({"code": code, "label": label, "detail": detail})
+            })
+            .collect::<Vec<_>>(),
+        "pending": outcome
+            .pending
+            .iter()
+            .map(|(state, label, detail)| {
+                json!({"state": state, "label": label, "detail": detail})
+            })
+            .collect::<Vec<_>>(),
+        "pre_existing": outcome
+            .pre_existing
+            .iter()
+            .map(|(code, label, detail)| {
+                json!({"code": code, "label": label, "detail": detail})
+            })
+            .collect::<Vec<_>>(),
+        "not_judged": outcome
+            .not_judged
+            .iter()
+            .map(|(code, label)| json!({"code": code, "label": label}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// The `verdict` text: the verdict line.
+fn render_verdict_text(outcome: &VerdictOutcome) -> String {
+    format!("VERDICT: {}", outcome.line)
+}
+
+/// Build the judged scope from the `verdict` flags: the `--repos`
+/// / `--arches` regexes are compiled here, so a bad regex is an
+/// input error before any read.
+fn verdict_scope(
+    repo: Option<String>,
+    arch: Option<String>,
+    repos: Option<String>,
+    arches: Option<String>,
+    all: bool,
+    target: Option<String>,
+) -> Result<VerdictScope, GeectlError> {
+    let repos = match repos {
+        Some(pattern) => Some(Regex::new(&pattern).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid --repos regex {pattern:?}: {err}"),
+            )
+        })?),
+        None => None,
+    };
+    let arches = match arches {
+        Some(pattern) => Some(Regex::new(&pattern).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid --arches regex {pattern:?}: {err}"),
+            )
+        })?),
+        None => None,
+    };
+    Ok(VerdictScope {
+        repos,
+        arches,
+        all,
+        repo,
+        arch,
+        leap: {
+            // The target's first segment: a Factory target, or a
+            // Factory staging target, drops Leap from the scope.
+            let target_project = target
+                .as_deref()
+                .unwrap_or("")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            !(target_project == "openSUSE:Factory"
+                || target_project.starts_with("openSUSE:Factory:"))
+        },
     })
 }
 
@@ -5583,6 +5751,165 @@ mod tests {
             "abc123",
         ]);
         assert!(matches.is_err());
+    }
+
+    #[test]
+    fn clap_verdict_defaults() {
+        match parse_build(&["verdict", "home:foo", "testpkg"]) {
+            BuildCommand::Verdict {
+                project,
+                package,
+                repo,
+                arch,
+                repos,
+                arches,
+                all,
+                target,
+                deadline_secs,
+                event_bus,
+            } => {
+                assert_eq!(project, "home:foo");
+                assert_eq!(package, "testpkg");
+                assert_eq!(repo, None);
+                assert_eq!(arch, None);
+                assert_eq!(repos, None);
+                assert_eq!(arches, None);
+                assert!(!all);
+                assert_eq!(target, None);
+                assert_eq!(deadline_secs, 80);
+                assert!(!event_bus);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_verdict_with_scope_flags() {
+        match parse_build(&[
+            "verdict",
+            "home:foo",
+            "testpkg",
+            "--repo",
+            "openSUSE_Factory",
+            "--arch",
+            "x86_64",
+            "--deadline-secs",
+            "30",
+            "--event-bus",
+        ]) {
+            BuildCommand::Verdict {
+                repo,
+                arch,
+                deadline_secs,
+                event_bus,
+                ..
+            } => {
+                assert_eq!(repo.as_deref(), Some("openSUSE_Factory"));
+                assert_eq!(arch.as_deref(), Some("x86_64"));
+                assert_eq!(deadline_secs, 30);
+                assert!(event_bus);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_verdict_rejects_conflicting_scope() {
+        for args in [
+            vec!["verdict", "p", "k", "--repo", "r", "--repos", ".*"],
+            vec!["verdict", "p", "k", "--all", "--repo", "r"],
+            vec!["verdict", "p", "k", "--arch", "a", "--arches", ".*"],
+        ] {
+            let matches =
+                build_command().try_get_matches_from(std::iter::once("build").chain(args));
+            assert!(matches.is_err());
+        }
+    }
+
+    #[test]
+    fn verdict_scope_rejects_a_bad_regex() {
+        let err = verdict_scope(None, None, Some("[".to_string()), None, false, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn verdict_scope_target_factory_drops_leap() {
+        let scope = verdict_scope(
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert!(!scope.leap);
+        // A Factory staging target drops Leap too: only its first
+        // segment names the target project.
+        let scope = verdict_scope(
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("openSUSE:Factory:Staging:A".to_string()),
+        )
+        .unwrap();
+        assert!(!scope.leap);
+        let scope = verdict_scope(
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("openSUSE:Leap:16.0".to_string()),
+        )
+        .unwrap();
+        assert!(scope.leap);
+    }
+
+    #[test]
+    fn verdict_payload_carries_the_verdict_and_cells() {
+        let outcome = VerdictOutcome::green(
+            "home:foo/testpkg sources 0123456789ab",
+            vec!["openSUSE_Factory/x86_64".to_string()],
+            vec![(
+                "building".to_string(),
+                "openSUSE_Leap_16.0/x86_64".to_string(),
+                String::new(),
+            )],
+            vec![],
+            vec![],
+        );
+        let payload = verdict_payload("home:foo", "testpkg", &outcome);
+        assert_eq!(payload["project"], "home:foo");
+        assert_eq!(payload["package"], "testpkg");
+        assert_eq!(payload["verdict"], "GREEN");
+        assert!(payload["line"].as_str().unwrap().starts_with("GREEN — "));
+        assert_eq!(payload["green"][0], "openSUSE_Factory/x86_64");
+        assert_eq!(payload["pending"][0]["state"], "building",);
+        assert!(payload["red"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn render_verdict_text_prefixes_the_line() {
+        let outcome = VerdictOutcome::pending_message(
+            "home:foo/testpkg",
+            "no status yet (repository dirty)",
+            vec![],
+        );
+        assert_eq!(
+            render_verdict_text(&outcome),
+            "VERDICT: PENDING — home:foo/testpkg: no status yet (repository dirty)"
+        );
+    }
+
+    #[test]
+    fn coordinates_header_verdict() {
+        assert_eq!(
+            coordinates_header(&parse_build(&["verdict", "p", "k"])),
+            "project: p package: k"
+        );
     }
 
     #[test]

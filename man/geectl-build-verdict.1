@@ -1,0 +1,45 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-build-verdict 1  "geectl-build-verdict 0.3.1" 
+.SH NAME
+geectl\-build\-verdict \- Judge one package\*(Aqs build verdict over the judged scope: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources and no red that is this change\*(Aqs failure. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload\*(Aqs `verdict` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED\-UPSTREAM
+.SH SYNOPSIS
+\fBgeectl build verdict\fR [\fB\-\-repo\fR] [\fB\-\-arch\fR] [\fB\-\-repos\fR] [\fB\-\-arches\fR] [\fB\-\-all\fR] [\fB\-\-target\fR] [\fB\-\-deadline\-secs\fR] [\fB\-\-event\-bus\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Judge one package\*(Aqs build verdict over the judged scope: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources and no red that is this change\*(Aqs failure. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload\*(Aqs `verdict` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED\-UPSTREAM
+.SH OPTIONS
+.TP
+\fB\-\-repo\fR \fI<REPO>\fR
+Judge only this repository, unscoped (no link\-origin comparison). Cannot combine with `\-\-repos`, `\-\-arches`, or `\-\-all`: one repository judges one cell, and a widening regex would silently not apply to it
+.TP
+\fB\-\-arch\fR \fI<ARCH>\fR
+Judge only this architecture, unscoped (no link\-origin comparison). Cannot combine with `\-\-arches`, `\-\-repos`, or `\-\-all`: one architecture judges one cell, and a widening regex would silently not apply to it
+.TP
+\fB\-\-repos\fR \fI<REPOS>\fR
+Widen the judged repositories with this regex. Cannot combine with `\-\-repo` or `\-\-all`
+.TP
+\fB\-\-arches\fR \fI<ARCHES>\fR
+Widen the judged architectures with this regex. Cannot combine with `\-\-arch` or `\-\-all`
+.TP
+\fB\-\-all\fR
+Judge every repository/architecture cell, unscoped (no link\-origin comparison)
+.TP
+\fB\-\-target\fR \fI<TARGET>\fR
+The submit target: when it is openSUSE:Factory or a Factory staging target, Leap 16 repositories drop out of the judged scope. Cannot combine with `\-\-repo`, `\-\-arch`, or `\-\-all`: those judge one cell or every cell, where the Leap drop\-out never applies
+.TP
+\fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR [default: 80]
+Deadline in seconds: the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING
+.TP
+\fB\-\-event\-bus\fR
+Wake the wait on the OBS event bus between polls
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project the package is in
+.TP
+<\fIPACKAGE\fR>
+The package to judge
+.SH VERSION
+v0.3.1
