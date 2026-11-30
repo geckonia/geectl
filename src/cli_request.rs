@@ -21,11 +21,13 @@
 //! request already in the target state reports `false`, and a
 //! request that does not exist is `not_found`.
 //!
-//! Credentials resolve once, the same in dry-run and live (see
-//! `auth::resolve_for_call`): absent credentials resolve to none
-//! and a dry-run plan prints without them, while a half-configured,
-//! conflicting, or malformed set fails fast with a `ConfigError`
-//! in both modes. The operations that need credentials fail closed
+//! Credentials resolve once per call (see
+//! `auth::resolve_for_call`): a call that discards its credentials
+//! resolves to none when nothing is configured for any scope at
+//! all, so a dry-run plan prints without them, while a
+//! half-configured, conflicting, or malformed set fails fast with
+//! a `ConfigError` in both modes. The operations that need
+//! credentials fail closed
 //! without them: `try-change-state` reads the request first, and
 //! `request accept`'s cleanup leg reads the request first and
 //! reports an error in its cleanup section without them. With
@@ -62,7 +64,7 @@
 //! These omissions are decided, not gaps: do not expand the tables
 //! to echo the full payload.
 
-use crate::auth::EnvObsAuth;
+use crate::auth::{Credentials, EnvObsAuth};
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
@@ -76,7 +78,7 @@ use crate::obs::{
     FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request,
     RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestStaleness,
     RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling,
-    SrPayload,
+    SrPayload, FACTORY_PROJECT,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -527,7 +529,7 @@ pub fn run(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     match command {
-        RequestCommand::Show { id } => with_client(debug, instance, |client| {
+        RequestCommand::Show { id } => with_client(debug, false, instance, |client| {
             let request = client.show_request(&id)?;
             let staleness = client.request_staleness(&request);
             let mut payload = request_json(&request);
@@ -539,7 +541,7 @@ pub fn run(
             );
             Ok((payload, text))
         }),
-        RequestCommand::Log { id } => with_client(debug, instance, |client| {
+        RequestCommand::Log { id } => with_client(debug, false, instance, |client| {
             let history = client.request_log(&id)?;
             let payload = json!({
                 "id": request_id_json(&id),
@@ -612,7 +614,7 @@ pub fn run(
                 limit,
             )?;
             search.match_expr()?;
-            with_client(debug, instance, |client| {
+            with_client(debug, false, instance, |client| {
                 let requests = client.search_requests(&search)?;
                 let payload = json!({
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
@@ -662,7 +664,7 @@ pub fn run(
                 limit,
             )?;
             search.match_expr()?;
-            let result = with_client(debug, instance, |client| {
+            let result = with_client(debug, false, instance, |client| {
                 let requests = client.search_requests(&search)?;
                 let payload = json!({
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
@@ -680,7 +682,7 @@ pub fn run(
             );
             Ok(result)
         }
-        RequestCommand::Diff { id, xml } => with_client(debug, instance, |client| {
+        RequestCommand::Diff { id, xml } => with_client(debug, false, instance, |client| {
             let diff = client.request_diff(&id, xml)?;
             // A content command: the payload is the diff, and the
             // text rendering is the diff verbatim. Content commands
@@ -692,7 +694,7 @@ pub fn run(
             let payload = json!({ "id": request_id_json(&id), "diff": diff, "xml": xml });
             Ok((payload, render_diff_text(&id, &diff)))
         }),
-        RequestCommand::ListComments { id } => with_client(debug, instance, |client| {
+        RequestCommand::ListComments { id } => with_client(debug, false, instance, |client| {
             let comments = client.list_comments(&id)?;
             let payload = json!({
                 "id": request_id_json(&id),
@@ -754,7 +756,7 @@ pub fn run(
         } => {
             let state = parse_state(&state)?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, false, instance, |client| {
                 let changed = client.try_change_state(&id, state, &comment, force, &dry_run)?;
                 // `changed` is the library's would-change answer: in
                 // a dry run it is true only when the request exists
@@ -805,7 +807,7 @@ pub fn run(
                 package.as_deref(),
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 client.add_review(&id, &target, &comment, &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -862,7 +864,7 @@ pub fn run(
                 package.as_deref(),
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 client.change_review_state(&id, state, &target, &comment, &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -898,7 +900,7 @@ pub fn run(
         }
         RequestCommand::AddComment { id, body, parent } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 client.add_comment(&id, &body, parent.as_deref(), &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -939,7 +941,7 @@ pub fn run(
             // happens and no credentials are needed: the client is
             // built, the supersede is not called.
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 if dry_run.enabled() {
                     dry_run.note(&format!("would: supersede request {old_id} with {new_id}"));
                     let mut payload = json!({
@@ -980,7 +982,7 @@ pub fn run(
                 &description,
             )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
                 let id = filing.file_change_devel(&payload)?;
                 let filed = filed_payload(&id, &dry_run, |id| {
@@ -1032,7 +1034,7 @@ pub fn run(
             }
             let grantees = grantees.join(" and ");
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
                 let id = filing.file_add_role(&payload)?;
                 let filed = filed_payload(&id, &dry_run, |id| {
@@ -1098,7 +1100,7 @@ pub fn run(
                 payload = payload.with_accept_at_in_hours(hours)?;
             }
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, instance, |client| {
+            with_client(debug, !live, instance, |client| {
                 let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
                 let id = filing.file_delete_request(&payload)?;
                 let filed = filed_payload(&id, &dry_run, |id| {
@@ -1299,71 +1301,76 @@ fn file_request(
     // OBS-native filing that never reaches Gitea.
     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-    with_client(debug, instance, |client| {
-        let filing = SrFiling::new(client, &dry_run)
-            .with_debug(debug.clone())
-            .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
-        let filed_request = match supersede {
-            Some(old_id) => filing.refile(&payload, old_id)?,
-            None => filing.file(&payload)?,
-        };
-        // The filed JSON and the text both carry the parsed CVE ids:
-        // the raw `--cve` strings stay only in the CLI args. Both
-        // also carry the superseded ids: a filing that supersedes
-        // other requests says so, instead of reporting only the new
-        // id.
-        let id = filed_request.as_ref().map(|filed| filed.id.clone());
-        // The no-recorded-devel outcome, from the filing in either
-        // mode: live it rides `FiledRequest`, dry-run the filing
-        // object records it, since the dry-run path returns none.
-        let no_recorded_devel = filing.no_recorded_devel();
-        let remediation = no_recorded_devel
-            .as_ref()
-            .map(|data| no_devel_remediation_line(data, live));
-        // The JSON field carries the value without the `remediation: `
-        // prefix; the text line keeps it.
-        let json_remediation = if live {
-            no_recorded_devel
+    with_client(
+        debug,
+        !live && file.target_project != FACTORY_PROJECT,
+        instance,
+        |client| {
+            let filing = SrFiling::new(client, &dry_run)
+                .with_debug(debug.clone())
+                .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
+            let filed_request = match supersede {
+                Some(old_id) => filing.refile(&payload, old_id)?,
+                None => filing.file(&payload)?,
+            };
+            // The filed JSON and the text both carry the parsed CVE ids:
+            // the raw `--cve` strings stay only in the CLI args. Both
+            // also carry the superseded ids: a filing that supersedes
+            // other requests says so, instead of reporting only the new
+            // id.
+            let id = filed_request.as_ref().map(|filed| filed.id.clone());
+            // The no-recorded-devel outcome, from the filing in either
+            // mode: live it rides `FiledRequest`, dry-run the filing
+            // object records it, since the dry-run path returns none.
+            let no_recorded_devel = filing.no_recorded_devel();
+            let remediation = no_recorded_devel
                 .as_ref()
-                .map(|data| no_devel_remediation_value(data, live))
-        } else {
-            None
-        };
-        let mut filed = filed_payload(&id, &dry_run, |id| {
-            file_request_json(
-                id,
-                filed_request.as_ref(),
-                file,
-                &cves,
-                json_remediation.as_deref(),
-            )
-        });
-        let text = append_no_devel_remediation(
-            file_request_text(
-                id.as_deref(),
-                supersede,
-                filed_request
+                .map(|data| no_devel_remediation_line(data, live));
+            // The JSON field carries the value without the `remediation: `
+            // prefix; the text line keeps it.
+            let json_remediation = if live {
+                no_recorded_devel
                     .as_ref()
-                    .map(|filed| filed.superseded.as_slice()),
-                file,
-                &cves,
-                filed_request.as_ref().map(|filed| filed.freshness),
-            ),
-            remediation.as_deref(),
-        );
-        // In dry-run the dedicated field stays null — nothing was
-        // filed — and the remedy rides the plan instead.
-        if !live {
-            if let Some(line) = &remediation {
-                if let Value::Object(map) = &mut filed {
-                    if let Some(Value::Array(plan)) = map.get_mut("plan") {
-                        plan.push(Value::String(format!("[dry-run] {line}")));
+                    .map(|data| no_devel_remediation_value(data, live))
+            } else {
+                None
+            };
+            let mut filed = filed_payload(&id, &dry_run, |id| {
+                file_request_json(
+                    id,
+                    filed_request.as_ref(),
+                    file,
+                    &cves,
+                    json_remediation.as_deref(),
+                )
+            });
+            let text = append_no_devel_remediation(
+                file_request_text(
+                    id.as_deref(),
+                    supersede,
+                    filed_request
+                        .as_ref()
+                        .map(|filed| filed.superseded.as_slice()),
+                    file,
+                    &cves,
+                    filed_request.as_ref().map(|filed| filed.freshness),
+                ),
+                remediation.as_deref(),
+            );
+            // In dry-run the dedicated field stays null — nothing was
+            // filed — and the remedy rides the plan instead.
+            if !live {
+                if let Some(line) = &remediation {
+                    if let Value::Object(map) = &mut filed {
+                        if let Some(Value::Array(plan)) = map.get_mut("plan") {
+                            plan.push(Value::String(format!("[dry-run] {line}")));
+                        }
                     }
                 }
             }
-        }
-        Ok((filed, text))
-    })
+            Ok((filed, text))
+        },
+    )
 }
 
 /// The filed JSON for `file` / `refile`: the filed (or would-file)
@@ -1526,7 +1533,7 @@ fn file_maintenance_incident(
         payload = payload.with_cleanup()?;
     }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, instance, |client| {
+    with_client(debug, !live, instance, |client| {
         let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
         let id = match supersede {
             Some(old_id) => filing.refile_maintenance_incident(&payload, old_id)?,
@@ -1642,7 +1649,7 @@ fn act(
     verb: &str,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, instance, |client| {
+    with_client(debug, !live, instance, |client| {
         client.change_state(id, state, comment, force, &dry_run)?;
         let mut payload = json!({
             "id": request_id_json(id),
@@ -1748,7 +1755,7 @@ pub(crate) fn accept_cleanup(
     instance: Option<&str>,
 ) -> (Value, String) {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    match with_client(debug, instance, |client| {
+    match with_client(debug, false, instance, |client| {
         client.cleanup_accepted_request(id, &dry_run)
     }) {
         Ok(cleanup) => (
@@ -1908,7 +1915,7 @@ pub(crate) fn forward(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, instance, |client| {
+    with_client(debug, false, instance, |client| {
         let result = client.forward_request(id, message, &dry_run)?;
         Ok((
             forward_json(&result, &dry_run),
@@ -2079,14 +2086,19 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
 /// client borrows the transport, so both live in this scope and
 /// the caller runs inside it.
 ///
-/// Credentials resolve the same in dry-run and live: a
+/// Credentials resolve once per call: a call that discards its
+/// credentials (`plan`) with nothing configured for any scope at
+/// all resolves none before the strict call runs — the strict call
+/// would fail the plan on a credential it throws away.
+/// A flagged instance stays strict whenever anything is configured
+/// anywhere — only nothing-configured-anywhere plans without one. A
 /// half-configured, conflicting, or malformed set fails fast here
-/// with a `ConfigError`, and absent credentials resolve to none —
-/// a dry-run mutation plans without them, while a read or a live
-/// mutation fails closed without them (see
-/// `ObsClient::try_change_state` and `accept_cleanup`).
+/// with a `ConfigError`, and a read or a live mutation fails closed
+/// without credentials (see `ObsClient::try_change_state` and
+/// `accept_cleanup`).
 pub(crate) fn with_client<T>(
     debug: &Debug,
+    plan: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
@@ -2094,7 +2106,11 @@ pub(crate) fn with_client<T>(
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let base = config::obs_base_url(instance, &file_config)?;
-    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
+    let credentials = if plan && !EnvObsAuth::obs_has_any_credential(&file_config.instances)? {
+        Credentials::None
+    } else {
+        EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?
+    };
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)

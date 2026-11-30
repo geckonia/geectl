@@ -22,11 +22,12 @@
 //! credentials; scope with `--backend` when only one is configured. `--repo` needs
 //! `--backend gitea`.
 //!
-//! Credentials resolve once, the same in dry-run and live: a
-//! half-configured, conflicting, or malformed set fails fast with
-//! a configuration error before any work, and absent credentials
-//! resolve to none — a dry-run act plans without them, while an
-//! operation that needs credentials fails closed without them.
+//! Credentials resolve once per call: a half-configured,
+//! conflicting, or malformed set fails fast with a configuration
+//! error before any work, and a call that discards its credentials
+//! resolves to none when nothing is configured for any scope at
+//! all — a dry-run act plans without them, while an operation that
+//! needs credentials fails closed without them.
 //!
 //! Coordinate header (design rule 1): every text rendering opens
 //! with one header line echoing the query coordinates — the

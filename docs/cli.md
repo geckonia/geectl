@@ -72,10 +72,13 @@ flagged alias's URL replaces the configured URL, ahead of the
 `GEECTL_OBS_URL` environment variable and any working-copy state,
 and credentials resolve only from the flagged alias's own variables.
 A call with the flag and no credentials for that alias fails naming
-the variables to set. That is the absent case: a half-configured pair
-for the alias is a configuration error at resolution, while resolution
-for a URL returns none for absent credentials — only an operation that
-needs them fails closed. The Gitea host is unaffected, but the account
+the variables to set — unless nothing is configured for any scope at
+all and the call would discard its credentials, in which case it
+proceeds with none (see below). That is the absent case: a
+half-configured pair for the alias is a configuration error at
+resolution, while resolution for a URL returns none for absent
+credentials — only an operation that needs them fails closed. The
+Gitea host is unaffected, but the account
 every Gitea call uses is selected the same way: with the flag, the
 call authenticates with the flagged alias's
 `GEECTL_GITEA_TOKEN_<ALIAS>` only.
@@ -86,18 +89,28 @@ The same rule applies to Gitea: `GEECTL_GITEA_TOKEN_<ALIAS>` (or
 `live`; the plain `GEECTL_GITEA_TOKEN` (or
 `GEECTL_GITEA_TOKEN_FILE`) applies to the configured Gitea URL only.
 
-Credentials resolve once, the same in dry-run and live: a
-half-configured pair (username only, or password only), a
+Credentials resolve once per call, from one environment snapshot.
+A half-configured pair (username only, or password only), a
 conflicting set (both a token and a Basic pair for one
 instance), or a malformed value fails fast with a
 configuration error before any work, in dry-run too — a dry
 run previews a live run, so it fails on the credentials the
-live run would fail on. Absent credentials resolve to none:
-a dry-run mutation plans without them, while an operation
-that needs credentials fails closed without them — a read, a
-live mutation, `try-change-state` (which reads the request
-first), `request accept`'s cleanup leg (which reads the
-request first). What needs credentials is a property of the
+live run would fail on. Absent is not misconfigured: a call
+that would discard its credentials — a dry-run plan for a
+mutation that only plans, or a public read (one that runs
+credential-free per docs/architecture.md) — skips the strict
+resolve when nothing is configured for any scope at all and
+proceeds with none. Any other read always resolves strictly, in
+dry-run too: it executes immediately, so it needs its
+credentials to run. When anything is configured anywhere,
+the strict resolve runs: a missing credential for the flagged
+alias fails closed naming the alias's variables. A live
+mutation always resolves strictly. An operation that needs
+credentials fails closed without them — a read, a live
+mutation, `try-change-state` (which reads the request first),
+`request accept`'s cleanup leg (which reads the request
+first), a Factory filing (which verifies the recorded devel
+first). What needs credentials is a property of the
 operation, not of the mode: the public reads (see
 Credentials in `docs/architecture.md`) run credential-free,
 and a dry-run plan step that needs credentials and has none

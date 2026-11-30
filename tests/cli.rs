@@ -6871,6 +6871,58 @@ fn service_trigger_dry_run_reports_plan_without_credentials() {
 }
 
 #[test]
+fn service_trigger_dry_run_with_absent_instance_alias_plans() {
+    // With `--instance` and no variables set for the alias, a
+    // dry-run trigger plans with none instead of failing the call
+    // on a credential it would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "service", "trigger", "P", "K"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would: trigger services for P/K"])
+    );
+}
+
+#[test]
+fn service_trigger_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
+    // A half-set alias pair fails fast in dry-run too: the flagged
+    // instance stays strict whenever anything is configured anywhere.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "service", "trigger", "P", "K"])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
 fn service_trigger_live_against_closed_port_fails_with_network_error() {
     // `--live` flows through main.rs into the trigger: with
     // credentials set and the base URL on a closed loopback port,
@@ -7182,6 +7234,577 @@ fn meta_set_obs_dry_run_with_unknown_instance_fails_closed() {
             "--description",
             "A project",
         ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_accept_dry_run_with_absent_instance_alias_plans() {
+    // With `--instance` and no variables set for the alias, a
+    // dry-run state change plans with none instead of failing the
+    // call on a credential it would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "request", "accept", "42"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    // The accept leg itself plans the change-state and the forward.
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would: change state of submit request 42 to accepted",
+            "[dry-run] would: forward request 42 after accept"
+        ])
+    );
+    // The accept plans, but its cleanup leg reads the request first,
+    // so it stays strict: the cleanup reports the alias-aware
+    // resolution error instead of planning anonymously.
+    let cleanup_error = value["cleanup"]["error"].as_str().unwrap();
+    assert!(
+        cleanup_error.contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "cleanup error: {cleanup_error}"
+    );
+}
+
+#[test]
+fn request_show_dry_run_with_absent_instance_alias_fails_closed() {
+    // A read always resolves strictly, in dry-run too: it executes
+    // immediately, so a dry-run read with no credentials for the
+    // flagged alias fails closed naming the alias's variables,
+    // like the live read.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "request", "show", "42"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn request_try_change_state_dry_run_with_absent_instance_alias_fails_closed() {
+    // `try-change-state` reads the request first, so it stays strict
+    // in dry-run too: with no credentials for the flagged alias it
+    // fails closed naming the alias's variables instead of planning
+    // anonymously.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "request",
+            "try-change-state",
+            "42",
+            "accepted",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn service_list_dry_run_with_absent_instance_alias_fails_closed() {
+    // A service listing is a read: it executes immediately, so it
+    // stays strict in dry-run too — with no credentials for the
+    // flagged alias it fails closed naming the alias's variables.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "service", "list", "foo", "bar"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn request_file_factory_target_dry_run_with_absent_instance_alias_fails_closed() {
+    // A Factory filing verifies the recorded devel first, so it
+    // reads before it plans: with no credentials for the flagged
+    // alias the dry run fails closed naming the alias's variables.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "request",
+            "file",
+            "--source-project",
+            "science",
+            "--source-package",
+            "gsl",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "gsl",
+            "--description",
+            "Update gsl to 2.0",
+            "--changes-entry",
+            "- Update to version 2.0.",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
+    // A filing to any other target makes no requests in dry-run, so
+    // it plans with none instead of failing on a credential it
+    // would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "request",
+            "file",
+            "--source-project",
+            "science",
+            "--source-package",
+            "gsl",
+            "--target-project",
+            "devel:languages:python",
+            "--target-package",
+            "gsl",
+            "--description",
+            "Update gsl to 2.0",
+            "--changes-entry",
+            "- Update to version 2.0.",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    // The plan names the filing, not just that a dry run happened.
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: file submit request for gsl to devel:languages:python"
+    );
+}
+
+#[test]
+fn gitea_cleanup_forks_dry_run_with_absent_instance_alias_fails_closed() {
+    // The OBS half of `cleanup-forks` lists the branch projects, so
+    // it stays strict in dry-run too: with no credentials for the
+    // flagged alias it fails closed naming the alias's variables
+    // instead of listing anonymously. The Gitea half still uses the
+    // planning client.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "gitea", "cleanup-forks"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pull_request_comment_obs_dry_run_with_absent_instance_alias_plans() {
+    // With `--instance` and no variables set for the alias, a
+    // dry-run OBS act plans with none instead of failing the call
+    // on a credential it would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "pull-request",
+            "comment",
+            "--comment",
+            "noted",
+            "obs:42",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+}
+
+#[test]
+fn pull_request_submit_gitea_dry_run_with_absent_instance_alias_plans() {
+    // With `--instance` and no token set for the alias, a dry-run
+    // Gitea submit plans with none instead of failing the call on
+    // a token it would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let checkout = git_submit_checkout(&dir);
+    let addr = serve_gitea_submit(
+        &[("/api/v1/repos/owner/repo", SUBMIT_FORK_REPO_JSON)],
+        &["main"],
+    );
+    let origin = format!("http://{addr}/owner/repo");
+    git_in(
+        &checkout,
+        &["config", "--local", "remote.origin.url", origin.as_str()],
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args([
+            "--instance",
+            "example",
+            "pull-request",
+            "submit",
+            "--base",
+            "main",
+            "--title",
+            "Update foo",
+        ])
+        .env("GEECTL_GITEA_URL", format!("http://{addr}"))
+        .env_remove("GEECTL_GITEA_TOKEN_EXAMPLE")
+        .env_remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"][0],
+        "[dry-run] would: create pull request in pool/repo from owner:main to main"
+    );
+}
+
+#[test]
+fn branch_package_dry_run_with_absent_instance_alias_plans() {
+    // With `--instance` and no variables set for the alias, a
+    // dry-run branch plans with none instead of failing the call
+    // on a credential it would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "branch",
+            "branch-package",
+            "--project",
+            "test:factory",
+            "--package",
+            "foo",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert!(!value["plan"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn maintenance_branch_dry_run_with_absent_instance_alias_plans() {
+    // With `--instance` and no variables set for the alias, a
+    // dry-run maintenance branch plans with none instead of
+    // failing the call on a credential it would throw away.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "maintenance",
+            "maintenance-branch",
+            "--package",
+            "foo",
+        ])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert!(!value["plan"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn prjconf_clean_dry_run_with_absent_instance_alias_fails_closed() {
+    // Clean reads the config first — the strict credential
+    // resolution runs before any read — so a dry-run clean with no
+    // credentials for the
+    // flagged alias fails closed instead of planning. The gate does
+    // not apply here: there is no plan to unlock.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "prjconf", "clean", "home:alice"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_accept_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
+    // A half-set alias pair fails fast in dry-run too: the flagged
+    // instance stays strict whenever anything is configured anywhere.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "request", "accept", "42"])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn pull_request_comment_obs_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
+    // A half-set alias pair fails fast in dry-run too: the flagged
+    // instance stays strict whenever anything is configured anywhere.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "pull-request",
+            "comment",
+            "--comment",
+            "noted",
+            "obs:42",
+        ])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn branch_package_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
+    // A half-set alias pair fails fast in dry-run too: the flagged
+    // instance stays strict whenever anything is configured anywhere.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "branch",
+            "branch-package",
+            "--project",
+            "test:factory",
+            "--package",
+            "foo",
+        ])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn maintenance_branch_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
+    // A half-set alias pair fails fast in dry-run too: the flagged
+    // instance stays strict whenever anything is configured anywhere.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "maintenance",
+            "maintenance-branch",
+            "--package",
+            "foo",
+        ])
+        .env("GEECTL_OBS_USERNAME_EXAMPLE", "alice")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(9));

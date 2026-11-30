@@ -23,11 +23,12 @@
 //! Gitea arm).
 //!
 //! The write is dry-run by default and mutates only with the
-//! global `--live`. Credentials resolve once, the same in dry-run
-//! and live: absent credentials resolve to none, so a dry-run
-//! write plans without its arm's credentials on both arms, while
-//! a live write fails closed naming them when they are missing.
-//! A half-set or malformed credential fails fast in dry-run too.
+//! global `--live`. Credentials resolve once per call: a dry-run
+//! write resolves to none when nothing is configured for any scope
+//! at all, so it plans without its arm's credentials on both arms,
+//! while a live write fails closed naming them when they are
+//! missing. A half-set or malformed credential fails fast in
+//! dry-run too.
 //! The Gitea token resolves per URL — the matching alias's
 //! variables from the config file's `[instances]` table, else the
 //! plain variables — so the leaf works with the credential
@@ -222,14 +223,15 @@ fn set_meta_target(args: &SetMetaArgs) -> Result<MetaTarget, GeectlError> {
 /// for the URL from its instance alias — see
 /// `auth::resolve_obs_for_url`), wiring the debug sink
 /// through. The client borrows the transport, so both live in this
-/// scope and the caller runs inside it. Credentials resolve once,
-/// the same in dry-run and live: absent credentials resolve to
-/// none and the dry-run plan prints without them, like the Gitea
-/// arm; a half-set or malformed set still fails fast here, in
-/// dry-run too. A live write without credentials fails closed in
-/// the library, naming them. A dry run with nothing configured
-/// for any scope at all resolves none before the strict call
-/// runs (the pull-request group's gate): the strict call would
+/// scope and the caller runs inside it. Credentials resolve once
+/// per call: a dry-run plan resolves to none when nothing is
+/// configured for any scope at all and prints without them, like
+/// the Gitea arm; a half-set or malformed set still fails fast
+/// here, in dry-run too. A live write without credentials fails
+/// closed in the library, naming them. A dry run with nothing
+/// configured for any scope at all resolves none before the
+/// strict call runs (the pull-request group's gate): the strict
+/// call would
 /// fail the plan on a credential it throws away. A flagged
 /// instance stays strict whenever anything is configured
 /// anywhere — only nothing-configured-anywhere plans without one.
