@@ -15,7 +15,7 @@
 //!
 //! The engine runs inside the container too, like the service runs:
 //! geectl starts the build container from the Tumbleweed image,
-//! installs the `build` package in it, and runs the engine there.
+//! installs the `build` package and `git` in it, and runs the engine there.
 //! The host needs only podman — no `build` script on any platform —
 //! and the engine runs as container root, so it mounts filesystems
 //! and chroots into the build root the invoking user cannot.
@@ -1484,7 +1484,7 @@ impl<'a> LocalBuild<'a> {
             self.wipe_root_contents(&root)?;
         }
         // The build container carries the engine: it starts here,
-        // installs the `build` package, and reports its version
+        // installs the `build` package and `git`, and reports its version
         // for the marker and the record. It lives for the whole
         // build and stops on drop, on every path out. The rootless
         // shape patches the installed engine scripts in place for
@@ -4498,23 +4498,32 @@ struct BuildContainer {
 static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The install exec argv for the build container: the `build`
-/// package plus the perl modules its scripts use. The modules are
-/// the package's own Recommends, named as capabilities: this
-/// container's zypper does not install Recommends even on a plain
-/// install, so naming them is the only way the engine arrives
+/// package plus the perl modules its scripts use, plus `git`. The
+/// modules are the package's own Recommends, named as capabilities:
+/// this container's zypper does not install Recommends even on a
+/// plain install, so naming them is the only way the engine arrives
 /// complete. The first of them is the one that bites:
 /// changelog2spec needs perl(Date::Parse) to turn the .changes
 /// file into the spec's %changelog section — without it the
 /// changelog stays empty and rpmbuild fails on
-/// %source_date_epoch_from_changelog. The container runs as root,
-/// so no elevation is needed (unlike the service container, which
-/// runs as the invoking user and elevates only the install).
+/// %source_date_epoch_from_changelog. `git` is not a Recommend:
+/// the engine's copy_sources takes the git branch whenever the
+/// source directory (or a parent) holds `.git` and needs `git` on
+/// PATH to check file status — every working-copy checkout
+/// triggers it, so the container carries git. The container runs
+/// as root, so no elevation is needed (unlike the service
+/// container, which runs as the invoking user and elevates only
+/// the install).
 fn build_engine_install_argv() -> Vec<String> {
     vec![
         "zypper".to_string(),
         "--non-interactive".to_string(),
         "install".to_string(),
         "build".to_string(),
+        // `git` for the engine's copy_sources git branch: a git
+        // checkout without it dies with "need git to check file
+        // status" before compiling.
+        "git".to_string(),
         // The `build` package's Recommends, as capabilities.
         "perl(Archive::Tar)".to_string(),
         "perl(Config::IniFiles)".to_string(),
@@ -11315,7 +11324,7 @@ mod tests {
         /// is false), `pull` succeeds, `images` lists the digest
         /// with its repository, `rmi` succeeds, `run` reports a
         /// fake container id, `exec` dispatches on the inner argv —
-        /// the `zypper install build` exec installs the engine,
+        /// the `zypper` exec installs the engine,
         /// `rpm -q build` reports its version, and a `build` exec
         /// runs the engine: records its argv, writes a canned log
         /// with a `finished` line, and drops a fake RPM into the
@@ -16113,6 +16122,18 @@ exit 0
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
             assert!(err.to_string().contains("cannot install the build engine"));
+        }
+
+        #[test]
+        fn engine_install_argv_carries_git_for_git_checkouts() {
+            // The engine's copy_sources takes the git branch
+            // whenever the source directory (or a parent) holds
+            // `.git` and needs `git` on PATH to check file
+            // status: a container without it dies before
+            // compiling on every working-copy checkout.
+            let argv = build_engine_install_argv();
+            assert!(argv.iter().any(|s| s == "git"));
+            assert!(argv.iter().any(|s| s == "build"));
         }
 
         #[test]
