@@ -1085,18 +1085,23 @@ fn gitea_team_json(team: &GiteaTeam) -> Value {
 }
 
 /// The teams as a table: id, name, and permission. An org with
-/// no teams reads `no teams`.
+/// no teams reads `no teams`. The name is server-authored free
+/// text and an unknown permission reads back verbatim, so both
+/// are stripped at the render, leaving a marker where characters
+/// were removed, then newlines are flattened — the table needs
+/// one line per team.
 fn render_teams(teams: &[GiteaTeam]) -> String {
     if teams.is_empty() {
         return "no teams".to_string();
     }
+    let one_line = |value: &str| strip_terminal_controls_marked(value).replace('\n', " ");
     let rows: Vec<Vec<String>> = teams
         .iter()
         .map(|team| {
             vec![
                 team.id.to_string(),
-                team.name.clone(),
-                team.permission.as_str().to_string(),
+                one_line(&team.name),
+                one_line(team.permission.as_str()),
             ]
         })
         .collect();
@@ -1116,28 +1121,35 @@ fn team_members_result(id: i64, members: &[GiteaOwner]) -> (Value, String) {
 }
 
 /// The member logins, one per line. A team with no members reads
-/// `no members`.
+/// `no members`. Logins are server strings: strip terminal
+/// controls (visibly marked) and flatten newlines, so a login
+/// cannot inject a line or an escape sequence.
 fn render_team_members(members: &[GiteaOwner]) -> String {
     if members.is_empty() {
         return "no members".to_string();
     }
     members
         .iter()
-        .map(|member| member.login.clone())
+        .map(|member| strip_terminal_controls_marked(&member.login).replace('\n', " "))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// The `team-member-get` result as JSON: the team id and the
 /// member login. The read succeeding is the membership proof, so
-/// the text states the membership outright.
+/// the text states the membership outright. The login is a server
+/// string, so it is stripped at the render like the other team
+/// renders, with newlines flattened to one line.
 fn team_member_result(id: i64, member: &GiteaOwner) -> (Value, String) {
     (
         json!({
             "team_id": id,
             "login": member.login,
         }),
-        format!("team: {id} member: {}", member.login),
+        format!(
+            "team: {id} member: {}",
+            strip_terminal_controls_marked(&member.login).replace('\n', " ")
+        ),
     )
 }
 
@@ -1367,6 +1379,29 @@ mod tests {
     }
 
     #[test]
+    fn team_list_result_strips_terminal_controls_from_name_and_permission() {
+        // The name is server free text and an unknown permission
+        // reads back verbatim: the JSON arm carries both as the
+        // server sent them, while the text render strips them and
+        // flattens newlines so the table keeps one line per team.
+        let teams = vec![sample_team(
+            7,
+            "fa\u{1b}[2Jctory\nteam",
+            GiteaAccessMode::Unknown("o\u{202e}wner".to_string()),
+        )];
+        let (payload, text) = team_list_result("pool", &teams);
+        assert_eq!(payload["teams"][0]["name"], json!("fa\u{1b}[2Jctory\nteam"));
+        assert_eq!(payload["teams"][0]["permission"], json!("o\u{202e}wner"));
+        assert!(!text.contains('\u{1b}'), "text: {text}");
+        assert!(!text.contains('\u{202e}'), "text: {text}");
+        assert_eq!(
+            text,
+            "org: pool\nID NAME             PERMISSION\n7  fa…[2Jctory team o…wner"
+        );
+        assert_eq!(text.lines().count(), 3, "text: {text}");
+    }
+
+    #[test]
     fn team_list_result_empty_is_no_teams() {
         let (payload, text) = team_list_result("pool", &[]);
         assert_eq!(payload["teams"], json!([]));
@@ -1390,6 +1425,30 @@ mod tests {
     }
 
     #[test]
+    fn team_members_result_strips_terminal_controls_from_logins() {
+        // Logins are server strings: the JSON arm carries them
+        // verbatim, while the text render strips escape sequences
+        // and flattens newlines so one login cannot inject a line.
+        let members = vec![
+            GiteaOwner {
+                login: "a\u{1b}[2Jlice".to_string(),
+            },
+            GiteaOwner {
+                login: "b\u{202e}ob\r\nforged".to_string(),
+            },
+        ];
+        let (payload, text) = team_members_result(7, &members);
+        assert_eq!(
+            payload["members"],
+            json!(["a\u{1b}[2Jlice", "b\u{202e}ob\r\nforged"])
+        );
+        assert!(!text.contains('\u{1b}'), "text: {text}");
+        assert!(!text.contains('\u{202e}'), "text: {text}");
+        assert!(!text.contains('\r'), "text: {text}");
+        assert_eq!(text, "team: 7\na…[2Jlice\nb…ob… forged");
+    }
+
+    #[test]
     fn team_members_result_empty_is_no_members() {
         let (payload, text) = team_members_result(7, &[]);
         assert_eq!(payload["members"], json!([]));
@@ -1407,6 +1466,21 @@ mod tests {
         assert_eq!(payload["team_id"], json!(7));
         assert_eq!(payload["login"], json!("fbui"));
         assert_eq!(text, "team: 7 member: fbui");
+    }
+
+    #[test]
+    fn team_member_result_strips_terminal_controls_from_login() {
+        // The login is a server string: the JSON arm carries it
+        // verbatim, while the text render strips escape sequences
+        // and flattens the newline to one line.
+        let (payload, text) = team_member_result(
+            7,
+            &GiteaOwner {
+                login: "f\u{1b}[2Jbui\nforged".to_string(),
+            },
+        );
+        assert_eq!(payload["login"], json!("f\u{1b}[2Jbui\nforged"));
+        assert_eq!(text, "team: 7 member: f…[2Jbui forged");
     }
 
     fn maintainership_fixture() -> Maintainership {

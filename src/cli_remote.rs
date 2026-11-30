@@ -4154,7 +4154,9 @@ fn person_json(person: &Person) -> Value {
 /// The `group-members` result as JSON: the group and the member
 /// logins, in server order. The text opens with the coordinate
 /// header, then one login per line; a group with no members reads
-/// `no members`.
+/// `no members`. Logins are server strings: strip terminal
+/// controls (visibly marked) and flatten newlines, so a login
+/// cannot inject a line or an escape sequence.
 fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
     let payload = json!({
         "group": group,
@@ -4163,7 +4165,15 @@ fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
     let text = if members.is_empty() {
         format!("group: {group}\nno members")
     } else {
-        format!("group: {group}\n{}", members.join("\n"))
+        let one_line = |value: &str| strip_terminal_controls_marked(value).replace('\n', " ");
+        format!(
+            "group: {group}\n{}",
+            members
+                .iter()
+                .map(|member| one_line(member))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
     };
     (payload, text)
 }
@@ -5073,6 +5083,28 @@ mod tests {
         assert_eq!(payload["group"], json!("reviewers"));
         assert_eq!(payload["members"], json!(["alice", "bob"]));
         assert_eq!(text, "group: reviewers\nalice\nbob");
+    }
+
+    #[test]
+    fn group_members_result_strips_terminal_controls_from_logins() {
+        // Logins are server strings: the JSON arm carries them
+        // verbatim, while the text render strips escape sequences
+        // and flattens newlines so one login cannot inject a line.
+        let (payload, text) = group_members_result(
+            "reviewers",
+            &[
+                "a\u{1b}[2Jlice\u{7}".to_string(),
+                "b\u{202e}ob\nforged".to_string(),
+            ],
+        );
+        assert_eq!(
+            payload["members"],
+            json!(["a\u{1b}[2Jlice\u{7}", "b\u{202e}ob\nforged"])
+        );
+        assert!(!text.contains('\u{1b}'), "text: {text}");
+        assert!(!text.contains('\u{202e}'), "text: {text}");
+        assert!(!text.contains('\u{7}'), "text: {text}");
+        assert_eq!(text, "group: reviewers\na…[2Jlice…\nb…ob forged");
     }
 
     #[test]
