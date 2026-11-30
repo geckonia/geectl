@@ -80,6 +80,7 @@ pub mod cli_service;
 pub mod cli_working_copy;
 pub mod config;
 pub mod debug;
+pub mod deflate;
 pub mod error;
 pub mod gitea;
 pub mod http;
@@ -93,6 +94,7 @@ pub mod path_encoding;
 pub mod periodic;
 pub mod person;
 pub mod pull_request;
+pub mod source_binaries;
 pub mod url;
 pub mod working_copy;
 
