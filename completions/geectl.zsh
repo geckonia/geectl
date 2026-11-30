@@ -1215,6 +1215,22 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(forward-check)
+_arguments "${_arguments_options[@]}" : \
+'--batch=[One \`<project> <package>\` (or \`project/package\`) per line]:BATCH:_default' \
+'--since=[Only with \`--mine\`\: the cut-off date, \`YYYY-MM-DD\`]:SINCE:_default' \
+'--user=[The OBS account the verdicts are judged for. Defaults to the authenticated username]:USER:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--mine[Check every package your accepted requests landed in since \`--since\` (default 14 days ago)]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::packages -- The devel project and package\: `<project> <package>` or `project/package` words. Exactly one pair, or `--batch`, or `--mine`:_default' \
+&& ret=0
+;;
 (diff)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -1525,6 +1541,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(forward-check)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4288,6 +4308,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(forward-check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (diff)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6831,6 +6855,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
+'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
 'list-comments:List the comments on a submit request, in id order' \
 'accept:Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless \`--no-forward\` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request'\''s \`.changes\` entry is the original description, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -6911,6 +6936,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__file-delete_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__file-maintenance-incident_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request file-maintenance-incident commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request forward-check commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__list_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__list_commands() {
@@ -8170,6 +8200,7 @@ _geectl__subcmd__request_commands() {
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
+'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
 'list-comments:List the comments on a submit request, in id order' \
 'accept:Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless \`--no-forward\` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request'\''s \`.changes\` entry is the original description, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -8252,6 +8283,11 @@ _geectl__subcmd__request__subcmd__file-maintenance-incident_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request file-maintenance-incident commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__forward-check_commands] )) ||
+_geectl__subcmd__request__subcmd__forward-check_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request forward-check commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help_commands] )) ||
 _geectl__subcmd__request__subcmd__help_commands() {
     local commands; commands=(
@@ -8259,6 +8295,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'log:Show one submit request'\''s history\: creation, then each state change' \
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
+'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
 'list-comments:List the comments on a submit request, in id order' \
 'accept:Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless \`--no-forward\` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request'\''s \`.changes\` entry is the original description, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -8340,6 +8377,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__file-delete_commands() {
 _geectl__subcmd__request__subcmd__help__subcmd__file-maintenance-incident_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help file-maintenance-incident commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__forward-check_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__forward-check_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help forward-check commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__help_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__help_commands() {

@@ -64,21 +64,23 @@
 //! These omissions are decided, not gaps: do not expand the tables
 //! to echo the full payload.
 
-use crate::auth::{Credentials, EnvObsAuth};
+use crate::auth::{obs_alias_vars, snapshot_env, Credentials, EnvObsAuth, OBS_USERNAME_VAR};
+use crate::cli_gitea::gitea_client;
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
-use crate::http::{Timeout, UreqClient};
+use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::obs::forward_check::{clean_text, valid_ymd_date, ymd_days_ago};
 use crate::obs::payload::change_devel_remediation;
 use crate::obs::request::validate_supersede_ids;
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
-    DeletePayload, DeleteTarget, DryRun, FiledRequest, ForwardActionResult, ForwardResult,
-    FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request,
-    RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestStaleness,
-    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling,
-    SrPayload, FACTORY_PROJECT,
+    DeletePayload, DeleteTarget, DryRun, FiledRequest, ForwardActionResult, ForwardCheckResult,
+    ForwardResult, FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient,
+    Request, RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch,
+    RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState,
+    ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -181,6 +183,32 @@ pub enum RequestCommand {
         /// Ask the server for at most this many matches.
         #[arg(long)]
         limit: Option<usize>,
+    },
+    /// Check whether a devel package's current sources are already
+    /// on their way to openSUSE:Factory, and who may forward them:
+    /// one verdict per package, from the open forwards, the Factory
+    /// copy and the maintainer roles. A forward is filed only on
+    /// DUE, or on MINE-DECLINED once the decline is fixed.
+    ForwardCheck {
+        /// The devel project and package: `<project> <package>` or
+        /// `project/package` words. Exactly one pair, or `--batch`,
+        /// or `--mine`.
+        packages: Vec<String>,
+        /// Check every package your accepted requests landed in
+        /// since `--since` (default 14 days ago).
+        #[arg(long)]
+        mine: bool,
+        /// One `<project> <package>` (or `project/package`) per
+        /// line.
+        #[arg(long)]
+        batch: Option<String>,
+        /// Only with `--mine`: the cut-off date, `YYYY-MM-DD`.
+        #[arg(long)]
+        since: Option<String>,
+        /// The OBS account the verdicts are judged for. Defaults
+        /// to the authenticated username.
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Show the diff of a submit request: the unified diff, or the
     /// request XML with the diff injected with `--xml` — the
@@ -681,6 +709,92 @@ pub fn run(
                 "warning: `request list` is deprecated; use `request search` instead (search defaults to the new/review/declined states; list defaults to new/review)"
             );
             Ok(result)
+        }
+        RequestCommand::ForwardCheck {
+            packages,
+            mine,
+            batch,
+            since,
+            user,
+        } => {
+            // Exactly one of --mine, packages, --batch.
+            if [mine, !packages.is_empty(), batch.is_some()]
+                .iter()
+                .filter(|selected| **selected)
+                .count()
+                != 1
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "give <devel-project> <package>, --batch FILE, or --mine",
+                ));
+            }
+            if let Some(since) = &since {
+                if !mine {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "--since YYYY-MM-DD goes with --mine",
+                    ));
+                }
+                if !valid_ymd_date(since) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("--since takes YYYY-MM-DD: {since:?}"),
+                    ));
+                }
+            }
+            // The wanted pairs are parsed before any credential
+            // resolution, like the search arm: a malformed word
+            // fails as InvalidInput whether or not credentials are
+            // configured.
+            let wanted: Vec<(String, String)> = match &batch {
+                Some(path) => read_forward_check_batch(path)?,
+                None if !packages.is_empty() => {
+                    parse_forward_check_pairs(&packages, "arguments")?
+                }
+                None => Vec::new(),
+            };
+            let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+            with_client(debug, false, instance, |client| {
+                let user = resolve_forward_check_user(user.as_deref(), instance, client)?;
+                let mut todo: Vec<(String, String)> = if mine {
+                    let since = since.clone().unwrap_or_else(|| ymd_days_ago(14));
+                    client.forward_check_mine(&user, &since)?
+                } else {
+                    wanted
+                };
+                todo.sort();
+                todo.dedup();
+                // The Gitea client serves the git-backed role read
+                // only: it is built when a target project is kept
+                // in git, and never otherwise, so a run over
+                // OBS-kept projects needs no token.
+                let gitea = forward_check_gitea(&gitea_http, debug, instance, client, &todo)?;
+                let mut results = Vec::new();
+                for (project, package) in &todo {
+                    let result = match client.forward_check(project, package, &user, gitea.as_ref())
+                    {
+                        Ok(result) => result,
+                        Err(err)
+                            if err.kind() == ErrorKind::InvalidInput
+                                || err.kind() == ErrorKind::ConfigError =>
+                        {
+                            return Err(err);
+                        }
+                        Err(err) => ForwardCheckResult::unknown(
+                            project,
+                            package,
+                            &forward_check_unknown_detail(&err),
+                        ),
+                    };
+                    results.push(result);
+                }
+                let payload = json!({
+                    "results": results.iter().map(forward_check_json).collect::<Vec<_>>(),
+                    "count": results.len(),
+                });
+                Ok((payload, render_forward_check_text(&results)))
+            })
         }
         RequestCommand::Diff { id, xml } => with_client(debug, false, instance, |client| {
             let diff = client.request_diff(&id, xml)?;
@@ -3132,6 +3246,213 @@ fn render_request_list(header: &str, requests: &[Request]) -> String {
     )
 }
 
+/// The detail of an UNKNOWN row: the error's context when it
+/// carries one — the actionable part — else the whole error.
+/// The kind prefix and generic message would eat the 160-char
+/// width before the actionable tail.
+fn forward_check_unknown_detail(err: &GeectlError) -> String {
+    let detail = if err.context.is_empty() {
+        err.to_string()
+    } else {
+        err.context.clone()
+    };
+    clean_text(&detail, Some(160))
+}
+
+/// One forward-check result as JSON: the verdict, the detail
+/// line, and the request the verdict names, with `null` for the
+/// absent optionals.
+fn forward_check_json(result: &ForwardCheckResult) -> Value {
+    json!({
+        "project": result.project,
+        "package": result.package,
+        "verdict": result.verdict.as_str(),
+        "detail": result.detail,
+        "request_id": result.request_id,
+        "request_creator": result.request_creator,
+        "request_state": result.request_state,
+        "current": result.current,
+    })
+}
+
+/// One `{prj}/{pkg}  {VERDICT} {detail}` line per package, then
+/// the `# N package(s): ...` count — the script's lines, so a run
+/// cut off before the count never reads as "nothing due".
+fn render_forward_check_text(results: &[ForwardCheckResult]) -> String {
+    let mut lines: Vec<String> = results
+        .iter()
+        .map(|result| {
+            format!(
+                "{}/{}  {} {}",
+                result.project, result.package, result.verdict, result.detail
+            )
+            .trim_end()
+            .to_string()
+        })
+        .collect();
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for result in results {
+        *counts.entry(result.verdict.as_str()).or_default() += 1;
+    }
+    let summary = if counts.is_empty() {
+        "none".to_string()
+    } else {
+        counts
+            .iter()
+            .map(|(verdict, count)| format!("{count} {verdict}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    lines.push(format!("# {} package(s): {summary}", results.len()));
+    lines.join("\n")
+}
+
+/// [(project, package)]: one `<project> <package>` pair, or any
+/// number of `prj/pkg` words — the script's `pairs`.
+fn parse_forward_check_pairs(
+    words: &[String],
+    where_: &str,
+) -> Result<Vec<(String, String)>, GeectlError> {
+    let invalid = |word: &str| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{where_}: not <project>/<package>: {word:?} (one bare <project> <package> pair, or prj/pkg words, or --batch FILE)"
+            ),
+        )
+    };
+    if words.len() == 2 && !words.iter().any(|word| word.contains('/')) {
+        return Ok(vec![(words[0].clone(), words[1].clone())]);
+    }
+    let mut out = Vec::new();
+    for word in words {
+        let (project, package) = match word.split_once('/') {
+            Some((project, package))
+                if !project.is_empty()
+                    && !package.is_empty()
+                    && !package.contains('/') =>
+            {
+                (project, package)
+            }
+            _ => return Err(invalid(word)),
+        };
+        out.push((project.to_string(), package.to_string()));
+    }
+    Ok(out)
+}
+
+/// The (project, package) lines of a --batch file: tab or space
+/// separated, or prj/pkg; blank lines and # comments skipped.
+fn read_forward_check_batch(path: &str) -> Result<Vec<(String, String)>, GeectlError> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("--batch {path}: {err}"),
+        )
+    })?;
+    let mut out = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() || words[0].starts_with('#') {
+            continue;
+        }
+        if words.len() > 2 || (words.len() == 2 && words.concat().contains('/')) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("--batch {path}:{}: more than one package", index + 1),
+            ));
+        }
+        out.extend(parse_forward_check_pairs(
+            &words.iter().map(|word| word.to_string()).collect::<Vec<_>>(),
+            &format!("--batch {path}:{}", index + 1),
+        )?);
+    }
+    if out.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("--batch {path}: no packages"),
+        ));
+    }
+    Ok(out)
+}
+
+/// The account the verdicts are judged for: the `--user` flag,
+/// else the authenticated username, else the username variable
+/// for the instance in play — `GEECTL_OBS_USERNAME` on the
+/// default instance, `GEECTL_OBS_USERNAME_<ALIAS>` under
+/// `--instance` (the token-auth account, which carries no
+/// username). The variable is read through the environment
+/// snapshot, so a value supplied via `.env` counts like one
+/// from the process environment. Under `--instance` the plain
+/// variable is never borrowed for another instance: it names
+/// the default instance's account, so with no alias username
+/// set the run refuses to guess. Without `--instance` the
+/// plain variable names the account even when the Bearer
+/// token came from an alias scope; the two scopes are not
+/// checked against each other. Without any of them the run
+/// cannot judge whose forwards are whose, and that is a
+/// configuration error, like any other read without
+/// credentials — not an input error.
+fn resolve_forward_check_user(
+    flag: Option<&str>,
+    instance: Option<&str>,
+    client: &ObsClient,
+) -> Result<String, GeectlError> {
+    if let Some(user) = flag.filter(|user| !user.is_empty()) {
+        return Ok(user.to_string());
+    }
+    if let Some(user) = client.credentials().username() {
+        return Ok(user.to_string());
+    }
+    let username_var = match instance {
+        Some(alias) => obs_alias_vars(alias).0,
+        None => OBS_USERNAME_VAR.to_string(),
+    };
+    let env = snapshot_env(&[username_var.as_str()])?;
+    if let Some(user) = env.get(&username_var).filter(|user| !user.is_empty()) {
+        return Ok(user.clone());
+    }
+    // The set-advice fits only the plain branch: under
+    // --instance no alias username variable can fix the run —
+    // set alongside the alias token it is a credential
+    // conflict, set alone a half-configured credential — so
+    // there only --user is named.
+    let message = match instance {
+        Some(alias) => {
+            format!("cannot determine account under --instance {alias}; pass --user")
+        }
+        None => format!("cannot determine account (set {username_var}); pass --user"),
+    };
+    Err(GeectlError::new(ErrorKind::ConfigError, message))
+}
+
+/// A Gitea client for the forward-check run, when one is needed:
+/// when a target project's meta names a git source. The project
+/// metas are read once per distinct project; a project whose meta
+/// cannot be read is treated as OBS-kept — its own check reports
+/// the failure as UNKNOWN.
+fn forward_check_gitea<'a>(
+    http: &'a dyn HttpClient,
+    debug: &Debug,
+    instance: Option<&str>,
+    client: &ObsClient,
+    todo: &[(String, String)],
+) -> Result<Option<GiteaClient<'a>>, GeectlError> {
+    let mut projects: Vec<&str> = todo.iter().map(|(project, _)| project.as_str()).collect();
+    projects.sort_unstable();
+    projects.dedup();
+    let needs_gitea = projects.iter().any(|project| {
+        client
+            .project_meta(project)
+            .map(|meta| meta.scmsync.is_some())
+            .unwrap_or(false)
+    });
+    if !needs_gitea {
+        return Ok(None);
+    }
+    Ok(Some(gitea_client(http, debug, instance, true)?))
+}
+
 /// A table with a header and space-aligned columns, never truncated:
 /// the last column is unpadded, the rest are padded to the widest
 /// cell, and columns are joined with two spaces.
@@ -3186,8 +3507,10 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Credentials;
     use crate::obs::payload::change_devel_command;
     use crate::obs::request::refile_command;
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, OBS_ENV_LOCK};
     use crate::obs::{parse_comments, parse_request, ActionStaleness, FreshnessOutcome};
     use clap::Parser;
 
@@ -5046,5 +5369,133 @@ mod tests {
         assert_eq!(lines.next().unwrap(), "ID       STATE  CREATOR  ACTIONS");
         assert_eq!(lines.next().unwrap(), "1398977  new    alice    submit foo");
         assert!(lines.next().is_none());
+    }
+
+    fn bearer_client(http: &FakeHttp) -> ObsClient<'_> {
+        ObsClient::with_credentials(
+            http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("a Bearer <redacted> builds a client")
+    }
+
+    #[test]
+    fn forward_check_user_flag_wins_over_credentials_and_env() {
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "env-user");
+        let http = FakeHttp::new();
+        let client =
+            ObsClient::with_credentials(&http, basic_credentials()).expect("Basic builds a client");
+        assert_eq!(
+            resolve_forward_check_user(Some("flag-user"), None, &client).unwrap(),
+            "flag-user"
+        );
+    }
+
+    #[test]
+    fn forward_check_user_prefers_the_credentials_username() {
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "env-user");
+        let http = FakeHttp::new();
+        let client =
+            ObsClient::with_credentials(&http, basic_credentials()).expect("Basic builds a client");
+        assert_eq!(
+            resolve_forward_check_user(None, None, &client).unwrap(),
+            "scarabeus_iv"
+        );
+    }
+
+    #[test]
+    fn forward_check_user_falls_back_to_the_plain_variable() {
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "env-user");
+        let http = FakeHttp::new();
+        let client = bearer_client(&http);
+        assert_eq!(
+            resolve_forward_check_user(None, None, &client).unwrap(),
+            "env-user"
+        );
+    }
+
+    #[test]
+    fn forward_check_user_under_instance_reads_the_alias_variable() {
+        // Function-level only: through the CLI this state is
+        // unreachable — an alias username set alongside the
+        // alias token is a credential conflict, and set alone
+        // it is a half-configured credential — so the alias
+        // read can only return a value when the caller supplies
+        // the credentials directly, as here. The CLI-reachable
+        // behaviour (the refusal) is covered by
+        // request_forward_check_under_instance_refuses_the_plain_username.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "plain-user");
+        let _alias_user = RestoreVar::set("GEECTL_OBS_USERNAME_OTHER", "alias-user");
+        let http = FakeHttp::new();
+        let client = bearer_client(&http);
+        assert_eq!(
+            resolve_forward_check_user(None, Some("other"), &client).unwrap(),
+            "alias-user"
+        );
+    }
+
+    #[test]
+    fn forward_check_user_under_instance_refuses_the_plain_variable() {
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "plain-user");
+        let _alias_user = RestoreVar::remove("GEECTL_OBS_USERNAME_OTHER");
+        let http = FakeHttp::new();
+        let client = bearer_client(&http);
+        let err = resolve_forward_check_user(None, Some("other"), &client).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context
+                .contains("cannot determine account under --instance other"),
+            "refusal names the instance: {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("pass --user"),
+            "refusal names --user: {}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("GEECTL_OBS_USERNAME_OTHER"),
+            "no variable can fix the alias run: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn forward_check_user_without_any_account_is_a_config_error() {
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _env_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let http = FakeHttp::new();
+        let client = bearer_client(&http);
+        let err = resolve_forward_check_user(None, None, &client).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_USERNAME"),
+            "error names the variable: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn forward_check_user_treats_an_empty_variable_as_unset() {
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _dotenv = RestoreVar::remove("GEECTL_DOTENV");
+        let _env_user = RestoreVar::set("GEECTL_OBS_USERNAME", "");
+        let http = FakeHttp::new();
+        let client = bearer_client(&http);
+        let err = resolve_forward_check_user(None, None, &client).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
 }

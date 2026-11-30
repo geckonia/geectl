@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-forward-check 1  "geectl-request-forward-check 0.3.1" 
+.SH NAME
+geectl\-request\-forward\-check \- Check whether a devel package\*(Aqs current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE\-DECLINED once the decline is fixed
+.SH SYNOPSIS
+\fBgeectl request forward\-check\fR [\fB\-\-mine\fR] [\fB\-\-batch\fR] [\fB\-\-since\fR] [\fB\-\-user\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIPACKAGES\fR] 
+.SH DESCRIPTION
+Check whether a devel package\*(Aqs current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE\-DECLINED once the decline is fixed
+.SH OPTIONS
+.TP
+\fB\-\-mine\fR
+Check every package your accepted requests landed in since `\-\-since` (default 14 days ago)
+.TP
+\fB\-\-batch\fR \fI<BATCH>\fR
+One `<project> <package>` (or `project/package`) per line
+.TP
+\fB\-\-since\fR \fI<SINCE>\fR
+Only with `\-\-mine`: the cut\-off date, `YYYY\-MM\-DD`
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The OBS account the verdicts are judged for. Defaults to the authenticated username
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIPACKAGES\fR]
+The devel project and package: `<project> <package>` or `project/package` words. Exactly one pair, or `\-\-batch`, or `\-\-mine`
+.SH VERSION
+v0.3.1

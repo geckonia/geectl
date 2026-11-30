@@ -213,6 +213,7 @@ fn request_help_lists_the_subcommands() {
         "log",
         "search",
         "list",
+        "forward-check",
         "diff",
         "list-comments",
         "accept",
@@ -327,6 +328,205 @@ fn request_list_with_zero_limit_fails_before_credentials() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_without_pair_or_mine_or_batch_fails() {
+    // The mode is chosen before any credential resolution, so no
+    // pair and no --mine and no --batch fails as InvalidInput even
+    // with no credentials configured.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_mine_and_pair_fails() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "devel:Tools", "python-foo", "--mine"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_since_without_mine_fails() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "forward-check",
+            "devel:Tools",
+            "python-foo",
+            "--since",
+            "2026-11-01",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_invalid_since_with_mine_fails() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--mine", "--since", "garbage"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_missing_batch_fails() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch", "/nonexistent/batch.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_pair_without_credentials_fails_with_config_error() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "devel:Tools", "python-foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_forward_check_with_mine_without_credentials_fails_with_config_error() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--mine"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_forward_check_with_batch_line_naming_two_packages_fails() {
+    // More than one package on a batch line names the file and
+    // line: the run never reaches credential resolution.
+    let dir = TempDir::new();
+    let batch = dir.0.join("batch.txt");
+    fs::write(&batch, "devel:Tools python-foo other\n").expect("write the batch file");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch"])
+        .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("batch.txt:1:"),
+        "stderr names the batch line: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn request_forward_check_with_empty_batch_fails() {
+    let dir = TempDir::new();
+    let batch = dir.0.join("batch.txt");
+    fs::write(&batch, "# only a comment\n\n").expect("write the batch file");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch"])
+        .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_slash_pair_batch_without_credentials_fails_with_config_error() {
+    // A prj/pkg batch line parses, then the credential gate fires.
+    let dir = TempDir::new();
+    let batch = dir.0.join("batch.txt");
+    fs::write(&batch, "devel:Tools/python-foo\n").expect("write the batch file");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch"])
+        .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_forward_check_with_slash_pair_without_credentials_fails_with_config_error() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "devel:Tools/python-foo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_forward_check_with_mine_and_batch_fails() {
+    let dir = TempDir::new();
+    let batch = dir.0.join("batch.txt");
+    fs::write(&batch, "devel:Tools python-foo\n").expect("write the batch file");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--mine", "--batch"])
+        .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_forward_check_with_user_without_credentials_fails_with_config_error() {
+    // A configuration error is global, not per-package: the
+    // pair path fails exit 9 like --mine, instead of degrading
+    // to an UNKNOWN row with exit 0.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "forward-check",
+            "devel:Tools",
+            "python-foo",
+            "--user",
+            "alice",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+}
+
+#[test]
+fn request_forward_check_with_batch_without_credentials_fails_with_config_error() {
+    // The batch parses before credential resolution, so a good
+    // batch file still reaches the credential gate.
+    let dir = TempDir::new();
+    let batch = dir.0.join("batch.txt");
+    fs::write(&batch, "devel:Tools python-foo\n").expect("write the batch file");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch"])
+        .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
 }
 
 #[test]
