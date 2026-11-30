@@ -2,7 +2,11 @@
 
 `changelog validate`, `changelog generate` and `changelog identity` work on a package directory on disk,
 before filing, and file nothing. `commit` runs the changelog gate on the
-staged `.changes` entries, before anything is filed.
+staged `.changes` entries, before anything is filed, then the patch-tag
+gate: every `PatchN:` the commit adds or edits carries a `# PATCH-*`
+comment naming its file, and a `Patch:` file name carrying `%{version}`
+in any spelling is refused on a line the commit adds or edits,
+or whose file a `Version:` bump renames.
 
 ## Commands
 

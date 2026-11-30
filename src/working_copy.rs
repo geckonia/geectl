@@ -28,6 +28,7 @@
 
 use crate::auth::Credentials;
 use crate::changelog::changes::normalize_changes_content;
+use crate::changelog::patch_tags::{check_patch_tags, PatchTagFinding};
 use crate::changelog::validate::{validate, PackageSnapshot, ValidateOptions};
 use crate::checkout_record::{
     encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
@@ -4103,6 +4104,100 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     ))
 }
 
+/// The patch-tag gate: every `PatchN:` the commit adds or edits
+/// carries a `# PATCH-*` comment naming its file, an UPSTREAM tag
+/// cites its reference, and no `Patch:` file name carries
+/// `%{version}`. The snapshot is the index state — the tree the
+/// commit sends — with each spec read from its index blob and the
+/// base spec from the base commit; a patch whose file is unchanged
+/// from the base and whose tag the base already had right is
+/// pre-existing state, not this commit's patch. Only findings in a
+/// `.spec` the commit sends refuse the commit. The gate runs after
+/// the changelog gate, on the final staged state, on both commit
+/// paths; a violation fails the commit with the findings, naming
+/// the spec lines.
+fn run_patch_tag_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
+    let index = ls_files_entries(wc)?;
+    let base = wc.base_commit()?;
+    let base_entries: std::collections::HashMap<String, String> =
+        ls_tree_entries(wc, &base)?.into_iter().collect();
+    let mut findings: Vec<PatchTagFinding> = Vec::new();
+    let mut spec_names: Vec<&String> = index
+        .keys()
+        .filter(|name| name.ends_with(".spec") && !name.contains('/'))
+        .collect();
+    spec_names.sort();
+    for name in spec_names {
+        let new_spec = String::from_utf8_lossy(&index_content(wc, name)?).into_owned();
+        let base_spec = match base_entries.get(name) {
+            Some(_) => {
+                let spec_ref = format!("{base}:{name}");
+                let bytes = git_bytes(&wc.root, "show", &["--no-textconv", &spec_ref], &[])?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            None => None,
+        };
+        let same_file = |file: &str| -> bool {
+            match (base_entries.get(file), index.get(file)) {
+                (Some(base_sha), Some(index_sha)) => base_sha == index_sha,
+                _ => {
+                    // A path through an unresolvable macro
+                    // (`%{_sourcedir}/fix.patch`) names no file: fall
+                    // back to the base name rather than refusing a
+                    // commit over a path that cannot name a file.
+                    // Only unresolvable paths fall back — a resolved
+                    // subdir path never matches a top-level file.
+                    if file.contains('%') {
+                        let base = file
+                            .rsplit('/')
+                            .next()
+                            .expect("rsplit yields at least one item");
+                        match (base_entries.get(base), index.get(base)) {
+                            (Some(base_sha), Some(index_sha)) => base_sha == index_sha,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        findings.extend(check_patch_tags(
+            name,
+            &new_spec,
+            base_spec.as_deref(),
+            &same_file,
+        ));
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = findings
+        .iter()
+        .map(|finding| format!("{}:{}: {}", finding.file, finding.line, finding.message))
+        .collect();
+    let specs: std::collections::HashSet<&str> = findings
+        .iter()
+        .map(|finding| finding.file.as_str())
+        .collect();
+    Err(GeectlError::new(
+        ErrorKind::ValidationFailed,
+        format!(
+            "commit refused: {} {} in {} staged .spec {} {} patch-tag validation:\n{}",
+            lines.len(),
+            if lines.len() == 1 {
+                "finding"
+            } else {
+                "findings"
+            },
+            specs.len(),
+            if specs.len() == 1 { "entry" } else { "entries" },
+            if lines.len() == 1 { "fails" } else { "fail" },
+            lines.join("\n")
+        ),
+    ))
+}
+
 /// The pre-push gate: the git sanity checks for a git-backed
 /// commit, run after the synthesized commit exists and before
 /// the push, so every commit the push would send is checked.
@@ -5302,6 +5397,9 @@ fn commit_obs(
     // the service gate staged its outputs — and before anything
     // is filed.
     run_changelog_gate(wc)?;
+    // The patch-tag gate runs on the same final staged state:
+    // a patch the commit adds or edits must carry its tag.
+    run_patch_tag_gate(wc)?;
     // The commit's inputs are snapshotted after staging, on the
     // final staged state: any edit past this point — worktree, or
     // re-staged — refuses before the next send instead of landing
@@ -6076,6 +6174,9 @@ fn commit_git(
     // the service gate staged its outputs — and before the
     // staged changes become a commit.
     run_changelog_gate(wc)?;
+    // The patch-tag gate runs on the same final staged state:
+    // a patch the commit adds or edits must carry its tag.
+    run_patch_tag_gate(wc)?;
     // Staged changes become one synthesized commit. Unstaged
     // worktree changes are not sent: the commit sends the index
     // state plus the local commits, never the worktree.
@@ -8499,7 +8600,11 @@ mod tests {
     }
 
     fn write_file(dir: &Path, name: &str, content: &str) {
-        std::fs::write(dir.join(name), content).unwrap();
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
     }
 
     fn read_file(dir: &Path, name: &str) -> String {
@@ -9199,6 +9304,208 @@ mod tests {
                 Some(backend.as_str().to_string())
             );
         }
+    }
+
+    /// The patch-tag gate over a real checkout: the spec the commit
+    /// sends, the base spec from the base commit, file sameness from
+    /// the blob SHAs.
+    fn patch_tag_gate_wc(
+        base_spec: Option<&str>,
+        staged_spec: &str,
+        staged_files: &[(&str, &str)],
+    ) -> Result<(), GeectlError> {
+        let dir = TempDirGuard::new("patch-tag-gate");
+        init_repo(&dir.path);
+        if let Some(base) = base_spec {
+            write_file(&dir.path, "foo.spec", base);
+        }
+        write_file(&dir.path, "fix-crash.patch", "crash fix\n");
+        // Staged files are written before the base commit too: a file
+        // the base spec already references — a patch in `patches/` —
+        // must be tracked by the base commit for the sameness test.
+        // A file the base spec never references stays unreferenced,
+        // so an added `Patch:` line for it is still new.
+        for (name, content) in staged_files {
+            // Unless the base already ships the file: then the staged
+            // content is the change, and it lands after the base
+            // commit instead.
+            if !dir.path.join(name).exists() {
+                write_file(&dir.path, name, content);
+            }
+        }
+        git_ok(&dir.path, &["add", "."]);
+        git_ok(&dir.path, &["commit", "--quiet", "-m", "base"]);
+        let head = git(&dir.path, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        write_record(
+            &dir.path,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            &Base::Git { head },
+            None,
+            None,
+        )
+        .unwrap();
+        write_file(&dir.path, "foo.spec", staged_spec);
+        for (name, content) in staged_files {
+            write_file(&dir.path, name, content);
+        }
+        git_ok(&dir.path, &["add", "."]);
+        let wc = open_read(&dir.path).unwrap();
+        run_patch_tag_gate(&wc)
+    }
+
+    const PATCH_TAG_BASE_SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n# PATCH-FIX-UPSTREAM fix-crash.patch https://example.com/upstream/pull/1 -- crash\nPatch0:         fix-crash.patch\n%changelog\n";
+
+    #[test]
+    fn patch_tag_gate_refuses_an_untagged_patch_the_commit_adds() {
+        let staged = PATCH_TAG_BASE_SPEC.replace(
+            "%changelog\n",
+            "Patch1:         new-thing.patch\n%changelog\n",
+        );
+        let err = patch_tag_gate_wc(
+            Some(PATCH_TAG_BASE_SPEC),
+            &staged,
+            &[("new-thing.patch", "new thing\n")],
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message
+                .contains("foo.spec:7: new-thing.patch has no PATCH-* tag in the comment above it"),
+            "unexpected refusal: {message}"
+        );
+    }
+
+    #[test]
+    fn patch_tag_gate_passes_a_tagged_patch_the_commit_adds() {
+        let staged = PATCH_TAG_BASE_SPEC.replace(
+            "%changelog\n",
+            "# PATCH-FIX-UPSTREAM new-thing.patch https://example.com/upstream/pull/2 -- new thing\nPatch1:         new-thing.patch\n%changelog\n",
+        );
+        patch_tag_gate_wc(
+            Some(PATCH_TAG_BASE_SPEC),
+            &staged,
+            &[("new-thing.patch", "new thing\n")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn patch_tag_gate_ignores_a_pre_existing_untagged_patch() {
+        let untagged_base = PATCH_TAG_BASE_SPEC.replace(
+            "# PATCH-FIX-UPSTREAM fix-crash.patch https://example.com/upstream/pull/1 -- crash\n",
+            "",
+        );
+        let staged = untagged_base.replace(
+            "Source0:        foo-2.0.tar.gz\n",
+            "Source0:        foo-2.0.tar.gz\nBuildRequires:  pkgconfig(foo)\n",
+        );
+        patch_tag_gate_wc(Some(&untagged_base), &staged, &[]).unwrap();
+    }
+
+    #[test]
+    fn patch_tag_gate_refuses_a_version_macro_patch_the_commit_adds() {
+        let staged = PATCH_TAG_BASE_SPEC.replace(
+            "%changelog\n",
+            "# PATCH-FIX-UPSTREAM foo-2.0-fix.patch https://example.com/upstream/pull/1 -- fix\nPatch1:         foo-%{version}-fix.patch\n%changelog\n",
+        );
+        let err = patch_tag_gate_wc(
+            Some(PATCH_TAG_BASE_SPEC),
+            &staged,
+            &[("foo-2.0-fix.patch", "fix\n")],
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "foo.spec:8: Patch1: file name contains %{version}: spell the current filename literally"
+            ),
+            "unexpected refusal: {message}"
+        );
+    }
+
+    #[test]
+    fn patch_tag_gate_refuses_losing_a_tag_the_base_had_right() {
+        let staged = PATCH_TAG_BASE_SPEC.replace(
+            "# PATCH-FIX-UPSTREAM fix-crash.patch https://example.com/upstream/pull/1 -- crash\n",
+            "",
+        );
+        let err = patch_tag_gate_wc(Some(PATCH_TAG_BASE_SPEC), &staged, &[]).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message
+                .contains("foo.spec:5: fix-crash.patch has no PATCH-* tag in the comment above it"),
+            "unexpected refusal: {message}"
+        );
+    }
+
+    #[test]
+    fn patch_tag_gate_strict_for_a_new_package() {
+        // No base spec: every patch counts as changed.
+        patch_tag_gate_wc(None, PATCH_TAG_BASE_SPEC, &[]).unwrap();
+        let untagged = PATCH_TAG_BASE_SPEC.replace(
+            "# PATCH-FIX-UPSTREAM fix-crash.patch https://example.com/upstream/pull/1 -- crash\n",
+            "",
+        );
+        let err = patch_tag_gate_wc(None, &untagged, &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("has no PATCH-* tag"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn patch_tag_gate_ignores_a_pre_existing_untagged_subdir_patch() {
+        let base = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         patches/fix-crash.patch\n%changelog\n";
+        let staged = base.replace(
+            "Source0:        foo-2.0.tar.gz\n",
+            "Source0:        foo-2.0.tar.gz\nBuildRequires:  pkgconfig(foo)\n",
+        );
+        patch_tag_gate_wc(
+            Some(base),
+            &staged,
+            &[("patches/fix-crash.patch", "crash fix\n")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn patch_tag_gate_refuses_when_only_the_patch_bytes_changed() {
+        // The spec is identical to the base, but the patch file's
+        // bytes changed: the pre-existing excuse needs the file
+        // unchanged.
+        let untagged_base = PATCH_TAG_BASE_SPEC.replace(
+            "# PATCH-FIX-UPSTREAM fix-crash.patch https://example.com/upstream/pull/1 -- crash\n",
+            "",
+        );
+        let err = patch_tag_gate_wc(
+            Some(&untagged_base),
+            &untagged_base,
+            &[("fix-crash.patch", "different bytes\n")],
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("fix-crash.patch has no PATCH-* tag in the comment above it"),
+            "unexpected refusal: {message}"
+        );
+    }
+
+    #[test]
+    fn patch_tag_gate_ignores_a_pre_existing_patch_under_an_unresolved_macro() {
+        // The `Patch:` value names the file through `%{_sourcedir}`,
+        // which no macro defines: the sameness test falls back to
+        // the base name instead of refusing an unrelated commit.
+        let base = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         %{_sourcedir}/fix-crash.patch\n%changelog\n";
+        let staged = base.replace(
+            "Source0:        foo-2.0.tar.gz\n",
+            "Source0:        foo-2.0.tar.gz\nBuildRequires:  pkgconfig(foo)\n",
+        );
+        patch_tag_gate_wc(Some(base), &staged, &[]).unwrap();
     }
 
     #[test]

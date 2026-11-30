@@ -19,6 +19,7 @@
 pub mod changes;
 pub mod generate;
 pub mod news;
+pub mod patch_tags;
 pub mod spec;
 pub mod validate;
 
