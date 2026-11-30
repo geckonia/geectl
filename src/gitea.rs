@@ -10814,6 +10814,183 @@ mod tests {
     }
 
     #[test]
+    fn branch_reads_the_source_project_meta_from_the_authenticated_endpoint() {
+        // The public route omits `<scmsync>`, so the source read
+        // must hit the authenticated endpoint. The public
+        // source-project meta the repository copy reads later
+        // carries no scmsync, so the pin is order: the
+        // authenticated read comes first, with credentials.
+        let fork_body = repo_json_branch(
+            "fbui",
+            "_ObsPrj",
+            Some(("xmpp", "_ObsPrj")),
+            "master",
+            false,
+        );
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "xmpp",
+            "_ObsPrj",
+            "https://src.opensuse.org/api/v1/repos/fbui/_ObsPrj",
+            &fork_body,
+        );
+        let meta = project_meta(
+            "network:messaging:xmpp",
+            Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"),
+            None,
+        );
+        // A project fork answers only targetproject /
+        // sourceproject — no package names.
+        let fork_response = "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">home:fbui:branches:network:messaging:xmpp</data><data name=\"sourceproject\">network:messaging:xmpp</data></status>";
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "network:messaging:xmpp"),
+                "https://api.opensuse.org/source/network:messaging:xmpp/_meta",
+                &meta,
+                "https://api.opensuse.org/source/network:messaging:xmpp/_project?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2F_ObsPrj%23master",
+                fork_response,
+            ),
+            "network:messaging:xmpp",
+            "",
+        );
+        let result = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "network:messaging:xmpp",
+                "_project",
+                &ForkOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.target_project,
+            "home:fbui:branches:network:messaging:xmpp"
+        );
+        // Order pins the decision read: the authenticated read
+        // precedes any public read of the same meta.
+        let calls = obs_http.get_calls();
+        let authenticated = calls
+            .iter()
+            .position(|(url, _)| {
+                url == "https://api.opensuse.org/source/network:messaging:xmpp/_meta"
+            })
+            .expect("the source meta read hits the authenticated endpoint");
+        assert!(
+            calls[authenticated].1,
+            "the source meta read carries credentials: {:?}",
+            calls
+        );
+        assert!(
+            calls.iter().enumerate().all(|(index, (url, _))| {
+                url != "https://api.opensuse.org/public/source/network:messaging:xmpp/_meta"
+                    || index > authenticated
+            }),
+            "the public source-project meta must not precede the authenticated read: {:?}",
+            calls
+        );
+    }
+
+    #[test]
+    fn branch_reads_the_devel_project_meta_from_the_authenticated_endpoint() {
+        // SYNTHETIC: no live project-with-devel pair was
+        // verified; the test covers the devel leg, not a live
+        // pair. The source project names a devel project and
+        // carries no scmsync of its own; the scmsync comes from
+        // the devel project's meta, read on the authenticated
+        // endpoint — the public route omits `<scmsync>`, so a
+        // regression to the public read fails with no canned
+        // response.
+        let fork_body = repo_json_branch(
+            "fbui",
+            "_ObsPrj",
+            Some(("xmpp", "_ObsPrj")),
+            "master",
+            false,
+        );
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "xmpp",
+            "_ObsPrj",
+            "https://src.opensuse.org/api/v1/repos/fbui/_ObsPrj",
+            &fork_body,
+        );
+        let source_meta = project_meta(
+            "network:messaging:xmpp",
+            None,
+            Some("network:messaging:xmpp:devel"),
+        );
+        let devel_meta = project_meta(
+            "network:messaging:xmpp:devel",
+            Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"),
+            None,
+        );
+        // A project fork answers only targetproject /
+        // sourceproject — no package names.
+        let fork_response = "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">home:fbui:branches:network:messaging:xmpp:devel</data><data name=\"sourceproject\">network:messaging:xmpp:devel</data></status>";
+        let obs_http = branch_source_repos_fixture(
+            obs_fork_fixture(
+                branch_target_fixture(FakeHttp::new(), "network:messaging:xmpp:devel"),
+                "https://api.opensuse.org/source/network:messaging:xmpp:devel/_meta",
+                &devel_meta,
+                "https://api.opensuse.org/source/network:messaging:xmpp:devel/_project?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2F_ObsPrj%23master",
+                fork_response,
+            ),
+            "network:messaging:xmpp:devel",
+            "",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/network:messaging:xmpp/_meta",
+            &source_meta,
+        );
+        let result = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "network:messaging:xmpp",
+                "_project",
+                &ForkOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.target_project,
+            "home:fbui:branches:network:messaging:xmpp:devel"
+        );
+        // The devel source meta came from the authenticated
+        // endpoint, with credentials. The public devel-project
+        // meta the repository copy reads later carries no
+        // scmsync, so the pin is order: the authenticated read
+        // precedes any public read of the same meta.
+        let calls = obs_http.get_calls();
+        let authenticated = calls
+            .iter()
+            .position(|(url, _)| {
+                url == "https://api.opensuse.org/source/network:messaging:xmpp:devel/_meta"
+            })
+            .expect("the devel source meta read hits the authenticated endpoint");
+        assert!(
+            calls[authenticated].1,
+            "the devel source meta read carries credentials: {:?}",
+            calls
+        );
+        assert!(
+            calls.iter().enumerate().all(|(index, (url, _))| {
+                url != "https://api.opensuse.org/public/source/network:messaging:xmpp:devel/_meta"
+                    || index > authenticated
+            }),
+            "the public devel-project meta must not precede the authenticated read: {:?}",
+            calls
+        );
+    }
+
+    #[test]
     fn branch_forks_a_package_from_obsinfo_with_a_sha_revision() {
         // The live libstrophe shape: `openSUSE:Factory/libstrophe`
         // carries neither `<scmsync>` nor `<devel>`; its
@@ -13677,9 +13854,13 @@ mod tests {
                 "https://api.opensuse.org/source/network:messaging:xmpp/_meta",
                 &meta,
             )
+            // The public read is the repository copy, not the
+            // source read: its body carries no scmsync, so a
+            // regression of the source read to the public route
+            // fails here instead of passing on a stubbed scmsync.
             .with_get(
                 "https://api.opensuse.org/public/source/network:messaging:xmpp/_meta",
-                &meta,
+                "<project name=\"network:messaging:xmpp\"></project>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:fbui:test:xmpp/_meta",
