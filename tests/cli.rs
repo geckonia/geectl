@@ -7342,6 +7342,26 @@ fn checkout_pr_help_names_the_reference() {
 }
 
 #[test]
+fn update_help_names_continue_and_abort() {
+    let out = geectl().args(["update", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("--continue"),
+        "update --help misses --continue"
+    );
+    assert!(
+        text.contains("Continue a stopped rebase"),
+        "update --help misses the --continue description"
+    );
+    assert!(text.contains("--abort"), "update --help misses --abort");
+    assert!(
+        text.contains("Abandon a stopped rebase"),
+        "update --help misses the --abort description"
+    );
+}
+
+#[test]
 fn checkout_pr_dry_run_without_credentials_prints_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -9576,8 +9596,14 @@ fn pull_request_merge_gitea_live_with_no_forward_merges_without_forwarding() {
 }
 /// Run git in `dir`, asserting success.
 fn git_in(dir: &std::path::Path, args: &[&str]) {
+    // Match geectl's git_command line-ending policy: a fixture-built
+    // checkout must hold the server bytes exactly, or the Windows
+    // runner's core.autocrlf=true writes CRLF worktree files that
+    // geectl's stash pop then refuses to overwrite.
     let status = Command::new("git")
         .current_dir(dir)
+        .arg("-c")
+        .arg("core.autocrlf=false")
         .args(args)
         .output()
         .unwrap()
@@ -9646,16 +9672,7 @@ fn git_submit_checkout(dir: &TempDir) -> std::path::PathBuf {
         &checkout,
         &["commit", "--quiet", "--no-verify", "-m", "initial"],
     );
-    let head = String::from_utf8(
-        Command::new("git")
-            .current_dir(&checkout)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let head = head.trim().to_string();
+    let head = git_head(&checkout);
     git_in(
         &checkout,
         &[
@@ -9676,6 +9693,89 @@ fn git_submit_checkout(dir: &TempDir) -> std::path::PathBuf {
         git_in(&checkout, &["config", "--local", key, value]);
     }
     checkout
+}
+
+/// The HEAD SHA of the repo at `dir`.
+fn git_head(dir: &std::path::Path) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rev-parse failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A git-backed checkout with a stopped rebase at `<dir>/checkout`:
+/// branch `main` at the recorded base, an `upstream` branch one
+/// commit ahead changing the same line of `foo.spec`, and a local
+/// commit changing that line, so `git rebase upstream` stops with
+/// `foo.spec` unmerged. Returns the checkout, the recorded base
+/// SHA, and the upstream head SHA.
+fn stopped_rebase_checkout(dir: &TempDir) -> (std::path::PathBuf, String, String) {
+    stopped_rebase_checkout_with_stash(dir, false)
+}
+
+/// A stopped rebase with two stranded autostash entries on `bar.txt`
+/// and the conflict resolved: the continue restores only the newest
+/// entry. Returns the checkout, the recorded base SHA, and the
+/// upstream head SHA.
+fn stranded_autostash_checkout(dir: &TempDir) -> (std::path::PathBuf, String, String) {
+    let (checkout, base, upstream) = stopped_rebase_checkout_with_stash(dir, true);
+    std::fs::write(checkout.join("foo.spec"), "Name: resolved\n").unwrap();
+    (checkout, base, upstream)
+}
+
+fn stopped_rebase_checkout_with_stash(
+    dir: &TempDir,
+    strand: bool,
+) -> (std::path::PathBuf, String, String) {
+    let checkout = git_submit_checkout(dir);
+    let base = git_head(&checkout);
+    if strand {
+        // A second tracked file the rebase does not touch, with two
+        // autostash entries stranded on it before the rebase starts.
+        std::fs::write(checkout.join("bar.txt"), "bar\n").unwrap();
+        git_in(&checkout, &["add", "-A"]);
+        git_in(
+            &checkout,
+            &["commit", "--quiet", "--no-verify", "-m", "add bar"],
+        );
+        std::fs::write(checkout.join("bar.txt"), "bar v1\n").unwrap();
+        git_in(&checkout, &["stash", "push", "-m", "geectl autostash"]);
+        std::fs::write(checkout.join("bar.txt"), "bar v2\n").unwrap();
+        git_in(&checkout, &["stash", "push", "-m", "geectl autostash"]);
+    }
+    git_in(&checkout, &["branch", "upstream"]);
+    git_in(&checkout, &["checkout", "--quiet", "upstream"]);
+    std::fs::write(checkout.join("foo.spec"), "Name: remote\n").unwrap();
+    git_in(&checkout, &["add", "-A"]);
+    git_in(
+        &checkout,
+        &["commit", "--quiet", "--no-verify", "-m", "remote change"],
+    );
+    let upstream = git_head(&checkout);
+    git_in(&checkout, &["checkout", "--quiet", "main"]);
+    std::fs::write(checkout.join("foo.spec"), "Name: local\n").unwrap();
+    git_in(&checkout, &["add", "-A"]);
+    git_in(
+        &checkout,
+        &["commit", "--quiet", "--no-verify", "-m", "local change"],
+    );
+    let status = Command::new("git")
+        .current_dir(&checkout)
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .args(["rebase", "upstream"])
+        .output()
+        .unwrap()
+        .status;
+    assert!(!status.success(), "rebase unexpectedly succeeded");
+    assert!(
+        checkout.join(".git/rebase-merge").is_dir(),
+        "no rebase-merge state"
+    );
+    (checkout, base, upstream)
 }
 
 #[test]
@@ -14941,6 +15041,298 @@ fn instance_flag_beats_working_copy_state() {
     assert!(
         message.contains("https://api.example.org"),
         "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn update_continue_and_abort_conflict_with_rev_and_each_other() {
+    let dir = TempDir::new();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let cases: [(&[&str], &str, &str); 3] = [
+        (
+            &["update", "--continue", "--rev", sha],
+            "--continue",
+            "--rev",
+        ),
+        (&["update", "--abort", "--rev", sha], "--abort", "--rev"),
+        (
+            &["update", "--continue", "--abort"],
+            "--continue",
+            "--abort",
+        ),
+    ];
+    for (args, first, second) in cases {
+        let out = geectl_isolated(&dir).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        let value: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_input");
+        let context = value["error"]["context"].as_str().unwrap();
+        assert!(context.contains("cannot be used with"), "stderr: {context}");
+        assert!(
+            context.contains(first) && context.contains(second),
+            "stderr: {context}"
+        );
+    }
+}
+
+#[test]
+fn update_continue_dry_run_plans_the_staged_files() {
+    let dir = TempDir::new();
+    let (checkout, _base, _upstream) = stopped_rebase_checkout(&dir);
+    // Resolve the content but leave it unstaged: the plan stages it.
+    std::fs::write(checkout.join("foo.spec"), "Name: resolved\n").unwrap();
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["project"], "home:alice");
+    assert_eq!(value["package"], "foo");
+    assert!(value.get("updated").is_none(), "payload: {value}");
+    let plan = value["plan"].as_array().unwrap();
+    let plan: Vec<&str> = plan.iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("would stage foo.spec")),
+        "plan: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("would continue the rebase")),
+        "plan: {plan:?}"
+    );
+    // The text rendering names the same plan.
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["--format", "text", "update", "--continue"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("dry-run: would continue the stopped rebase in home:alice/foo"),
+        "text: {text}"
+    );
+    assert!(text.contains("would stage foo.spec"), "text: {text}");
+}
+
+#[test]
+fn update_continue_live_names_the_resolved_files() {
+    let dir = TempDir::new();
+    let (checkout, base, upstream) = stopped_rebase_checkout(&dir);
+    std::fs::write(checkout.join("foo.spec"), "Name: resolved\n").unwrap();
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--continue", "--live"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], false);
+    assert_eq!(value["updated"], true);
+    assert_eq!(
+        value["old_base"],
+        serde_json::json!({"kind": "git", "head": base})
+    );
+    assert_eq!(
+        value["new_base"],
+        serde_json::json!({"kind": "git", "head": upstream})
+    );
+    assert_eq!(value["conflicts"], serde_json::json!([]));
+    assert_eq!(value["resolved"], serde_json::json!(["foo.spec"]));
+    assert_eq!(value["stash_remaining"], false);
+    assert!(!checkout.join(".git/rebase-merge").is_dir());
+}
+
+#[test]
+fn update_continue_live_names_a_remaining_stash() {
+    let dir = TempDir::new();
+    let (checkout, _base, upstream) = stranded_autostash_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--continue", "--live"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], false);
+    assert_eq!(value["updated"], true);
+    assert_eq!(
+        value["new_base"],
+        serde_json::json!({"kind": "git", "head": upstream})
+    );
+    assert_eq!(value["resolved"], serde_json::json!(["foo.spec"]));
+    assert_eq!(value["stash_remaining"], true);
+    // The newest entry was restored; the older one remains stranded.
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("bar.txt")).unwrap(),
+        "bar v2\n"
+    );
+    // The text rendering names both the resolution and the remainder.
+    let dir = TempDir::new();
+    let (checkout, _base, upstream) = stranded_autostash_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["--format", "text", "update", "--continue", "--live"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!(
+            "resolved foo.spec in home:alice/foo; updated home:alice/foo to base {upstream}; stashed changes remain in the stash (run resolve to restore them)"
+        )),
+        "text: {text}"
+    );
+}
+
+#[test]
+fn update_abort_dry_run_plans_the_abort() {
+    let dir = TempDir::new();
+    let (checkout, _base, _upstream) = stopped_rebase_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--abort"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["project"], "home:alice");
+    assert_eq!(value["package"], "foo");
+    assert!(value.get("aborted").is_none(), "payload: {value}");
+    let plan = value["plan"].as_array().unwrap();
+    let plan: Vec<&str> = plan.iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("would: abort the stopped rebase in")),
+        "plan: {plan:?}"
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["--format", "text", "update", "--abort"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("dry-run: would abort the stopped rebase in home:alice/foo"),
+        "text: {text}"
+    );
+}
+
+#[test]
+fn update_abort_live_restores_the_tree() {
+    let dir = TempDir::new();
+    let (checkout, base, _upstream) = stopped_rebase_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--abort", "--live"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], false);
+    assert_eq!(value["aborted"], true);
+    assert_eq!(value["base_rev"], base);
+    assert!(!checkout.join(".git/rebase-merge").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("foo.spec")).unwrap(),
+        "Name: local\n"
+    );
+}
+
+#[test]
+fn update_abort_dry_run_plans_nothing_without_a_rebase() {
+    let dir = TempDir::new();
+    let checkout = git_submit_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--abort"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert!(value.get("aborted").is_none(), "payload: {value}");
+    let plan = value["plan"].as_array().unwrap();
+    let plan: Vec<&str> = plan.iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("nothing to abort: no rebase is in progress")),
+        "plan: {plan:?}"
+    );
+}
+
+#[test]
+fn update_continue_dry_run_plans_nothing_without_a_rebase() {
+    let dir = TempDir::new();
+    let checkout = git_submit_checkout(&dir);
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["update", "--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert!(value.get("updated").is_none(), "payload: {value}");
+    let plan = value["plan"].as_array().unwrap();
+    let plan: Vec<&str> = plan.iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(
+        plan.iter().any(|line| line
+            .contains("nothing to resolve: no conflicts and no rebase in progress")),
+        "plan: {plan:?}"
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["--format", "text", "update", "--continue"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("nothing to continue in home:alice/foo"),
+        "text: {text}"
     );
 }
 

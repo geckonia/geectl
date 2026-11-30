@@ -549,6 +549,10 @@ pub struct UpdateReport {
     /// rebase finished. Non-empty means the rebase is still in
     /// progress: resolve the files, then run `resolve`.
     pub conflicts: Vec<String>,
+    /// The files the continue staged from the stopped rebase's
+    /// conflicts, empty for a plain update: a continue that only
+    /// adopted a parked target staged nothing.
+    pub resolved: Vec<String>,
     /// A stash entry from the update is still there: the worktree
     /// changes the rebase stashed could not be re-applied (they
     /// conflict with the new base). `resolve` restores them after
@@ -7257,6 +7261,7 @@ fn update_obs(
                 srcmd5,
             },
             conflicts: Vec::new(),
+            resolved: Vec::new(),
             stash_remaining: false,
         });
     }
@@ -7297,6 +7302,7 @@ fn update_obs(
                     srcmd5: srcmd5.clone(),
                 },
                 conflicts: Vec::new(),
+                resolved: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
             };
             wc.base = Base::Obs {
@@ -7313,6 +7319,7 @@ fn update_obs(
                 srcmd5,
             },
             conflicts,
+            resolved: Vec::new(),
             stash_remaining: outcome.stash_remaining,
         }),
     }
@@ -7579,6 +7586,7 @@ fn update_git(
             old_base: wc.base.clone(),
             new_base: Base::Git { head: target },
             conflicts: Vec::new(),
+            resolved: Vec::new(),
             stash_remaining: false,
         });
     }
@@ -7595,6 +7603,7 @@ fn update_git(
                     head: target.clone(),
                 },
                 conflicts: Vec::new(),
+                resolved: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
             };
             wc.base = Base::Git { head: target };
@@ -7616,6 +7625,7 @@ fn update_git(
                 old_base: wc.base.clone(),
                 new_base: Base::Git { head: target },
                 conflicts,
+                resolved: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
             })
         }
@@ -8211,7 +8221,7 @@ pub fn update_continue(
     }
     let old_base = wc.base.clone();
     let resolved = resolve(wc, dry_run)?;
-    let Some(_) = resolved else {
+    let Some(resolved) = resolved else {
         return Ok(None);
     };
     Ok(Some(UpdateReport {
@@ -8219,7 +8229,8 @@ pub fn update_continue(
         old_base,
         new_base: wc.base.clone(),
         conflicts: Vec::new(),
-        stash_remaining: false,
+        resolved,
+        stash_remaining: !autostash_entries(wc)?.is_empty(),
     }))
 }
 
@@ -23324,6 +23335,8 @@ mod tests {
         assert!(report.updated);
         assert_eq!(report.new_base.as_git().unwrap(), new_head);
         assert!(report.conflicts.is_empty());
+        assert_eq!(report.resolved, vec!["foo.spec".to_string()]);
+        assert!(!report.stash_remaining);
         assert!(!rebase_in_progress(&wc).unwrap());
         assert_eq!(open(&wc.root).unwrap().base.as_git().unwrap(), new_head);
         assert_eq!(wc.base.as_git().unwrap(), new_head);
@@ -23349,6 +23362,8 @@ mod tests {
         assert_eq!(report.new_base.as_git().unwrap(), parked_base);
         assert_eq!(wc.base.as_git().unwrap(), parked_base);
         assert_eq!(wc.scmsync_url.as_deref(), Some(parked_url));
+        assert!(report.resolved.is_empty());
+        assert!(!report.stash_remaining);
         assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
         assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
         let _ = origin;
@@ -24477,6 +24492,9 @@ mod tests {
             .unwrap();
         assert!(report.updated);
         assert_eq!(report.new_base.as_git().unwrap(), second_head);
+        assert_eq!(report.resolved, vec!["foo.spec".to_string()]);
+        assert!(!report.stash_remaining);
+        assert!(autostash_entries(&wc).unwrap().is_empty());
         let reopened = open(&wc.root).unwrap();
         assert_eq!(reopened.base.as_git().unwrap(), second_head);
         assert_eq!(reopened.scmsync_url.as_deref(), Some(expected_url.as_str()));
@@ -24488,6 +24506,36 @@ mod tests {
             .map(|entry| (entry.path, entry.code))
             .collect();
         assert_eq!(found, vec![("foo.spec".to_string(), StatusCode::Modified)]);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_continue_reports_a_remaining_autostash_entry() {
+        let dir = TempDirGuard::new("git-update-continue-stash-remaining");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // Two stranded autostash entries: the continue restores
+        // only the newest, so one remains and the report says so.
+        write_file(&wc.root, "foo.spec", "Name: first\n");
+        git_ok(&wc.root, &["stash", "push", "-m", "geectl autostash"]);
+        write_file(&wc.root, "foo.spec", "Name: second\n");
+        git_ok(&wc.root, &["stash", "push", "-m", "geectl autostash"]);
+        assert_eq!(autostash_entries(&wc).unwrap().len(), 2);
+        // A parked target waits, so the continue adopts it instead
+        // of refusing: the parked base is the current head.
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        record_pending_base_rev(&wc.root, &head).unwrap();
+        let report = update_continue(&mut wc, &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(report.resolved.is_empty());
+        assert!(report.stash_remaining);
+        assert_eq!(autostash_entries(&wc).unwrap().len(), 1);
+        assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
         let _ = origin;
     }
 }
