@@ -5702,6 +5702,30 @@ mod tests {
             .unwrap()
     }
 
+    /// The duplicate-forward guard search URL for a hop, built
+    /// from the same search the guard sends: filing a forward now
+    /// checks for an open forward for the hop first, so the
+    /// forward tests register the empty answer for it.
+    fn guard_search_url_for_target(
+        source_project: &str,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+    ) -> String {
+        let search = RequestSearch::new()
+            .source_projects(vec![source_project.to_string()])
+            .source_packages(vec![source_package.to_string()])
+            .target_projects(vec![target_project.to_string()])
+            .target_packages(vec![target_package.to_string()])
+            .types(vec!["submit".to_string()])
+            .states(vec![RequestState::New, RequestState::Review]);
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", &search.match_expr().unwrap())],
+        )
+    }
+
     fn forward_client(http: &FakeHttp) -> ObsClient<'_> {
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
     }
@@ -5710,6 +5734,8 @@ mod tests {
     fn forward_request_files_one_submit_action_to_the_link_parent() {
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
@@ -5719,6 +5745,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -5850,6 +5877,8 @@ mod tests {
     fn forward_request_forwards_a_package_without_a_link_when_the_factory_devel_matches() {
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
@@ -5863,6 +5892,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -6094,6 +6124,8 @@ mod tests {
     fn forward_request_forwards_two_actions_and_skips_the_unlinked_one() {
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &two_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
@@ -6111,6 +6143,7 @@ mod tests {
                 FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL,
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -6295,6 +6328,8 @@ mod tests {
     fn forward_package_files_a_package_to_the_link_parent() {
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6303,6 +6338,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -6470,6 +6506,8 @@ mod tests {
     fn forward_package_forwards_a_package_without_a_link_when_the_factory_devel_matches() {
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(
                 FORWARD_DIR_URL,
@@ -6482,6 +6520,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -6833,6 +6872,8 @@ mod tests {
         // stubbed — a read there fails the test.
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
@@ -6842,6 +6883,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -6886,6 +6928,8 @@ mod tests {
         );
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &three_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
@@ -6895,6 +6939,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -6965,6 +7010,8 @@ mod tests {
         );
         let search_url =
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &three_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
@@ -6974,6 +7021,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",

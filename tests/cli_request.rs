@@ -348,7 +348,13 @@ fn request_forward_check_without_pair_or_mine_or_batch_fails() {
 fn request_forward_check_with_mine_and_pair_fails() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
-        .args(["request", "forward-check", "devel:Tools", "python-foo", "--mine"])
+        .args([
+            "request",
+            "forward-check",
+            "devel:Tools",
+            "python-foo",
+            "--mine",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -388,7 +394,12 @@ fn request_forward_check_with_invalid_since_with_mine_fails() {
 fn request_forward_check_with_missing_batch_fails() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
-        .args(["request", "forward-check", "--batch", "/nonexistent/batch.txt"])
+        .args([
+            "request",
+            "forward-check",
+            "--batch",
+            "/nonexistent/batch.txt",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
