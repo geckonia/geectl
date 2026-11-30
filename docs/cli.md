@@ -270,6 +270,7 @@ directory's `.env` only.
 - `geectl build whatdependson <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — List the packages that depend on a package for their build.
 - `geectl build check-constraints <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — List the worker ids satisfying a `_constraints` document; key flags: --constraints <CONSTRAINTS>
 - `geectl build list-repositories <PROJECT>` — List the repositories of a project.
+- `geectl build check-sonames [RPM]...` — Audit built RPMs for the cross-version soname trap: a versioned symlink whose name is not the SONAME; with `--against`, also report paths owned by packages in both sets; key flags: --build-root <BUILD_ROOT>, --against <AGAINST>
 
 `build buildinfo` as JSON carries the dependency names in `bdeps` (strings)
 and the project each resolves from in the parallel `bdep_projects` array,

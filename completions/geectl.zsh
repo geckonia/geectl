@@ -2243,6 +2243,20 @@ _arguments "${_arguments_options[@]}" : \
 ':project -- The project to read:_default' \
 && ret=0
 ;;
+(check-sonames)
+_arguments "${_arguments_options[@]}" : \
+'()--build-root=[Audit the built RPMs of this build root instead of explicit files]:BUILD_ROOT:_files' \
+'*--against=[A second RPM set to compare file lists against\: files or directories (a directory is scanned like a build root). Paths owned by packages in both sets conflict]:AGAINST:_files' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::rpms -- RPM files to audit. Without `--build-root`, the newest local-build root'\''s built RPMs are audited instead:_files' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__build__subcmd__help_commands" \
@@ -2332,6 +2346,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (list-repositories)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(check-sonames)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4473,6 +4491,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(check-sonames)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -5132,6 +5154,7 @@ _geectl__subcmd__build_commands() {
 'whatdependson:List the packages that depend on a package for their build' \
 'check-constraints:List the worker ids satisfying a \`_constraints\` document' \
 'list-repositories:List the repositories of a project' \
+'check-sonames:Audit built RPMs for the cross-version soname trap\: a versioned symlink whose name is not the SONAME. With \`--against\`, also report paths owned by packages in both sets\: the actual install conflict' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl build commands' commands "$@"
@@ -5171,6 +5194,11 @@ _geectl__subcmd__build__subcmd__check-constraints_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build check-constraints commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__check-sonames_commands] )) ||
+_geectl__subcmd__build__subcmd__check-sonames_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build check-sonames commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__dependson_commands] )) ||
 _geectl__subcmd__build__subcmd__dependson_commands() {
     local commands; commands=()
@@ -5209,6 +5237,7 @@ _geectl__subcmd__build__subcmd__help_commands() {
 'whatdependson:List the packages that depend on a package for their build' \
 'check-constraints:List the worker ids satisfying a \`_constraints\` document' \
 'list-repositories:List the repositories of a project' \
+'check-sonames:Audit built RPMs for the cross-version soname trap\: a versioned symlink whose name is not the SONAME. With \`--against\`, also report paths owned by packages in both sets\: the actual install conflict' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl build help commands' commands "$@"
@@ -5247,6 +5276,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__buildinfo_commands() {
 _geectl__subcmd__build__subcmd__help__subcmd__check-constraints_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help check-constraints commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__check-sonames_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__check-sonames_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help check-sonames commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__dependson_commands] )) ||
 _geectl__subcmd__build__subcmd__help__subcmd__dependson_commands() {
@@ -5885,6 +5919,7 @@ _geectl__subcmd__help__subcmd__build_commands() {
 'whatdependson:List the packages that depend on a package for their build' \
 'check-constraints:List the worker ids satisfying a \`_constraints\` document' \
 'list-repositories:List the repositories of a project' \
+'check-sonames:Audit built RPMs for the cross-version soname trap\: a versioned symlink whose name is not the SONAME. With \`--against\`, also report paths owned by packages in both sets\: the actual install conflict' \
     )
     _describe -t commands 'geectl help build commands' commands "$@"
 }
@@ -5922,6 +5957,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__buildinfo_commands() {
 _geectl__subcmd__help__subcmd__build__subcmd__check-constraints_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build check-constraints commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__check-sonames_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__check-sonames_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build check-sonames commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__dependson_commands] )) ||
 _geectl__subcmd__help__subcmd__build__subcmd__dependson_commands() {
