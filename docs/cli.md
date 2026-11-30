@@ -237,8 +237,8 @@ directory's `.env` only.
 ## `branch` — branch, copy, link
 
 - `geectl branch create --project <PROJECT> --package <PACKAGE>` — Branch a git-backed package: Gitea fork + OBS fork into a test project with the source project's repositories; key flags: --new-repo-name <NEW_REPO_NAME>, --organization <ORGANIZATION>, --git-branch <GIT_BRANCH>, --no-devel-project, --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --first-build-deadline-secs <FIRST_BUILD_DEADLINE_SECS>
-- `geectl branch branch-package --project <PROJECT> --package <PACKAGE>` — Branch a package: create a linked copy under a branch project; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --add-repositories, --maintenance, --revision <REVISION>, --force, --new-package, --with-rpmcrab
-- `geectl branch copy-package --source-project <SOURCE_PROJECT> --source-package <SOURCE_PACKAGE> --target-project <TARGET_PROJECT> --target-package <TARGET_PACKAGE>` — Copy a package to another project (or another OBS instance with `--to-api-url`); key flags: --revision <REVISION>, --keep-link, --expand, --comment <COMMENT>, --no-service, --to-api-url <TO_APIURL>
+- `geectl branch branch-package --project <PROJECT> --package <PACKAGE>` — Branch a package: create a linked copy under a branch project; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --add-repositories, --maintenance, --revision <REVISION>, --force, --new-package, --with-rpmcrab; refuses a maintained-product target, exit 40
+- `geectl branch copy-package --source-project <SOURCE_PROJECT> --source-package <SOURCE_PACKAGE> --target-project <TARGET_PROJECT> --target-package <TARGET_PACKAGE>` — Copy a package to another project (or another OBS instance with `--to-api-url`); key flags: --revision <REVISION>, --keep-link, --expand, --comment <COMMENT>, --no-service, --to-api-url <TO_APIURL>; refuses a maintained-product target, exit 40
 - `geectl branch copy-project --source-project <SOURCE_PROJECT> --target-project <TARGET_PROJECT>` — Copy a whole project; key flags: --with-binaries, --with-history, --no-service, --comment <COMMENT>
 - `geectl branch set-devel-project --project <PROJECT> --package <PACKAGE>` — Set (or, without `--devel-project`, remove) the devel project of a package; key flags: --devel-project <DEVEL_PROJECT>, --devel-package <DEVEL_PACKAGE>
 - `geectl branch link-package --source-project <SOURCE_PROJECT> --source-package <SOURCE_PACKAGE> --target-project <TARGET_PROJECT> --target-package <TARGET_PACKAGE>` — Link a package to another package; key flags: --force, --revision <REVISION>, --vrev <VREV>, --missing-target, --disable-build, --disable-publish
@@ -246,7 +246,7 @@ directory's `.env` only.
 - `geectl branch set-link-rev --project <PROJECT> --package <PACKAGE> --revision <REVISION>` — Set the revision a link expands at.
 - `geectl branch set-link-rev-project --project <PROJECT> --revision <REVISION>` — Set the revision every linked package in a project expands at.
 - `geectl branch link-to-branch --project <PROJECT> --package <PACKAGE>` — Turn a link into a branch: replace the link with a copy of the linked files.
-- `geectl branch detach-branch --project <PROJECT> --package <PACKAGE>` — Detach a branch: replace the branch link with a copy of the branched files.
+- `geectl branch detach-branch --project <PROJECT> --package <PACKAGE>` — Detach a branch: replace the branch link with a copy of the branched files; refuses a maintained-product target, exit 40
 
 ## `build` — build status
 

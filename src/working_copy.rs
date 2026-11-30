@@ -10476,6 +10476,7 @@ mod tests {
         let (dir, mut wc) = do_checkout(&http);
         wc.project = "openSUSE:Leap:15.6:Update".to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let calls_before = http.post_calls().len() + http.get_calls().len();
         let err = commit(
             &mut wc,
             &client,
@@ -10487,6 +10488,39 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert_eq!(
+            http.post_calls().len() + http.get_calls().len(),
+            calls_before
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_refuses_a_maintained_product_checkout_in_dry_run_without_http() {
+        // Dry-run refuses what live refuses, and the guard runs
+        // before any server read: the call counts do not move.
+        let http = checkout_http();
+        let (dir, mut wc) = do_checkout(&http);
+        wc.project = "openSUSE:Leap:15.6:Update".to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let calls_before = http.post_calls().len() + http.get_calls().len();
+        let dry = DryRun::new(true);
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            None,
+            &dry,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert_eq!(
+            http.post_calls().len() + http.get_calls().len(),
+            calls_before
+        );
+        assert!(dry.plan().is_empty());
         let _ = dir;
     }
 

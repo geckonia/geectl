@@ -487,14 +487,15 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never branched into directly:
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request. The `--maintenance` flag
-        // names that route, so it is exempt; without it, an
-        // explicit target naming a maintained product is refused.
-        // No explicit target means the server default (a `home:`
-        // branch project), which is never a maintained product.
-        if !options.maintenance {
-            if let Some(target) = &options.target_project {
-                refuse_maintained_product_target(target, "branch-package")?;
-            }
+        // names that route: with no explicit target the server
+        // creates the incident project as the target, so it is
+        // exempt; with an explicit target the request carries both
+        // `target_project` and `maintenance=1`, so a maintained
+        // target is refused either way. Without `--maintenance`
+        // and no explicit target the server default is a `home:`
+        // branch project, which is never a maintained product.
+        if let Some(target) = &options.target_project {
+            refuse_maintained_product_target(target, "branch-package")?;
         }
         // The dry-run guard: in dry-run the branch is recorded in the
         // plan and nothing is branched — not even the credentials
@@ -661,8 +662,9 @@ impl<'a> ObsClient<'a> {
     /// credentials; without them the call fails loudly before any
     /// request. This is the OBS half of the `branch` composite
     /// (`GiteaClient::branch`); it is not a standalone operation,
-    /// so it carries no DryRun of its own — the composite's guard
-    /// runs first and the composite never calls this in dry-run.
+    /// so it carries no DryRun of its own — the composite never calls
+    /// this in dry-run. A target naming a maintained product is
+    /// refused here, before any request.
     /// `target_project` / `target_package` are omitted when `None`,
     /// so the server applies its defaults (`home:<user>:branches:<project>`
     /// and the package name); the answer names the actual targets.
@@ -697,6 +699,11 @@ impl<'a> ObsClient<'a> {
                     format!("invalid OBS target package name: {target:?}"),
                 ));
             }
+        }
+        // A maintained product is never forked into directly: the
+        // branch composite's target is a write like any other.
+        if let Some(target) = target_project {
+            refuse_maintained_product_target(target, "branch create")?;
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -2279,6 +2286,11 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // A branch inside a maintained product is never detached: the detach
+        // copies the package inside the project, and the
+        // copy-failure triage must never run for it — one of its
+        // arms deletes a file.
+        refuse_maintained_product_target(project, "detach-branch")?;
         // The dry-run guard: in dry-run the detach is recorded in
         // the plan and nothing is detached — not even the credentials
         // check runs.
@@ -3368,6 +3380,26 @@ mod tests {
     }
 
     #[test]
+    fn fork_package_refuses_a_maintained_product_target_without_http() {
+        // The branch composite's target is a write like any other:
+        // forking into a maintained product is refused before any
+        // request.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .fork_package(
+                "Virtualization",
+                "kvm-client-container",
+                "https://github.com/openSUSE/kvm-client-container#main",
+                Some("openSUSE:Leap:15.6:Update"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn parse_fork_result_defaults_a_project_fork_to_project() {
         // A project fork answers only targetproject /
         // sourceproject — no package names at all. The shape
@@ -3539,6 +3571,35 @@ mod tests {
     }
 
     #[test]
+    fn copy_package_to_instance_refuses_a_maintained_product_target_in_dry_run() {
+        // The guard runs before any dry-run planning: dry-run
+        // refuses what live refuses.
+        let http = FakeHttp::new();
+        let source = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let target = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.org",
+            Credentials::None,
+        )
+        .unwrap();
+        let dry = DryRun::new(true);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "openSUSE:Leap:15.6:Update",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
     fn branch_package_refuses_an_explicit_maintained_product_target_without_http() {
         // The refusal runs before any request: no canned responses
         // exist, so reaching the HTTP client would error
@@ -3593,8 +3654,50 @@ mod tests {
                 source_package: "test-pkgA".to_string(),
                 target_project: "openSUSE:Maintenance:1234".to_string(),
                 target_package: "test-pkgA".to_string(),
+                rpmcrab: None,
             })
         );
+    }
+
+    #[test]
+    fn branch_package_maintenance_flag_with_maintained_target_is_still_refused() {
+        // `--maintenance` is the incident route only when no
+        // explicit target is given: with one, the request carries
+        // both `target_project` and `maintenance=1`, so a
+        // maintained target is refused either way.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BranchOptions {
+            maintenance: true,
+            target_project: Some("openSUSE:Maintenance:1234".to_string()),
+            ..BranchOptions::default()
+        };
+        let err = client
+            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_refuses_an_explicit_maintained_product_target_in_dry_run() {
+        // The refusal runs before the dry-run plan: dry-run refuses
+        // what live refuses.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = BranchOptions {
+            target_project: Some("openSUSE:Maintenance:1234".to_string()),
+            ..BranchOptions::default()
+        };
+        let dry = DryRun::new(true);
+        let err = client
+            .branch_package("test:factory", "test-pkgA", &options, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+        assert!(dry.plan().is_empty());
     }
 
     #[test]
@@ -6321,6 +6424,29 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
         assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn detach_branch_refuses_a_maintained_product_project_without_http() {
+        // Detaching copies inside the project, so a maintained
+        // product is refused up front — before the dry-run plan
+        // and before the copy-failure triage, whose broken-link
+        // arm deletes a file.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .detach_branch("openSUSE:Leap:15.6:Update", "foo", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        let dry = DryRun::new(true);
+        let err = client
+            .detach_branch("openSUSE:Leap:15.6:Update", "foo", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
+        assert!(dry.plan().is_empty());
     }
 
     #[test]
