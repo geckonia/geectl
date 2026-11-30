@@ -84,8 +84,15 @@ skipped. Any other fetch failure is a hard error.
   a checkout version older than the target's is a finding. The
   release list is fetched from the forge or registry the spec's
   Source0, URL, or `_service` obs_scm url names (GitHub, GitLab,
-  PyPI, npm, crates.io). A snapshot version, a new version that is
-  not an upstream release, and no version change skip the rule.
+  PyPI, npm, crates.io). The fetch sends an identifying
+  `User-Agent` and asks for JSON; it runs once, for the first
+  spec's upstream, and every spec pair is ranged against that
+  list, within a request budget of 30. A pair whose Version cannot
+  be read skips the rule with the reason naming the Version. A
+  version heading needs a dotted version (`Update to 1.2:`); a
+  dotless version counts only as a mention under such a line. A snapshot version and a new version that
+  is not an upstream release skip the rule; with no version change
+  the rule does not run.
 
 Rules skipped for lack of a target are listed in the report with the reason. V13's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips V13 with the reason, never fails the validate. `validate` exits 0 with verdict
 `pass`, or 24 (`validation_failed`) with one
