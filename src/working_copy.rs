@@ -5642,6 +5642,41 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
     }
 }
 
+/// Poll the OBS side for a pushed head, unless the checkout is a
+/// pull-request checkout: a pull-request head has no OBS side to
+/// sync, and polling it would wait on a sync that never arrives.
+/// Returns whether the poll ran. The gate is the pull-request
+/// identity, not the scmsync URL: a checkout recorded before
+/// `scmsync-url` existed is still OBS/scmsync-backed, and
+/// skipping its poll would report success — or adopt a head —
+/// without verifying synchronization.
+fn poll_pushed_head_sync(
+    client: &ObsClient,
+    wc: &WorkingCopy,
+    head: &str,
+) -> Result<bool, GeectlError> {
+    if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
+        poll_scmsync_head(client, wc, head)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Finalize a landed push: wait for the OBS side to sync the head
+/// (unless the checkout is a pull-request checkout), then record
+/// the head as the checkout's base. Returns whether the OBS side
+/// was polled.
+fn finalize_pushed_head(
+    client: &ObsClient,
+    wc: &mut WorkingCopy,
+    head: &str,
+) -> Result<bool, GeectlError> {
+    let synced = poll_pushed_head_sync(client, wc, head)?;
+    record_pushed_head(wc, head, "the push landed")?;
+    Ok(synced)
+}
+
 /// Record a pushed head as the checkout's base: the base record,
 /// the in-memory base, and the file mtimes move together, so a
 /// later status read sees the pushed state. `context` names the
@@ -5812,16 +5847,7 @@ pub fn push(
         // outside the commit lock; the adoption write re-reads
         // HEAD under the lock, and a HEAD that moved while the
         // adoption waited is pushed below instead of adopted over.
-        // The gate is the pull-request identity, not the scmsync
-        // URL: a checkout recorded before `scmsync-url` existed is
-        // still OBS/scmsync-backed, and skipping its poll would
-        // adopt a head the OBS side never synced. A pull-request
-        // checkout has no OBS side to sync, so it adopts without
-        // polling.
-        if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
-            poll_scmsync_head(client, wc, &head)?;
-            synced = true;
-        }
+        synced = poll_pushed_head_sync(client, wc, &head)?;
         let moved = {
             let _commit_lock = acquire_commit_lock(&wc.root)?;
             let current = git(&wc.root, "rev-parse", &["HEAD"], &[])?
@@ -5883,21 +5909,9 @@ pub fn push(
         )?;
         head
     };
-    // The push landed; the OBS side picks it up through scmsync.
-    // The gate is the pull-request identity, not the scmsync URL
-    // (see the adoption above): a checkout recorded before
-    // `scmsync-url` existed is still OBS/scmsync-backed, and
-    // skipping its poll would report success without verifying
-    // synchronization. A pull-request checkout has no OBS side, so
-    // it returns once the push lands instead of polling a sync
-    // that never arrives.
-    let synced = if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
-        poll_scmsync_head(client, wc, &head)?;
-        true
-    } else {
-        false
-    };
-    record_pushed_head(wc, &head, "the push landed")?;
+    // The push landed: poll the OBS sync unless this is a
+    // pull-request checkout, then record the head as the base.
+    let synced = finalize_pushed_head(client, wc, &head)?;
     Ok(Some(PushReport {
         pushed: true,
         head,
@@ -6169,24 +6183,10 @@ fn commit_git(
         }
         head
     };
-    // The push landed. A pull-request checkout has no OBS side
-    // to sync: the push landing is the commit, and there is
-    // nothing to poll. Any other git-backed checkout is
-    // OBS/scmsync-backed, so the OBS side picks the push up
-    // through scmsync: poll the synced commit until it matches
-    // the pushed head, bounded: a sync that never arrives is a
-    // timeout, not a successful commit. A read that fails (a 401
-    // or 404 while the sync is pending) is kept, not swallowed:
-    // the timeout names the last failure instead of hiding it.
-    // The gate is the pull-request identity, not the scmsync
-    // URL: a checkout recorded before `scmsync-url` existed is
-    // still OBS/scmsync-backed, and skipping its poll would
-    // report success without verifying synchronization.
-    if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
-        poll_scmsync_head(client, wc, &head)?;
-    }
+    // The push landed: poll the OBS sync unless this is a
+    // pull-request checkout, then record the head as the base.
+    finalize_pushed_head(client, wc, &head)?;
     let old_base = base_head.clone();
-    record_pushed_head(wc, &head, "the push landed")?;
     let changed = git(
         &wc.root,
         "diff",
