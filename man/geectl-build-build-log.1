@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-build\-build\-log \- Read the build log for a package
 .SH SYNOPSIS
-\fBgeectl build build\-log\fR [\fB\-\-start\fR] [\fB\-\-last\fR] [\fB\-\-last\-succeeded\fR] [\fB\-\-tail\fR] [\fB\-\-full\fR] [\fB\-\-multibuild\fR] [\fB\-\-strip\-time\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> [\fIPACKAGE\fR] [\fIREPOSITORY\fR] [\fIARCH\fR] 
+\fBgeectl build build\-log\fR [\fB\-\-start\fR] [\fB\-\-last\fR] [\fB\-\-last\-succeeded\fR] [\fB\-\-tail\fR] [\fB\-\-full\fR] [\fB\-\-multibuild\fR] [\fB\-\-strip\-time\fR] [\fB\-\-summarize\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> [\fIPACKAGE\fR] [\fIREPOSITORY\fR] [\fIARCH\fR] 
 .SH DESCRIPTION
 Read the build log for a package
 .SH OPTIONS
@@ -29,6 +29,9 @@ Only this multibuild flavor\*(Aqs log: appends `:FLAVOR` to the package. Refused
 .TP
 \fB\-\-strip\-time\fR
 Strip the leading `[timestamp] ` from each log line
+.TP
+\fB\-\-summarize\fR
+Summarize the fetched log instead of printing it: the verdict over the build, the RPMLINT section, and the post\-build check findings. The verdict is data in the payload (`summary.verdict`: green, failed, no\-verdict, no\-log); the exit code stays 0 whenever the summary was produced — gate on the verdict, not the exit code. Refuses `\-\-tail` and `\-\-start`: a summary over an arbitrary window can miss the verdict line itself and misreport the build as never concluded
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

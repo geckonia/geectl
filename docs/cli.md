@@ -252,7 +252,7 @@ directory's `.env` only.
 
 - `geectl build results <PROJECT>` — Read the build-results matrix for a project; key flags: --package <PACKAGE>, --repository <REPOSITORY>, --arch <ARCH>, --code <CODE>, --multibuild, --last-build, --oldstate <OLDSTATE>, --all-instances; a partially-failing `--all-instances` read exits 0 with per-instance errors in the view
 - `geectl build wait-for-results --deadline-secs <DEADLINE_SECS> <PROJECT>` — Poll the build results until they settle, or the deadline passes; key flags: --package <PACKAGE>, --repository <REPOSITORY>, --arch <ARCH>, --code <CODE>, --multibuild, --last-build
-- `geectl build build-log <PROJECT> [PACKAGE] [REPOSITORY] [ARCH]` — Read the build log for a package; the default read is the last 4 MiB with `truncated` in the payload, like the local log leaf; key flags: --start <START>, --last, --last-succeeded, --multibuild <FLAVOR>, --strip-time
+- `geectl build build-log <PROJECT> [PACKAGE] [REPOSITORY] [ARCH]` — Read the build log for a package; the default read is the last 4 MiB with `truncated` in the payload, like the local log leaf; key flags: --start <START>, --last, --last-succeeded, --multibuild <FLAVOR>, --strip-time, --summarize (renders the verdict over the fetched log — the build, the RPMLINT section, the post-build check findings — with `summary.verdict` in the payload; gate on the verdict, not the exit code)
 - `geectl build build-status <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — Read the build status code for a package.
 - `geectl build job-status <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — Read the running build job for a package, if any.
 - `geectl build rebuild-package <PROJECT> <PACKAGE> <REPOSITORY> <ARCH>` — Rebuild a package: rerun a build without touching the sources.
@@ -415,6 +415,7 @@ geectl --format text remote list-packages openSUSE:Factory
 geectl build results openSUSE:Factory --code failed
 geectl build build-log openSUSE:Factory vim standard x86_64
 geectl build build-log openSUSE:Factory multibuild-pkg standard x86_64 --multibuild flavor1 --strip-time
+geectl build build-log openSUSE:Factory vim standard x86_64 --summarize
 geectl build build-log https://build.opensuse.org/package/live_build_log/openSUSE:Factory/vim/standard/x86_64
 geectl build list-binaries openSUSE:Factory standard x86_64 --package vim
 

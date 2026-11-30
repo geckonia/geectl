@@ -2544,7 +2544,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__build__subcmd__log)
-            opts="-h --start --last --last-succeeded --tail --full --multibuild --strip-time --format --debug --debug-body --live --instance --help"
+            opts="-h --start --last --last-succeeded --tail --full --multibuild --strip-time --summarize --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

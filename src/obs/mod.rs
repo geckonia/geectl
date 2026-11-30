@@ -117,6 +117,7 @@
 
 pub(crate) mod branch;
 pub(crate) mod build;
+pub(crate) mod build_summary;
 pub(crate) mod client;
 pub(crate) mod common;
 pub(crate) mod maintenance;
@@ -155,6 +156,9 @@ pub use self::build::PackageDeps;
 pub use self::build::PreinstallImage;
 pub use self::build::ProvidedBy;
 pub use self::build::ResultsQuery;
+pub use self::build_summary::summarize_build_log;
+pub use self::build_summary::BuildLogSummary;
+pub use self::build_summary::BuildLogVerdict;
 pub use self::client::ObsClient;
 pub(crate) use self::common::action_tag_type;
 pub(crate) use self::common::element_text;

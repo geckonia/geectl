@@ -528,7 +528,7 @@ pub(crate) fn strip_log_timestamps(log: &str) -> String {
 
 /// The text of one line after its `[…] ` prefix, or the line
 /// unchanged when it carries no such prefix.
-fn strip_timestamp_prefix(line: &str) -> &str {
+pub(crate) fn strip_timestamp_prefix(line: &str) -> &str {
     let Some(rest) = line.strip_prefix('[') else {
         return line;
     };

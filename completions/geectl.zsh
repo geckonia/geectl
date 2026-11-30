@@ -1965,6 +1965,7 @@ _arguments "${_arguments_options[@]}" : \
 '--last-succeeded[The last succeeded build'\''s log. Cannot combine with \`--last\`]' \
 '(--start)--full[Read the whole log without the 4 MiB cap. Still subject to the transport body limit\: a log longer than that fails the read. Cannot combine with \`--start\`]' \
 '--strip-time[Strip the leading \`\[timestamp\] \` from each log line]' \
+'(--tail --start)--summarize[Summarize the fetched log instead of printing it\: the verdict over the build, the RPMLINT section, and the post-build check findings. The verdict is data in the payload (\`summary.verdict\`\: green, failed, no-verdict, no-log); the exit code stays 0 whenever the summary was produced — gate on the verdict, not the exit code. Refuses \`--tail\` and \`--start\`\: a summary over an arbitrary window can miss the verdict line itself and misreport the build as never concluded]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
