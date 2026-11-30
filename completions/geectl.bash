@@ -31,6 +31,9 @@ _geectl() {
             geectl,changelog)
                 cmd="geectl__subcmd__changelog"
                 ;;
+            geectl,check)
+                cmd="geectl__subcmd__check"
+                ;;
             geectl,checkout)
                 cmd="geectl__subcmd__checkout"
                 ;;
@@ -322,6 +325,18 @@ _geectl() {
             geectl__subcmd__changelog__subcmd__help,validate)
                 cmd="geectl__subcmd__changelog__subcmd__help__subcmd__validate"
                 ;;
+            geectl__subcmd__check,help)
+                cmd="geectl__subcmd__check__subcmd__help"
+                ;;
+            geectl__subcmd__check,source-binaries)
+                cmd="geectl__subcmd__check__subcmd__source__subcmd__binaries"
+                ;;
+            geectl__subcmd__check__subcmd__help,help)
+                cmd="geectl__subcmd__check__subcmd__help__subcmd__help"
+                ;;
+            geectl__subcmd__check__subcmd__help,source-binaries)
+                cmd="geectl__subcmd__check__subcmd__help__subcmd__source__subcmd__binaries"
+                ;;
             geectl__subcmd__config,help)
                 cmd="geectl__subcmd__config__subcmd__help"
                 ;;
@@ -483,6 +498,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help,changelog)
                 cmd="geectl__subcmd__help__subcmd__changelog"
+                ;;
+            geectl__subcmd__help,check)
+                cmd="geectl__subcmd__help__subcmd__check"
                 ;;
             geectl__subcmd__help,checkout)
                 cmd="geectl__subcmd__help__subcmd__checkout"
@@ -654,6 +672,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help__subcmd__changelog,validate)
                 cmd="geectl__subcmd__help__subcmd__changelog__subcmd__validate"
+                ;;
+            geectl__subcmd__help__subcmd__check,source-binaries)
+                cmd="geectl__subcmd__help__subcmd__check__subcmd__source__subcmd__binaries"
                 ;;
             geectl__subcmd__help__subcmd__config,import-oscrc)
                 cmd="geectl__subcmd__help__subcmd__config__subcmd__import__subcmd__oscrc"
@@ -1766,7 +1787,7 @@ _geectl() {
 
     case "${cmd}" in
         geectl)
-            opts="-h -V --format --debug --debug-body --live --instance --help --version version config remote request branch build local-build maintenance service gitea pull-request person meta changelog checkout checkout-pr update status diff add rm addremove commit pull resolve push prjconf help"
+            opts="-h -V --format --debug --debug-body --live --instance --help --version version config remote request branch build local-build maintenance service gitea pull-request person meta changelog check checkout checkout-pr update status diff add rm addremove commit pull resolve push prjconf help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3533,6 +3554,96 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__check)
+            opts="-h --format --debug --debug-body --live --instance --help source-binaries help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__check__subcmd__help)
+            opts="source-binaries help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__check__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__check__subcmd__help__subcmd__source__subcmd__binaries)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__check__subcmd__source__subcmd__binaries)
+            opts="-h --rpms --all --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --rpms)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__checkout)
             opts="-h --rev --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -4582,7 +4693,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help)
-            opts="version config remote request branch build local-build maintenance service gitea pull-request person meta changelog checkout checkout-pr update status diff add rm addremove commit pull resolve push prjconf help"
+            opts="version config remote request branch build local-build maintenance service gitea pull-request person meta changelog check checkout checkout-pr update status diff add rm addremove commit pull resolve push prjconf help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5128,6 +5239,34 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__changelog__subcmd__validate)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__check)
+            opts="source-binaries"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__check__subcmd__source__subcmd__binaries)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

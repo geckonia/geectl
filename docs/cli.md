@@ -2,7 +2,7 @@
 
 The command reference for the geectl binary: one subcommand per
 operation, grouped under a top-level noun (`remote`, `request`,
-`branch`, `build`, `local-build`, `maintenance`, `service`, `gitea`, `pull-request`, `person`, `meta`, `changelog`, `prjconf`), plus `version`
+`branch`, `build`, `local-build`, `maintenance`, `service`, `gitea`, `pull-request`, `person`, `meta`, `changelog`, `check`, `prjconf`), plus `version`
 and `config`, plus the twelve working-copy leaves (`checkout`, `checkout-pr`, `update`,
 `status`, `diff`, `add`, `rm`, `addremove`, `commit`, `pull`,
 `resolve`, `push`) that operate on the checkout in the current directory.
@@ -148,6 +148,7 @@ directory's `.env` only.
 - `geectl person` — Search for a person: the OBS projects naming the login and the Gitea users matching the keyword, as one operation.
 - `geectl meta` — Set the meta of an OBS project, an OBS package, or a Gitea repository as one operation: the target selects the backend.
 - `geectl changelog` — Validate and generate `.changes` entries in a package directory, pre-file, and print the resolved entry author.
+- `geectl check` — Check a package directory for prebuilt binaries in its sources.
 - `geectl prjconf` — OBS only. Read, validate and clean a project's prjconf.
 - `geectl version` — Print version information as the result payload.
 - `geectl config` — Inspect or initialise the config file.
@@ -368,6 +369,10 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 - `geectl changelog generate [DIR]` — Generate a skeleton `.changes` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball; the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account, then git, and the command refuses when none yields an identity; `--write` prepends the entry into the package's `.changes` file, and the global `--live` counts as `--write`; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --author <AUTHOR>, --message <MESSAGE>, --write
 - `geectl changelog identity [DIR]` — Print the resolved `.changes` entry author in `Name <email>` form, the same value a bare `changelog generate` would write; refuses when no level of the identity chain yields an identity
 
+## `check` — prebuilt-binary scan
+
+- `geectl check source-binaries [DIR]` — Scan a package directory for prebuilt binaries in its sources, inside archives and one level into nested ones. A hit is allowed only when a spec comment names it: `# Source-Binary-Exception: <glob> -- <kind>: <why>`; with `--rpms <DIR>` a payload file of a built RPM that is, or carries verbatim, a prebuilt binary from the sources is SHIPPED, red whatever its exception says, firmware alone excepted. Exits 24 when the verdict is red or unknown; key flags: --rpms <RPMS>, --all
+
 ## Working copy — git working copy
 
 The working-copy leaves operate on the checkout in the current
@@ -468,6 +473,11 @@ geectl meta set --repo pool/systemd --description "New description" --url https:
 geectl changelog validate ~/work/foo
 geectl changelog validate ~/work/foo --target-project openSUSE:Factory --target-package foo
 geectl changelog generate ~/work/foo --author 'Jane Packager <jane@example.com>'
+```
+
+# Prebuilt binaries (local, pre-file)
+geectl check source-binaries ~/work/foo
+geectl check source-binaries ~/work/foo --rpms ~/work/rpms
 ```
 
 Validate a package directory before filing: `changelog validate` exits
