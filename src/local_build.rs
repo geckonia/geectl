@@ -2455,33 +2455,38 @@ impl<'a> LocalBuild<'a> {
                     }
                     return Ok(BuildLock { _file: file });
                 }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
-                {
-                    drop(file);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let holder = fs::read_to_string(&path)
-                        .unwrap_or_default()
-                        .lines()
-                        .next()
-                        .unwrap_or("unknown holder")
-                        .to_string();
-                    return Err(GeectlError::new(
-                        ErrorKind::BuildInProgress,
-                        format!(
-                            "build root {} is locked ({holder}); a build of this package is already running",
-                            root.display()
-                        ),
-                    ));
-                }
                 Err(e) => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InternalError,
-                        format!("cannot lock build root {}: {e}", path.display()),
-                    ));
+                    // On Windows, LockFileEx contention surfaces as
+                    // ERROR_LOCK_VIOLATION (raw 33), which std maps to
+                    // `ErrorKind::Uncategorized` rather than
+                    // `WouldBlock`: the raw code is the contention
+                    // signal there, so a held lock retries and then
+                    // reports BuildInProgress instead of InternalError.
+                    let contended = e.kind() == std::io::ErrorKind::WouldBlock
+                        || (cfg!(windows) && e.raw_os_error() == Some(33));
+                    if contended && std::time::Instant::now() < deadline {
+                        drop(file);
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else if contended {
+                        let holder = fs::read_to_string(&path)
+                            .unwrap_or_default()
+                            .lines()
+                            .next()
+                            .unwrap_or("unknown holder")
+                            .to_string();
+                        return Err(GeectlError::new(
+                            ErrorKind::BuildInProgress,
+                            format!(
+                                "build root {} is locked ({holder}); a build of this package is already running",
+                                root.display()
+                            ),
+                        ));
+                    } else {
+                        return Err(GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("cannot lock build root {}: {e}", path.display()),
+                        ));
+                    }
                 }
             }
         }
@@ -13663,6 +13668,7 @@ exit 0
                 Ok(_) => panic!("second lock acquire should have refused"),
                 Err(e) => e,
             };
+            // Also pins the Windows raw-33 path: a held lock there refuses with BuildInProgress.
             assert_eq!(err.kind(), ErrorKind::BuildInProgress);
             drop(lock);
             // The lock file survives the wipe and is usable again.
