@@ -95,7 +95,10 @@ absent from the list. If the response carries
 At commit time, a link to a different project fails with a structured
 error naming `branch_package` — the agent decides. The failure runs in
 `commit` and in the dry-run plan alike, and names the `branch_package`
-that branches the link target into this project and package. The staged
+that branches the link target into this project and package. A branch
+link is the exception: a `_link` whose `<patches>` carry a `<branch/>`
+entry already is the branch of its target in this project, so commit
+accepts it instead of refusing. The staged
 diff is derived with `--no-renames`, so a rename is a delete-plus-add:
 the old path is absent from the file list and the server deletes it.
 
