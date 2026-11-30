@@ -220,13 +220,25 @@ pub(crate) fn normalize_date(value: &str) -> Option<String> {
             }
             let offset = &value[at..];
             let sign = if offset.starts_with('-') { -1 } else { 1 };
-            let mut parts = offset[1..].split(':');
-            let hours: i64 = parts.next()?.parse().ok()?;
-            let minutes: i64 = parts.next()?.parse().ok()?;
-            if parts.next().is_some() || offset[1..].len() != 5 {
+            let digits: Vec<&str> = offset[1..].split(':').collect();
+            if !(2..=3).contains(&digits.len())
+                || digits
+                    .iter()
+                    .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+            {
                 return None;
             }
-            (&value[..at], sign * (hours * 3600 + minutes * 60))
+            let hours: i64 = digits[0].parse().ok()?;
+            let minutes: i64 = digits[1].parse().ok()?;
+            let seconds: i64 = if digits.len() == 3 {
+                digits[2].parse().ok()?
+            } else {
+                0
+            };
+            if hours > 23 || minutes > 59 || seconds > 59 {
+                return None;
+            }
+            (&value[..at], sign * (hours * 3600 + minutes * 60 + seconds))
         }
     };
     let (date_time, _) = match head.split_once('.') {
@@ -267,6 +279,22 @@ pub(crate) fn normalize_date(value: &str) -> Option<String> {
         || minute > 59
         || second > 59
     {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    if day > max_day {
         return None;
     }
     let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
@@ -1170,6 +1198,20 @@ mod tests {
         assert_eq!(normalize_date("not a date"), None);
         assert_eq!(normalize_date("2026-01-02"), None);
         assert_eq!(normalize_date("2026-13-02T03:04:05Z"), None);
+        // The day must exist in its month: 2026 is no leap year.
+        assert_eq!(normalize_date("2026-04-31T03:04:05Z"), None);
+        assert_eq!(normalize_date("2026-02-29T03:04:05Z"), None);
+        assert_eq!(
+            normalize_date("2024-02-29T03:04:05Z"),
+            Some("2024-02-29T03:04:05+00:00".to_string())
+        );
+        // The offset itself must be a real one; seconds are accepted.
+        assert_eq!(normalize_date("2026-01-02T03:04:05+25:00"), None);
+        assert_eq!(normalize_date("2026-01-02T03:04:05+02:99"), None);
+        assert_eq!(
+            normalize_date("2026-01-02T03:04:05+02:00:30"),
+            Some("2026-01-02T01:03:35+00:00".to_string())
+        );
     }
 
     #[test]
