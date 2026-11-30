@@ -11,8 +11,10 @@ use super::RepositoryDownload;
 use super::WipeBinariesOptions;
 use super::WipeCode;
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
+use crate::debug::strip_terminal_controls_marked;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::http::HttpClient;
 use crate::obs_name::valid_obs_name;
 use crate::text::decode_mixed_utf8;
 use crate::url::build_url;
@@ -25,6 +27,7 @@ use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
 use crate::xml::XmlDoc;
+use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -3116,6 +3119,446 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// Judge one package's build verdict over the judged scope:
+    /// the plain build and each multibuild flavour on Tumbleweed
+    /// and Leap 16 by default, x86_64 and aarch64. GREEN needs a
+    /// green build from the current sources and no red that is
+    /// this change's failure. A red the link origin already has
+    /// is pre-existing, never this change's failure. Polls while
+    /// the verdict is PENDING until the deadline; a deadline of
+    /// zero judges once and returns the outcome even when it is
+    /// PENDING. With the event bus, a server-sent event feed
+    /// wakes the loop between polls; a lost feed is just a poll.
+    pub fn build_verdict(
+        &self,
+        project: &str,
+        package: &str,
+        scope: &VerdictScope,
+        deadline_secs: u64,
+        event_bus: bool,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if !valid_obs_name(package) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {package:?}"),
+            ));
+        }
+        let deadline = std::time::Duration::from_secs(deadline_secs);
+        let start = std::time::Instant::now();
+        let mut feed = None;
+        let mut feed_opens = 0u32;
+        let mut feed_drops = 0u32;
+        let mut feed_open_failed = false;
+        loop {
+            let outcome = self.check_verdict(project, package, scope)?;
+            if outcome.verdict != BuildVerdict::Pending || deadline_secs == 0 {
+                return Ok(outcome);
+            }
+            if start.elapsed() >= deadline {
+                return Err(GeectlError::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "build verdict for {project}/{package} still pending after {deadline:?}"
+                    ),
+                ));
+            }
+            let mut remaining = deadline.saturating_sub(start.elapsed());
+            // The feed opens only once the verdict is PENDING and
+            // the wait is real: a judge-once call never opens a
+            // stream it never uses, and the open never delays the
+            // first judgement. A failed open is not retried — a
+            // stalled or refusing event bus must not serialize
+            // the verdict into repeated opens; the wait polls
+            // instead. A lost stream re-opens while losses stay
+            // under EVENT_BUS_DROPS.
+            if feed.is_none()
+                && event_bus
+                && !remaining.is_zero()
+                && !feed_open_failed
+                && (feed_opens == 0 || (feed_drops > 0 && feed_drops < EVENT_BUS_DROPS))
+            {
+                feed_opens += 1;
+                feed = VerdictFeed::start(self.http, project, package, scope, remaining);
+                if feed.is_none() {
+                    feed_open_failed = true;
+                }
+                // The open consumed part of the deadline: size the
+                // wait below from what is left, not from before it.
+                remaining = deadline.saturating_sub(start.elapsed());
+            }
+            let plain = std::cmp::min(std::time::Duration::from_secs(2), remaining);
+            let mut lost = false;
+            match feed.as_ref() {
+                Some(feed) => {
+                    let backstop = std::cmp::min(
+                        std::time::Duration::from_secs(EVENT_BUS_BACKSTOP_SECS),
+                        remaining,
+                    );
+                    match feed.recv_timeout(backstop) {
+                        Ok(VerdictWake::Event) => {
+                            // Coalesce for the gap, then recheck.
+                            std::thread::sleep(std::cmp::min(
+                                std::time::Duration::from_secs(EVENT_BUS_GAP_SECS),
+                                deadline.saturating_sub(start.elapsed()),
+                            ));
+                        }
+                        Ok(VerdictWake::Lost)
+                        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            // Feed gone: drop it — the next round
+                            // re-opens while losses stay under
+                            // EVENT_BUS_DROPS — and keep the plain
+                            // 2 s cadence, re-capped against the
+                            // remaining time so the wait never
+                            // overshoots the deadline.
+                            lost = true;
+                            std::thread::sleep(std::cmp::min(
+                                std::time::Duration::from_secs(2),
+                                deadline.saturating_sub(start.elapsed()),
+                            ));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                None => std::thread::sleep(plain),
+            }
+            if lost {
+                feed_drops += 1;
+                feed = None;
+            }
+        }
+    }
+
+    /// One judgement of the verdict: read the build results, the
+    /// link origin when the scope compares against it, the current
+    /// sources and the last jobs when the verdict needs them. Never
+    /// polls: the caller loops while the outcome is PENDING.
+    fn check_verdict(
+        &self,
+        project: &str,
+        package: &str,
+        scope: &VerdictScope,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        let mut query = ResultsQuery {
+            package: Some(package.to_string()),
+            multibuild: true,
+            ..Default::default()
+        };
+        if let Some(repo) = &scope.repo {
+            query.repositories = vec![repo.clone()];
+        }
+        if let Some(arch) = &scope.arch {
+            query.arches = vec![arch.clone()];
+        }
+        let results = self.results(project, &query)?;
+        let (cells, not_judged, dirty_repo) = verdict_cells(&results, package, scope, project);
+        let who = format!("{project}/{package}");
+        if cells.is_empty() {
+            if dirty_repo {
+                return Ok(VerdictOutcome::pending_message(
+                    &who,
+                    "no status yet (repository dirty)",
+                    not_judged,
+                ));
+            }
+            if !not_judged.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    out_of_scope_message(&who),
+                ));
+            }
+            return Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("no build results for {who}{}", no_rows_where(scope)),
+            ));
+        }
+        // The link origin, when the scope compares against it: only
+        // when a judged cell is dirty or not green and not skipped —
+        // a clean green matrix needs no origin.
+        let scoped = scope.scoped();
+        let origin_fetched = scoped
+            && cells.iter().any(|cell| {
+                cell.dirty || (!is_green_code(&cell.code) && !is_skip_code(&cell.code))
+            });
+        let origin = if origin_fetched {
+            self.link_target(project, package)?
+        } else {
+            None
+        };
+        let origin_codes = match &origin {
+            Some((origin_project, origin_package)) => {
+                let origin_query = ResultsQuery {
+                    package: Some(origin_package.clone()),
+                    multibuild: true,
+                    ..Default::default()
+                };
+                let origin_results = self.results(origin_project, &origin_query)?;
+                origin_result_codes(&origin_results, origin_package)
+            }
+            None => HashMap::new(),
+        };
+        let classification = classify_verdict_cells(
+            cells,
+            not_judged,
+            &origin_codes,
+            origin.as_ref().map(|(project, _)| project.as_str()),
+        );
+        if !classification.red.is_empty() {
+            return Ok(VerdictOutcome::failed(
+                &who,
+                classification.red,
+                pending_pairs(&classification.pending),
+                classification.pre_existing,
+                classification.not_judged,
+            ));
+        }
+        if classification.failed.is_empty()
+            && classification.ok.is_empty()
+            && classification.pending.is_empty()
+            && classification.pre_existing.is_empty()
+        {
+            // Nothing to judge: every judged cell is skipped.
+            if scoped {
+                return Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    out_of_scope_message(&who),
+                ));
+            }
+            return Ok(VerdictOutcome::failed_message(
+                &who,
+                "nothing to build, all excluded or disabled",
+                classification.not_judged,
+            ));
+        }
+        // The current sources, and the last job per judged cell that
+        // needs currency. A source service still running holds the
+        // verdict at PENDING until it finishes.
+        let read = match self.read_verdict_sources(project, package, &origin, origin_fetched) {
+            Ok(read) => read,
+            Err(VerdictSourcesError::ServiceRunning) => {
+                return Ok(VerdictOutcome::pending_message(
+                    &who,
+                    "the source service is still running",
+                    classification.not_judged,
+                ));
+            }
+            Err(VerdictSourcesError::Lookup(message)) => {
+                return Err(GeectlError::new(ErrorKind::NotFound, message));
+            }
+            Err(VerdictSourcesError::Failed(err)) => return Err(err),
+        };
+        let who = read.sources.who(&who);
+        // Job currency for the cells that need it: a `failed` cell
+        // with no recorded job is red at once (or pre-existing); an
+        // `ok` cell with no recorded job is undecidable.
+        let mut failed = Vec::new();
+        for cell in classification.failed {
+            let jobs = self.job_history(
+                project,
+                &cell.repository,
+                &cell.arch,
+                Some(&format!("{package}{}", cell.flavor)),
+                Some(1),
+                None,
+            )?;
+            let currency = match jobs.first() {
+                None => None,
+                Some(job) => match JobCurrency::from_job(job, &read.sources) {
+                    Some(currency) => Some(currency),
+                    None => {
+                        return Err(GeectlError::new(
+                            ErrorKind::NotFound,
+                            format!(
+                                "cannot tell whether the last build job for {} built the current sources",
+                                cell.label()
+                            ),
+                        ));
+                    }
+                },
+            };
+            failed.push((cell, currency));
+        }
+        let mut ok = Vec::new();
+        for cell in classification.ok {
+            let jobs = self.job_history(
+                project,
+                &cell.repository,
+                &cell.arch,
+                Some(&format!("{package}{}", cell.flavor)),
+                Some(1),
+                None,
+            )?;
+            let Some(job) = jobs.first() else {
+                return Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "no build job recorded for {}: its sources are unknown",
+                        cell.label()
+                    ),
+                ));
+            };
+            let Some(currency) = JobCurrency::from_job(job, &read.sources) else {
+                return Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "cannot tell whether the last build job for {} built the current sources",
+                        cell.label()
+                    ),
+                ));
+            };
+            ok.push((cell, currency));
+        }
+        // The last finished job per waited repository, for the
+        // QUEUED-STUCK check: only when no judged build is green
+        // from the current sources and every pending cell is
+        // `scheduled`. (An older-sourced `failed` or `ok` cell can
+        // still turn the verdict PENDING instead; the reads are
+        // wasted then, not wrong.)
+        let mut last_job_ends: HashMap<(String, String), u64> = HashMap::new();
+        let no_current_green = ok.iter().all(|(_, currency)| !currency.current);
+        let all_scheduled = !classification.pending.is_empty()
+            && classification
+                .pending
+                .iter()
+                .all(|pending| pending.state == "scheduled");
+        if no_current_green && all_scheduled {
+            let mut waits: Vec<(String, String)> = classification
+                .pending
+                .iter()
+                .map(|pending| (pending.repository.clone(), pending.arch.clone()))
+                .collect();
+            waits.sort();
+            waits.dedup();
+            for (repository, arch) in waits {
+                let jobs = self.job_history(project, &repository, &arch, None, Some(1), None)?;
+                last_job_ends.insert(
+                    (repository, arch),
+                    jobs.first().and_then(|job| job.endtime).unwrap_or(0),
+                );
+            }
+        }
+        finish_verdict(VerdictFinish {
+            red: classification.red,
+            failed,
+            ok,
+            pending: classification.pending,
+            pre_existing: classification.pre_existing,
+            not_judged: classification.not_judged,
+            origin_codes,
+            origin: origin.map(|(project, _)| project),
+            who,
+            last_commit: read.last_commit,
+            last_job_ends,
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+        })
+    }
+
+    /// The current sources for one verdict judgement: what the
+    /// judged jobs must have built, and the last commit time for
+    /// the QUEUED-STUCK check. A source service still running is
+    /// `ServiceRunning`, never an error: the verdict waits.
+    fn read_verdict_sources(
+        &self,
+        project: &str,
+        package: &str,
+        origin: &Option<(String, String)>,
+        origin_fetched: bool,
+    ) -> Result<VerdictSourcesRead, VerdictSourcesError> {
+        let entries = self
+            .package_log(project, package, None, Some(1))
+            .map_err(|err| VerdictSourcesError::from_read(&err))?;
+        let Some(entry) = entries.first() else {
+            return Err(VerdictSourcesError::Lookup(format!(
+                "no srcmd5 in the {project}/{package} package log"
+            )));
+        };
+        let last_commit = entry.time;
+        let Some(srcmd5) = entry.srcmd5.clone() else {
+            return Err(VerdictSourcesError::Lookup(format!(
+                "no srcmd5 in the {project}/{package} package log"
+            )));
+        };
+        // Linked-ness is resolved here when the gated origin
+        // fetch did not run: an all-green matrix never fetches the
+        // origin, but a linked package's jobs build the expanded
+        // sources, so a plain comparison would read every green
+        // cell as older. When the gated fetch ran, its answer
+        // stands — the directory is not read twice.
+        let origin = if origin_fetched {
+            origin.clone()
+        } else {
+            self.link_target(project, package)
+                .map_err(|err| VerdictSourcesError::from_read(&err))?
+        };
+        match origin {
+            None => Ok(VerdictSourcesRead {
+                sources: VerdictSources::Plain { srcmd5 },
+                last_commit,
+            }),
+            Some((ref origin_project, ref origin_package)) => {
+                let bound = self.linked_sources_bound(
+                    project,
+                    package,
+                    origin_project,
+                    origin_package,
+                    last_commit,
+                )?;
+                Ok(VerdictSourcesRead {
+                    sources: VerdictSources::Linked { bound },
+                    last_commit,
+                })
+            }
+        }
+    }
+
+    /// The currency bound for a linked package: the newest commit
+    /// time the expanded sources can depend on. A pinned link
+    /// (`rev` in `_link`) is bound by the link's own last commit;
+    /// an unpinned link by the newest of the link and its target.
+    /// None when that cannot be told (no commit time on either
+    /// side).
+    fn linked_sources_bound(
+        &self,
+        project: &str,
+        package: &str,
+        origin_project: &str,
+        origin_package: &str,
+        link_commit: Option<u64>,
+    ) -> Result<Option<u64>, VerdictSourcesError> {
+        // A failed or unparsable `_link` is unpinned: the link
+        // follows its target, so the bound is the newest of the
+        // link and the target commit times. A zero time is no time
+        // at all, and the bound is None only when neither side has
+        // one.
+        let pinned = self
+            .cat(project, package, "_link", None)
+            .ok()
+            .and_then(|link| XmlDoc::parse(&link).ok())
+            .and_then(|doc| doc.root_attr("rev"))
+            .is_some_and(|rev| !rev.is_empty());
+        if pinned {
+            return Ok(link_commit.filter(|time| *time != 0));
+        }
+        let target_entries = self
+            .package_log(origin_project, origin_package, None, Some(1))
+            .map_err(|err| VerdictSourcesError::from_read(&err))?;
+        let target_commit = target_entries.first().and_then(|entry| entry.time);
+        Ok(match (link_commit, target_commit) {
+            (Some(link), Some(target)) => Some(link.max(target)).filter(|time| *time != 0),
+            (Some(link), None) => Some(link).filter(|time| *time != 0),
+            (None, Some(target)) => Some(target).filter(|time| *time != 0),
+            (None, None) => None,
+        })
+    }
+
     /// Validate the coordinates of a build read (project, package,
     /// repository, architecture): each must be a valid OBS name, so a
     /// `/`, `?`, or quote can never rewrite the URL. The package is
@@ -4222,6 +4665,1195 @@ pub fn results_across_instances(
         .collect()
 }
 
+/// The judged build verdict for one package: the answer to "is
+/// this change's build green", over the repositories and
+/// architectures the gate judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildVerdict {
+    /// One judged build is green from the current sources.
+    Green,
+    /// A judged red is this change's failure.
+    Failed,
+    /// Still building, or nothing green yet from the current sources.
+    Pending,
+    /// Nothing green, only `scheduled` cells left, 30+ minutes since
+    /// the last commit and since each repository's last finished job.
+    QueuedStuck,
+    /// Nothing green, only `blocked` cells left, blocked in the link
+    /// origin too.
+    BlockedUpstream,
+}
+
+impl BuildVerdict {
+    /// The verdict code, as the payload and the text line carry it.
+    pub fn code(self) -> &'static str {
+        match self {
+            BuildVerdict::Green => "GREEN",
+            BuildVerdict::Failed => "FAILED",
+            BuildVerdict::Pending => "PENDING",
+            BuildVerdict::QueuedStuck => "QUEUED-STUCK",
+            BuildVerdict::BlockedUpstream => "BLOCKED-UPSTREAM",
+        }
+    }
+}
+
+/// Which repository/architecture cells the verdict judges. The
+/// default scope is the gate's: a Tumbleweed/Factory repository or
+/// a Leap 16 repository, on x86_64 or aarch64. `--repos`/`--arches`
+/// widen it with a regex; `--all` takes every cell; `--repo`/
+/// `--arch` judge one cell only, unscoped (no link-origin
+/// comparison).
+#[derive(Debug, Clone)]
+pub struct VerdictScope {
+    /// Widen the judged repositories with this regex.
+    pub repos: Option<Regex>,
+    /// Widen the judged architectures with this regex.
+    pub arches: Option<Regex>,
+    /// Judge every repository/architecture cell, unscoped.
+    pub all: bool,
+    /// Judge only this repository, unscoped.
+    pub repo: Option<String>,
+    /// Judge only this architecture, unscoped.
+    pub arch: Option<String>,
+    /// Judge Leap 16 repositories: false when the submit target is
+    /// openSUSE:Factory, whose gate never needs Leap green.
+    pub leap: bool,
+}
+
+impl Default for VerdictScope {
+    fn default() -> Self {
+        VerdictScope {
+            repos: None,
+            arches: None,
+            all: false,
+            repo: None,
+            arch: None,
+            leap: true,
+        }
+    }
+}
+
+impl VerdictScope {
+    /// Whether the verdict compares against the link origin: only
+    /// the default scope does. A single cell, or every cell, is
+    /// judged on its own codes.
+    pub fn scoped(&self) -> bool {
+        !self.all && self.repo.is_none() && self.arch.is_none()
+    }
+
+    /// Whether this repository/architecture cell is judged.
+    pub fn judged(&self, project: &str, repository: &str, arch: &str) -> bool {
+        if let Some(repo) = &self.repo {
+            if repo != repository {
+                return false;
+            }
+        }
+        if let Some(arch_only) = &self.arch {
+            if arch_only != arch {
+                return false;
+            }
+        }
+        if self.all || self.repo.is_some() || self.arch.is_some() {
+            return true;
+        }
+        let wanted = is_factory_repo(project, repository)
+            || (self.leap && is_leap16_repo(repository))
+            || self
+                .repos
+                .as_ref()
+                .is_some_and(|re| re.is_match(repository));
+        wanted
+            && (matches!(arch, "x86_64" | "aarch64")
+                || self.arches.as_ref().is_some_and(|re| re.is_match(arch)))
+    }
+}
+
+/// Whether `repository` of `project` is a Tumbleweed/Factory
+/// repository: `openSUSE_Factory`, `openSUSE_Factory_<word>`,
+/// `openSUSE_Tumbleweed`, or `standard` in openSUSE:Factory.
+fn is_factory_repo(project: &str, repository: &str) -> bool {
+    if repository == "openSUSE_Tumbleweed" || repository == "openSUSE_Factory" {
+        return true;
+    }
+    if let Some(rest) = repository.strip_prefix("openSUSE_Factory_") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    repository == "standard"
+        && (project == "openSUSE:Factory" || project.starts_with("openSUSE:Factory:"))
+}
+
+/// Whether `repository` is a Leap 16 repository: `16.N` or
+/// `openSUSE_Leap_16.N`.
+fn is_leap16_repo(repository: &str) -> bool {
+    let rest = repository
+        .strip_prefix("openSUSE_Leap_")
+        .unwrap_or(repository);
+    let Some(digits) = rest.strip_prefix("16.") else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// One judged cell's build code, as the verdict judge reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerdictCell {
+    repository: String,
+    arch: String,
+    /// The multibuild flavor suffix after the package name
+    /// (`:test`, or empty for the plain package).
+    flavor: String,
+    code: String,
+    dirty: bool,
+    details: Option<String>,
+}
+
+impl VerdictCell {
+    /// The cell's label: `repository/arch`, plus the flavor suffix.
+    fn label(&self) -> String {
+        format!("{}/{}{}", self.repository, self.arch, self.flavor)
+    }
+}
+
+/// One cell still in flight: its state (`scheduled`, `building`,
+/// `dirty`, `built from older sources`), its label, and the
+/// coordinates the QUEUED-STUCK and BLOCKED-UPSTREAM checks need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerdictPending {
+    state: String,
+    label: String,
+    /// The older-source reason (`failed on <srcmd5>`), for the
+    /// verdict line; empty for cells still in flight.
+    detail: String,
+    repository: String,
+    arch: String,
+    flavor: String,
+}
+
+/// The pending cells as (state, label, detail) triples for the
+/// outcome and its line.
+fn pending_pairs(pending: &[VerdictPending]) -> Vec<(String, String, String)> {
+    pending
+        .iter()
+        .map(|cell| (cell.state.clone(), cell.label.clone(), cell.detail.clone()))
+        .collect()
+}
+
+/// The verdict judge's answer: the verdict, its human line, and
+/// the classified cells the payload carries. The red and
+/// pre-existing entries are (code, label, detail); the pending
+/// entries are (state, label, detail); the not-judged entries are
+/// (code, label).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerdictOutcome {
+    pub verdict: BuildVerdict,
+    /// The human line, e.g. `GREEN — project/package: succeeded: ...`.
+    pub line: String,
+    /// Labels green from the current sources (`repo/arch[:flavor]`).
+    pub green: Vec<String>,
+    /// (code, label, detail) reds that are this change's failure.
+    pub red: Vec<(String, String, String)>,
+    /// (state, label, detail) cells still in flight, or built from older sources.
+    pub pending: Vec<(String, String, String)>,
+    /// (code, label, detail) reds the link origin has too.
+    pub pre_existing: Vec<(String, String, String)>,
+    /// (code, label) rows outside the judged scope, plus rows the
+    /// origin does not build.
+    pub not_judged: Vec<(String, String)>,
+}
+
+impl VerdictOutcome {
+    fn pre_note(pre_existing: &[(String, String, String)]) -> String {
+        if pre_existing.is_empty() {
+            String::new()
+        } else {
+            format!("; PRE-EXISTING: {}", summarize(pre_existing, 4))
+        }
+    }
+
+    fn notes(not_judged: &[(String, String)]) -> String {
+        if not_judged.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (not judged: {})",
+                summarize(
+                    &not_judged
+                        .iter()
+                        .map(|(code, label)| (code.clone(), label.clone(), String::new()))
+                        .collect::<Vec<_>>(),
+                    3,
+                )
+            )
+        }
+    }
+
+    /// A FAILED verdict over this change's reds, with the
+    /// pre-existing note.
+    pub fn failed(
+        who: &str,
+        red: Vec<(String, String, String)>,
+        pending: Vec<(String, String, String)>,
+        pre_existing: Vec<(String, String, String)>,
+        not_judged: Vec<(String, String)>,
+    ) -> Self {
+        let line = format!(
+            "FAILED — {who}: {}{}{}",
+            summarize(&red, 4),
+            Self::pre_note(&pre_existing),
+            Self::notes(&not_judged),
+        );
+        VerdictOutcome {
+            verdict: BuildVerdict::Failed,
+            line,
+            green: Vec::new(),
+            red,
+            pending,
+            pre_existing,
+            not_judged,
+        }
+    }
+
+    /// A FAILED verdict with a custom line (nothing to build).
+    pub fn failed_message(who: &str, message: &str, not_judged: Vec<(String, String)>) -> Self {
+        let line = format!("FAILED — {who}: {message}{}", Self::notes(&not_judged));
+        VerdictOutcome {
+            verdict: BuildVerdict::Failed,
+            line,
+            green: Vec::new(),
+            red: Vec::new(),
+            pending: Vec::new(),
+            pre_existing: Vec::new(),
+            not_judged,
+        }
+    }
+
+    /// A GREEN verdict: one judged build green from the current
+    /// sources, naming the still-building remainder, the
+    /// older-source pending, and the pre-existing note.
+    pub fn green(
+        who: &str,
+        green: Vec<String>,
+        pending: Vec<(String, String, String)>,
+        pre_existing: Vec<(String, String, String)>,
+        not_judged: Vec<(String, String)>,
+    ) -> Self {
+        let green_items: Vec<(String, String, String)> = green
+            .iter()
+            .map(|label| ("succeeded".to_string(), label.clone(), String::new()))
+            .collect();
+        let still: Vec<(String, String, String)> = pending
+            .iter()
+            .filter(|(state, _, _)| state != "built from older sources")
+            .cloned()
+            .collect();
+        let old: Vec<(String, String, String)> = pending
+            .iter()
+            .filter(|(state, _, _)| state == "built from older sources")
+            .cloned()
+            .collect();
+        let mut rest = String::new();
+        if !still.is_empty() {
+            rest.push_str(&format!("; still building: {}", summarize(&still, 4)));
+        }
+        if !old.is_empty() {
+            rest.push_str(&format!("; {}", summarize(&old, 4)));
+        }
+        let line = format!(
+            "GREEN — {who}: {}{}{}{}",
+            summarize(&green_items, 8),
+            rest,
+            Self::pre_note(&pre_existing),
+            Self::notes(&not_judged),
+        );
+        VerdictOutcome {
+            verdict: BuildVerdict::Green,
+            line,
+            green,
+            red: Vec::new(),
+            pending,
+            pre_existing,
+            not_judged,
+        }
+    }
+
+    /// A PENDING verdict over the cells still in flight, with the
+    /// pre-existing note; when only pre-existing reds are left the
+    /// line names them instead.
+    pub fn pending(
+        who: &str,
+        pending: Vec<(String, String, String)>,
+        pre_existing: Vec<(String, String, String)>,
+        not_judged: Vec<(String, String)>,
+    ) -> Self {
+        let line = if pending.is_empty() {
+            format!(
+                "PENDING — {who}: PRE-EXISTING: {}{}",
+                summarize(&pre_existing, 4),
+                Self::notes(&not_judged)
+            )
+        } else {
+            format!(
+                "PENDING — {who}: {}{}{}",
+                summarize(&pending, 4),
+                Self::pre_note(&pre_existing),
+                Self::notes(&not_judged),
+            )
+        };
+        VerdictOutcome {
+            verdict: BuildVerdict::Pending,
+            line,
+            green: Vec::new(),
+            red: Vec::new(),
+            pending,
+            pre_existing,
+            not_judged,
+        }
+    }
+
+    /// A PENDING verdict with a custom line (no status yet, or the
+    /// source service still running).
+    pub fn pending_message(who: &str, message: &str, not_judged: Vec<(String, String)>) -> Self {
+        let line = format!("PENDING — {who}: {message}{}", Self::notes(&not_judged));
+        VerdictOutcome {
+            verdict: BuildVerdict::Pending,
+            line,
+            green: Vec::new(),
+            red: Vec::new(),
+            pending: Vec::new(),
+            pre_existing: Vec::new(),
+            not_judged,
+        }
+    }
+
+    /// A QUEUED-STUCK verdict: only `scheduled` cells left, 30+
+    /// minutes with no commit or finished job there.
+    pub fn queued_stuck(
+        who: &str,
+        pending: Vec<(String, String, String)>,
+        minutes: u64,
+        pre_existing: Vec<(String, String, String)>,
+        not_judged: Vec<(String, String)>,
+    ) -> Self {
+        let line = format!(
+            "QUEUED-STUCK — {who}: {} for {minutes} min with no commit or finished job there{}; not green: report it and check back later{}",
+            summarize(&pending, 4),
+            Self::pre_note(&pre_existing),
+            Self::notes(&not_judged),
+        );
+        VerdictOutcome {
+            verdict: BuildVerdict::QueuedStuck,
+            line,
+            green: Vec::new(),
+            red: Vec::new(),
+            pending,
+            pre_existing,
+            not_judged,
+        }
+    }
+
+    /// A BLOCKED-UPSTREAM verdict: every pending cell is `blocked`,
+    /// blocked in the link origin too.
+    pub fn blocked_upstream(
+        who: &str,
+        pending: Vec<(String, String, String)>,
+        origin: &str,
+        pre_existing: Vec<(String, String, String)>,
+        not_judged: Vec<(String, String)>,
+    ) -> Self {
+        let line = format!(
+            "BLOCKED-UPSTREAM — {who}: {}{}, blocked in {origin} too; not green: a dependency rebuild outside this change, report it and check back later{}",
+            summarize(&pending, 4),
+            Self::pre_note(&pre_existing),
+            Self::notes(&not_judged),
+        );
+        VerdictOutcome {
+            verdict: BuildVerdict::BlockedUpstream,
+            line,
+            green: Vec::new(),
+            red: Vec::new(),
+            pending,
+            pre_existing,
+            not_judged,
+        }
+    }
+}
+
+/// A build code that counts as green.
+fn is_green_code(code: &str) -> bool {
+    code == "succeeded"
+}
+
+/// A build code the verdict skips: the cell does not build.
+fn is_skip_code(code: &str) -> bool {
+    matches!(code, "disabled" | "excluded")
+}
+
+/// A build code the verdict treats as red outright.
+fn is_red_code(code: &str) -> bool {
+    matches!(code, "unresolvable" | "broken")
+}
+
+/// A build code that is still in flight. The package codes use
+/// `scheduled`; the repository-level `scheduling` in
+/// [`WAITING_BUILD_CODES`] is not a package code.
+fn is_pending_code(code: &str) -> bool {
+    matches!(
+        code,
+        "scheduled" | "building" | "blocked" | "finished" | "signing" | "dispatching"
+    )
+}
+
+/// A build code that counts as pre-existing when the link origin
+/// has it too: a red the change did not introduce.
+fn is_pre_code(code: &str) -> bool {
+    matches!(code, "failed" | "unresolvable" | "broken")
+}
+
+/// The server detail text for a red cell, clipped to 79
+/// characters plus an ellipsis and stripped of terminal
+/// controls, with whitespace runs collapsed, for the verdict
+/// line. A truncated detail reads as truncated.
+fn clip_detail(details: Option<&str>) -> String {
+    let Some(details) = details else {
+        return String::new();
+    };
+    let clean = strip_terminal_controls_marked(details);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 80 {
+        format!("{}…", collapsed.chars().take(79).collect::<String>())
+    } else {
+        collapsed
+    }
+}
+
+/// The out-of-scope lookup error: no judged repo/arch builds the
+/// package. Names the scope and how to widen it.
+fn out_of_scope_message(who: &str) -> String {
+    format!(
+        "no repo/arch of {who} in scope builds it (Tumbleweed, or Leap 16 unless --target is openSUSE:Factory or a Factory staging target, on x86_64 or aarch64): --repos/--arches REGEX widen it, --all takes every one"
+    )
+}
+
+/// The no-results suffix naming the narrowed repo/arch, if any.
+fn no_rows_where(scope: &VerdictScope) -> String {
+    match (&scope.repo, &scope.arch) {
+        (None, None) => String::new(),
+        (repo, arch) => format!(
+            " on {}/{}",
+            repo.as_deref().unwrap_or("*"),
+            arch.as_deref().unwrap_or("*")
+        ),
+    }
+}
+
+/// The judged cells, the rows outside the judged scope, and
+/// whether any judged cell's repository is dirty: extracted from
+/// one build-results read. A row whose code is `disabled` or
+/// `excluded` is a judged cell that builds nothing: it is kept
+/// so the nothing-to-build verdict can tell it from no results
+/// at all, and it is never noted as not judged. The package
+/// matches itself and its multibuild flavors (`pkg:test`).
+fn verdict_cells(
+    results: &BuildResults,
+    package: &str,
+    scope: &VerdictScope,
+    project: &str,
+) -> (Vec<VerdictCell>, Vec<(String, String)>, bool) {
+    let mut cells = Vec::new();
+    let mut not_judged = Vec::new();
+    let mut dirty_repo = false;
+    for result in &results.results {
+        let inside = scope.judged(project, &result.repository, &result.arch);
+        if result.dirty && inside {
+            dirty_repo = true;
+        }
+        for status in &result.statuses {
+            if status.package != package && !status.package.starts_with(&format!("{package}:")) {
+                continue;
+            }
+            let flavor = status.package[package.len()..].to_string();
+            if inside {
+                cells.push(VerdictCell {
+                    repository: result.repository.clone(),
+                    arch: result.arch.clone(),
+                    flavor,
+                    code: status.code.clone(),
+                    dirty: result.dirty,
+                    details: status.details.clone(),
+                });
+            } else if !is_skip_code(&status.code) {
+                not_judged.push((
+                    status.code.clone(),
+                    format!("{}/{}{}", result.repository, result.arch, flavor),
+                ));
+            }
+        }
+    }
+    (cells, not_judged, dirty_repo)
+}
+
+/// The link origin's build codes per (repository, architecture,
+/// flavor), for the pre-existing and not-judged checks.
+fn origin_result_codes(
+    results: &BuildResults,
+    package: &str,
+) -> HashMap<(String, String, String), String> {
+    let mut codes = HashMap::new();
+    for result in &results.results {
+        for status in &result.statuses {
+            if status.package != package && !status.package.starts_with(&format!("{package}:")) {
+                continue;
+            }
+            let flavor = status.package[package.len()..].to_string();
+            codes.insert(
+                (result.repository.clone(), result.arch.clone(), flavor),
+                status.code.clone(),
+            );
+        }
+    }
+    codes
+}
+
+/// The classified judged cells: reds this change introduced,
+/// `failed` and `succeeded` cells awaiting job currency, cells
+/// still in flight, reds the link origin has too, and rows outside
+/// the judged scope. A red the origin has too is pre-existing,
+/// never this change's failure. A judged cell the origin marks
+/// `disabled` is not judged: the origin does not build it.
+struct VerdictClassification {
+    /// (code, label, detail) reds that are this change's failure.
+    red: Vec<(String, String, String)>,
+    /// `failed` cells, awaiting job currency.
+    failed: Vec<VerdictCell>,
+    /// `succeeded` cells, awaiting job currency.
+    ok: Vec<VerdictCell>,
+    /// Cells still in flight.
+    pending: Vec<VerdictPending>,
+    /// (code, label, detail) reds the link origin has too.
+    pre_existing: Vec<(String, String, String)>,
+    /// (code, label) rows outside the judged scope, plus rows the
+    /// origin does not build.
+    not_judged: Vec<(String, String)>,
+}
+
+fn classify_verdict_cells(
+    cells: Vec<VerdictCell>,
+    not_judged: Vec<(String, String)>,
+    origin_codes: &HashMap<(String, String, String), String>,
+    origin: Option<&str>,
+) -> VerdictClassification {
+    let mut classification = VerdictClassification {
+        red: Vec::new(),
+        failed: Vec::new(),
+        ok: Vec::new(),
+        pending: Vec::new(),
+        pre_existing: Vec::new(),
+        not_judged,
+    };
+    for cell in cells {
+        let key = (
+            cell.repository.clone(),
+            cell.arch.clone(),
+            cell.flavor.clone(),
+        );
+        // A judged cell the origin does not build is not judged:
+        // the note names the origin's code in the origin project.
+        // A skipped cell is not dropped by the origin either: it
+        // builds nothing either way.
+        if !is_skip_code(&cell.code)
+            && origin_codes
+                .get(&key)
+                .is_some_and(|code| code == "disabled")
+        {
+            classification.not_judged.push((
+                format!("disabled in {}", origin.unwrap_or_default()),
+                cell.label(),
+            ));
+            continue;
+        }
+        // A dirty cell is still in flight whatever its code says.
+        if cell.dirty {
+            classification.pending.push(VerdictPending {
+                state: "dirty".to_string(),
+                label: cell.label(),
+                detail: String::new(),
+                repository: cell.repository,
+                arch: cell.arch,
+                flavor: cell.flavor,
+            });
+            continue;
+        }
+        if is_skip_code(&cell.code) {
+            continue;
+        }
+        if is_red_code(&cell.code) {
+            let detail = clip_detail(cell.details.as_deref());
+            let label = cell.label();
+            if origin_codes.get(&key).is_some_and(|code| is_pre_code(code)) {
+                classification.pre_existing.push((cell.code, label, detail));
+            } else {
+                classification.red.push((cell.code, label, detail));
+            }
+            continue;
+        }
+        if cell.code == "failed" {
+            classification.failed.push(cell);
+            continue;
+        }
+        if is_green_code(&cell.code) {
+            classification.ok.push(cell);
+            continue;
+        }
+        if is_pending_code(&cell.code) {
+            classification.pending.push(VerdictPending {
+                state: cell.code.clone(),
+                label: cell.label(),
+                detail: String::new(),
+                repository: cell.repository,
+                arch: cell.arch,
+                flavor: cell.flavor,
+            });
+            continue;
+        }
+        // Never pending: a code nobody knows must not hold the
+        // wait open. No detail: there is no server text worth
+        // clipping for a code the verdict does not know.
+        classification.red.push((
+            format!("unknown code {:?}", cell.code),
+            cell.label(),
+            String::new(),
+        ));
+    }
+    classification
+}
+
+/// The current sources the judged jobs must have built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerdictSources {
+    /// A plain package: the job's srcmd5 must equal this one.
+    Plain { srcmd5: String },
+    /// A linked package: the job counts as current when it started
+    /// after this bound — the newest commit time the expanded
+    /// sources can depend on. None when that cannot be told.
+    Linked { bound: Option<u64> },
+}
+
+impl VerdictSources {
+    /// The verdict line's `who` with the sources the jobs must
+    /// have built: the plain srcmd5, or `(linked)` for a link.
+    fn who(&self, who: &str) -> String {
+        match self {
+            VerdictSources::Plain { srcmd5 } => {
+                format!("{who} sources {}", &srcmd5[..srcmd5.len().min(12)])
+            }
+            VerdictSources::Linked { .. } => format!("{who} sources (linked)"),
+        }
+    }
+}
+
+/// The current sources for one verdict judgement: what the judged
+/// jobs must have built, and the last commit time for the
+/// QUEUED-STUCK check.
+struct VerdictSourcesRead {
+    sources: VerdictSources,
+    last_commit: Option<u64>,
+}
+
+/// Why the current sources could not be read: the source service
+/// is still running (the verdict waits), the package has no
+/// recorded sources (a lookup error), or the read itself failed.
+#[derive(Debug)]
+enum VerdictSourcesError {
+    ServiceRunning,
+    Lookup(String),
+    Failed(GeectlError),
+}
+
+impl VerdictSourcesError {
+    /// Map a read error: a "service in progress" failure means
+    /// the source service is still running — the verdict waits
+    /// for it instead of failing. The server reports the running
+    /// service in the error text; there is no dedicated code for
+    /// it, so the match is by substring.
+    fn from_read(err: &GeectlError) -> Self {
+        if format!("{err}").contains("service in progress") {
+            VerdictSourcesError::ServiceRunning
+        } else {
+            VerdictSourcesError::Failed(err.clone())
+        }
+    }
+}
+
+/// Whether the last job for a cell built the current sources.
+/// None when that cannot be told: no start time on the job, or a
+/// linked package with no bound. A plain package's job with no
+/// srcmd5 always counts as current: there is no link to expand,
+/// so the job can only have built the submitted sources.
+fn job_built_current(job: &JobHistoryEntry, sources: &VerdictSources) -> Option<bool> {
+    match sources {
+        VerdictSources::Plain { srcmd5 } => Some(
+            job.srcmd5
+                .as_deref()
+                .filter(|job_srcmd5| !job_srcmd5.is_empty())
+                .is_none_or(|job_srcmd5| job_srcmd5 == srcmd5.as_str()),
+        ),
+        VerdictSources::Linked { bound } => {
+            let bound = (*bound)?;
+            if bound == 0 {
+                return None;
+            }
+            let start = job.starttime?;
+            if start == 0 {
+                return None;
+            }
+            Some(start > bound)
+        }
+    }
+}
+
+/// A judged cell's last job, as the verdict needs it: whether it
+/// built the current sources, and the srcmd5 it built (for the
+/// older-source reason in the verdict line). A job with no srcmd5
+/// recorded counts as current for a plain package, as does a job
+/// whose srcmd5 is empty: there is no link to expand, so the job
+/// can only have built the submitted sources.
+struct JobCurrency {
+    current: bool,
+    srcmd5: Option<String>,
+}
+
+impl JobCurrency {
+    fn from_job(job: &JobHistoryEntry, sources: &VerdictSources) -> Option<Self> {
+        Some(JobCurrency {
+            current: job_built_current(job, sources)?,
+            srcmd5: job
+                .srcmd5
+                .as_deref()
+                .filter(|srcmd5| !srcmd5.is_empty())
+                .map(str::to_string),
+        })
+    }
+
+    /// The older-source reason for the verdict line: what the job
+    /// built, or that it built before the latest commit.
+    fn older_reason(&self, code: &str) -> String {
+        match &self.srcmd5 {
+            Some(srcmd5) => format!("{code} on {}", &srcmd5[..srcmd5.len().min(12)]),
+            None => format!("{code} before the latest commit"),
+        }
+    }
+}
+
+/// The inputs `finish_verdict` needs once the reads are done:
+/// the classified cells with their job currency, the link origin,
+/// and the times for the QUEUED-STUCK check.
+struct VerdictFinish {
+    /// (code, label, detail) reds the classification already
+    /// judged this change's failure: a verdict over them needs no
+    /// job currency.
+    red: Vec<(String, String, String)>,
+    /// `failed` cells with their job currency: None when no job
+    /// is recorded for the cell.
+    failed: Vec<(VerdictCell, Option<JobCurrency>)>,
+    /// `succeeded` cells with their job currency.
+    ok: Vec<(VerdictCell, JobCurrency)>,
+    pending: Vec<VerdictPending>,
+    pre_existing: Vec<(String, String, String)>,
+    not_judged: Vec<(String, String)>,
+    origin_codes: HashMap<(String, String, String), String>,
+    origin: Option<String>,
+    who: String,
+    last_commit: Option<u64>,
+    last_job_ends: HashMap<(String, String), u64>,
+    now: u64,
+}
+
+/// Finish the verdict from the classified cells and their job
+/// currency: reds from the current sources, green from the
+/// current sources, then QUEUED-STUCK, BLOCKED-UPSTREAM, or
+/// PENDING. A verdict with no commit time cannot judge
+/// QUEUED-STUCK: that is a lookup error.
+fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
+    let mut red = input.red;
+    let mut pre_existing = input.pre_existing;
+    let mut pending = input.pending;
+    for (cell, currency) in input.failed {
+        match currency {
+            Some(currency) if !currency.current => pending.push(VerdictPending {
+                state: "built from older sources".to_string(),
+                label: cell.label(),
+                detail: currency.older_reason("failed"),
+                repository: cell.repository,
+                arch: cell.arch,
+                flavor: cell.flavor,
+            }),
+            // Current sources, or no recorded job: red at once, or
+            // pre-existing when the origin has it too.
+            _ => {
+                let key = (
+                    cell.repository.clone(),
+                    cell.arch.clone(),
+                    cell.flavor.clone(),
+                );
+                if input
+                    .origin_codes
+                    .get(&key)
+                    .is_some_and(|code| is_pre_code(code))
+                {
+                    pre_existing.push(("failed".to_string(), cell.label(), String::new()));
+                } else {
+                    red.push(("failed".to_string(), cell.label(), String::new()));
+                }
+            }
+        }
+    }
+    if !red.is_empty() {
+        return Ok(VerdictOutcome::failed(
+            &input.who,
+            red,
+            pending_pairs(&pending),
+            pre_existing,
+            input.not_judged,
+        ));
+    }
+    let mut green = Vec::new();
+    for (cell, currency) in input.ok {
+        if currency.current {
+            green.push(cell.label());
+        } else {
+            pending.push(VerdictPending {
+                state: "built from older sources".to_string(),
+                label: cell.label(),
+                detail: currency.older_reason("succeeded"),
+                repository: cell.repository,
+                arch: cell.arch,
+                flavor: cell.flavor,
+            });
+        }
+    }
+    if !green.is_empty() {
+        return Ok(VerdictOutcome::green(
+            &input.who,
+            green,
+            pending_pairs(&pending),
+            pre_existing,
+            input.not_judged,
+        ));
+    }
+    // Nothing green from the current sources: QUEUED-STUCK when
+    // only `scheduled` cells are left, 30+ minutes since the last
+    // commit and since each waited repository's last finished job.
+    if !pending.is_empty() && pending.iter().all(|cell| cell.state == "scheduled") {
+        let Some(last_commit) = input.last_commit else {
+            return Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("no commit time recorded for {}", input.who),
+            ));
+        };
+        let mut waits: Vec<(String, String)> = pending
+            .iter()
+            .map(|cell| (cell.repository.clone(), cell.arch.clone()))
+            .collect();
+        waits.sort();
+        waits.dedup();
+        let stuck = input.now.saturating_sub(last_commit) >= VERDICT_STUCK_SECS
+            && waits.iter().all(|key| {
+                input
+                    .now
+                    .saturating_sub(*input.last_job_ends.get(key).unwrap_or(&0))
+                    >= VERDICT_STUCK_SECS
+            });
+        if stuck {
+            // The stuck duration counts from the latest of the
+            // last commit and the last finished job in each waited
+            // repository.
+            let since = waits.iter().fold(last_commit, |since, key| {
+                since.max(*input.last_job_ends.get(key).unwrap_or(&0))
+            });
+            let minutes = input.now.saturating_sub(since) / 60;
+            return Ok(VerdictOutcome::queued_stuck(
+                &input.who,
+                pending_pairs(&pending),
+                minutes,
+                pre_existing,
+                input.not_judged,
+            ));
+        }
+    }
+    // BLOCKED-UPSTREAM when every pending cell is `blocked` and
+    // blocked in the link origin too.
+    if !pending.is_empty()
+        && pending.iter().all(|cell| cell.state == "blocked")
+        && input.origin.is_some()
+        && pending.iter().all(|cell| {
+            input
+                .origin_codes
+                .get(&(
+                    cell.repository.clone(),
+                    cell.arch.clone(),
+                    cell.flavor.clone(),
+                ))
+                .is_some_and(|code| code == "blocked")
+        })
+    {
+        return Ok(VerdictOutcome::blocked_upstream(
+            &input.who,
+            pending_pairs(&pending),
+            input.origin.as_deref().unwrap_or(""),
+            pre_existing,
+            input.not_judged,
+        ));
+    }
+    Ok(VerdictOutcome::pending(
+        &input.who,
+        pending_pairs(&pending),
+        pre_existing,
+        input.not_judged,
+    ))
+}
+
+/// Summarize classified cells for the verdict line: `state:
+/// label, label (+N more)`, up to `show` labels per state, with
+/// one detail in parentheses when the state carries any.
+fn summarize(items: &[(String, String, String)], show: usize) -> String {
+    let mut states: Vec<&str> = Vec::new();
+    let mut groups: HashMap<&str, Vec<&(String, String, String)>> = HashMap::new();
+    for item in items {
+        if !states.contains(&item.0.as_str()) {
+            states.push(item.0.as_str());
+        }
+        groups.entry(item.0.as_str()).or_default().push(item);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for state in states {
+        let group = &groups[state];
+        let labels: Vec<&str> = group.iter().map(|item| item.1.as_str()).collect();
+        let shown = &labels[..labels.len().min(show)];
+        let mut text = format!("{state}: {}", shown.join(", "));
+        if labels.len() > show {
+            text.push_str(&format!(" +{} more", labels.len() - show));
+        }
+        let mut distinct: Vec<&str> = Vec::new();
+        for detail in group.iter().map(|item| item.2.as_str()) {
+            if !detail.is_empty() && !distinct.contains(&detail) {
+                distinct.push(detail);
+            }
+        }
+        if distinct.len() == 1 {
+            text.push_str(&format!(" ({})", distinct[0]));
+        } else if distinct.len() > 1 {
+            text.push_str(&format!(" (e.g. {})", distinct[0]));
+        }
+        parts.push(text);
+    }
+    parts.join("; ")
+}
+
+/// The OBS event bus: the server-sent event feed of build events.
+const EVENT_BUS_URL: &str = "https://rabbit.opensuse.org/cgi-bin/webevents.py";
+/// The event topics that can change a verdict.
+const EVENT_BUS_TOPICS: [&str; 4] = [
+    "opensuse.obs.package.build_success",
+    "opensuse.obs.package.build_fail",
+    "opensuse.obs.package.build_unchanged",
+    "opensuse.obs.repo.build_finished",
+];
+/// Recheck at least this often with the feed up: a missed event
+/// never stalls the verdict past the backstop.
+const EVENT_BUS_BACKSTOP_SECS: u64 = 30;
+/// Coalesce matching events for this long before rechecking: one
+/// recheck per burst, not one per event.
+const EVENT_BUS_GAP_SECS: u64 = 2;
+/// Bound one event-stream open by this long: a stalled stream
+/// never holds the wait past the shorter of this and the
+/// remaining deadline.
+const EVENT_BUS_OPEN_SECS: u64 = 15;
+/// Tolerate this many lost streams before polling instead.
+const EVENT_BUS_DROPS: u32 = 3;
+/// A verdict is QUEUED-STUCK once only `scheduled` cells are left
+/// 30 minutes after the last commit and the last finished job.
+const VERDICT_STUCK_SECS: u64 = 1800;
+
+/// What the event-bus feed sends the verdict wait: a matching
+/// build event, or the stream ending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerdictWake {
+    Event,
+    Lost,
+}
+
+/// The event-bus feed for one verdict wait: a reader thread owns
+/// the stream and sends a wake for each event about this package.
+/// A lost stream sends `Lost` and the wait falls back to polling.
+struct VerdictFeed {
+    receiver: std::sync::mpsc::Receiver<VerdictWake>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl VerdictFeed {
+    /// Start the feed: open the stream and read it on a thread.
+    /// None when the stream cannot be opened — the wait polls.
+    /// The open is bounded by the shorter of 15 s and the
+    /// remaining deadline, so a stalled event bus never holds
+    /// the wait past its deadline.
+    fn start(
+        http: &dyn HttpClient,
+        project: &str,
+        package: &str,
+        scope: &VerdictScope,
+        remaining: std::time::Duration,
+    ) -> Option<VerdictFeed> {
+        let open_timeout = std::cmp::min(
+            std::time::Duration::from_secs(EVENT_BUS_OPEN_SECS),
+            remaining,
+        );
+        let stream = http.get_event_stream(EVENT_BUS_URL, open_timeout).ok()?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let project = project.to_string();
+        let package = package.to_string();
+        let scope = scope.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = stop.clone();
+        std::thread::spawn(move || {
+            feed_reader(stream, project, package, scope, sender, reader_stop)
+        });
+        Some(VerdictFeed { receiver, stop })
+    }
+
+    fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<VerdictWake, std::sync::mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+}
+
+impl Drop for VerdictFeed {
+    /// Stop the reader thread: without it the thread would
+    /// linger on a busy event bus, where the firehose keeps
+    /// it fed long past the wait. The thread exits at its
+    /// next event, or at the next read timeout when idle.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Read the event stream until it ends, sending a wake for each
+/// event about this package. A stream read error ends the feed:
+/// the wait falls back to polling. Stops when the feed is dropped.
+fn feed_reader(
+    mut stream: Box<dyn std::io::BufRead + Send>,
+    project: String,
+    package: String,
+    scope: VerdictScope,
+    sender: std::sync::mpsc::Sender<VerdictWake>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut data: Vec<String> = Vec::new();
+    let mut line = String::new();
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        line.clear();
+        match stream.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    // Blank line: end of one event.
+                    if let Some(event) = parse_feed_event(&data) {
+                        if event_matches(&event, &project, &package, &scope)
+                            && sender.send(VerdictWake::Event).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    data.clear();
+                } else if let Some(payload) = trimmed.strip_prefix("data:") {
+                    data.push(payload.trim_start().to_string());
+                }
+                // Other fields (`event:`, `id:`, comments) are ignored.
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = sender.send(VerdictWake::Lost);
+}
+
+/// One event-bus event: its topic and the build it concerns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FeedEvent {
+    topic: String,
+    project: String,
+    package: Option<String>,
+    repository: Option<String>,
+    arch: Option<String>,
+}
+
+/// Parse one server-sent event's `data:` lines into an event:
+/// `{"topic": ..., "body": {"project": ..., "package": ...}}`.
+/// Lines that are not that shape are not events.
+fn parse_feed_event(data: &[String]) -> Option<FeedEvent> {
+    let value: serde_json::Value = serde_json::from_str(&data.join("\n")).ok()?;
+    let body = value.get("body")?;
+    let topic = value.get("topic")?.as_str()?;
+    let project = body.get("project")?.as_str()?;
+    Some(FeedEvent {
+        topic: topic.to_string(),
+        project: project.to_string(),
+        package: body
+            .get("package")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        // A repository event names its repo `repo`; a package
+        // event names it `repository`.
+        repository: body
+            .get("repo")
+            .or_else(|| body.get("repository"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        arch: body
+            .get("arch")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+    })
+}
+
+/// Whether this event can change the verdict: the topic is one of
+/// the build topics, the project matches, a package event is about
+/// this package or one of its multibuild flavors, a repository
+/// event carries no package check, and the `--repo`/`--arch`
+/// filters apply. A stale event only causes a recheck, never a
+/// wrong verdict, so the event's srcmd5 is not compared.
+fn event_matches(event: &FeedEvent, project: &str, package: &str, scope: &VerdictScope) -> bool {
+    if !EVENT_BUS_TOPICS.contains(&event.topic.as_str()) {
+        return false;
+    }
+    if event.project != project {
+        return false;
+    }
+    if event.topic != "opensuse.obs.repo.build_finished" {
+        let Some(event_package) = &event.package else {
+            return false;
+        };
+        if event_package != package && !event_package.starts_with(&format!("{package}:")) {
+            return false;
+        }
+    }
+    if let Some(repo) = &scope.repo {
+        if event.repository.as_deref() != Some(repo.as_str()) {
+            return false;
+        }
+    }
+    if let Some(arch) = &scope.arch {
+        if event.arch.as_deref() != Some(arch.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5163,6 +6795,1663 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    /// One verdict matrix row: (repository, arch, package, code,
+    /// dirty, details).
+    type VerdictMatrixRow<'a> = (&'a str, &'a str, &'a str, &'a str, bool, Option<&'a str>);
+
+    /// One verdict matrix: cells sharing a repository/architecture
+    /// group into one result row.
+    fn verdict_matrix(cells: &[VerdictMatrixRow<'_>]) -> BuildResults {
+        let mut results: Vec<BuildResult> = Vec::new();
+        for (repository, arch, package, code, dirty, details) in cells {
+            let status = PackageBuildStatus {
+                package: (*package).to_string(),
+                code: (*code).to_string(),
+                details: details.map(str::to_string),
+            };
+            if let Some(result) = results
+                .iter_mut()
+                .find(|result| result.repository == *repository && result.arch == *arch)
+            {
+                result.statuses.push(status);
+                result.dirty = result.dirty || *dirty;
+            } else {
+                results.push(BuildResult {
+                    project: "testproject".to_string(),
+                    repository: (*repository).to_string(),
+                    arch: (*arch).to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: *dirty,
+                    details: None,
+                    statuses: vec![status],
+                });
+            }
+        }
+        BuildResults {
+            state: None,
+            results,
+        }
+    }
+
+    fn verdict_job(srcmd5: Option<&str>, starttime: Option<u64>) -> JobHistoryEntry {
+        JobHistoryEntry {
+            repository: None,
+            arch: None,
+            package: "testpkg".to_string(),
+            rev: None,
+            srcmd5: srcmd5.map(str::to_string),
+            versrel: None,
+            bcnt: None,
+            readytime: None,
+            starttime,
+            endtime: None,
+            code: "succeeded".to_string(),
+            uri: None,
+            workerid: None,
+            hostarch: None,
+            reason: None,
+            verifymd5: None,
+        }
+    }
+
+    fn origin_code(
+        repository: &str,
+        arch: &str,
+        flavor: &str,
+        code: &str,
+    ) -> HashMap<(String, String, String), String> {
+        HashMap::from([(
+            (repository.to_string(), arch.to_string(), flavor.to_string()),
+            code.to_string(),
+        )])
+    }
+
+    fn currency(current: bool) -> JobCurrency {
+        JobCurrency {
+            current,
+            srcmd5: None,
+        }
+    }
+
+    fn currency_with(current: bool, srcmd5: &str) -> JobCurrency {
+        JobCurrency {
+            current,
+            srcmd5: Some(srcmd5.to_string()),
+        }
+    }
+
+    fn finish_simple(
+        classification: VerdictClassification,
+        failed: Vec<(VerdictCell, Option<JobCurrency>)>,
+        ok: Vec<(VerdictCell, JobCurrency)>,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        finish_with_origin(classification, failed, ok, HashMap::new(), None)
+    }
+
+    fn finish_with_origin(
+        classification: VerdictClassification,
+        failed: Vec<(VerdictCell, Option<JobCurrency>)>,
+        ok: Vec<(VerdictCell, JobCurrency)>,
+        origin_codes: HashMap<(String, String, String), String>,
+        origin: Option<String>,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        finish_verdict(VerdictFinish {
+            red: classification.red,
+            failed,
+            ok,
+            pending: classification.pending,
+            pre_existing: classification.pre_existing,
+            not_judged: classification.not_judged,
+            origin_codes,
+            origin,
+            who: "testproject/testpkg sources 0123456789ab".to_string(),
+            last_commit: Some(1_700_000_000),
+            last_job_ends: HashMap::new(),
+            now: 1_700_003_600,
+        })
+    }
+
+    fn finish_with_times(
+        classification: VerdictClassification,
+        failed: Vec<(VerdictCell, Option<JobCurrency>)>,
+        ok: Vec<(VerdictCell, JobCurrency)>,
+        last_commit: Option<u64>,
+        last_job_ends: HashMap<(String, String), u64>,
+        now: u64,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        finish_verdict(VerdictFinish {
+            red: classification.red,
+            failed,
+            ok,
+            pending: classification.pending,
+            pre_existing: classification.pre_existing,
+            not_judged: classification.not_judged,
+            origin_codes: HashMap::new(),
+            origin: None,
+            who: "testproject/testpkg sources 0123456789ab".to_string(),
+            last_commit,
+            last_job_ends,
+            now,
+        })
+    }
+
+    #[test]
+    fn verdict_scope_judges_factory_and_leap16() {
+        let scope = VerdictScope::default();
+        assert!(scope.judged("home:foo", "openSUSE_Factory", "x86_64"));
+        assert!(scope.judged("home:foo", "openSUSE_Factory_Foo", "x86_64"));
+        assert!(scope.judged("home:foo", "openSUSE_Tumbleweed", "aarch64"));
+        assert!(scope.judged("openSUSE:Factory", "standard", "x86_64"));
+        assert!(scope.judged("home:foo", "openSUSE_Leap_16.0", "x86_64"));
+        assert!(scope.judged("home:foo", "16.1", "aarch64"));
+        assert!(!scope.judged("home:foo", "openSUSE_Leap_15.6", "x86_64"));
+        assert!(!scope.judged("home:foo", "SLE_15_SP6", "x86_64"));
+        assert!(!scope.judged("home:foo", "openSUSE_Factory", "i586"));
+        assert!(!scope.judged("home:foo", "openSUSE_Factory_", "x86_64"));
+        assert!(!scope.judged("home:foo", "standard", "x86_64"));
+        assert!(scope.scoped());
+    }
+
+    #[test]
+    fn verdict_scope_repos_regex_widens() {
+        let scope = VerdictScope {
+            repos: Some(Regex::new("SLE_.*").unwrap()),
+            ..VerdictScope::default()
+        };
+        assert!(scope.judged("home:foo", "SLE_15_SP6", "x86_64"));
+        assert!(!scope.judged("home:foo", "SLE_15_SP6", "s390x"));
+        assert!(scope.scoped());
+    }
+
+    #[test]
+    fn verdict_scope_all_judges_everything_unscoped() {
+        let scope = VerdictScope {
+            all: true,
+            ..VerdictScope::default()
+        };
+        assert!(scope.judged("home:foo", "SLE_15_SP6", "s390x"));
+        assert!(!scope.scoped());
+    }
+
+    #[test]
+    fn verdict_scope_repo_judges_one_cell_unscoped() {
+        let scope = VerdictScope {
+            repo: Some("openSUSE_Factory".to_string()),
+            ..VerdictScope::default()
+        };
+        assert!(scope.judged("home:foo", "openSUSE_Factory", "s390x"));
+        assert!(!scope.judged("home:foo", "openSUSE_Tumbleweed", "x86_64"));
+        assert!(!scope.scoped());
+    }
+
+    #[test]
+    fn verdict_scope_target_factory_drops_leap() {
+        let scope = VerdictScope {
+            leap: false,
+            ..VerdictScope::default()
+        };
+        assert!(!scope.judged("home:foo", "openSUSE_Leap_16.0", "x86_64"));
+        assert!(scope.judged("home:foo", "openSUSE_Factory", "x86_64"));
+        assert!(scope.scoped());
+    }
+
+    #[test]
+    fn verdict_cells_splits_judged_and_not_judged() {
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg:test",
+                "building",
+                false,
+                None,
+            ),
+            ("SLE_15_SP6", "x86_64", "testpkg", "failed", false, None),
+            (
+                "openSUSE_Factory",
+                "aarch64",
+                "testpkg",
+                "disabled",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "otherpkg",
+                "failed",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, dirty_repo) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        // The disabled row is a judged cell that builds nothing:
+        // kept for the nothing-to-build verdict, never noted.
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0].code, "succeeded");
+        assert_eq!(cells[1].flavor, ":test");
+        assert_eq!(cells[1].label(), "openSUSE_Factory/x86_64:test");
+        assert_eq!(cells[2].code, "disabled");
+        assert_eq!(
+            not_judged,
+            vec![("failed".to_string(), "SLE_15_SP6/x86_64".to_string())]
+        );
+        assert!(!dirty_repo);
+    }
+
+    #[test]
+    fn verdict_cells_marks_a_dirty_repo_with_no_rows() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "otherpkg",
+            "succeeded",
+            true,
+            None,
+        )]);
+        let (cells, _, dirty_repo) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        assert!(cells.is_empty());
+        assert!(dirty_repo);
+    }
+
+    #[test]
+    fn verdict_cells_dirty_out_of_scope_repo_is_not_dirty() {
+        // A dirty SLE repo with no judged rows is out of scope,
+        // not a pending repository.
+        let results =
+            verdict_matrix(&[("SLE_15_SP6", "x86_64", "otherpkg", "succeeded", true, None)]);
+        let (cells, _, dirty_repo) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        assert!(cells.is_empty());
+        assert!(!dirty_repo);
+    }
+
+    #[test]
+    fn classify_verdict_red_is_this_change_failure() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("nothing provides libfoo"),
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        assert_eq!(
+            classification.red,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "nothing provides libfoo".to_string(),
+            )]
+        );
+        let outcome = finish_simple(classification, vec![], vec![]).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome.line.starts_with("FAILED — testproject/testpkg"));
+        assert!(outcome.line.contains("nothing provides libfoo"));
+    }
+
+    #[test]
+    fn classify_verdict_pre_existing_is_a_note_not_red() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let origin = origin_code("openSUSE_Factory", "x86_64", "", "unresolvable");
+        let classification =
+            classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+        assert!(classification.red.is_empty());
+        assert_eq!(
+            classification.pre_existing,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+        let outcome = finish_simple(classification, vec![], vec![]).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome
+            .line
+            .contains("PRE-EXISTING: unresolvable: openSUSE_Factory/x86_64"));
+    }
+
+    #[test]
+    fn classify_verdict_origin_disabled_is_not_judged() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "succeeded",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let origin = origin_code("openSUSE_Factory", "x86_64", "", "disabled");
+        let classification =
+            classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+        assert!(classification.ok.is_empty());
+        assert_eq!(
+            classification.not_judged,
+            vec![(
+                "disabled in openSUSE:Factory".to_string(),
+                "openSUSE_Factory/x86_64".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn classify_verdict_dirty_cell_is_pending() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "succeeded",
+            true,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        assert!(classification.ok.is_empty());
+        assert_eq!(classification.pending.len(), 1);
+        assert_eq!(classification.pending[0].state, "dirty");
+    }
+
+    #[test]
+    fn classify_verdict_unknown_code_is_red() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "weird",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        assert_eq!(classification.red.len(), 1);
+        assert_eq!(classification.red[0].0, "unknown code \"weird\"");
+        assert_eq!(classification.red[0].2, "");
+    }
+
+    #[test]
+    fn finish_verdict_green_from_current_sources() {
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "testpkg",
+                "building",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, currency(true)))
+            .collect();
+        let outcome = finish_simple(classification, vec![], ok).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert_eq!(outcome.green, vec!["openSUSE_Factory/x86_64".to_string()]);
+        assert!(outcome.line.starts_with("GREEN — testproject/testpkg"));
+        assert!(outcome
+            .line
+            .contains("still building: building: openSUSE_Leap_16.0/x86_64"));
+    }
+
+    #[test]
+    fn finish_verdict_ok_from_older_sources_is_pending() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "succeeded",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| {
+                (
+                    cell,
+                    currency_with(false, "0123456789abcdef0123456789abcdef"),
+                )
+            })
+            .collect();
+        let outcome = finish_simple(classification, vec![], ok).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pending,
+            vec![(
+                "built from older sources".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "succeeded on 0123456789ab".to_string()
+            )]
+        );
+        assert!(outcome.line.contains("succeeded on 0123456789ab"));
+    }
+
+    #[test]
+    fn finish_verdict_failed_from_current_sources_is_red() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let outcome = finish_simple(classification, failed, vec![]).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_failed_from_older_sources_is_pending() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| {
+                (
+                    cell,
+                    Some(currency_with(false, "0123456789abcdef0123456789abcdef")),
+                )
+            })
+            .collect();
+        let outcome = finish_simple(classification, failed, vec![]).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pending,
+            vec![(
+                "built from older sources".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "failed on 0123456789ab".to_string()
+            )]
+        );
+        assert!(outcome.line.contains("failed on 0123456789ab"));
+    }
+
+    #[test]
+    fn finish_verdict_failed_without_a_job_is_red() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, None))
+            .collect();
+        let outcome = finish_simple(classification, failed, vec![]).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+    }
+
+    #[test]
+    fn finish_verdict_failed_without_a_job_is_pre_existing_when_origin_has_it() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, None))
+            .collect();
+        let origin = origin_code("openSUSE_Factory", "x86_64", "", "failed");
+        let outcome = finish_with_origin(
+            classification,
+            failed,
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pre_existing,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_queued_stuck_after_thirty_minutes() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "scheduled",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let last_job_ends = HashMap::from([(
+            ("openSUSE_Factory".to_string(), "x86_64".to_string()),
+            1_700_001_740,
+        )]);
+        // The commit (1_700_001_080) predates the last finished job
+        // (1_700_001_740): the 31 minutes count from the job end,
+        // not the commit.
+        let outcome = finish_with_times(
+            classification,
+            vec![],
+            vec![],
+            Some(1_700_001_080),
+            last_job_ends,
+            1_700_003_600,
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::QueuedStuck);
+        assert!(outcome
+            .line
+            .contains("for 31 min with no commit or finished job there"));
+    }
+
+    #[test]
+    fn finish_verdict_recent_commit_is_pending_not_stuck() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "scheduled",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let last_job_ends = HashMap::from([(
+            ("openSUSE_Factory".to_string(), "x86_64".to_string()),
+            1_700_001_740,
+        )]);
+        let outcome = finish_with_times(
+            classification,
+            vec![],
+            vec![],
+            Some(1_700_003_000),
+            last_job_ends,
+            1_700_003_600,
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+    }
+
+    #[test]
+    fn finish_verdict_blocked_upstream() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "blocked",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let origin = origin_code("openSUSE_Factory", "x86_64", "", "blocked");
+        let outcome = finish_with_origin(
+            classification,
+            vec![],
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::BlockedUpstream);
+        assert!(outcome.line.contains("blocked in openSUSE:Factory too"));
+    }
+
+    #[test]
+    fn finish_verdict_blocked_without_origin_is_pending() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "blocked",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let outcome = finish_simple(classification, vec![], vec![]).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+    }
+
+    #[test]
+    fn job_built_current_plain_matches_srcmd5() {
+        let sources = VerdictSources::Plain {
+            srcmd5: "0123456789abcdef0123456789abcdef".to_string(),
+        };
+        assert_eq!(
+            job_built_current(
+                &verdict_job(Some("0123456789abcdef0123456789abcdef"), None),
+                &sources
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            job_built_current(
+                &verdict_job(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), None),
+                &sources
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            job_built_current(&verdict_job(None, None), &sources),
+            Some(true)
+        );
+        // An empty srcmd5 reads as no srcmd5: current.
+        assert_eq!(
+            job_built_current(&verdict_job(Some(""), None), &sources),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn job_built_current_linked_needs_a_start_after_the_bound() {
+        let sources = VerdictSources::Linked {
+            bound: Some(1_700_000_000),
+        };
+        assert_eq!(
+            job_built_current(&verdict_job(None, Some(1_700_000_001)), &sources),
+            Some(true)
+        );
+        assert_eq!(
+            job_built_current(&verdict_job(None, Some(1_700_000_000)), &sources),
+            Some(false)
+        );
+        assert_eq!(job_built_current(&verdict_job(None, None), &sources), None);
+        assert_eq!(
+            job_built_current(
+                &verdict_job(None, Some(1_700_000_001)),
+                &VerdictSources::Linked { bound: None }
+            ),
+            None
+        );
+        // Zero is no time at all: a zero start or a zero bound is
+        // undecidable, never older or current.
+        assert_eq!(
+            job_built_current(&verdict_job(None, Some(0)), &sources),
+            None
+        );
+        assert_eq!(
+            job_built_current(
+                &verdict_job(None, Some(1_700_000_001)),
+                &VerdictSources::Linked { bound: Some(0) }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn job_currency_older_reason_names_what_the_job_built() {
+        let built = currency_with(true, "0123456789abcdef0123456789abcdef");
+        assert_eq!(built.older_reason("failed"), "failed on 0123456789ab");
+        assert_eq!(built.older_reason("succeeded"), "succeeded on 0123456789ab");
+        assert_eq!(
+            currency(true).older_reason("failed"),
+            "failed before the latest commit"
+        );
+    }
+
+    #[test]
+    fn clip_detail_collapses_whitespace_and_marks_truncation() {
+        assert_eq!(clip_detail(Some("a  b\n c")), "a b c");
+        assert_eq!(
+            clip_detail(Some("nothing provides libfoo")),
+            "nothing provides libfoo"
+        );
+        let long = "x".repeat(90);
+        let clipped = clip_detail(Some(&long));
+        assert_eq!(clipped, format!("{}…", "x".repeat(79)));
+        assert_eq!(clip_detail(None), "");
+    }
+
+    #[test]
+    fn linked_sources_bound_unpinned_uses_the_link_time_when_the_target_has_none() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
+                "<revisionlist></revisionlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .linked_sources_bound(
+                    "testproject",
+                    "testpkg",
+                    "openSUSE:Factory",
+                    "testpkg",
+                    Some(1_700_000_000)
+                )
+                .unwrap(),
+            Some(1_700_000_000)
+        );
+    }
+
+    #[test]
+    fn linked_sources_bound_failed_link_cat_is_unpinned() {
+        // A failed `_link` read is unpinned, not a failure: the
+        // bound is the newest of the link and the target times.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                ErrorKind::NetworkError,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><time>1700000100</time></revision></revisionlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .linked_sources_bound(
+                    "testproject",
+                    "testpkg",
+                    "openSUSE:Factory",
+                    "testpkg",
+                    Some(1_700_000_000)
+                )
+                .unwrap(),
+            Some(1_700_000_100)
+        );
+    }
+
+    #[test]
+    fn linked_sources_bound_pinned_uses_the_link_time() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+            "<link project=\"openSUSE:Factory\" package=\"testpkg\" rev=\"abc\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        // No target read: the pin bounds the link on its own.
+        assert_eq!(
+            client
+                .linked_sources_bound(
+                    "testproject",
+                    "testpkg",
+                    "openSUSE:Factory",
+                    "testpkg",
+                    Some(1_700_000_000)
+                )
+                .unwrap(),
+            Some(1_700_000_000)
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn summarize_groups_states_and_caps_labels() {
+        let items: Vec<(String, String, String)> = (0..6)
+            .map(|i| {
+                (
+                    "scheduled".to_string(),
+                    format!("repo{i}/x86_64"),
+                    String::new(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summarize(&items, 4),
+            "scheduled: repo0/x86_64, repo1/x86_64, repo2/x86_64, repo3/x86_64 +2 more"
+        );
+        let items = vec![
+            (
+                "unresolvable".to_string(),
+                "a/x86_64".to_string(),
+                "missing foo".to_string(),
+            ),
+            (
+                "unresolvable".to_string(),
+                "b/x86_64".to_string(),
+                "missing foo".to_string(),
+            ),
+        ];
+        assert_eq!(
+            summarize(&items, 4),
+            "unresolvable: a/x86_64, b/x86_64 (missing foo)"
+        );
+        let items = vec![
+            (
+                "unresolvable".to_string(),
+                "a/x86_64".to_string(),
+                "missing foo".to_string(),
+            ),
+            (
+                "unresolvable".to_string(),
+                "b/x86_64".to_string(),
+                "missing bar".to_string(),
+            ),
+        ];
+        assert_eq!(
+            summarize(&items, 4),
+            "unresolvable: a/x86_64, b/x86_64 (e.g. missing foo)"
+        );
+    }
+
+    #[test]
+    fn parse_feed_event_reads_a_package_event() {
+        let event = parse_feed_event(&[
+            "{\"topic\": \"opensuse.obs.package.build_success\", \"body\": {\"project\": \"home:foo\", \"package\": \"testpkg\", \"repository\": \"openSUSE_Factory\", \"arch\": \"x86_64\"}}".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(event.topic, "opensuse.obs.package.build_success");
+        assert_eq!(event.project, "home:foo");
+        assert_eq!(event.package, Some("testpkg".to_string()));
+        assert_eq!(event.repository, Some("openSUSE_Factory".to_string()));
+        assert_eq!(event.arch, Some("x86_64".to_string()));
+    }
+
+    #[test]
+    fn parse_feed_event_reads_a_repo_event() {
+        let event = parse_feed_event(&[
+            "{\"topic\": \"opensuse.obs.repo.build_finished\", \"body\": {\"project\": \"home:foo\", \"repo\": \"openSUSE_Factory\"}}".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(event.topic, "opensuse.obs.repo.build_finished");
+        assert_eq!(event.project, "home:foo");
+        assert_eq!(event.package, None);
+        assert_eq!(event.repository, Some("openSUSE_Factory".to_string()));
+        // With `--repo` the event still matches: the repo came
+        // through the parser, not a hand-built event.
+        let scope = VerdictScope {
+            repo: Some("openSUSE_Factory".to_string()),
+            ..VerdictScope::default()
+        };
+        assert!(event_matches(&event, "home:foo", "testpkg", &scope));
+        let other = VerdictScope {
+            repo: Some("openSUSE_Leap_16.0".to_string()),
+            ..VerdictScope::default()
+        };
+        assert!(!event_matches(&event, "home:foo", "testpkg", &other));
+    }
+
+    #[test]
+    fn parse_feed_event_rejects_a_line_without_a_topic() {
+        assert_eq!(parse_feed_event(&["{\"body\": {}}".to_string()]), None);
+        assert_eq!(parse_feed_event(&["not json".to_string()]), None);
+    }
+
+    #[test]
+    fn event_matches_package_flavor_and_repo_events() {
+        let scope = VerdictScope::default();
+        let package_event = FeedEvent {
+            topic: "opensuse.obs.package.build_success".to_string(),
+            project: "home:foo".to_string(),
+            package: Some("testpkg:test".to_string()),
+            repository: Some("openSUSE_Factory".to_string()),
+            arch: Some("x86_64".to_string()),
+        };
+        assert!(event_matches(&package_event, "home:foo", "testpkg", &scope));
+        let repo_event = FeedEvent {
+            topic: "opensuse.obs.repo.build_finished".to_string(),
+            project: "home:foo".to_string(),
+            package: None,
+            repository: Some("openSUSE_Factory".to_string()),
+            arch: None,
+        };
+        assert!(event_matches(&repo_event, "home:foo", "testpkg", &scope));
+        let other_project = FeedEvent {
+            topic: "opensuse.obs.package.build_success".to_string(),
+            project: "home:bar".to_string(),
+            package: Some("testpkg".to_string()),
+            repository: None,
+            arch: None,
+        };
+        assert!(!event_matches(
+            &other_project,
+            "home:foo",
+            "testpkg",
+            &scope
+        ));
+        let other_package = FeedEvent {
+            topic: "opensuse.obs.package.build_fail".to_string(),
+            project: "home:foo".to_string(),
+            package: Some("otherpkg".to_string()),
+            repository: None,
+            arch: None,
+        };
+        assert!(!event_matches(
+            &other_package,
+            "home:foo",
+            "testpkg",
+            &scope
+        ));
+        let filtered = VerdictScope {
+            repo: Some("openSUSE_Tumbleweed".to_string()),
+            ..VerdictScope::default()
+        };
+        assert!(!event_matches(
+            &package_event,
+            "home:foo",
+            "testpkg",
+            &filtered
+        ));
+    }
+
+    #[test]
+    fn build_verdict_green_from_current_sources() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"aarch64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/aarch64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert_eq!(
+            outcome.green,
+            vec![
+                "openSUSE_Factory/x86_64".to_string(),
+                "openSUSE_Factory/aarch64".to_string(),
+            ]
+        );
+        assert!(outcome
+            .line
+            .starts_with("GREEN — testproject/testpkg sources 0123456789ab"));
+        assert_eq!(http.get_calls().len(), 5);
+    }
+
+    #[test]
+    fn build_verdict_failed_on_unresolvable() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "nothing provides libfoo".to_string(),
+            )]
+        );
+        // The red verdict needs no source listing and no job reads.
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn build_verdict_pending_without_rows_on_a_dirty_repo() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"true\"><status package=\"otherpkg\" code=\"succeeded\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("no status yet (repository dirty)"));
+    }
+
+    #[test]
+    fn build_verdict_lookup_without_rows() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn build_verdict_pre_existing_unresolvable_is_pending() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pre_existing,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+        assert_eq!(http.get_calls().len(), 6);
+    }
+
+    #[test]
+    fn build_verdict_event_bus_falls_back_when_the_feed_refuses() {
+        // FakeHttp refuses `get_event_stream` (the default): the
+        // wait polls instead, the feed is attempted exactly once
+        // — a failed open is not retried — and the deadline
+        // still fails with a timeout.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+        ).with_get(
+            "https://api.opensuse.org/public/source/testproject/testpkg",
+            "<directory><entry name=\"testpkg.spec\"/></directory>",
+        ).with_get(
+            "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+            "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 1, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(http.event_stream_opens(), 1);
+    }
+
+    #[test]
+    fn build_verdict_event_bus_failed_reopen_is_not_retried() {
+        // The feed drops after a non-matching event; the re-open
+        // refuses, and the wait polls instead of re-opening on
+        // every round: exactly two opens, then the deadline.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get_event_stream_sequence(&[
+                "data: {\"topic\": \"opensuse.obs.package.build_success\", \"body\": {\"project\": \"otherproject\", \"package\": \"testpkg\", \"repository\": \"openSUSE_Factory\", \"arch\": \"x86_64\"}}\n\n",
+            ]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 8, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(http.event_stream_opens(), 2);
+    }
+
+    #[test]
+    fn build_verdict_linked_green_from_current_sources() {
+        // An all-green linked package is GREEN, not PENDING on
+        // older sources: the gated origin fetch never runs for an
+        // all-green matrix, so linked-ness is resolved when the
+        // sources are read, and the job's start beats the bound.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" starttime=\"1700000001\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert!(outcome.line.contains("sources (linked)"));
+        assert_eq!(http.get_calls().len(), 6);
+    }
+
+    #[test]
+    fn build_verdict_unscoped_red_is_failed_even_when_origin_has_it() {
+        // An unscoped verdict judges the cell on its own codes:
+        // no origin is read, so a red the origin has too is still
+        // this change's failure.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+        );
+        let scope = VerdictScope {
+            all: true,
+            ..VerdictScope::default()
+        };
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &scope, 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn build_verdict_timeout_on_never_settling_pending() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 1, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn build_verdict_deadline_zero_returns_pending() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+    }
+
+    #[test]
+    fn build_verdict_service_running_is_pending() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get_error_text(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                ErrorKind::ServerError,
+                "service in progress",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("the source service is still running"));
+    }
+
+    #[test]
+    fn build_verdict_ok_cell_without_a_job_is_a_lookup() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.context.contains("no build job recorded"));
+    }
+
+    #[test]
+    fn build_verdict_nothing_to_build_unscoped_is_failed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"disabled\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"excluded\"/></result></resultlist>",
+        );
+        let scope = VerdictScope {
+            all: true,
+            ..VerdictScope::default()
+        };
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &scope, 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome
+            .line
+            .contains("nothing to build, all excluded or disabled"));
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn build_verdict_nothing_to_build_scoped_is_out_of_scope() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"disabled\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"excluded\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err
+            .context
+            .contains("no repo/arch of testproject/testpkg in scope builds it"));
+    }
+
+    #[test]
+    fn build_verdict_out_of_scope_lookup() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"SLE_15_SP6\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err
+            .context
+            .contains("no repo/arch of testproject/testpkg in scope builds it"));
+    }
+
+    #[test]
+    fn build_verdict_no_rows_names_the_narrowed_repo() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/_result?package=testpkg&repository=openSUSE_Factory&multibuild=1",
+            "<resultlist state=\"abc\"></resultlist>",
+        );
+        let scope = VerdictScope {
+            repo: Some("openSUSE_Factory".to_string()),
+            ..VerdictScope::default()
+        };
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &scope, 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err
+            .context
+            .contains("no build results for testproject/testpkg on openSUSE_Factory/*"));
+    }
+
+    #[test]
+    fn build_verdict_queued_stuck_via_wait() {
+        // The commit and the last finished job are both long past:
+        // only `scheduled` cells are left, so the verdict is stuck.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"scheduled\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?limit=1",
+                "<jobhistlist><jobhist package=\"otherpkg\" code=\"succeeded\" endtime=\"1700000000\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::QueuedStuck);
+        assert!(outcome.line.contains("QUEUED-STUCK"));
+    }
+
+    #[test]
+    fn build_verdict_blocked_upstream_via_wait() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"blocked\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"blocked\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><time>1700000000</time></revision></revisionlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::BlockedUpstream);
+        assert!(outcome.line.contains("blocked in openSUSE:Factory too"));
+        assert_eq!(http.get_calls().len(), 6);
+    }
+
+    #[test]
+    fn build_verdict_event_bus_wakes_on_a_matching_event() {
+        // The first read is still building; a matching event wakes
+        // the wait, and the second read is green. The feed opens
+        // only after the first PENDING judgement.
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                &[
+                    "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+                    "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+                ],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            )
+            .with_get_event_stream(
+                "data: {\"topic\": \"opensuse.obs.package.build_success\", \"body\": {\"project\": \"testproject\", \"package\": \"testpkg\", \"repository\": \"openSUSE_Factory\", \"arch\": \"x86_64\"}}\n\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 5, true)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+    }
+
+    #[test]
+    fn build_verdict_event_bus_open_timeout_falls_back_to_polling() {
+        // A feed that takes 30 s to answer never holds the wait:
+        // the open is bounded by the remaining deadline (1 s
+        // here), the wait polls instead, and the deadline still
+        // fails with a timeout — in about a second, not thirty.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get_event_stream_delay(std::time::Duration::from_secs(30));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let started = std::time::Instant::now();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 1, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "stalled feed open held the wait for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn build_verdict_event_bus_slow_open_does_not_overshoot_the_deadline() {
+        // The open takes 8 s of a 10 s deadline and the feed then
+        // stays silent: the wait still ends at the deadline, not
+        // 8 s plus a backstop sized from before the open.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get_event_stream_delay(std::time::Duration::from_secs(8))
+            .with_get_event_stream_silent();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let started = std::time::Instant::now();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 10, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(13),
+            "slow feed open overshot the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn build_verdict_event_bus_reconnects_after_a_loss() {
+        // The feed drops after a non-matching event; the wait
+        // re-opens it, a matching event wakes the wait, and the
+        // third read is green.
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                &[
+                    "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+                    "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
+                    "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+                ],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            )
+            .with_get_event_stream_sequence(&[
+                "data: {\"topic\": \"opensuse.obs.package.build_success\", \"body\": {\"project\": \"otherproject\", \"package\": \"testpkg\", \"repository\": \"openSUSE_Factory\", \"arch\": \"x86_64\"}}\n\n",
+                "data: {\"topic\": \"opensuse.obs.package.build_success\", \"body\": {\"project\": \"testproject\", \"package\": \"testpkg\", \"repository\": \"openSUSE_Factory\", \"arch\": \"x86_64\"}}\n\n",
+            ]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 30, true)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
     }
 
     #[test]

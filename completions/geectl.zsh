@@ -1954,6 +1954,27 @@ _arguments "${_arguments_options[@]}" : \
 ':project -- The project to poll:_default' \
 && ret=0
 ;;
+(verdict)
+_arguments "${_arguments_options[@]}" : \
+'(--repos --arches --all)--repo=[Judge only this repository, unscoped (no link-origin comparison). Cannot combine with \`--repos\`, \`--arches\`, or \`--all\`\: one repository judges one cell, and a widening regex would silently not apply to it]:REPO:_default' \
+'(--arches --repos --all)--arch=[Judge only this architecture, unscoped (no link-origin comparison). Cannot combine with \`--arches\`, \`--repos\`, or \`--all\`\: one architecture judges one cell, and a widening regex would silently not apply to it]:ARCH:_default' \
+'(--repo --all)--repos=[Widen the judged repositories with this regex. Cannot combine with \`--repo\` or \`--all\`]:REPOS:_default' \
+'(--arch --all)--arches=[Widen the judged architectures with this regex. Cannot combine with \`--arch\` or \`--all\`]:ARCHES:_default' \
+'(--repo --arch --all)--target=[The submit target\: when it is openSUSE\:Factory or a Factory staging target, Leap 16 repositories drop out of the judged scope. Cannot combine with \`--repo\`, \`--arch\`, or \`--all\`\: those judge one cell or every cell, where the Leap drop-out never applies]:TARGET:_default' \
+'--deadline-secs=[Deadline in seconds\: the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING]:DEADLINE_SECS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--all[Judge every repository/architecture cell, unscoped (no link-origin comparison)]' \
+'--event-bus[Wake the wait on the OBS event bus between polls]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package is in:_default' \
+':package -- The package to judge:_default' \
+&& ret=0
+;;
 (build-log)
 _arguments "${_arguments_options[@]}" : \
 '--start=[Start reading at this byte offset; a negative offset reads from the end of the log]:START:_default' \
@@ -2274,6 +2295,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (wait-for-results)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(verdict)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4419,6 +4444,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(verdict)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (build-log)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5136,6 +5165,7 @@ _geectl__subcmd__build_commands() {
     local commands; commands=(
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
+'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources and no red that is this change'\''s failure. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -5219,6 +5249,7 @@ _geectl__subcmd__build__subcmd__help_commands() {
     local commands; commands=(
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
+'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources and no red that is this change'\''s failure. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -5337,6 +5368,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__results_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help results commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__verdict_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__verdict_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help verdict commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__wait-for-results_commands] )) ||
 _geectl__subcmd__build__subcmd__help__subcmd__wait-for-results_commands() {
     local commands; commands=()
@@ -5386,6 +5422,11 @@ _geectl__subcmd__build__subcmd__restart-build_commands() {
 _geectl__subcmd__build__subcmd__results_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build results commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__verdict_commands] )) ||
+_geectl__subcmd__build__subcmd__verdict_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build verdict commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__build__subcmd__wait-for-results_commands] )) ||
 _geectl__subcmd__build__subcmd__wait-for-results_commands() {
@@ -5901,6 +5942,7 @@ _geectl__subcmd__help__subcmd__build_commands() {
     local commands; commands=(
 'results:Read the build-results matrix for a project' \
 'wait-for-results:Poll the build results until they settle, or the deadline passes' \
+'verdict:Judge one package'\''s build verdict over the judged scope\: the plain build and each multibuild flavour on Tumbleweed and Leap 16 by default, x86_64 and aarch64. GREEN needs a green build from the current sources and no red that is this change'\''s failure. Polls while the verdict is PENDING until the deadline passes. The verdict is in the JSON payload'\''s \`verdict\` field; the process exits 0 for any verdict. A deadline timeout exits 5 and means the verdict is still PENDING, never BLOCKED-UPSTREAM' \
 'build-log:Read the build log for a package' \
 'build-status:Read the build status code for a package' \
 'job-status:Read the running build job for a package, if any' \
@@ -6012,6 +6054,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__restart-build_commands() {
 _geectl__subcmd__help__subcmd__build__subcmd__results_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build results commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__verdict_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__verdict_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build verdict commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__wait-for-results_commands] )) ||
 _geectl__subcmd__help__subcmd__build__subcmd__wait-for-results_commands() {

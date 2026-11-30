@@ -61,6 +61,18 @@ pub(crate) struct FakeHttp {
     get_sequences: Mutex<HashMap<String, VecDeque<String>>>,
     get_errors: Mutex<HashMap<String, ErrorKind>>,
     get_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    get_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
+    /// The canned event-stream body for `get_event_stream`.
+    event_stream: Mutex<Option<String>>,
+    /// Bodies for successive `get_event_stream` opens, in order.
+    event_stream_sequence: Mutex<VecDeque<String>>,
+    /// Delay each `get_event_stream` open by this long.
+    event_stream_delay: std::time::Duration,
+    /// Answer `get_event_stream` with a stream that stays open
+    /// and silent.
+    event_stream_silent: bool,
+    /// Open attempts counted by `get_event_stream`.
+    event_stream_opens: AtomicUsize,
     posts: Mutex<HashMap<String, String>>,
     post_sequences: Mutex<HashMap<String, VecDeque<String>>>,
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
@@ -111,6 +123,12 @@ impl FakeHttp {
             get_sequences: Mutex::new(HashMap::new()),
             get_errors: Mutex::new(HashMap::new()),
             get_error_sequences: Mutex::new(HashMap::new()),
+            get_error_texts: Mutex::new(HashMap::new()),
+            event_stream: Mutex::new(None),
+            event_stream_sequence: Mutex::new(VecDeque::new()),
+            event_stream_delay: std::time::Duration::ZERO,
+            event_stream_silent: false,
+            event_stream_opens: AtomicUsize::new(0),
             posts: Mutex::new(HashMap::new()),
             post_sequences: Mutex::new(HashMap::new()),
             post_errors: Mutex::new(HashMap::new()),
@@ -193,6 +211,57 @@ impl FakeHttp {
             .unwrap()
             .insert(url.to_string(), kind);
         self
+    }
+
+    /// Answer GETs of `url` with this error and message: lets a
+    /// test model an error the verdict reads by substring (a
+    /// "service in progress" failure).
+    pub(crate) fn with_get_error_text(self, url: &str, kind: ErrorKind, message: &str) -> Self {
+        self.get_error_texts
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, message.to_string()));
+        self
+    }
+
+    /// Answer `get_event_stream` with `body`: lets a test model a
+    /// feed wake-up. Without it the stream refuses, as a client
+    /// that cannot stream does.
+    pub(crate) fn with_get_event_stream(self, body: &str) -> Self {
+        *self.event_stream.lock().unwrap() = Some(body.to_string());
+        self
+    }
+
+    /// Answer successive `get_event_stream` opens with these
+    /// bodies, in order; once the queue is empty the canned
+    /// `event_stream` body answers. Lets a test model a feed
+    /// that drops and reconnects.
+    pub(crate) fn with_get_event_stream_sequence(self, bodies: &[&str]) -> Self {
+        *self.event_stream_sequence.lock().unwrap() =
+            bodies.iter().map(|body| body.to_string()).collect();
+        self
+    }
+
+    /// Delay each `get_event_stream` open by this long: lets a
+    /// test model a stalled feed. An open delayed past its
+    /// `open_timeout` fails with a timeout instead.
+    pub(crate) fn with_get_event_stream_delay(mut self, delay: std::time::Duration) -> Self {
+        self.event_stream_delay = delay;
+        self
+    }
+
+    /// Answer `get_event_stream` with a stream that stays open
+    /// and silent: lets a test model a feed that answers, then
+    /// never sends an event.
+    pub(crate) fn with_get_event_stream_silent(mut self) -> Self {
+        self.event_stream_silent = true;
+        self
+    }
+
+    /// How many times `get_event_stream` was called: lets a
+    /// test assert how many opens a wait attempted.
+    pub(crate) fn event_stream_opens(&self) -> usize {
+        self.event_stream_opens.load(Ordering::SeqCst)
     }
 
     /// Answer the next GETs of `url` with these errors, in order;
@@ -569,6 +638,28 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+/// A stream that stays open and silent: lets a test model a
+/// feed that answers, then never sends an event. Reads block
+/// for an hour before reporting end-of-stream, far past any
+/// test deadline; the reader thread is never joined.
+struct SilentReader;
+
+impl std::io::Read for SilentReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+        Ok(0)
+    }
+}
+
+impl std::io::BufRead for SilentReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+        Ok(&[])
+    }
+
+    fn consume(&mut self, _amt: usize) {}
+}
+
 impl HttpClient for FakeHttp {
     fn get(&self, url: &str) -> Result<String, GeectlError> {
         self.get_with(url, &Credentials::None)
@@ -599,6 +690,9 @@ impl HttpClient for FakeHttp {
                 kind,
                 format!("canned GET error for {url}"),
             ));
+        }
+        if let Some((kind, message)) = self.get_error_texts.lock().unwrap().get(url).cloned() {
+            return Err(GeectlError::new(kind, message));
         }
         if let Some(kind) = self.get_errors.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(
@@ -632,6 +726,42 @@ impl HttpClient for FakeHttp {
                 .collect(),
         ));
         self.get(url)
+    }
+    fn get_event_stream(
+        &self,
+        url: &str,
+        open_timeout: std::time::Duration,
+    ) -> Result<Box<dyn std::io::BufRead + Send>, GeectlError> {
+        let _ = url;
+        self.event_stream_opens.fetch_add(1, Ordering::SeqCst);
+        // A stalled open fails with a timeout, as the real
+        // client's bounded open does — the wait polls instead of
+        // hanging on the feed.
+        if self.event_stream_delay > open_timeout {
+            return Err(GeectlError::new(
+                ErrorKind::Timeout,
+                format!("event feed did not answer within {open_timeout:?}"),
+            ));
+        }
+        if !self.event_stream_delay.is_zero() {
+            std::thread::sleep(self.event_stream_delay);
+        }
+        if self.event_stream_silent {
+            return Ok(Box::new(SilentReader));
+        }
+        let body = self
+            .event_stream_sequence
+            .lock()
+            .unwrap()
+            .pop_front()
+            .or_else(|| self.event_stream.lock().unwrap().clone());
+        match body {
+            Some(body) => Ok(Box::new(std::io::Cursor::new(body.into_bytes()))),
+            None => Err(GeectlError::new(
+                ErrorKind::InternalError,
+                "this HTTP client cannot stream an event feed",
+            )),
+        }
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
