@@ -2,11 +2,12 @@
 //!
 //! These run the built binary via `cargo test` (using
 //! `CARGO_BIN_EXE_geectl`, set by Cargo for integration tests).
-//! The live `checkout-pr` test runs against a loopback server that
-//! serves both halves of the checkout — the Gitea pull-request
-//! read and the git smart-HTTP clone — and enforces the alias
-//! token on both, so it pins that `--instance` authenticates the
-//! clone as the same alias `pr_get` uses.
+//! The live tests run against a loopback server that serves both
+//! halves of the checkout — the Gitea pull-request read and the
+//! git smart-HTTP clone — and enforces the alias token on both,
+//! so they pin that `--instance` authenticates the clone, the
+//! update fetch, and the commit push as the same alias `pr_get`
+//! uses.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -428,9 +429,19 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// server 401s it, and the leaf fails.
 const ALIAS_TOKEN: &str = "alias-token-foo";
 
-#[test]
-fn checkout_pr_with_instance_authenticates_the_clone_as_the_alias() {
-    let dir = TempDir::new();
+/// Shared setup for the alias-token tests: an isolated home whose
+/// config maps alias `foo` to a dummy OBS URL, a `PrOriginServer`
+/// enforcing the alias token, and a pull-request checkout made as
+/// the alias. With `plain_token` the plain `GEECTL_GITEA_TOKEN`
+/// is set alongside the alias token, to prove it is never
+/// borrowed; without it the alias token is the only Gitea
+/// credential in the environment. The setup also pins the live
+/// checkout-pr payload (`reference`, `dry_run`, `pr_head_repo`,
+/// `pr_head_branch`), the fields the checkout-pr test used to
+/// parse from the invocation's stdout. Returns the checkout path,
+/// the server, and the number of auth records the setup itself
+/// made, so the caller skips them with `skip(seen)`.
+fn checkout_pr_as_alias(dir: &TempDir, plain_token: bool) -> (PathBuf, PrOriginServer, usize) {
     let home = dir.0.join("home");
     let work = dir.0.join("work");
     fs::create_dir_all(home.join("geectl")).expect("create config dir");
@@ -451,8 +462,12 @@ fn checkout_pr_with_instance_authenticates_the_clone_as_the_alias() {
     );
     let base = format!("http://127.0.0.1:{}", server.port);
 
-    let out = geectl_isolated(&home)
-        .env("GEECTL_GITEA_URL", &base)
+    let mut cmd = geectl_isolated(&home);
+    cmd.env("GEECTL_GITEA_URL", &base);
+    if plain_token {
+        cmd.env("GEECTL_GITEA_TOKEN", "plain-token");
+    }
+    let out = cmd
         .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
         .current_dir(&work)
         .args([
@@ -478,9 +493,17 @@ fn checkout_pr_with_instance_authenticates_the_clone_as_the_alias() {
     assert_eq!(payload["dry_run"], false);
     assert_eq!(payload["pr_head_repo"], "bob/foo");
     assert_eq!(payload["pr_head_branch"], "feature");
+    let checkout = work.join("alice").join("foo");
+    let seen = server.records().len();
+    (checkout, server, seen)
+}
+
+#[test]
+fn checkout_pr_with_instance_authenticates_the_clone_as_the_alias() {
+    let dir = TempDir::new();
+    let (checkout, server, _) = checkout_pr_as_alias(&dir, false);
     // The head branch, not the shared `main` tip: `feature.txt`
     // exists only on it.
-    let checkout = work.join("alice").join("foo");
     assert_eq!(
         fs::read_to_string(checkout.join("feature.txt")).expect("read feature.txt"),
         "feature\n"
@@ -577,5 +600,153 @@ fn checkout_with_instance_proceeds_without_the_alias_token() {
         !String::from_utf8_lossy(&out.stderr).contains("plain-token"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `update` on a pull-request checkout fetches the upstream
+/// branch with the alias token: the fetch authenticates as the
+/// flagged alias, and the plain token set alongside it is never
+/// borrowed — a fetch with the plain token — or with none — would be 401d by the server.
+#[test]
+fn update_with_instance_authenticates_the_fetch_as_the_alias() {
+    let dir = TempDir::new();
+    let (checkout, server, seen) = checkout_pr_as_alias(&dir, true);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // Advance the head branch on the origin.
+    let origin_work = dir.0.join("work-origin");
+    write_file(&origin_work, "feature2.txt", "feature2\n");
+    git(&origin_work, &["add", "-A"]);
+    git(
+        &origin_work,
+        &["commit", "--quiet", "--no-verify", "-m", "feature2"],
+    );
+    git(&origin_work, &["push", "--quiet", "origin", "feature"]);
+
+    // Update as the alias: the fetch must authenticate as the
+    // alias, and the rebase moves the checkout onto the new head.
+    let out = geectl_isolated(&home)
+        .env("GEECTL_GITEA_URL", &base)
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
+        .current_dir(&checkout)
+        .args(["--live", "--instance", "foo", "update"])
+        .output()
+        .expect("run geectl");
+    assert!(
+        out.status.success(),
+        "update failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("feature2.txt")).expect("read feature2.txt"),
+        "feature2\n"
+    );
+
+    // Every git request authenticated as the alias: a fetch that
+    // borrowed the plain token — or ran anonymous — would have
+    // been 401d by the server, and the leaf would have failed
+    // above.
+    // Only the requests the update itself made: the setup
+    // `checkout-pr` clone's requests are already recorded.
+    let records = server.records();
+    let git: Vec<&AuthRecord> = records
+        .iter()
+        .skip(seen)
+        .filter(|(path, _)| path.starts_with("/bob/foo.git/"))
+        .collect();
+    assert!(
+        !git.is_empty(),
+        "the update made no git request: {records:?}"
+    );
+    assert!(
+        git.iter()
+            .all(|(_, header)| header == &format!("token {ALIAS_TOKEN}")),
+        "git auth: {git:?}"
+    );
+}
+
+/// `commit` on a pull-request checkout pushes with the alias
+/// token: the fetch and the push authenticate as the flagged
+/// alias, and the plain token set alongside it is never borrowed.
+#[test]
+fn commit_with_instance_authenticates_the_push_as_the_alias() {
+    let dir = TempDir::new();
+    let (checkout, server, seen) = checkout_pr_as_alias(&dir, true);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    // A local change, committed in the checkout.
+    git(&checkout, &["config", "--local", "user.name", "geectl"]);
+    git(
+        &checkout,
+        &["config", "--local", "user.email", "geectl@localhost"],
+    );
+    write_file(&checkout, "foo.spec", "Name: local\n");
+    git(&checkout, &["add", "foo.spec"]);
+    git(
+        &checkout,
+        &["commit", "--quiet", "--no-verify", "-m", "local change"],
+    );
+    let head = git_out(&checkout, &["rev-parse", "HEAD"]);
+
+    // Commit as the alias: the fetch and the push must
+    // authenticate as the alias. Live `commit` resolves the
+    // OBS credentials for the flagged instance first, so the
+    // alias pair is set too; the trailing open-requests report
+    // then runs against the dummy instance and its failure is
+    // swallowed (it costs ~7s on the retry backoff, not the
+    // connect: four fast failures 1s + 2s + 4s apart, so a
+    // loopback target would not help).
+    let out = geectl_isolated(&home)
+        .env("GEECTL_GITEA_URL", &base)
+        .env("GEECTL_GITEA_TOKEN", "plain-token")
+        .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
+        .env("GEECTL_OBS_USERNAME_FOO", "alice")
+        .env("GEECTL_OBS_PASSWORD_FOO", "secret")
+        .current_dir(&checkout)
+        .args([
+            "--live",
+            "--instance",
+            "foo",
+            "commit",
+            "--message",
+            "alias push",
+        ])
+        .output()
+        .expect("run geectl");
+    assert!(
+        out.status.success(),
+        "commit failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The push landed on the head branch in the origin.
+    let origin_head = git_out(
+        &dir.0.join("bob").join("foo.git"),
+        &["rev-parse", "feature"],
+    );
+    assert_eq!(origin_head, head);
+
+    // Every git request authenticated as the alias.
+    // Only the requests the commit itself made: the setup
+    // `checkout-pr` clone's requests are already recorded.
+    let records = server.records();
+    let git: Vec<&AuthRecord> = records
+        .iter()
+        .skip(seen)
+        .filter(|(path, _)| path.starts_with("/bob/foo.git/"))
+        .collect();
+    assert!(
+        !git.is_empty(),
+        "the commit made no git request: {records:?}"
+    );
+    assert!(
+        git.iter()
+            .all(|(_, header)| header == &format!("token {ALIAS_TOKEN}")),
+        "git auth: {git:?}"
     );
 }
