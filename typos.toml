@@ -19,3 +19,12 @@ extend-exclude = ["tests/local_build_e2e/tumbleweed.conf"]
 [type.euc-jp-fixture]
 extend-glob = ["**/changes.rs"]
 extend-words = { ba = "ba" }
+
+# `execut` and `requir` are deliberate regex stems, not words: the
+# VERB_STEMS table in source_binaries.rs matches verb prefixes
+# (execute/executable/execution, require/requires/required), and the
+# comment above the table quotes the pattern. Scoped to that file so
+# the allow-list does not silence a real typo repo-wide.
+[type.source-binaries-stems]
+extend-glob = ["**/source_binaries.rs"]
+extend-words = { execut = "execut", requir = "requir" }

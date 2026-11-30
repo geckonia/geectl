@@ -256,7 +256,9 @@ pub fn kind(head: &[u8], name: &str) -> Option<&'static str> {
         return Some("RPM");
     }
     if m == b"dex\n"
-        && head.get(4..7).is_some_and(|v| v.iter().all(|b| b.is_ascii_digit()))
+        && head
+            .get(4..7)
+            .is_some_and(|v| v.iter().all(|b| b.is_ascii_digit()))
         && head.get(7) == Some(&0)
     {
         return Some("Dalvik dex");
@@ -286,8 +288,8 @@ fn coff(head: &[u8]) -> bool {
             return false;
         };
         const BIGOBJ_CLASS: [u8; 16] = [
-            0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a,
-            0xa4, 0xdc, 0xb8,
+            0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4,
+            0xdc, 0xb8,
         ];
         return version >= 2
             && COFF_MACHINES.contains(&machine)
@@ -296,8 +298,7 @@ fn coff(head: &[u8]) -> bool {
     if !COFF_MACHINES.contains(&machine) || !(1..=96).contains(&nsec) {
         return false;
     }
-    let (Some(symptr), Some(nsym), Some(opt)) =
-        (u32le(head, 8), u32le(head, 12), u16le(head, 16))
+    let (Some(symptr), Some(nsym), Some(opt)) = (u32le(head, 8), u32le(head, 12), u16le(head, 16))
     else {
         return false;
     };
@@ -342,12 +343,7 @@ enum Container {
 }
 
 fn archive(head: &[u8]) -> Option<Container> {
-    const COMPRESSED: [&[u8]; 4] = [
-        b"\x1f\x8b",
-        b"\xfd7zXZ\x00",
-        b"(\xb5/\xfd",
-        b"BZh",
-    ];
+    const COMPRESSED: [&[u8]; 4] = [b"\x1f\x8b", b"\xfd7zXZ\x00", b"(\xb5/\xfd", b"BZh"];
     if COMPRESSED.iter().any(|magic| head.starts_with(magic)) {
         return Some(Container::Compressed);
     }
@@ -389,8 +385,8 @@ fn substring_bounded(haystack: &str, needle: &str) -> bool {
     while let Some(at) = haystack[start..].find(needle) {
         let at = start + at;
         let before = at == 0 || !is_word(haystack.as_bytes()[at - 1]);
-        let after = at + needle.len() >= haystack.len()
-            || !is_word(haystack.as_bytes()[at + needle.len()]);
+        let after =
+            at + needle.len() >= haystack.len() || !is_word(haystack.as_bytes()[at + needle.len()]);
         if before && after {
             return true;
         }
@@ -457,9 +453,10 @@ fn platform_why(name: &str, why: &str) -> bool {
         "Android" => words.iter().any(|w| w == "android"),
         "iOS" => words.iter().any(|w| w == "ios"),
         "macOS" => {
-            words.iter().any(|w| {
-                matches!(w.as_str(), "macos" | "osx" | "darwin" | "apple")
-            }) || substring_bounded(&why.to_lowercase(), "os x")
+            words
+                .iter()
+                .any(|w| matches!(w.as_str(), "macos" | "osx" | "darwin" | "apple"))
+                || substring_bounded(&why.to_lowercase(), "os x")
         }
         "Windows" => words
             .iter()
@@ -474,11 +471,7 @@ fn platform_why(name: &str, why: &str) -> bool {
 /// of its archive member's path named for the platform the why
 /// names; "" otherwise, and for a path with a `..` segment.
 fn by_path(path: &str, k: &str, why: &str) -> String {
-    if !NEUTRAL.iter().any(|n| k.starts_with(n))
-        || path
-            .split(['/', ':', '!'])
-            .any(|p| p == "..")
-    {
+    if !NEUTRAL.iter().any(|n| k.starts_with(n)) || path.split(['/', ':', '!']).any(|p| p == "..") {
         // A `..` segment could name a directory it leaves.
         return String::new();
     }
@@ -631,8 +624,9 @@ fn sections_extent(
         let strings = (symptr as usize).saturating_add(symsize.saturating_mul(nsym as usize));
         let size = b.get(strings..strings.saturating_add(4));
         ext = ext.max(match size {
-            Some(s) if s.len() == 4 => strings
-                .saturating_add((u32le(s, 0).unwrap_or(0) as usize).max(4)),
+            Some(s) if s.len() == 4 => {
+                strings.saturating_add((u32le(s, 0).unwrap_or(0) as usize).max(4))
+            }
             _ => strings,
         });
     }
@@ -647,7 +641,15 @@ fn coff_extent(b: &[u8]) -> Option<usize> {
         let nsec = u32le(b, 44)? as usize;
         let symptr = u32le(b, 48)? as u64;
         let nsym = u32le(b, 52)? as u64;
-        return sections_extent(b, 56, nsec, symptr, nsym, 20, 56usize.saturating_add(40 * nsec));
+        return sections_extent(
+            b,
+            56,
+            nsec,
+            symptr,
+            nsym,
+            20,
+            56usize.saturating_add(40 * nsec),
+        );
     }
     let symptr = u32le(b, 8)? as u64;
     let nsym = u32le(b, 12)? as u64;
@@ -670,12 +672,7 @@ fn pe_extent(b: &[u8]) -> Option<usize> {
     let nsym = u32le(b, off + 16)? as u64;
     let opt_size = u16le(b, off + 20)? as usize;
     let opt = off + 24;
-    let dirs = opt
-        + if int_le(b, opt, 2) == 0x10B {
-            96
-        } else {
-            112
-        };
+    let dirs = opt + if int_le(b, opt, 2) == 0x10B { 96 } else { 112 };
     let mut ext = (int_le(b, opt + 60, 4) as usize)
         .max(opt.saturating_add(opt_size).saturating_add(40 * nsec));
     if int_le(b, dirs.saturating_sub(4), 4) > 4 {
@@ -736,14 +733,19 @@ fn macho_extent(b: &[u8]) -> Option<usize> {
             // LC_SEGMENT, LC_SEGMENT_64 and their sections
             let (fileoff, filesize) = if wide {
                 (
-                    if little { u64le(b, o + 40) } else { u64be(b, o + 40) }? as usize,
-                    if little { u64le(b, o + 48) } else { u64be(b, o + 48) }? as usize,
+                    if little {
+                        u64le(b, o + 40)
+                    } else {
+                        u64be(b, o + 40)
+                    }? as usize,
+                    if little {
+                        u64le(b, o + 48)
+                    } else {
+                        u64be(b, o + 48)
+                    }? as usize,
                 )
             } else {
-                (
-                    u32(b, o + 32)? as usize,
-                    u32(b, o + 36)? as usize,
-                )
+                (u32(b, o + 32)? as usize, u32(b, o + 36)? as usize)
             };
             let nsects = u32(b, o + if wide { 64 } else { 48 })? as usize;
             ext = ext.max(fileoff.saturating_add(filesize));
@@ -751,8 +753,11 @@ fn macho_extent(b: &[u8]) -> Option<usize> {
                 let sec = o + if wide { 72 } else { 56 } + i * if wide { 80 } else { 68 };
                 let (sz, off, rel, nrel, flags) = if wide {
                     (
-                        if little { u64le(b, sec + 40) } else { u64be(b, sec + 40) }?
-                            as usize,
+                        if little {
+                            u64le(b, sec + 40)
+                        } else {
+                            u64be(b, sec + 40)
+                        }? as usize,
                         u32(b, sec + 48)? as usize,
                         u32(b, sec + 56)? as usize,
                         u32(b, sec + 60)? as usize,
@@ -795,16 +800,23 @@ fn macho_extent(b: &[u8]) -> Option<usize> {
                 (16, 8),
             ];
             for (i, n) in entries {
-                ext = ext.max((f[i] as usize).saturating_add((f[i + 1] as usize).saturating_mul(n)));
+                ext =
+                    ext.max((f[i] as usize).saturating_add((f[i + 1] as usize).saturating_mul(n)));
             }
         } else if cmd == 0x31 {
             // LC_NOTE
-            let off = if little { u64le(b, o + 24) } else { u64be(b, o + 24) }? as usize;
-            let sz = if little { u64le(b, o + 32) } else { u64be(b, o + 32) }? as usize;
+            let off = if little {
+                u64le(b, o + 24)
+            } else {
+                u64be(b, o + 24)
+            }? as usize;
+            let sz = if little {
+                u64le(b, o + 32)
+            } else {
+                u64be(b, o + 32)
+            }? as usize;
             ext = ext.max(off.saturating_add(sz));
-        } else if let Some((_, first, pairs)) =
-            MACHO_DATA.iter().find(|(c, _, _)| *c == cmd)
-        {
+        } else if let Some((_, first, pairs)) = MACHO_DATA.iter().find(|(c, _, _)| *c == cmd) {
             let mut f = Vec::new();
             for i in 0..2 * *pairs {
                 f.push(u32(b, o + *first + 4 * i)? as usize);
@@ -897,7 +909,11 @@ fn elf_extent(b: &[u8]) -> Option<usize> {
                 u32(b, o + 20)? as usize,
             )
         };
-        ext = ext.max(if typ != 8 { off.saturating_add(size) } else { 0 }); // SHT_NOBITS holds no file data
+        ext = ext.max(if typ != 8 {
+            off.saturating_add(size)
+        } else {
+            0
+        }); // SHT_NOBITS holds no file data
     }
     Some(ext)
 }
@@ -935,9 +951,8 @@ fn wasm_platform(b: &[u8]) -> Option<&'static str> {
         }
         if b[pos] == 0 {
             let (n, name) = leb(b, start);
-            linking |= n.is_some_and(|n| {
-                b.get(name..name + n as usize) == Some(b"linking".as_slice())
-            });
+            linking |=
+                n.is_some_and(|n| b.get(name..name + n as usize) == Some(b"linking".as_slice()));
         } else if b[pos] == 2 {
             memory = linear_memory(&b[start..start + size]);
         }
@@ -1038,7 +1053,11 @@ fn elf_platform(b: &[u8]) -> Option<&'static str> {
     if b.len() < 20 || !matches!(b[5], 1 | 2) {
         return None;
     }
-    let machine = int_le(b, 18, 2);
+    let machine = if b[5] == 1 {
+        u16le(b, 18).unwrap_or(0)
+    } else {
+        u16be(b, 18).unwrap_or(0)
+    };
     // e_machine of CPUs openSUSE does not build; any other may
     // be one it builds, or code Linux loads (BPF, GPU)
     Some(match machine {
@@ -1251,9 +1270,7 @@ fn ar_members(b: &[u8]) -> Vec<(usize, usize)> {
         if !AR_TABLES.contains(&name) {
             out.push((off + 60, size));
         }
-        let advance = 60usize
-            .saturating_add(size)
-            .saturating_add(size & 1);
+        let advance = 60usize.saturating_add(size).saturating_add(size & 1);
         if advance == 0 {
             return out;
         }
@@ -1339,10 +1356,7 @@ fn window(buf: &[u8], ranges: &[(usize, usize)], least: usize) -> Vec<u8> {
         offs.push(hi - n);
         for off in offs {
             let w = &buf[off..off + n];
-            if lively(w)
-                && find(buf, w, 0) == Some(off)
-                && find(buf, w, off + 1).is_none()
-            {
+            if lively(w) && find(buf, w, 0) == Some(off) && find(buf, w, off + 1).is_none() {
                 return w.to_vec();
             }
         }
@@ -1408,7 +1422,10 @@ fn zip_end(tail: &[u8]) -> bool {
                 return true;
             }
         }
-        i = match tail[..i as usize].windows(4).rposition(|w| w == b"PK\x05\x06") {
+        i = match tail[..i as usize]
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+        {
             Some(j) => j as isize,
             None => -1,
         };
@@ -1421,10 +1438,7 @@ fn zip_end(tail: &[u8]) -> bool {
 /// platform the other one the file is for, or "".
 fn digest(b: &[u8], k: &str) -> (String, String, String) {
     let buf = &b[..b.len().min(FP_CAP)];
-    let end = b
-        .iter()
-        .rposition(|c| *c != 0)
-        .map_or(0, |p| p + 1);
+    let end = b.iter().rposition(|c| *c != 0).map_or(0, |p| p + 1);
     let tail_start = b.len().saturating_sub(TAIL);
     let tail = &b[tail_start..];
     let whole = k.starts_with("ar archive")
@@ -1649,7 +1663,9 @@ fn decompress_with_tool(name: &str, tool: &Path, input: &[u8]) -> Result<Vec<u8>
         // still producing output: stop it, or wait() never returns
         let _ = child.kill();
     }
-    let status = child.wait().map_err(|e| format!("cannot wait for {name}: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("cannot wait for {name}: {e}"))?;
     let _ = feeder.join();
     read_result?;
     if !status.success() {
@@ -1773,16 +1789,20 @@ impl Scan {
             Container::Cpio => self.cpio(path, bytes, depth, sep, tools),
             Container::Zip => {
                 if size.is_some_and(|s| s > NESTED_ZIP_CAP) {
-                    self.unknown
-                        .push((path.to_string(), "nested zip over 256 MiB, not scanned".into()));
+                    self.unknown.push((
+                        path.to_string(),
+                        "nested zip over 256 MiB, not scanned".into(),
+                    ));
                     return;
                 }
                 self.zip(path, bytes, depth, sep, tools)
             }
         };
         if let Err(e) = result {
-            self.unknown
-                .push((path.to_string(), format!("cannot read the {name} archive: {e}")));
+            self.unknown.push((
+                path.to_string(),
+                format!("cannot read the {name} archive: {e}"),
+            ));
         }
     }
 
@@ -1946,7 +1966,11 @@ impl Scan {
                             return Err("unexpected end of data".to_string());
                         }
                     }
-                    pos = if is_reg || !builtin { padded_end } else { data_start };
+                    pos = if is_reg || !builtin {
+                        padded_end
+                    } else {
+                        data_start
+                    };
                 }
             }
         }
@@ -2029,8 +2053,10 @@ pub fn scan_bytes(name: &str, bytes: &[u8], tools: &ExternalTools) -> Scan {
     ];
     for (magic, what) in UNSUPPORTED {
         if head.starts_with(magic) {
-            s.unknown
-                .push((name.to_string(), format!("a {what}, which this scan cannot read")));
+            s.unknown.push((
+                name.to_string(),
+                format!("a {what}, which this scan cannot read"),
+            ));
             return s;
         }
     }
@@ -2046,8 +2072,10 @@ pub fn scan_bytes(name: &str, bytes: &[u8], tools: &ExternalTools) -> Scan {
         });
     } else if fmt == Some(Container::Zip) {
         if let Err(e) = s.zip(name, bytes, 1, ":", tools) {
-            s.unknown
-                .push((name.to_string(), format!("cannot read the zip archive: {e}")));
+            s.unknown.push((
+                name.to_string(),
+                format!("cannot read the zip archive: {e}"),
+            ));
         }
     } else if let Some(fmt) = fmt {
         s.container(name, fmt, bytes, 1, None, tools);
@@ -2155,12 +2183,7 @@ fn parse_pax(data: &[u8], strict: bool) -> Result<Option<Pax>, String> {
 type TarHeader = Option<(String, usize, u8, usize, usize)>;
 
 /// longname/pax header, whose trailing-slash name stays a file.
-fn tar_header(
-    bytes: &[u8],
-    pos: usize,
-    strict: bool,
-    dircheck: bool,
-) -> Result<TarHeader, String> {
+fn tar_header(bytes: &[u8], pos: usize, strict: bool, dircheck: bool) -> Result<TarHeader, String> {
     if pos >= bytes.len() {
         if strict {
             return Err(if pos == 0 {
@@ -2255,7 +2278,10 @@ fn tar_number(hdr: &[u8], start: usize, end: usize) -> Result<i64, ()> {
     if field[0] == 0x80 || field[0] == 0xFF {
         let mut n: i64 = 0;
         for &byte in &field[1..] {
-            n = n.checked_mul(256).and_then(|v| v.checked_add(byte as i64)).ok_or(())?;
+            n = n
+                .checked_mul(256)
+                .and_then(|v| v.checked_add(byte as i64))
+                .ok_or(())?;
         }
         if field[0] == 0xFF {
             let max = 256i64.checked_pow((field.len() - 1) as u32).ok_or(())?;
@@ -2347,10 +2373,7 @@ impl<'a> CpioIter<'a> {
             }
             let name_start = self.pos + 110;
             let name_end = name_start.saturating_add(nsize);
-            let name_bytes = self
-                .bytes
-                .get(name_start..name_end)
-                .unwrap_or(&[]);
+            let name_bytes = self.bytes.get(name_start..name_end).unwrap_or(&[]);
             let name_len = name_bytes
                 .iter()
                 .rposition(|c| *c != 0)
@@ -2433,13 +2456,14 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
             return Err("Zip64 end of central directory record not found".to_string());
         }
         let dirsize = u64le(record, 40).ok_or("Corrupt zip64 end of central directory record")?;
-        let diroffset =
-            u64le(record, 48).ok_or("Corrupt zip64 end of central directory record")?;
+        let diroffset = u64le(record, 48).ok_or("Corrupt zip64 end of central directory record")?;
         let record_size =
             u64le(record, 4).ok_or("Corrupt zip64 end of central directory record")?;
         if diroffset.saturating_add(dirsize) != eocd64 as u64
             || record_size.saturating_add(12)
-                != (eocd as u64).saturating_sub(20).saturating_sub(eocd64 as u64)
+                != (eocd as u64)
+                    .saturating_sub(20)
+                    .saturating_sub(eocd64 as u64)
         {
             return Err("Corrupt zip64 end of central directory record".to_string());
         }
@@ -2457,7 +2481,10 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         }
         let extract_version = u16le(hdr, 6).ok_or("Bad magic number for central directory")?;
         if extract_version > 63 {
-            return Err(format!("zip file version {:.1}", extract_version as f64 / 10.0));
+            return Err(format!(
+                "zip file version {:.1}",
+                extract_version as f64 / 10.0
+            ));
         }
         let flags = u16le(hdr, 8).ok_or("Bad magic number for central directory")?;
         let method = u16le(hdr, 10).ok_or("Bad magic number for central directory")?;
@@ -2472,8 +2499,8 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         let name_end = name_start.saturating_add(name_len);
         let extra_start = name_end;
         let extra_end = extra_start.saturating_add(extra_len);
-        let name = String::from_utf8_lossy(bytes.get(name_start..name_end).unwrap_or(&[]))
-            .into_owned();
+        let name =
+            String::from_utf8_lossy(bytes.get(name_start..name_end).unwrap_or(&[])).into_owned();
         // a zip64 extra field carries the values 0xFFFFFFFF stands for, in order
         if comp_size == 0xFFFFFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF {
             let extra = bytes.get(extra_start..extra_end).unwrap_or(&[]);
@@ -2525,12 +2552,12 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
             "Bad magic number for file header".to_string(),
         ));
     }
-    let name_len = u16le(local, 26).ok_or_else(|| {
-        ZipMemberError::Bad("Bad magic number for file header".to_string())
-    })? as usize;
-    let extra_len = u16le(local, 28).ok_or_else(|| {
-        ZipMemberError::Bad("Bad magic number for file header".to_string())
-    })? as usize;
+    let name_len = u16le(local, 26)
+        .ok_or_else(|| ZipMemberError::Bad("Bad magic number for file header".to_string()))?
+        as usize;
+    let extra_len = u16le(local, 28)
+        .ok_or_else(|| ZipMemberError::Bad("Bad magic number for file header".to_string()))?
+        as usize;
     let data_start = offset + 30 + name_len + extra_len;
     let data_end = data_start.saturating_add(entry.comp_size as usize);
     let data = if data_start >= bytes.len() {
@@ -2574,11 +2601,7 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
 /// has no regex crate to lean on, so this is a memoised
 /// recursive matcher over the pattern and name.
 pub fn fnmatch(pattern: &str, name: &str) -> bool {
-    fn inner(
-        p: &[u8],
-        s: &[u8],
-        memo: &mut HashMap<(usize, usize), bool>,
-    ) -> bool {
+    fn inner(p: &[u8], s: &[u8], memo: &mut HashMap<(usize, usize), bool>) -> bool {
         if let Some(&v) = memo.get(&(p.len(), s.len())) {
             return v;
         }
@@ -2794,8 +2817,7 @@ fn is_pure_word(tok: &Tok) -> bool {
 
 const BUILD_WORDS: [&str; 3] = ["build", "builds", "building"];
 const VERB_STEMS: [&str; 11] = [
-    "invok", "use", "using", "run", "ran", "execut", "call", "load", "need", "requir",
-    "depend",
+    "invok", "use", "using", "run", "ran", "execut", "call", "load", "need", "requir", "depend",
 ];
 
 /// Where the build word starts in `tok`: the token itself, or
@@ -2889,9 +2911,7 @@ fn is_verb(tokens: &[Tok], i: usize) -> bool {
 /// `i`: the build never/not invokes it.
 fn match_a(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
     let (start, build_end, build_idx) = build_at(text, tokens, i)?;
-    if build_idx + 1 >= tokens.len()
-        || !gap_is_ws(text, build_end, tokens[build_idx + 1].start)
-    {
+    if build_idx + 1 >= tokens.len() || !gap_is_ws(text, build_end, tokens[build_idx + 1].start) {
         return None;
     }
     // an optional \w+ word, then the negation, then an optional
@@ -2955,9 +2975,7 @@ fn match_b(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
         // the intervening words are \w+ and whitespace-separated
         let mut ok = true;
         for j in (i + 1)..vidx {
-            if !is_pure_word(&tokens[j])
-                || !gap_is_ws(text, tokens[j].end, tokens[j + 1].start)
-            {
+            if !is_pure_word(&tokens[j]) || !gap_is_ws(text, tokens[j].end, tokens[j + 1].start) {
                 ok = false;
                 break;
             }
@@ -2968,9 +2986,7 @@ fn match_b(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
         if !is_verb(tokens, vidx) {
             continue;
         }
-        if vidx + 1 >= tokens.len()
-            || !gap_is_ws(text, tokens[vidx].end, tokens[vidx + 1].start)
-        {
+        if vidx + 1 >= tokens.len() || !gap_is_ws(text, tokens[vidx].end, tokens[vidx + 1].start) {
             continue;
         }
         let prep = vidx + 1;
@@ -2979,9 +2995,7 @@ fn match_b(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
         {
             continue;
         }
-        if prep + 1 >= tokens.len()
-            || !gap_is_ws(text, tokens[prep].end, tokens[prep + 1].start)
-        {
+        if prep + 1 >= tokens.len() || !gap_is_ws(text, tokens[prep].end, tokens[prep + 1].start) {
             continue;
         }
         if let Some((_, end, _)) = build_at(text, tokens, prep + 1) {
@@ -3098,15 +3112,13 @@ fn rescued(text: &str, end: usize) -> bool {
                     while at < lower.len() && lower.as_bytes()[at].is_ascii_whitespace() {
                         at += 1;
                     }
-                    lower[at..].starts_with("run")
-                        && {
-                            let after = at + 3;
-                            (after < lower.len()
-                                && (lower.as_bytes()[after] == b' '
-                                    || lower.as_bytes()[after] == b'-')
-                                && lower[after + 1..].starts_with("time"))
-                                || lower[after..].starts_with("time")
-                        }
+                    lower[at..].starts_with("run") && {
+                        let after = at + 3;
+                        (after < lower.len()
+                            && (lower.as_bytes()[after] == b' ' || lower.as_bytes()[after] == b'-')
+                            && lower[after + 1..].starts_with("time"))
+                            || lower[after..].starts_with("time")
+                    }
                 }
             {
                 return true;
@@ -3144,9 +3156,10 @@ pub fn denial(why: &str) -> Option<String> {
             })
             .or_else(|| {
                 // pattern D: a bare "unused"
-                words.iter().find(|w| w.start == start && w.text == "unused").map(|w| {
-                    (w.start, w.end)
-                })
+                words
+                    .iter()
+                    .find(|w| w.start == start && w.text == "unused")
+                    .map(|w| (w.start, w.end))
             });
         if let Some((mstart, mend)) = matched {
             if !rescued(why, mend) {
@@ -3213,8 +3226,14 @@ fn parse_exception_body(body: &str) -> Option<(String, Reason, String)> {
     let (reason, rest) = rest
         .strip_prefix("bootstrap:")
         .map(|r| (Reason::Bootstrap, r))
-        .or_else(|| rest.strip_prefix("firmware:").map(|r| (Reason::Firmware, r)))
-        .or_else(|| rest.strip_prefix("test-data:").map(|r| (Reason::TestData, r)))
+        .or_else(|| {
+            rest.strip_prefix("firmware:")
+                .map(|r| (Reason::Firmware, r))
+        })
+        .or_else(|| {
+            rest.strip_prefix("test-data:")
+                .map(|r| (Reason::TestData, r))
+        })
         .or_else(|| {
             rest.strip_prefix("other-platform:")
                 .map(|r| (Reason::OtherPlatform, r))
@@ -3261,16 +3280,15 @@ pub fn parse_exceptions(specs: &[(String, String)]) -> (Vec<Exception>, Vec<BadL
                 .split_last()
                 .map(|(_, init)| init.to_vec())
                 .unwrap_or_default();
-            if reason == Reason::TestData
-                && !dirs.iter().any(|d| is_test_path(d))
-            {
+            if reason == Reason::TestData && !dirs.iter().any(|d| is_test_path(d)) {
                 bad.push(BadLine {
                     spec: spec.clone(),
                     text: format!(
                         "{where_}: test-data names a test fixture, and {glob} is not inside a test directory (tests/, testdata/, fixtures/, corpus/, golden/, examples/)"
                     ),
                 });
-            } else if reason == Reason::Bootstrap && why.split_whitespace().count() < BOOTSTRAP_WORDS
+            } else if reason == Reason::Bootstrap
+                && why.split_whitespace().count() < BOOTSTRAP_WORDS
             {
                 bad.push(BadLine {
                     spec: spec.clone(),
@@ -3409,12 +3427,13 @@ fn excepted(
         true
     } else {
         for x in passed {
-            let idx = exceptions.iter().position(|e| std::ptr::eq(e, x)).unwrap_or(0);
+            let idx = exceptions
+                .iter()
+                .position(|e| std::ptr::eq(e, x))
+                .unwrap_or(0);
             match state.refused.iter_mut().find(|(i, _)| *i == idx) {
                 Some((_, whats)) => whats.push(format!("{path} ({what})")),
-                None => state
-                    .refused
-                    .push((idx, vec![format!("{path} ({what})")])),
+                None => state.refused.push((idx, vec![format!("{path} ({what})")])),
             }
         }
         false
@@ -3455,10 +3474,7 @@ pub fn evaluate(
         } else {
             String::new()
         };
-        let neutral = if what
-            .iter()
-            .any(|w| NEUTRAL.iter().any(|n| w.contains(n)))
-        {
+        let neutral = if what.iter().any(|w| NEUTRAL.iter().any(|n| w.contains(n))) {
             "; Java or Dalvik bytecode holds by path: in a Gradle wrapper, or under a directory named for the platform the why names"
         } else {
             ""
@@ -3494,7 +3510,10 @@ pub fn evaluate(
 
 /// A counter in most-common order: count descending, ties in
 /// first-seen order.
-fn most_common(pairs: &[(String, String)], key: impl Fn(&(String, String)) -> String) -> Vec<(String, usize)> {
+fn most_common(
+    pairs: &[(String, String)],
+    key: impl Fn(&(String, String)) -> String,
+) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for pair in pairs {
         let k = key(pair);
@@ -3578,10 +3597,9 @@ pub fn render(outcome: &Outcome, rpms: Option<&str>, all: bool) -> Vec<String> {
         let covered = outcome.covered.get(&e.glob).copied().unwrap_or(0);
         if covered > 0 {
             let on = match outcome.plats.get(&e.glob) {
-                Some(p) if !p.is_empty() => format!(
-                    ", for {}",
-                    p.iter().cloned().collect::<Vec<_>>().join(", ")
-                ),
+                Some(p) if !p.is_empty() => {
+                    format!(", for {}", p.iter().cloned().collect::<Vec<_>>().join(", "))
+                }
                 _ => String::new(),
             };
             lines.push(format!(
@@ -3605,8 +3623,7 @@ pub fn render(outcome: &Outcome, rpms: Option<&str>, all: bool) -> Vec<String> {
         .exceptions
         .iter()
         .filter(|e| {
-            e.reason == Reason::Bootstrap
-                && outcome.covered.get(&e.glob).copied().unwrap_or(0) > 0
+            e.reason == Reason::Bootstrap && outcome.covered.get(&e.glob).copied().unwrap_or(0) > 0
         })
         .map(|e| format!("{}: {}", e.glob, e.why))
         .collect();
@@ -3961,4 +3978,1790 @@ fn cpio_payload_files(
         }
     }
     (found, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// A scratch root, removed on drop.
+    struct Work {
+        root: PathBuf,
+    }
+
+    impl Work {
+        fn new() -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let root = std::env::temp_dir()
+                .join(format!("geectl-source-binaries-{n}-{}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Work { root }
+        }
+
+        /// A fresh package directory with a bare spec.
+        fn pkg(&self, name: &str) -> PathBuf {
+            let dir = self.root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("p.spec"), "Name: p\n").unwrap();
+            dir
+        }
+
+        fn write(&self, dir: &Path, name: &str, bytes: &[u8]) {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+
+        fn except(&self, dir: &Path, line: &str) {
+            let spec = dir.join("p.spec");
+            let mut content = fs::read_to_string(&spec).unwrap();
+            content.push_str(line);
+            content.push('\n');
+            fs::write(spec, content).unwrap();
+        }
+    }
+
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Deterministic high-entropy bytes (an LCG's high bits).
+    fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// Check a directory and join the report lines.
+    fn check(
+        dir: &Path,
+        rpms: Option<&Path>,
+        tools: &ExternalTools,
+        all: bool,
+    ) -> (Outcome, String) {
+        let (outcome, lines) = check_directory(dir, rpms, tools, all).unwrap();
+        (outcome, lines.join("\n"))
+    }
+
+    fn has(lines: &str, needle: &str) -> bool {
+        lines.contains(needle)
+    }
+
+    // ---- fixture builders: binaries ----
+
+    fn elf(machine: u16, osabi: u8, etype: u16, big: bool) -> Vec<u8> {
+        let mut v = vec![0x7f, b'E', b'L', b'F', 2, if big { 2 } else { 1 }, 1, osabi];
+        v.extend_from_slice(&[0; 8]);
+        if big {
+            v.extend_from_slice(&etype.to_be_bytes());
+            v.extend_from_slice(&machine.to_be_bytes());
+            v.extend_from_slice(&1u32.to_be_bytes());
+        } else {
+            v.extend_from_slice(&etype.to_le_bytes());
+            v.extend_from_slice(&machine.to_le_bytes());
+            v.extend_from_slice(&1u32.to_le_bytes());
+        }
+        v.extend_from_slice(&[0; 64]);
+        v
+    }
+
+    /// The skill suite's loose ELF: no sections, no program headers.
+    fn elf_loose() -> Vec<u8> {
+        b"\x7fELF\x02\x01\x01\x00rest of a binary".to_vec()
+    }
+
+    /// A loose executable (e_type 2) with 10 KiB of code-like bytes
+    /// past the header: its fingerprint is a lively window of them.
+    fn elf_helper() -> Vec<u8> {
+        let mut v = elf(62, 0, 2, false);
+        v.truncate(18);
+        v.extend_from_slice(&pseudo_random(7, 10_000));
+        v
+    }
+
+    /// A minimal ELF64 with a real .text section of `text` bytes.
+    fn elf_with_text(text: &[u8]) -> Vec<u8> {
+        let shstrtab = b"\0.text\0.shstrtab\0";
+        let text_off = 64usize;
+        let shstr_off = text_off + text.len();
+        let shoff = (shstr_off + shstrtab.len() + 7) & !7;
+        let mut v = Vec::new();
+        v.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&62u16.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&(shoff as u64).to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&64u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&64u16.to_le_bytes());
+        v.extend_from_slice(&3u16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        debug_assert_eq!(v.len(), 64);
+        v.extend_from_slice(text);
+        v.extend_from_slice(shstrtab);
+        v.resize(shoff, 0);
+        let sh = |name: u32, ty: u32, flags: u64, off: u64, size: u64| {
+            let mut s = Vec::new();
+            s.extend_from_slice(&name.to_le_bytes());
+            s.extend_from_slice(&ty.to_le_bytes());
+            s.extend_from_slice(&flags.to_le_bytes());
+            s.extend_from_slice(&0u64.to_le_bytes());
+            s.extend_from_slice(&off.to_le_bytes());
+            s.extend_from_slice(&size.to_le_bytes());
+            s.extend_from_slice(&0u32.to_le_bytes());
+            s.extend_from_slice(&0u32.to_le_bytes());
+            s.extend_from_slice(&1u64.to_le_bytes());
+            s.extend_from_slice(&0u64.to_le_bytes());
+            s
+        };
+        v.extend_from_slice(&sh(0, 0, 0, 0, 0));
+        v.extend_from_slice(&sh(1, 1, 0x6, text_off as u64, text.len() as u64));
+        v.extend_from_slice(&sh(7, 3, 0, shstr_off as u64, shstrtab.len() as u64));
+        v
+    }
+
+    fn coff(machine: u16, names: &[&[u8]], opt: u16) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&machine.to_le_bytes());
+        v.extend_from_slice(&(names.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&opt.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        for n in names {
+            let mut sec = vec![0u8; 40];
+            let take = n.len().min(8);
+            sec[..take].copy_from_slice(&n[..take]);
+            v.extend_from_slice(&sec);
+        }
+        v.extend_from_slice(&[0; 64]);
+        v
+    }
+
+    fn bigobj() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&0x8664u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&hex_to_bytes("c7a1bad1eebaa94baf20faf66aa4dcb8").unwrap());
+        v.extend_from_slice(&[0; 64]);
+        v
+    }
+
+    /// A COFF short import object (an MSVC import library member).
+    fn short_import() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0x8664u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&26u32.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(b"GetTickCount\0KERNEL32.dll\0");
+        v
+    }
+
+    fn pe(subsystem: u16, clr: bool) -> Vec<u8> {
+        let mut b = vec![0u8; 512];
+        b[0..2].copy_from_slice(b"MZ");
+        b[60..64].copy_from_slice(&128u32.to_le_bytes());
+        b[128..132].copy_from_slice(b"PE\0\0");
+        b[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+        b[134..136].copy_from_slice(&1u16.to_le_bytes());
+        b[148..150].copy_from_slice(&240u16.to_le_bytes());
+        b[152..154].copy_from_slice(&0x20Bu16.to_le_bytes());
+        b[220..222].copy_from_slice(&subsystem.to_le_bytes());
+        b[260..264].copy_from_slice(&16u32.to_le_bytes());
+        if clr {
+            b[376..380].copy_from_slice(&0x2008u32.to_le_bytes());
+            b[380..384].copy_from_slice(&0x48u32.to_le_bytes());
+        }
+        b
+    }
+
+    fn macho() -> Vec<u8> {
+        let mut v = b"\xcf\xfa\xed\xfe".to_vec();
+        v.extend_from_slice(&0x0100000Cu32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&6u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&[0; 64]);
+        v
+    }
+
+    fn fat(slices: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        v.extend_from_slice(&(slices.len() as u32).to_be_bytes());
+        for (i, s) in slices.iter().enumerate() {
+            v.extend_from_slice(&0x0100000Cu32.to_be_bytes());
+            v.extend_from_slice(&0u32.to_be_bytes());
+            v.extend_from_slice(&(4096 * (i + 1) as u32).to_be_bytes());
+            v.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            v.extend_from_slice(&12u32.to_be_bytes());
+        }
+        v.resize(4096, 0);
+        for s in slices {
+            v.extend_from_slice(s);
+            v.resize(v.len() + (4096 - s.len() % 4096) % 4096, 0);
+        }
+        v
+    }
+
+    fn ar(members: &[(&str, &[u8])], bsd: bool) -> Vec<u8> {
+        let mut v = b"!<arch>\n".to_vec();
+        for (name, data) in members {
+            let (name, data) = if bsd {
+                let mut n = name.as_bytes().to_vec();
+                n.resize(n.len() + (4 - n.len() % 4), 0);
+                let mut d = n.clone();
+                d.extend_from_slice(data);
+                (format!("#1/{}", n.len()), d)
+            } else {
+                (name.to_string(), data.to_vec())
+            };
+            let hdr = format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                name,
+                "0",
+                "0",
+                "0",
+                "644",
+                data.len()
+            );
+            v.extend_from_slice(hdr.as_bytes());
+            v.extend_from_slice(&data);
+            if data.len() % 2 == 1 {
+                v.push(b'\n');
+            }
+        }
+        v
+    }
+
+    fn wasm_obj() -> Vec<u8> {
+        let mut v = b"\0asm\x01\0\0\0".to_vec();
+        v.extend_from_slice(b"\x02\x18\x01\x03env\x0f__linear_memory\x02\x00\x00");
+        v.extend_from_slice(b"\0\x09\x07linking\x02");
+        v
+    }
+
+    fn wasm_module() -> Vec<u8> {
+        let mut v = b"\0asm\x01\0\0\0".to_vec();
+        v.extend_from_slice(b"\x01\x04\x01\x60\0\0");
+        v
+    }
+
+    fn dex() -> Vec<u8> {
+        b"dex\n035\0dex body".to_vec()
+    }
+
+    fn java_class() -> Vec<u8> {
+        b"\xca\xfe\xba\xbe\0\0\0\x34class body".to_vec()
+    }
+
+    // ---- fixture builders: archives ----
+
+    /// gzip with stored DEFLATE blocks.
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        let chunks: Vec<&[u8]> = data.chunks(65535).collect();
+        let chunks = if chunks.is_empty() {
+            vec![&[][..]]
+        } else {
+            chunks
+        };
+        for (i, chunk) in chunks.iter().enumerate() {
+            v.push(if i + 1 == chunks.len() { 1 } else { 0 });
+            v.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            v.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+            v.extend_from_slice(chunk);
+        }
+        v.extend_from_slice(&crc32(data).to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v
+    }
+
+    fn tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for (name, data) in entries {
+            let mut hdr = vec![0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|c| *c as u32).sum();
+            hdr[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+            v.extend_from_slice(&hdr);
+            v.extend_from_slice(data);
+            v.resize(v.len() + (512 - data.len() % 512) % 512, 0);
+        }
+        v.extend_from_slice(&[0; 1024]);
+        v
+    }
+
+    fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        gzip_bytes(&tar_bytes(entries))
+    }
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        zip_version(entries, 20)
+    }
+
+    /// A stored zip; `version` is both the local and the central
+    /// extract version (99 is what zipfile refuses).
+    fn zip_version(entries: &[(&str, &[u8])], version: u16) -> Vec<u8> {
+        let mut v = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = v.len() as u32;
+            let crc = crc32(data);
+            v.extend_from_slice(b"PK\x03\x04");
+            v.extend_from_slice(&version.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&crc.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(name.as_bytes());
+            v.extend_from_slice(data);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&version.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = v.len() as u32;
+        let cd_size = central.len() as u32;
+        v.extend_from_slice(&central);
+        v.extend_from_slice(b"PK\x05\x06");
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        v.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        v.extend_from_slice(&cd_size.to_le_bytes());
+        v.extend_from_slice(&cd_offset.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v
+    }
+
+    fn cpio_entry(v: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, ino: u32) {
+        let n = name.len() + 1;
+        let mut hdr = b"070701".to_vec();
+        for f in [
+            ino,
+            mode,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            n as u32,
+            0,
+        ] {
+            hdr.extend_from_slice(format!("{f:08x}").as_bytes());
+        }
+        v.extend_from_slice(&hdr);
+        v.extend_from_slice(name.as_bytes());
+        v.push(0);
+        v.resize(v.len() + (4 - v.len() % 4) % 4, 0);
+        v.extend_from_slice(data);
+        v.resize(v.len() + (4 - v.len() % 4) % 4, 0);
+    }
+
+    fn cpio_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for (i, (name, data)) in entries.iter().enumerate() {
+            cpio_entry(&mut v, name, data, 0o100644, i as u32 + 1);
+        }
+        cpio_entry(&mut v, "TRAILER!!!", &[], 0, 0);
+        v
+    }
+
+    /// A fake rpm2cpio: a script that cats a canned cpio stream,
+    /// whatever RPM it is given. rpmbuild does not run on the Mac;
+    /// the tool under test is geectl's payload reading, not rpm's.
+    /// On Windows the fake is a `.cmd` file: a shell script is not
+    /// executable there, and cmd's `type` stops at a Ctrl-Z byte, so
+    /// the canned bytes are dumped with PowerShell instead.
+    fn fake_rpm2cpio(work: &Work, cpio: &[u8]) -> ExternalTools {
+        let canned = work.root.join("canned.cpio");
+        fs::write(&canned, cpio).unwrap();
+        #[cfg(unix)]
+        let script = {
+            let script = work.root.join("rpm2cpio");
+            fs::write(&script, format!("#!/bin/sh\ncat {}\n", canned.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+        #[cfg(windows)]
+        let script = {
+            let script = work.root.join("rpm2cpio.cmd");
+            fs::write(
+                &script,
+                format!(
+                    "@powershell -NoProfile -NonInteractive -Command \"$b=[System.IO.File]::ReadAllBytes('{}');[Console]::OpenStandardOutput().Write($b,0,$b.Length)\"\r\n",
+                    canned.display()
+                ),
+            )
+            .unwrap();
+            script
+        };
+        ExternalTools {
+            xz: None,
+            zstd: None,
+            bzip2: None,
+            rpm2cpio: Some(script),
+        }
+    }
+
+    const BOOT: &str =
+        "the go compiler is written in go and needs a previous go build to compile itself";
+
+    #[test]
+    fn clean_text_and_tarball() {
+        let work = Work::new();
+        let d = work.pkg("clean");
+        work.write(&d, "a.c", b"int main(void){return 0;}");
+        work.write(
+            &d,
+            "p-1.0.tar.gz",
+            &tar_gz(&[("./src/a.c", b"int main(void){return 0;}")]),
+        );
+        work.write(&d, "notes.txt", b"# MZ is not a PE without its header");
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(&lines, "OK: no prebuilt binaries in the sources"));
+    }
+
+    #[test]
+    fn loose_elf_is_a_hit() {
+        let work = Work::new();
+        let d = work.pkg("loose");
+        work.write(&d, "esbuild", &elf_loose());
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT esbuild: ELF"));
+    }
+
+    #[test]
+    fn tar_member_and_nested_tgz() {
+        let work = Work::new();
+        let d = work.pkg("tarball");
+        let npm = tar_gz(&[
+            ("package/addon.node", &elf_loose()),
+            ("package/package.json", b"{}"),
+        ]);
+        work.write(
+            &d,
+            "vendor.tar.gz",
+            &tar_gz(&[("./bin/go", &elf_loose()), ("./pkg.tgz", &npm)]),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT vendor.tar.gz:./bin/go: ELF"));
+        assert!(has(
+            &lines,
+            "HIT vendor.tar.gz:./pkg.tgz!package/addon.node: ELF"
+        ));
+    }
+
+    #[test]
+    fn compressed_tarballs_when_tools_exist() {
+        let tools = ExternalTools::from_path();
+        if tools.zstd.is_none() && tools.xz.is_none() {
+            return;
+        }
+        let work = Work::new();
+        let tar = tar_bytes(&[("./bin/go", &elf_loose())]);
+        for (name, tool) in [("zstd", tools.zstd.as_ref()), ("xz", tools.xz.as_ref())] {
+            let Some(tool) = tool else { continue };
+            let out = std::process::Command::new(tool)
+                .args(["-q", "-c"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut child = out;
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(&tar).unwrap();
+            let compressed = child.wait_with_output().unwrap().stdout;
+            let d = work.pkg(&format!("c-{name}"));
+            work.write(&d, &format!("v.tar.{name}"), &compressed);
+            let (outcome, lines) = check(&d, None, &tools, false);
+            assert_eq!(outcome.verdict, Verdict::Red);
+            assert!(has(&lines, &format!("HIT v.tar.{name}:./bin/go: ELF")));
+        }
+    }
+
+    #[test]
+    fn zip_pe_member_and_mz_text() {
+        let work = Work::new();
+        let d = work.pkg("zip");
+        work.write(
+            &d,
+            "tools.zip",
+            &zip_bytes(&[
+                ("win/tool.exe", &pe(3, false)),
+                ("doc/mz.txt", b"MZ is only text here"),
+            ]),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT tools.zip:win/tool.exe: PE"));
+        assert!(!has(&lines, "mz.txt"));
+    }
+
+    #[test]
+    fn zip_bogus_version_is_unknown() {
+        let work = Work::new();
+        let bogus = zip_version(&[("a.txt", b"hello")], 99);
+        let d = work.pkg("zipver-top");
+        work.write(&d, "bogus.zip", &bogus);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN bogus.zip: cannot read the zip archive: zip file version 9.9"
+        ));
+        let d = work.pkg("zipver");
+        work.write(&d, "v.tar.gz", &tar_gz(&[("bogus.zip", &bogus)]));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN v.tar.gz:bogus.zip: cannot read the zip archive: zip file version 9.9"
+        ));
+    }
+
+    #[test]
+    fn cpio_kinds_told_apart() {
+        let work = Work::new();
+        let d = work.pkg("cpio");
+        work.write(
+            &d,
+            "p.obscpio",
+            &cpio_bytes(&[
+                ("p/x.wasm", &wasm_obj()),
+                ("p/A.class", &java_class()),
+                ("p/fat", &fat(&[macho(), macho()])),
+                ("p/a.txt", b"text"),
+            ]),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT p.obscpio:p/x.wasm: wasm"));
+        assert!(has(&lines, "HIT p.obscpio:p/A.class: Java class"));
+        assert!(has(&lines, "HIT p.obscpio:p/fat: Mach-O"));
+        assert!(!has(&lines, "a.txt"));
+    }
+
+    #[test]
+    fn coff_objects_and_near_misses() {
+        let work = Work::new();
+        let d = work.pkg("coff");
+        let mut notes = vec![b'd', 0x86];
+        for _ in 0..4 {
+            notes
+                .extend_from_slice(b"plain text that happens to start like an x86-64 COFF header ");
+        }
+        work.write(
+            &d,
+            "vendor.tar.gz",
+            &tar_gz(&[
+                (
+                    "./pregenerated/x86_64-mont-nasm.o",
+                    &coff(0x8664, &[b".text", b".data", b".debug$S"], 0),
+                ),
+                ("./pregenerated/big.obj", &bigobj()),
+                ("./pregenerated/opt.o", &coff(0x8664, &[b".text"], 0xF0)),
+                (
+                    "./pregenerated/garbage.o",
+                    &coff(0x8664, &[b"\x01\x02xyz"], 0),
+                ),
+                ("./notes.txt", &notes),
+            ]),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "HIT vendor.tar.gz:./pregenerated/x86_64-mont-nasm.o: COFF object"
+        ));
+        assert!(has(
+            &lines,
+            "HIT vendor.tar.gz:./pregenerated/big.obj: COFF object"
+        ));
+        assert!(!has(&lines, "opt.o"));
+        assert!(!has(&lines, "garbage.o"));
+        assert!(!has(&lines, "notes.txt"));
+    }
+
+    fn vendor_tarball() -> Vec<u8> {
+        let npm = tar_gz(&[
+            ("package/addon.node", &elf_loose()),
+            ("package/package.json", b"{}"),
+        ]);
+        tar_gz(&[("./bin/go", &elf_loose()), ("./pkg.tgz", &npm)])
+    }
+
+    #[test]
+    fn exception_covers_its_glob_only() {
+        let work = Work::new();
+        let d = work.pkg("except");
+        work.write(&d, "vendor.tar.gz", &vendor_tarball());
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: vendor.tar.gz:./bin/* -- bootstrap: {BOOT}"),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            &format!("EXCEPTION vendor.tar.gz:./bin/* (bootstrap: {BOOT}): 1 hit(s)")
+        ));
+        assert!(has(
+            &lines,
+            "HIT vendor.tar.gz:./pkg.tgz!package/addon.node"
+        ));
+        assert!(!has(&lines, "HIT vendor.tar.gz:./bin/go"));
+        assert!(has(
+            &lines,
+            "FIX: a binary the package ships, embeds, loads or links is never an exception: build it from source or unbundle it"
+        ));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: vendor.tar.gz:./pkg.tgz!* -- firmware: a blob no source exists for",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(
+            &lines,
+            &format!("OK: no prebuilt binaries in the sources outside the 2 excepted (bootstrap: vendor.tar.gz:./bin/*: {BOOT})")
+        ));
+        work.except(&d, "# Source-Binary-Exception: ./bin/* because I said so");
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "MALFORMED p.spec:4:"));
+    }
+
+    #[test]
+    fn test_data_must_name_a_test_directory() {
+        let work = Work::new();
+        let d = work.pkg("testdata");
+        // the skill fixture: the ar magic plus a name, no members
+        let lib_ar = b"!<arch>\nlibwinapi.a".to_vec();
+        work.write(
+            &d,
+            "vendor.tar.gz",
+            &tar_gz(&[
+                ("./tests/data/sample.so", &elf_loose()),
+                ("./lib/libwinapi_x.a", &lib_ar),
+            ]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: vendor.tar.gz:./lib/* -- test-data: import libs linked only on windows",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "test-data names a test fixture, and vendor.tar.gz:./lib/* is not inside a test directory"
+        ));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: latest.tar.gz:latest/* -- test-data: not a test dir",
+        );
+        let (_, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert!(has(
+            &lines,
+            "latest.tar.gz:latest/* is not inside a test directory"
+        ));
+        let d = work.pkg("testdata-ok");
+        work.write(
+            &d,
+            "vendor.tar.gz",
+            &tar_gz(&[
+                ("./tests/data/sample.so", &elf_loose()),
+                ("./lib/libwinapi_x.a", &lib_ar),
+            ]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: vendor.tar.gz:./tests/* -- test-data: an ELF parser sample",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "EXCEPTION vendor.tar.gz:./tests/* (test-data: an ELF parser sample): 1 hit(s)"
+        ));
+        assert!(has(
+            &lines,
+            "HIT vendor.tar.gz:./lib/libwinapi_x.a: ar archive"
+        ));
+    }
+
+    #[test]
+    fn test_data_autotest_and_autotests() {
+        let work = Work::new();
+        let d = work.pkg("autotest");
+        let mut seven = b"7z\xbc\xaf\x27\x1c".to_vec();
+        seven.extend_from_slice(b"rest");
+        work.write(
+            &d,
+            "zpaqfranz-65.17.tar.gz",
+            &tar_gz(&[("./zpaqfranz-65.17/AUTOTEST/sha256.7z", &seven)]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: zpaqfranz-65.17.tar.gz:*/AUTOTEST/* -- test-data: archives the autotest command reads",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(
+            &lines,
+            "EXCEPTION zpaqfranz-65.17.tar.gz:*/AUTOTEST/* (test-data"
+        ));
+        let d = work.pkg("autotests");
+        work.write(
+            &d,
+            "kio-6.0.tar.gz",
+            &tar_gz(&[("./kio-6.0/autotests/data/elf-sample", &elf_loose())]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: kio-6.0.tar.gz:*/autotests/data/* -- test-data: an ELF the mimetype tests read",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(
+            &lines,
+            "EXCEPTION kio-6.0.tar.gz:*/autotests/data/* (test-data"
+        ));
+    }
+
+    #[test]
+    fn bootstrap_short_why_is_malformed() {
+        let work = Work::new();
+        let d = work.pkg("shortboot");
+        work.write(&d, "vendor.tar.gz", &vendor_tarball());
+        work.except(
+            &d,
+            "# Source-Binary-Exception: vendor.tar.gz:./bin/* -- bootstrap: upstream-built helper embedded by the build",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "a bootstrap needs a why of 8+ words"));
+    }
+
+    fn boot_pkg(work: &Work, tag: &str, why: &str) -> PathBuf {
+        let d = work.pkg(tag);
+        work.write(&d, "vendor.tar.gz", &tar_gz(&[("./bin/go", &elf_loose())]));
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: vendor.tar.gz:./bin/* -- bootstrap: {why}"),
+        );
+        d
+    }
+
+    #[test]
+    fn bootstrap_denials_are_refused() {
+        let work = Work::new();
+        const UNUSED: &str = "a file the build does not use is removed from the sources";
+        for (tag, why) in [
+            (
+                "ringrtc",
+                "upstream Android gradle bootstrap fetching their pinned gradle for mobile builds; this Linux build never invokes it and ships no part of it",
+            ),
+            (
+                "opencode",
+                "runtime grammar asset the highlighter loads, embedded at build time, never executed at build time",
+            ),
+            (
+                "unused",
+                "a prebuilt go toolchain for the windows cross build, unused on Linux",
+            ),
+            (
+                "doesnt",
+                "the upstream build script fetches it for macOS, and the Linux build does not need it",
+            ),
+        ] {
+            let d = boot_pkg(&work, &format!("boot-{tag}"), why);
+            let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+            assert_eq!(outcome.verdict, Verdict::Red, "{tag}");
+            assert!(has(&lines, UNUSED), "{tag}: {lines}");
+        }
+        // saying it never runs once installed is fine
+        let d = boot_pkg(
+            &work,
+            "boot-runtime",
+            "the go compiler is written in go and needs a previous go build to compile itself; not needed at run time and never shipped",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(&lines, "EXCEPTION vendor.tar.gz:./bin/* (bootstrap:"));
+    }
+
+    #[test]
+    fn bootstrap_real_whys_are_accepted() {
+        let work = Work::new();
+        for (i, why) in [
+            "the go 1.23 compiler is written in go and Factory's go 1.22 does not run the new bootstrap code path",
+            "ghc is written in haskell; the packaged ghc can not be used because it is two major versions behind",
+            "the stage0 rustc builds stage1 of the compiler from source and is not needed afterwards",
+            "the bootstrap jdk compiles the new jdk, which needs a previous build of itself, and is never used outside the build",
+            "the bootstrap sbcl compiles sbcl itself since lisp needs a lisp to build; nothing loads it at run time",
+            "the seed swift toolchain compiles swift itself, since swift needs swift, and is not used by anything the RPM installs",
+            "ghc compiles itself, and the build cannot use Factory's ghc 9.4, which is two versions behind",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let d = boot_pkg(&work, &format!("boot-real-{i}"), why);
+            let (outcome, _) = check(&d, None, &ExternalTools::none(), false);
+            assert_eq!(outcome.verdict, Verdict::Ok, "{why}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_denial_whys_are_refused() {
+        let work = Work::new();
+        const UNUSED: &str = "a file the build does not use is removed from the sources";
+        for (i, why) in [
+            "upstream's gradle wrapper for Android; this Linux build never actually invokes it",
+            "upstream's gradle wrapper for Android releases; the openSUSE build has no use for it",
+            "upstream's Android gradle wrapper, which is not required by this Linux build at all",
+            "upstream's Android gradle wrapper; the Linux build does not depend on it in any way",
+            "upstream's Android gradle wrapper, never being invoked by the build on Linux",
+            "upstream's Android gradle wrapper; only the Android build invokes it, not this one",
+            "upstream's gradle wrapper for Android releases; Linux builds never invoke it",
+            "upstream's gradle wrapper for Android releases; only Android builds invoke it",
+            "upstream's Android gradle wrapper; the openSUSE Linux x86_64 build never invokes it",
+            "upstream's Android gradle wrapper for Android releases; it is not invoked when building for Linux",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let d = boot_pkg(&work, &format!("boot-denial-{i}"), why);
+            let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+            assert_eq!(outcome.verdict, Verdict::Red, "{why}");
+            assert!(has(&lines, UNUSED), "{why}: {lines}");
+        }
+    }
+
+    /// (name, bytes) fixtures, named for the tarball member.
+    type NamedBytes = Vec<(String, Vec<u8>)>;
+
+    /// The skill suite's other-platform fixtures: (name, bytes)
+    /// that hold, and (name, bytes) that do not.
+    fn other_platform_fixtures() -> (NamedBytes, NamedBytes) {
+        let zipped = |data: &[u8]| zip_bytes(&[("lib/libx.so", data)]);
+        let memory = b"\x02\x18\x01\x03env\x0f__linear_memory\x02\x00\x00";
+        let mut wasm_obj = b"\0asm\x01\0\0\0".to_vec();
+        wasm_obj.extend_from_slice(memory);
+        wasm_obj.extend_from_slice(b"\0\x09\x07linking\x02");
+        let linux = {
+            let mut v = elf(62, 0, 3, false);
+            v.extend_from_slice(&[0; 4096]);
+            v
+        };
+        let ok = vec![
+            (
+                "x86_64-mont-nasm.obj".to_string(),
+                coff(0x8664, &[b".text", b".data", b".debug$S"], 0),
+            ),
+            (
+                "windows.0.52.0.lib".to_string(),
+                ar(
+                    &[
+                        ("/", &[0; 8]),
+                        ("/", &[0; 8]),
+                        ("//", b"x\0"),
+                        (
+                            "KERNEL32.dll/",
+                            &coff(0x8664, &[b".text", b".data", b".debug$S"], 0),
+                        ),
+                        ("KERNEL32.dll/", &short_import()),
+                    ],
+                    false,
+                ),
+            ),
+            (
+                "libwindows.0.52.0.a".to_string(),
+                ar(
+                    &[
+                        ("/", &[0; 8]),
+                        ("dmmjs00001.o/", &coff(0xAA64, &[b".text"], 0)),
+                    ],
+                    false,
+                ),
+            ),
+            ("wasm32.o".to_string(), wasm_obj),
+            ("libfoo.dylib".to_string(), macho()),
+            (
+                "libfoo-macos.a".to_string(),
+                ar(&[("__.SYMDEF SORTED", &[0; 8]), ("foo.o", &macho())], true),
+            ),
+            ("tool.exe".to_string(), pe(3, false)),
+            ("sparc.o".to_string(), elf(43, 0, 1, true)),
+            ("fat.dylib".to_string(), fat(&[macho(), macho()])),
+        ];
+        let mut truncated_wasm = b"\0asm\x01\0\0\0".to_vec();
+        truncated_wasm.extend_from_slice(memory);
+        truncated_wasm.extend_from_slice(b"\0\x20\x07linking\x02");
+        let mut garbled_wasm = b"\0asm\x01\0\0\0".to_vec();
+        garbled_wasm.extend_from_slice(memory);
+        garbled_wasm.extend_from_slice(b"\x7f\x02\0\0\0\x09\x07linking\x02");
+        let mut linking_module = b"\0asm\x01\0\0\0".to_vec();
+        linking_module.extend_from_slice(b"\x01\x05\x01\x60\x00\x01\x7f\x03\x02\x01\x00");
+        linking_module.extend_from_slice(
+            b"\x07\x07\x01\x03run\x00\x00\x0a\x06\x01\x04\x00\x41\x2a\x0b\x00\x09\x07linking\x02",
+        );
+        let z = zipped(&linux);
+        let mut zip_in_section = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x8664u16.to_le_bytes());
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v
+        };
+        {
+            let mut sec = b".rdata\0\0".to_vec();
+            sec.extend_from_slice(&0u32.to_le_bytes());
+            sec.extend_from_slice(&0u32.to_le_bytes());
+            sec.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            sec.extend_from_slice(&60u32.to_le_bytes());
+            sec.extend_from_slice(&0u32.to_le_bytes());
+            sec.extend_from_slice(&0u32.to_le_bytes());
+            sec.extend_from_slice(&0u16.to_le_bytes());
+            sec.extend_from_slice(&0u16.to_le_bytes());
+            sec.extend_from_slice(&0x40000040u32.to_le_bytes());
+            zip_in_section.extend_from_slice(&sec);
+            zip_in_section.extend_from_slice(&z);
+        }
+        let huge_name = {
+            let mut v = b"!<arch>\n".to_vec();
+            v.extend_from_slice(
+                format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    "#1/9999999999999", "0", "0", "0", "644", "9999999999"
+                )
+                .as_bytes(),
+            );
+            v.extend_from_slice(&[b'x'; 100]);
+            v
+        };
+        let no = vec![
+            ("x86_64.o".to_string(), elf(62, 0, 1, false)),
+            ("aarch64.so".to_string(), elf(183, 0, 3, false)),
+            (
+                "linux.a".to_string(),
+                ar(
+                    &[
+                        ("/", &[0; 8]),
+                        ("a.o/", &coff(0x8664, &[b".text"], 0)),
+                        ("b.o/", &elf(62, 0, 1, false)),
+                    ],
+                    false,
+                ),
+            ),
+            ("BOOTX64.EFI".to_string(), pe(10, false)),
+            ("managed.dll".to_string(), pe(3, true)),
+            ("module.wasm".to_string(), wasm_module()),
+            ("truncated.wasm".to_string(), truncated_wasm),
+            ("garbled.wasm".to_string(), garbled_wasm),
+            ("linking-module.wasm".to_string(), linking_module),
+            ("freebsd.so".to_string(), elf(62, 9, 3, false)),
+            (
+                "symdef.a".to_string(),
+                ar(
+                    &[
+                        ("/", &[0; 8]),
+                        ("a.obj/", &coff(0x8664, &[b".text"], 0)),
+                        ("__.SYMDEF", &linux),
+                    ],
+                    false,
+                ),
+            ),
+            (
+                "names.a".to_string(),
+                ar(
+                    &[
+                        ("/", &[0; 8]),
+                        ("//", &linux),
+                        ("a.obj/", &coff(0x8664, &[b".text"], 0)),
+                    ],
+                    false,
+                ),
+            ),
+            ("huge-name.a".to_string(), huge_name),
+            (
+                "fat-linux.dylib".to_string(),
+                fat(std::slice::from_ref(&linux)),
+            ),
+            ("zip.dylib".to_string(), {
+                let mut v = macho();
+                v.extend_from_slice(&z);
+                v
+            }),
+            ("sfx.exe".to_string(), {
+                let mut v = pe(3, false);
+                v.extend_from_slice(&z);
+                v
+            }),
+            ("zip.obj".to_string(), {
+                let mut v = coff(0x8664, &[b".text", b".data", b".debug$S"], 0);
+                v.extend_from_slice(&z);
+                v
+            }),
+            ("elf-appended.obj".to_string(), {
+                let mut v = coff(0x8664, &[b".text", b".data", b".debug$S"], 0);
+                v.extend_from_slice(&linux);
+                v
+            }),
+            ("zip-in-section.obj".to_string(), zip_in_section),
+        ];
+        (ok, no)
+    }
+
+    const OPW: &str = "Windows, macOS, wasm and SPARC objects the Linux build never uses";
+
+    #[test]
+    fn other_platform_ok() {
+        let work = Work::new();
+        let (ok, _) = other_platform_fixtures();
+        let names: Vec<String> = ok.iter().map(|(n, _)| format!("./ok/{n}")).collect();
+        let entries: Vec<(&str, &[u8])> = names
+            .iter()
+            .zip(ok.iter())
+            .map(|(n, (_, b))| (n.as_str(), b.as_slice()))
+            .collect();
+        let d = work.pkg("otherplat");
+        work.write(&d, "v.tar.gz", &tar_gz(&entries));
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: v.tar.gz:./ok/* -- other-platform: {OPW}"),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(
+            &lines,
+            "EXCEPTION v.tar.gz:./ok/* (other-platform: Windows, macOS, wasm and SPARC objects the Linux build never uses): 9 hit(s), for Apple, SPARC, Windows, wasm"
+        ));
+    }
+
+    #[test]
+    fn other_platform_refused() {
+        let work = Work::new();
+        let (_, no) = other_platform_fixtures();
+        for (name, bytes) in &no {
+            let d = work.pkg(&format!("op-{name}"));
+            work.write(
+                &d,
+                "v.tar.gz",
+                &tar_gz(&[(format!("./no/{name}").as_str(), bytes.as_slice())]),
+            );
+            work.except(
+                &d,
+                "# Source-Binary-Exception: v.tar.gz:./no/* -- other-platform: Windows objects for another target",
+            );
+            let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+            assert_eq!(outcome.verdict, Verdict::Red, "{name}");
+            assert!(
+                has(
+                    &lines,
+                    &format!("other-platform holds only for a file whose bytes show another OS or CPU, not v.tar.gz:./no/{name}")
+                ),
+                "{name}: {lines}"
+            );
+        }
+        // a wasm module is refused, pointing at unbundling or bootstrap
+        let d = work.pkg("op-module-hint");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[("./no/module.wasm", &wasm_module())]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./no/* -- other-platform: Windows objects for another target",
+        );
+        let (_, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert!(has(
+            &lines,
+            "not v.tar.gz:./no/module.wasm (wasm): build it from source or unbundle it, or except it as bootstrap"
+        ));
+    }
+
+    #[test]
+    fn other_platform_why_must_name_the_platform() {
+        let work = Work::new();
+        let (ok, _) = other_platform_fixtures();
+        for (i, why) in ["unused here", "objects nobody here uses"]
+            .iter()
+            .enumerate()
+        {
+            let d = work.pkg(&format!("op-why-{i}"));
+            let names: Vec<String> = ok.iter().map(|(n, _)| format!("./ok/{n}")).collect();
+            let entries: Vec<(&str, &[u8])> = names
+                .iter()
+                .zip(ok.iter())
+                .map(|(n, (_, b))| (n.as_str(), b.as_slice()))
+                .collect();
+            work.write(&d, "v.tar.gz", &tar_gz(&entries));
+            work.except(
+                &d,
+                &format!("# Source-Binary-Exception: v.tar.gz:./ok/* -- other-platform: {why}"),
+            );
+            let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+            assert_eq!(outcome.verdict, Verdict::Red, "{why}");
+            assert!(has(
+                &lines,
+                "other-platform needs a why of 3+ words naming the platform"
+            ));
+        }
+    }
+
+    #[test]
+    fn other_platform_unreadable_is_refused() {
+        let work = Work::new();
+        let d = work.pkg("op-7z");
+        let mut seven = b"7z\xbc\xaf\x27\x1c".to_vec();
+        seven.extend_from_slice(b"rest");
+        work.write(&d, "v.tar.gz", &tar_gz(&[("./w/sdk.7z", &seven)]));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./w/* -- other-platform: a Windows SDK archive",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "not v.tar.gz:./w/sdk.7z (not readable)"));
+    }
+
+    #[test]
+    fn other_platform_then_test_data() {
+        let work = Work::new();
+        let d = work.pkg("op-order");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[("./w/tests/fixture.o", &elf(62, 0, 1, false))]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./w/* -- other-platform: the Windows SDK files",
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./w/tests/* -- test-data: a fixture the tests only read",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(
+            &lines,
+            "EXCEPTION v.tar.gz:./w/tests/* (test-data: a fixture the tests only read): 1 hit(s)"
+        ));
+        assert!(has(
+            &lines,
+            "note: exception v.tar.gz:./w/* holds for none it matches; other lines cover them"
+        ));
+    }
+
+    const ANDROID: &str =
+        "v.tar.gz:./w/* -- other-platform: the Android bindings, which this build never enters";
+
+    fn java_pkg(work: &Work, tag: &str, member: &str, bytes: &[u8], line: &str) -> PathBuf {
+        let d = work.pkg(tag);
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[(format!("./w/{member}").as_str(), bytes)]),
+        );
+        work.except(&d, &format!("# Source-Binary-Exception: {line}"));
+        d
+    }
+
+    #[test]
+    fn java_by_path() {
+        let work = Work::new();
+        let d = java_pkg(
+            &work,
+            "jv-android",
+            "android/lib/A.class",
+            &java_class(),
+            ANDROID,
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(
+            &lines,
+            "EXCEPTION v.tar.gz:./w/* (other-platform: the Android bindings, which this build never enters): 1 hit(s), for Android (by path)"
+        ));
+        let d = java_pkg(&work, "jv-outside", "java/A.class", &java_class(), ANDROID);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "other-platform holds only for a file whose bytes show another OS or CPU, not v.tar.gz:./w/java/A.class (Java class)"
+        ));
+        assert!(has(
+            &lines,
+            "Java or Dalvik bytecode holds by path: in a Gradle wrapper, or under a directory named for the platform the why names"
+        ));
+        let d = java_pkg(&work, "jv-ios", "ios/A.class", &java_class(), ANDROID);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "not v.tar.gz:./w/ios/A.class (Java class)"));
+        let d = work.pkg("jv-gradle-wrapper");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[(
+                "./w/kn/gradle/wrapper/gradle-wrapper.jar",
+                &zip_bytes(&[("org/gradle/wrapper/GradleWrapperMain.class", &java_class())]),
+            )]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./w/*/gradle/wrapper/gradle-wrapper.jar!* -- other-platform: the Gradle wrapper of the Android bindings",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(&lines, "1 hit(s), for a Gradle wrapper (by path)"));
+        let d = work.pkg("jv-not-the-wrapper");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[(
+                "./w/lib/gradle/wrapper/tool.jar",
+                &zip_bytes(&[("org/gradle/wrapper/GradleWrapperMain.class", &java_class())]),
+            )]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./w/* -- other-platform: the Gradle wrapper of the Android bindings",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "not v.tar.gz:./w/lib/gradle/wrapper/tool.jar!org/gradle/wrapper/GradleWrapperMain.class (Java class)"
+        ));
+    }
+
+    #[test]
+    fn java_dotdot_voids_the_path() {
+        let work = Work::new();
+        let d = work.pkg("jv-dotdot");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[
+                ("./w/android/../java/A.class", &java_class()),
+                (
+                    "./w/gradle/wrapper/../../x/gradle/wrapper/gradle-wrapper.jar",
+                    &zip_bytes(&[("org/gradle/wrapper/GradleWrapperMain.class", &java_class())]),
+                ),
+            ]),
+        );
+        work.except(
+            &d,
+            "# Source-Binary-Exception: v.tar.gz:./w/* -- other-platform: the Gradle wrapper of the Android bindings",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "not v.tar.gz:./w/android/../java/A.class (Java class) and 1 more"
+        ));
+    }
+
+    #[test]
+    fn dex_loose_and_in_archives() {
+        let work = Work::new();
+        let d = work.pkg("dex");
+        work.write(&d, "classes.dex", &dex());
+        work.write(&d, "notes.txt", b"dex\nabc\0 notes\n");
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT classes.dex: Dalvik dex"));
+        assert!(!has(&lines, "notes.txt"));
+        let d = work.pkg("dex-zip");
+        work.write(&d, "app.apk", &zip_bytes(&[("classes.dex", &dex())]));
+        work.write(&d, "lib.aar", &zip_bytes(&[("classes.dex", &dex())]));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT app.apk:classes.dex: Dalvik dex"));
+        assert!(has(&lines, "HIT lib.aar:classes.dex: Dalvik dex"));
+        let d = java_pkg(
+            &work,
+            "jv-dex-android",
+            "android/lib/classes.dex",
+            &dex(),
+            ANDROID,
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(
+            &lines,
+            "EXCEPTION v.tar.gz:./w/* (other-platform: the Android bindings, which this build never enters): 1 hit(s), for Android (by path)"
+        ));
+        let d = java_pkg(&work, "jv-dex-outside", "java/classes.dex", &dex(), ANDROID);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(
+            &lines,
+            "other-platform holds only for a file whose bytes show another OS or CPU, not v.tar.gz:./w/java/classes.dex (Dalvik dex)"
+        ));
+        assert!(has(&lines, "Java or Dalvik bytecode holds by path"));
+        let d = java_pkg(
+            &work,
+            "jv-linux-elf",
+            "android/jni/libx.so",
+            &elf(183, 0, 3, false),
+            ANDROID,
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "not v.tar.gz:./w/android/jni/libx.so (ELF)"));
+    }
+
+    #[test]
+    fn unknowns_are_never_clean() {
+        let work = Work::new();
+        let d = work.pkg("unknown");
+        let mut seven = b"7z\xbc\xaf\x27\x1c".to_vec();
+        seven.extend_from_slice(b"rest");
+        work.write(&d, "legacy.7z", &seven);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(&lines, "UNKNOWN legacy.7z: a 7z archive"));
+        work.write(
+            &d,
+            "big.tar.zst",
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(&lines, "UNKNOWN big.tar.zst: a git-lfs pointer"));
+        fs::remove_file(d.join("big.tar.zst")).unwrap();
+        fs::remove_file(d.join("legacy.7z")).unwrap();
+        work.write(&d, "t.tar.gz", &tar_gz(&[("./tests/legacy.7z", &seven)]));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN t.tar.gz:./tests/legacy.7z: a 7z archive"
+        ));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: t.tar.gz:./tests/* -- test-data: an extractor test archive",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(&lines, "EXCEPTION t.tar.gz:./tests/*"));
+        let d = work.pkg("truncated");
+        let full = vendor_tarball();
+        work.write(&d, "cut.tar.gz", &full[..40]);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(&lines, "UNKNOWN cut.tar.gz"));
+    }
+
+    #[test]
+    fn not_a_directory() {
+        let work = Work::new();
+        let err = check_directory(
+            &work.root.join("nonexistent"),
+            None,
+            &ExternalTools::none(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("is not a directory"));
+    }
+
+    /// An rpms directory holding one fake RPM whose payload the
+    /// fake rpm2cpio reads from `cpio`.
+    fn rpms_with(work: &Work, name: &str, cpio: &[u8]) -> (PathBuf, ExternalTools) {
+        let rpms = work.root.join(name);
+        fs::create_dir_all(&rpms).unwrap();
+        fs::write(rpms.join("s-1-0.noarch.rpm"), b"a fake rpm").unwrap();
+        (rpms, fake_rpm2cpio(work, cpio))
+    }
+
+    fn shipped_pkg(work: &Work, tag: &str) -> PathBuf {
+        let d = work.pkg(tag);
+        work.write(
+            &d,
+            "vendor.tar.gz",
+            &tar_gz(&[("./bin/go", &elf_loose()), ("./bin/helper", &elf_helper())]),
+        );
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: vendor.tar.gz:./* -- bootstrap: {BOOT}"),
+        );
+        d
+    }
+
+    #[test]
+    fn shipped_sha_and_embed() {
+        let work = Work::new();
+        let d = shipped_pkg(&work, "ship");
+        let mut app = pseudo_random(31, 5000);
+        app.extend_from_slice(&elf_helper());
+        app.extend_from_slice(&pseudo_random(32, 3000));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms",
+            &cpio_bytes(&[("./usr/bin/go", &elf_loose()), ("./usr/bin/app", &app)]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/bin/go is the prebuilt vendor.tar.gz:./bin/go"
+        ));
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/bin/app embeds the prebuilt vendor.tar.gz:./bin/helper"
+        ));
+    }
+
+    #[test]
+    fn shipped_subdir_and_firmware() {
+        let work = Work::new();
+        let d = shipped_pkg(&work, "ship-subdir");
+        let sub = work.root.join("rpms-sub");
+        fs::create_dir_all(sub.join("noarch")).unwrap();
+        fs::write(sub.join("noarch").join("s-1-0.noarch.rpm"), b"a fake rpm").unwrap();
+        let tools = fake_rpm2cpio(&work, &cpio_bytes(&[("./usr/bin/go", &elf_loose())]));
+        let (outcome, lines) = check(&d, Some(&sub), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED noarch/s-1-0.noarch.rpm:./usr/bin/go is the prebuilt vendor.tar.gz:./bin/go"
+        ));
+        // firmware alone may ship
+        let spec = d.join("p.spec");
+        let content = fs::read_to_string(&spec).unwrap();
+        let content = content.replace("-- bootstrap:", "-- firmware:");
+        fs::write(spec, content).unwrap();
+        let (outcome, lines) = check(&d, Some(&sub), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(&lines, "read for shipped ones"));
+    }
+
+    /// The fingerprint test's shared bytes: a symbol table and a
+    /// code member, and the archive holding them.
+    fn fp_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let symtab = pseudo_random(11, 8192);
+        let member = pseudo_random(12, 6144);
+        let lib = ar(&[("/", &symtab), ("x.o/", &member)], false);
+        (symtab, member, lib)
+    }
+
+    #[test]
+    fn shipped_padding_and_shared_symtab_are_no_embed() {
+        let work = Work::new();
+        let (symtab, _, lib) = fp_fixture();
+        let mut padded = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        padded.extend_from_slice(&[0; 12288]);
+        padded.extend_from_slice(&pseudo_random(13, 6144));
+        let d = work.pkg("fp");
+        work.write(
+            &d,
+            "fp.tar.gz",
+            &tar_gz(&[("./tests/padded.so", &padded), ("./lib/libx.a", &lib)]),
+        );
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: fp.tar.gz:./* -- bootstrap: {BOOT}"),
+        );
+        let mut zeros = b"other".to_vec();
+        zeros.extend_from_slice(&[0; 16384]);
+        zeros.extend_from_slice(&pseudo_random(14, 4096));
+        let mut symtab_file = pseudo_random(15, 3000);
+        symtab_file.extend_from_slice(&symtab);
+        symtab_file.extend_from_slice(&pseudo_random(16, 3000));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-fp",
+            &cpio_bytes(&[
+                ("./usr/share/f/zeros", &zeros),
+                ("./usr/share/f/symtab", &symtab_file),
+            ]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(&lines, "read for shipped ones"));
+        assert!(!has(&lines, "SHIPPED"));
+    }
+
+    #[test]
+    fn embeds_archive_code_is_for_the_review() {
+        let work = Work::new();
+        let (_, member, lib) = fp_fixture();
+        let d = work.pkg("fp-emb");
+        work.write(&d, "fp.tar.gz", &tar_gz(&[("./lib/libx.a", &lib)]));
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: fp.tar.gz:./* -- bootstrap: {BOOT}"),
+        );
+        let mut linked = pseudo_random(17, 2000);
+        linked.extend_from_slice(&member);
+        linked.extend_from_slice(&pseudo_random(18, 2000));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-emb",
+            &cpio_bytes(&[("./usr/lib/f/lib", &linked)]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Ok, "{lines}");
+        assert!(has(
+            &lines,
+            "EMBEDS? s-1-0.noarch.rpm:./usr/lib/f/lib shares code with the prebuilt fp.tar.gz:./lib/libx.a"
+        ));
+        assert!(!has(&lines, "SHIPPED"));
+        // an exact copy of the archive stays red
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-copy",
+            &cpio_bytes(&[("./usr/lib/f/lib", &lib)]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/lib/f/lib is the prebuilt fp.tar.gz:./lib/libx.a"
+        ));
+    }
+
+    #[test]
+    fn embeds_test_data_archive_is_shipped() {
+        let work = Work::new();
+        let (_, member, lib) = fp_fixture();
+        let d = work.pkg("tdlib");
+        work.write(&d, "tdl.tar.gz", &tar_gz(&[("./tests/libx.a", &lib)]));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: tdl.tar.gz:./tests/* -- test-data: an archive the ar tests read",
+        );
+        let mut linked = pseudo_random(17, 2000);
+        linked.extend_from_slice(&member);
+        linked.extend_from_slice(&pseudo_random(18, 2000));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-td",
+            &cpio_bytes(&[("./usr/lib/f/lib", &linked)]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/lib/f/lib embeds the prebuilt tdl.tar.gz:./tests/libx.a"
+        ));
+    }
+
+    #[test]
+    fn other_platform_shipped_is_red() {
+        let work = Work::new();
+        let (ok, _) = other_platform_fixtures();
+        let names: Vec<String> = ok.iter().map(|(n, _)| format!("./ok/{n}")).collect();
+        let entries: Vec<(&str, &[u8])> = names
+            .iter()
+            .zip(ok.iter())
+            .map(|(n, (_, b))| (n.as_str(), b.as_slice()))
+            .collect();
+        let d = work.pkg("op-ship");
+        work.write(&d, "v.tar.gz", &tar_gz(&entries));
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: v.tar.gz:./ok/* -- other-platform: {OPW}"),
+        );
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-op",
+            &cpio_bytes(&[("./usr/lib/f/lib", &pe(3, false))]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/lib/f/lib is the prebuilt v.tar.gz:./ok/tool.exe"
+        ));
+    }
+
+    #[test]
+    fn other_platform_path_shipped_is_red() {
+        let work = Work::new();
+        let d = work.pkg("jv-ship");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[("./w/android/lib/A.class", &java_class())]),
+        );
+        work.except(&d, &format!("# Source-Binary-Exception: {ANDROID}"));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-jv",
+            &cpio_bytes(&[("./usr/lib/f/lib", &java_class())]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/lib/f/lib is the prebuilt v.tar.gz:./w/android/lib/A.class"
+        ));
+        let d = work.pkg("dex-ship");
+        work.write(
+            &d,
+            "v.tar.gz",
+            &tar_gz(&[("./w/android/lib/classes.dex", &dex())]),
+        );
+        work.except(&d, &format!("# Source-Binary-Exception: {ANDROID}"));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-dex",
+            &cpio_bytes(&[("./usr/lib/f/lib", &dex())]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/lib/f/lib is the prebuilt v.tar.gz:./w/android/lib/classes.dex"
+        ));
+    }
+
+    #[test]
+    fn shipped_small_helper_embedded_in_a_bundle() {
+        let work = Work::new();
+        let helper = elf_with_text(&pseudo_random(21, 600));
+        let d = work.pkg("tiny");
+        work.write(&d, "tiny.tar.gz", &tar_gz(&[("./bin/pty-helper", &helper)]));
+        work.except(
+            &d,
+            &format!("# Source-Binary-Exception: tiny.tar.gz:./* -- bootstrap: {BOOT}"),
+        );
+        let mut bundle = pseudo_random(22, 3000);
+        bundle.extend_from_slice(&helper);
+        bundle.extend_from_slice(&pseudo_random(23, 3000));
+        let (rpms, tools) = rpms_with(
+            &work,
+            "rpms-tiny",
+            &cpio_bytes(&[("./usr/lib/f/lib", &bundle)]),
+        );
+        let (outcome, lines) = check(&d, Some(&rpms), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Red, "{lines}");
+        assert!(has(
+            &lines,
+            "SHIPPED s-1-0.noarch.rpm:./usr/lib/f/lib embeds the prebuilt tiny.tar.gz:./bin/pty-helper"
+        ));
+    }
+
+    #[test]
+    fn no_rpms_and_no_rpm2cpio() {
+        let work = Work::new();
+        let d = shipped_pkg(&work, "norpms");
+        let empty = work.root.join("norpms");
+        fs::create_dir_all(&empty).unwrap();
+        let tools = fake_rpm2cpio(&work, &cpio_bytes(&[]));
+        let (outcome, lines) = check(&d, Some(&empty), &tools, false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            &format!("UNKNOWN {}: no binary RPM to read", empty.display())
+        ));
+        // no rpm2cpio at all: the RPMs cannot be read
+        let rpms = work.root.join("rpms-none");
+        fs::create_dir_all(&rpms).unwrap();
+        fs::write(rpms.join("s-1-0.noarch.rpm"), b"a fake rpm").unwrap();
+        let (outcome, lines) = check(&d, Some(&rpms), &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            &format!("UNKNOWN {}: no rpm2cpio to read the RPMs", rpms.display())
+        ));
+    }
+
+    #[test]
+    fn fnmatch_cases() {
+        assert!(fnmatch("*.tar.gz", "vendor.tar.gz"));
+        assert!(fnmatch("vendor.tar.gz:./bin/*", "vendor.tar.gz:./bin/go"));
+        assert!(!fnmatch("vendor.tar.gz:./bin/*", "vendor.tar.gz:./pkg.tgz"));
+        assert!(fnmatch("v.tar.gz:./w/*/gradle/wrapper/gradle-wrapper.jar!*", "v.tar.gz:./w/kn/gradle/wrapper/gradle-wrapper.jar!org/gradle/wrapper/GradleWrapperMain.class"));
+        assert!(fnmatch("a[0-9].txt", "a5.txt"));
+        assert!(!fnmatch("a[0-9].txt", "ax.txt"));
+        assert!(fnmatch("a[!0-9].txt", "ax.txt"));
+        assert!(fnmatch("a?.txt", "ab.txt"));
+        assert!(fnmatch("a[]b].txt", "a].txt"));
+        assert!(fnmatch("a[.txt", "a[.txt"));
+    }
+
+    #[test]
+    fn denial_detection() {
+        assert!(denial("the Linux build never invokes it").is_some());
+        assert!(denial("a prebuilt go toolchain, unused on Linux").is_some());
+        assert!(denial("the build does not need it").is_some());
+        assert!(denial("not needed at run time and never shipped").is_none());
+        assert!(denial("nothing loads it at run time").is_none());
+        assert!(denial(
+            "the go compiler is written in go and needs a previous go build to compile itself"
+        )
+        .is_none());
+    }
 }

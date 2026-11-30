@@ -133,8 +133,8 @@ impl Huffman {
 }
 
 const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LENGTH_EXTRA: [u32; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -241,14 +241,12 @@ fn inflate_block(
             256 => return Ok(()),
             257..=285 => {
                 let slot = (sym - 257) as usize;
-                let len = LENGTH_BASE[slot] as usize
-                    + reader.bits(LENGTH_EXTRA[slot])? as usize;
+                let len = LENGTH_BASE[slot] as usize + reader.bits(LENGTH_EXTRA[slot])? as usize;
                 let dsym = distance.decode(reader)? as usize;
                 if dsym >= 30 {
                     return Err(err("deflate: a distance symbol over 29"));
                 }
-                let dist = DIST_BASE[dsym] as usize
-                    + reader.bits(DIST_EXTRA[dsym])? as usize;
+                let dist = DIST_BASE[dsym] as usize + reader.bits(DIST_EXTRA[dsym])? as usize;
                 if dist == 0 || dist > out.len() {
                     return Err(err("deflate: a distance past the output"));
                 }
@@ -437,16 +435,15 @@ mod tests {
     // zlib level 6, raw deflate, of "The quick brown fox..." x40
     // (dynamic Huffman).
     const DYNAMIC: &[u8] = &[
-        11, 201, 72, 85, 40, 44, 205, 76, 206, 86, 72, 42, 202, 47, 207, 83, 72, 203, 175, 80,
-        200, 42, 205, 45, 40, 86, 200, 47, 75, 45, 82, 40, 1, 74, 231, 36, 86, 85, 42, 164, 228,
-        167, 235, 41, 132, 140, 42, 30, 85, 60, 170, 120, 84, 241, 168, 226, 81, 197, 195, 75, 49,
-        0,
+        11, 201, 72, 85, 40, 44, 205, 76, 206, 86, 72, 42, 202, 47, 207, 83, 72, 203, 175, 80, 200,
+        42, 205, 45, 40, 86, 200, 47, 75, 45, 82, 40, 1, 74, 231, 36, 86, 85, 42, 164, 228, 167,
+        235, 41, 132, 140, 42, 30, 85, 60, 170, 120, 84, 241, 168, 226, 81, 197, 195, 75, 49, 0,
     ];
 
     // zlib level 0, raw deflate, of RAW (a stored block).
     const STORED: &[u8] = &[
-        1, 27, 0, 228, 255, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 44, 32, 104,
-        101, 108, 108, 111, 32, 100, 101, 102, 108, 97, 116, 101, 33,
+        1, 27, 0, 228, 255, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 44, 32, 104, 101,
+        108, 108, 111, 32, 100, 101, 102, 108, 97, 116, 101, 33,
     ];
 
     // gzip of RAW (mtime 0, one member).
@@ -465,7 +462,10 @@ mod tests {
     #[test]
     fn inflate_dynamic_huffman_round_trips() {
         let (out, consumed) = inflate(DYNAMIC).unwrap();
-        assert_eq!(out, b"The quick brown fox jumps over the lazy dog. ".repeat(40));
+        assert_eq!(
+            out,
+            b"The quick brown fox jumps over the lazy dog. ".repeat(40)
+        );
         assert_eq!(consumed, DYNAMIC.len());
     }
 
