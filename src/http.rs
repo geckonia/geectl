@@ -259,8 +259,10 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
 /// without credentials and authenticated endpoints with OBS credentials).
 /// `get` and `get_with` ask for `application/xml`: the API answers
 /// XML, and a path the WebUI also serves (the owner search proved it)
-/// would otherwise come back as an HTML page. `get_bytes` sends no
-/// `Accept` header: a binary download is not an XML document, and
+/// would otherwise come back as an HTML page. `get_with_headers`
+/// carries extra request headers instead — for JSON APIs, an
+/// identifying `User-Agent` and `Accept: application/json`.
+/// `get_bytes` sends no `Accept` header: a binary download is not an XML document, and
 /// asking for XML could invite an XML error document in place of the
 /// file.
 /// `post` sends the body as `application/xml`, `post_text` as
@@ -291,6 +293,17 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
 pub trait HttpClient: Sync {
     fn get(&self, url: &str) -> Result<String, GeectlError>;
     fn get_with(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError>;
+    /// GET a URL carrying extra request headers — for JSON APIs, an
+    /// identifying `User-Agent` and `Accept: application/json`,
+    /// which the shared `get` never sends (it asks for
+    /// `application/xml`, the OBS API's answer). The default is a
+    /// plain `get`: callers that send no extra headers never see
+    /// it, and fakes that record only `get` keep working.
+    /// [`UreqClient`] overrides it.
+    fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
+        let _ = headers;
+        self.get(url)
+    }
     /// GET a URL and return the response body transcoded to UTF-8 instead of failing the call: the transcoding counterpart of [`HttpClient::get_with`], for bodies that are not machine-read (a build log), where one bad byte must not fail the whole read.
     fn get_transcoded(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
         Ok(decode_mixed_utf8(&self.get_bytes(url, credentials)?))
@@ -616,16 +629,19 @@ impl UreqClient {
     /// the `Accept` header to send, if any: text reads ask for
     /// `application/xml` (a dual-routed path would otherwise serve the
     /// WebUI HTML page), a binary download sends none — the bytes are
-    /// a file, not an XML document. `read_body` is `FnMut`: the body
-    /// is read once per attempt — a mid-stream failure retries it on
-    /// the next attempt, within the same budget — so a closure that
-    /// consumes its captures does not fit. The second argument is
-    /// the attempt index (0-based): a closure that owns a file uses
-    /// it to tell a retried attempt, which must clean up after the
-    /// failed one, from the final attempt, which must leave the
-    /// partial file for the caller. A redirect is refused, like
-    /// POST: automatic redirects are disabled, so a 3xx is an error,
-    /// not a body.
+    /// a file, not an XML document. `extra_headers` are sent as
+    /// given, after `Accept`: a JSON fetch identifies itself there
+    /// (`User-Agent`) and asks for JSON (`Accept`), overriding the
+    /// XML default by passing `None` for `accept`. `read_body` is
+    /// `FnMut`: the body is read once per attempt — a mid-stream
+    /// failure retries it on the next attempt, within the same
+    /// budget — so a closure that consumes its captures does not
+    /// fit. The second argument is the attempt index (0-based): a
+    /// closure that owns a file uses it to tell a retried attempt,
+    /// which must clean up after the failed one, from the final
+    /// attempt, which must leave the partial file for the caller.
+    /// A redirect is refused, like POST: automatic redirects are
+    /// disabled, so a 3xx is an error, not a body.
     ///
     /// `emit_debug_attempts` selects the debug channel's per-attempt
     /// lines: text reads emit them, binary downloads do not. The debug
@@ -636,6 +652,7 @@ impl UreqClient {
         url: &str,
         credentials: &Credentials,
         accept: Option<&str>,
+        extra_headers: &[(&str, &str)],
         emit_debug_attempts: bool,
         mut read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
     ) -> Result<T, GeectlError> {
@@ -654,6 +671,9 @@ impl UreqClient {
             let mut request = self.apply_auth(self.agent.get(url), credentials)?;
             if let Some(accept) = accept {
                 request = request.header("Accept", accept);
+            }
+            for (name, value) in extra_headers {
+                request = request.header(*name, *value);
             }
             match request.call() {
                 Ok(resp) => {
@@ -2228,6 +2248,7 @@ impl HttpClient for UreqClient {
             url,
             credentials,
             Some("application/xml"),
+            &[],
             true,
             |body, _attempt| {
                 let text = self.read_response_body(body.into_reader(), "GET", url)?;
@@ -2237,6 +2258,21 @@ impl HttpClient for UreqClient {
         )
     }
 
+    fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
+        // Resolve credentials once per call, like `get`: the JSON
+        // fetch is unauthenticated, but the seam stays uniform.
+        let credentials = match &self.auth {
+            Some(auth) => auth.credentials()?,
+            None => Credentials::None,
+        };
+        self.debug_endpoint(url, &credentials);
+        self.get_with_body(url, &credentials, None, headers, true, |body, _attempt| {
+            let text = self.read_response_body(body.into_reader(), "GET", url)?;
+            self.debug_body("response", "GET", url, &text);
+            Ok(text)
+        })
+    }
+
     fn get_transcoded(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
         // The endpoint selection for this read: public or authenticated, reported once per call, not per attempt.
         self.debug_endpoint(url, credentials);
@@ -2244,6 +2280,7 @@ impl HttpClient for UreqClient {
             url,
             credentials,
             Some("application/xml"),
+            &[],
             true,
             |body, _attempt| {
                 let text = read_response_body_transcoded(body.into_reader())?;
@@ -2254,7 +2291,7 @@ impl HttpClient for UreqClient {
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
-        self.get_with_body(url, credentials, None, false, |body, _attempt| {
+        self.get_with_body(url, credentials, None, &[], false, |body, _attempt| {
             read_body_bytes_capped(body.into_reader())
         })
     }
@@ -2265,7 +2302,7 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
         path: &Path,
     ) -> Result<u64, GeectlError> {
-        self.get_with_body(url, credentials, None, false, |body, attempt| {
+        self.get_with_body(url, credentials, None, &[], false, |body, attempt| {
             let mut file = std::fs::File::options()
                 .write(true)
                 .create_new(true)

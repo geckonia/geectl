@@ -1,6 +1,6 @@
 //! The `changelog` validation/generation layer for `.changes` entries.
 //!
-//! Validation is deterministic, with no LLM: V1–V8 and V10–V12 are
+//! Validation is deterministic, with no LLM: V1–V8 and V10–V13 are
 //! exact checks, V9 a `needs-detail` heuristic. Generation emits the
 //! diff-derived skeleton entry (version line, patch and dependency
 //! lists, license lines) plus the upstream NEWS section extracted
@@ -20,6 +20,8 @@ pub mod changes;
 pub mod generate;
 pub mod news;
 pub mod spec;
+pub mod upstream;
 pub mod validate;
 
+pub use upstream::{Release, UpstreamReleases, UpstreamSource};
 pub use validate::{Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport};
