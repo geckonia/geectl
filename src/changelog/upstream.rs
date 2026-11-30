@@ -46,19 +46,6 @@ pub enum UpstreamKind {
     Crates,
 }
 
-impl UpstreamKind {
-    /// The label the V13 skip and finding messages print.
-    pub fn label(self) -> &'static str {
-        match self {
-            UpstreamKind::GitHub => "github",
-            UpstreamKind::GitLab => "gitlab",
-            UpstreamKind::PyPI => "pypi",
-            UpstreamKind::Npm => "npm",
-            UpstreamKind::Crates => "crates",
-        }
-    }
-}
-
 /// The upstream source a spec names: its kind, its host (GitHub
 /// owner and GitLab host; `None` for the registries), its name, and
 /// the tag prefix the spec declares (`None` when no tag scheme is
@@ -217,22 +204,31 @@ fn is_pep440_pre(version: &str) -> bool {
 }
 
 /// Normalize an ISO-8601 timestamp to `YYYY-MM-DDTHH:MM:SS+00:00`
-/// for lexicographic comparison. `None` when the timestamp is not
-/// UTC or does not parse: an undated release never counts as
-/// published after the new one, so an unparsable date reads as no
-/// date instead of failing the lookup.
+/// for lexicographic comparison. A non-UTC offset is converted to
+/// UTC, like the script's `parse_date`; `None` when the timestamp
+/// does not parse or carries no offset: an undated release never
+/// counts as published after the new one, so an unparsable date
+/// reads as no date instead of failing the lookup.
 pub(crate) fn normalize_date(value: &str) -> Option<String> {
     let value = value.trim();
-    let (head, offset) = match value.strip_suffix('Z') {
-        Some(head) => (head, "+00:00"),
-        None => match value.rfind(['+', '-']) {
-            Some(at) if at > 10 => (&value[..at], &value[at..]),
-            _ => return None,
-        },
+    let (head, offset_secs) = match value.strip_suffix('Z') {
+        Some(head) => (head, 0),
+        None => {
+            let at = value.rfind(['+', '-'])?;
+            if at <= 10 {
+                return None;
+            }
+            let offset = &value[at..];
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            let mut parts = offset[1..].split(':');
+            let hours: i64 = parts.next()?.parse().ok()?;
+            let minutes: i64 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() || offset[1..].len() != 5 {
+                return None;
+            }
+            (&value[..at], sign * (hours * 3600 + minutes * 60))
+        }
     };
-    if offset != "+00:00" && offset != "-00:00" {
-        return None;
-    }
     let (date_time, _) = match head.split_once('.') {
         Some((before, frac)) if frac.bytes().all(|b| b.is_ascii_digit()) => (before, ()),
         Some(_) => return None,
@@ -246,24 +242,70 @@ pub(crate) fn normalize_date(value: &str) -> Option<String> {
     }
     let date_parts: Vec<&str> = date.split('-').collect();
     let time_parts: Vec<&str> = time.split(':').collect();
-    if date_parts.len() != 3 || time_parts.len() != 3 {
-        return None;
-    }
-    if !date_parts
-        .iter()
-        .chain(time_parts.iter())
-        .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    if date_parts[0].len() != 4
+    if date_parts.len() != 3
+        || time_parts.len() != 3
+        || date_parts[0].len() != 4
         || date_parts[1].len() != 2
         || date_parts[2].len() != 2
         || time_parts.iter().any(|p| p.len() != 2)
+        || !date_parts
+            .iter()
+            .chain(time_parts.iter())
+            .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }
-    Some(format!("{date}T{time}+00:00"))
+    let year: i64 = date_parts[0].parse().ok()?;
+    let month: i64 = date_parts[1].parse().ok()?;
+    let day: i64 = date_parts[2].parse().ok()?;
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let minute: i64 = time_parts[1].parse().ok()?;
+    let second: i64 = time_parts[2].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+        - offset_secs;
+    let days = epoch.div_euclid(86400);
+    let secs = epoch.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+00:00",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    ))
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's
+/// algorithm); the inverse is [`civil_from_days`].
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = (month + 9).rem_euclid(12);
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The civil date for days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn release(version: &str, tag: &str, date: Option<String>, flagged: bool, object: bool) -> Release {
@@ -295,16 +337,21 @@ fn tag_prefix(url: &str) -> Option<String> {
         "/-/archive/",
         "/archive/",
     ] {
-        let Some(start) = lower.find(pattern) else {
-            continue;
-        };
-        let after = &main[start + pattern.len()..];
-        let Some(end) = lower[start + pattern.len()..].find("%{version}") else {
-            continue;
-        };
-        let prefix = &after[..end];
-        if !prefix.contains('/') {
-            return Some(prefix.to_string());
+        // The script's `re.search` tries every occurrence: a first
+        // `/tags/` with a `/` before `%{version}` does not end the
+        // search, the next one may match.
+        let mut at = 0;
+        while let Some(found) = lower[at..].find(pattern) {
+            let start = at + found;
+            let after_start = start + pattern.len();
+            let Some(end) = lower[after_start..].find("%{version}") else {
+                break;
+            };
+            let prefix = &main[after_start..after_start + end];
+            if !prefix.contains('/') {
+                return Some(prefix.to_string());
+            }
+            at = after_start;
         }
     }
     None
@@ -397,7 +444,7 @@ fn parse_forge(candidate: &str) -> Option<(UpstreamKind, Option<String>, String)
             let path = &candidate[host_end..];
             let path = path.strip_prefix('/').unwrap_or(path);
             let mut end = path.len();
-            for marker in ["/-/", ".git", "/archive"] {
+            for marker in ["/-/", ".git", "/archive", "?", "#"] {
                 if let Some(at) = path.find(marker) {
                     end = end.min(at);
                 }
@@ -538,61 +585,86 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
     let mut value = value.to_string();
     for _ in 0..5 {
         let mut out = String::with_capacity(value.len());
-        let bytes = value.as_bytes();
-        let mut i = 0;
         let mut changed = false;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 1 < bytes.len() {
-                if bytes[i + 1] == b'%' {
-                    out.push('%');
-                    i += 2;
-                    changed = true;
-                    continue;
+        let mut i = 0;
+        while i < value.len() {
+            let rest = &value[i..];
+            let Some(after_pct) = rest.strip_prefix('%') else {
+                // The next whole char, so non-ASCII survives.
+                if let Some(ch) = rest.chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
                 }
-                if bytes[i + 1] == b'{' {
-                    if let Some(end) = value[i + 2..].find('}') {
-                        let inner = &value[i + 2..i + 2 + end];
-                        let (optional, key) = match inner.strip_prefix('?') {
-                            Some(key) => (true, key),
-                            None => (false, inner),
-                        };
-                        if key == "version" || key.is_empty() {
-                            out.push_str(&value[i..i + 2 + end + 1]);
-                            i += 2 + end + 1;
-                            continue;
-                        }
-                        match defs.get(key) {
-                            Some(Some(val)) if !val.contains("%(") && !val.contains("%{lua") => {
-                                out.push_str(val);
-                                changed = true;
-                            }
-                            Some(None) => {
-                                out.push_str(&value[i..i + 2 + end + 1]);
-                            }
-                            _ => {
-                                if optional {
-                                    changed = true;
-                                } else {
-                                    out.push_str(&value[i..i + 2 + end + 1]);
-                                }
-                            }
-                        }
+                continue;
+            };
+            if after_pct.starts_with('%') {
+                // `%%` is a literal `%%`: the `{name}` after it is
+                // never expanded.
+                out.push_str("%%");
+                i += 2;
+                continue;
+            }
+            if let Some(braced) = after_pct.strip_prefix('{') {
+                if let Some(end) = braced.find('}') {
+                    let inner = &braced[..end];
+                    let (optional, key) = match inner.strip_prefix('?') {
+                        Some(key) => (true, key),
+                        None => (false, inner),
+                    };
+                    let whole = &value[i..i + 2 + end + 1];
+                    if key == "version" || key.is_empty() {
+                        out.push_str(whole);
                         i += 2 + end + 1;
                         continue;
                     }
-                }
-                if bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_' {
-                    let mut j = i + 1;
-                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-                    {
-                        j += 1;
+                    match defs.get(key) {
+                        Some(Some(val)) if !val.contains("%(") && !val.contains("%{lua") => {
+                            out.push_str(val);
+                            changed = true;
+                        }
+                        Some(None) => {
+                            out.push_str(whole);
+                        }
+                        _ => {
+                            if optional {
+                                changed = true;
+                            } else {
+                                out.push_str(whole);
+                            }
+                        }
                     }
-                    out.push_str(&value[i..j]);
-                    i = j;
+                    i += 2 + end + 1;
                     continue;
                 }
+                // No closing `}`: the `%` is literal text.
+                out.push('%');
+                i += 1;
+                continue;
             }
-            out.push(bytes[i] as char);
+            let name_len = after_pct
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if name_len > 0 {
+                let key = &after_pct[..name_len];
+                let whole = &value[i..i + 1 + name_len];
+                if key == "version" {
+                    out.push_str(whole);
+                } else {
+                    match defs.get(key) {
+                        Some(Some(val)) if !val.contains("%(") && !val.contains("%{lua") => {
+                            out.push_str(val);
+                            changed = true;
+                        }
+                        _ => {
+                            out.push_str(whole);
+                        }
+                    }
+                }
+                i += 1 + name_len;
+                continue;
+            }
+            out.push('%');
             i += 1;
         }
         if !changed {
@@ -635,14 +707,12 @@ fn spec_facts(
             continue;
         }
         let tag = |line: &str, tag: &str| -> Option<String> {
-            let rest = line.strip_prefix(tag)?;
-            let rest = rest.strip_prefix(':')?;
-            let value = rest.trim();
-            if value.is_empty() {
-                None
-            } else {
-                Some(value.to_string())
+            let head = line.get(..tag.len())?;
+            if !head.eq_ignore_ascii_case(tag) {
+                return None;
             }
+            let rest = line[tag.len()..].strip_prefix(':')?;
+            rest.split_whitespace().next().map(str::to_string)
         };
         if name.is_none() {
             name = tag(line, "Name");
@@ -719,18 +789,6 @@ pub fn detect_source(spec_text: &str, service_text: Option<&str>) -> Option<Upst
         name,
         tag_prefix: prefix,
     })
-}
-
-fn label(source: &UpstreamSource) -> String {
-    match source.kind {
-        UpstreamKind::GitHub => format!(
-            "github:{}/{}",
-            source.host.as_deref().unwrap_or(""),
-            source.name
-        ),
-        UpstreamKind::GitLab => format!("gitlab:{}", source.name),
-        kind => kind.label().to_string(),
-    }
 }
 
 /// Every page `fetch(page)` returns, 100 entries per page;
@@ -1067,11 +1125,6 @@ fn list_releases_budgeted(
     }
 }
 
-/// The label the V13 messages print for a source.
-pub fn source_label(source: &UpstreamSource) -> String {
-    label(source)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,11 +1153,23 @@ mod tests {
             normalize_date("2026-01-02T03:04:05-00:00"),
             Some("2026-01-02T03:04:05+00:00".to_string())
         );
-        // A non-UTC offset is not converted: an undated release
-        // never counts as published after the new one.
-        assert_eq!(normalize_date("2026-01-02T03:04:05+02:00"), None);
+        // A non-UTC offset converts to UTC, like the script's
+        // `parse_date` — including across midnight.
+        assert_eq!(
+            normalize_date("2026-01-02T03:04:05+02:00"),
+            Some("2026-01-02T01:04:05+00:00".to_string())
+        );
+        assert_eq!(
+            normalize_date("2026-01-02T01:04:05+05:00"),
+            Some("2026-01-01T20:04:05+00:00".to_string())
+        );
+        assert_eq!(
+            normalize_date("2026-01-02T03:04:05-05:30"),
+            Some("2026-01-02T08:34:05+00:00".to_string())
+        );
         assert_eq!(normalize_date("not a date"), None);
         assert_eq!(normalize_date("2026-01-02"), None);
+        assert_eq!(normalize_date("2026-13-02T03:04:05Z"), None);
     }
 
     #[test]
@@ -1151,6 +1216,12 @@ mod tests {
             None
         );
         assert_eq!(tag_prefix("https://example.com/a-1.2.tar.gz"), None);
+        // A first `/tags/` with a `/` before `%{version}` does not
+        // end the search: the later one matches.
+        assert_eq!(
+            tag_prefix("https://example.com/tags/a/b/tags/v%{version}.tar.gz"),
+            Some("v".to_string())
+        );
     }
 
     #[test]
@@ -1186,6 +1257,14 @@ mod tests {
         );
         assert_eq!(
             parse_forge("https://gitlab.gnome.org/GNOME/glib/-/archive/1.2/glib-1.2.tar.xz"),
+            Some((
+                UpstreamKind::GitLab,
+                Some("gitlab.gnome.org".to_string()),
+                "GNOME/glib".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_forge("https://gitlab.gnome.org/GNOME/glib?x=1"),
             Some((
                 UpstreamKind::GitLab,
                 Some("gitlab.gnome.org".to_string()),
@@ -1243,6 +1322,42 @@ mod tests {
         assert_eq!(
             src.as_deref(),
             Some("https://registry.npmjs.org/openai/thing/-/thing-%{version}.tgz")
+        );
+    }
+
+    #[test]
+    fn spec_facts_reads_the_first_token_case_insensitively() {
+        // A trailing comment is not part of the value, and the tags
+        // match case-insensitively, like the script's `(\\S+)` and
+        // `re.I` tag regexes.
+        let (name, version, url, src) = spec_facts(
+            "name: thing\nversion: 1.2.3\nURL: https://github.com/someone/thing # home\nSource0: https://github.com/someone/thing/archive/v%{version}.tar.gz\n",
+        );
+        assert_eq!(name.as_deref(), Some("thing"));
+        assert_eq!(version.as_deref(), Some("1.2.3"));
+        assert_eq!(url.as_deref(), Some("https://github.com/someone/thing"));
+        assert_eq!(
+            src.as_deref(),
+            Some("https://github.com/someone/thing/archive/v%{version}.tar.gz")
+        );
+    }
+
+    #[test]
+    fn expand_macros_expands_bare_names_and_keeps_double_percent() {
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("name".to_string(), Some("thing".to_string()));
+        // A bare `%name` expands, like `%{name}`; `%version` stays
+        // literal either way.
+        assert_eq!(
+            expand_macros("https://example.com/%name-%version.tar.gz", &defs),
+            "https://example.com/thing-%version.tar.gz"
+        );
+        // `%%` stays `%%`, and the `{name}` after it never expands.
+        assert_eq!(expand_macros("100%%{name}", &defs), "100%%{name}");
+        // Non-ASCII survives the expansion.
+        assert_eq!(
+            expand_macros("https://example.com/café/%{name}.tar.gz", &defs),
+            "https://example.com/café/thing.tar.gz"
         );
     }
 

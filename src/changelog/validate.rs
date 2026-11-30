@@ -1981,6 +1981,22 @@ fn check_release_range(
     if old_key == new_key {
         return;
     }
+    if new_key < old_key {
+        // `OLDER`: the checkout version is older than the target's.
+        // The one finding for the pair — the repeats drop on this
+        // path, as the new entries describe the older version, not
+        // a second copy of it — and it needs no entries at all, so
+        // a separator-less `.changes` still reports it.
+        report.findings.push(Finding {
+            rule: Rule::V13,
+            file: name.to_string(),
+            line: file.entries.first().map(|e| e.header_line).unwrap_or(0),
+            message: format!(
+                "{new} here is older than {old} in the target: a downgrade, or a checkout the                 target has moved past"
+            ),
+        });
+        return;
+    }
     let target_headers: BTreeSet<&str> = target_file
         .entries
         .iter()
@@ -2019,22 +2035,6 @@ fn check_release_range(
         .filter(|(key, _)| known.contains_key(key))
         .collect();
     repeated.sort();
-    if new_key < old_key {
-        // `OLDER`: the checkout version is older than the target's.
-        // The one finding for the pair; the repeats drop on this
-        // path, as the new entries describe the older version, not
-        // a second copy of it.
-        report.findings.push(Finding {
-            rule: Rule::V13,
-            file: name.to_string(),
-            line,
-            message: format!(
-                "{new} here is older than {old} in the target: a downgrade, or a checkout the \
-                target has moved past"
-            ),
-        });
-        return;
-    }
     for (key, version) in repeated {
         let _ = key;
         report.findings.push(Finding {
@@ -2183,7 +2183,7 @@ fn version_key(version: &str) -> VersionKey {
     }
     let mut numbers: Vec<u64> = stripped[..i]
         .split('.')
-        .filter_map(|part| part.parse().ok())
+        .map(|part| part.parse().unwrap_or(u64::MAX))
         .collect();
     while numbers.last() == Some(&0) {
         numbers.pop();
@@ -2193,7 +2193,7 @@ fn version_key(version: &str) -> VersionKey {
     let rest_numbers: Vec<u64> = rest
         .split(|c: char| !c.is_ascii_digit())
         .filter(|part| !part.is_empty())
-        .filter_map(|part| part.parse().ok())
+        .map(|part| part.parse().unwrap_or(u64::MAX))
         .collect();
     VersionKey(numbers, pre, rest_numbers)
 }
@@ -2211,6 +2211,9 @@ fn is_pre_release_rest(rest: &str) -> bool {
     } else {
         rest
     };
+    // The script's PRE is `re.I`: `1.0.1.RC1` is a pre-release.
+    let after_dot = after_dot.to_ascii_lowercase();
+    let after_dot = after_dot.as_str();
     for marker in [
         "rc", "alpha", "beta", "pre", "preview", "dev", "a", "b", "c",
     ] {
@@ -2266,13 +2269,19 @@ fn is_heading_word(token: &str) -> bool {
 fn heading_version(line: &str) -> Option<String> {
     let (version, rest) = heading_prefix_with_rest(line, true)?;
     let rest = rest.strip_prefix(']').unwrap_or(rest);
-    let rest = rest.trim_start_matches([' ', '\t']);
-    let ok = rest.is_empty()
-        || rest.starts_with(':')
-        || rest.starts_with('(')
-        || rest.starts_with(',')
-        || (rest.starts_with('-') && rest[1..].starts_with([' ', '\t']))
-        || (rest.starts_with('\u{2014}') && rest['\u{2014}'.len_utf8()..].starts_with([' ', '\t']));
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    // The `-` / `—` alternatives demand a space before them: the
+    // script's lookahead is `[ \t]-[ \t]`, not a bare dash, so
+    // `1.2- foo` is no heading.
+    let spaced = trimmed.len() < rest.len();
+    let ok = trimmed.is_empty()
+        || trimmed.starts_with(':')
+        || trimmed.starts_with('(')
+        || trimmed.starts_with(',')
+        || (spaced && trimmed.starts_with('-') && trimmed[1..].starts_with([' ', '\t']))
+        || (spaced
+            && trimmed.starts_with('\u{2014}')
+            && trimmed['\u{2014}'.len_utf8()..].starts_with([' ', '\t']));
     if ok {
         Some(version)
     } else {
@@ -2373,10 +2382,9 @@ fn find_mentions(text: &str) -> Vec<String> {
     while i < bytes.len() {
         let (start, digit_at) = if bytes[i].is_ascii_digit() {
             (i, i)
-        } else if (bytes[i] == b'v' || bytes[i] == b'V')
-            && i + 1 < bytes.len()
-            && bytes[i + 1].is_ascii_digit()
-        {
+        } else if bytes[i] == b'v' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            // Lowercase `v` only: the script's MENTION has no `re.I`,
+            // so `V1.1` is never a mention.
             (i, i + 1)
         } else {
             i += 1;
@@ -2512,13 +2520,20 @@ fn crossed_releases(
 /// The script's `in_scheme()`: when no tag prefix is known, keep
 /// only the releases whose tag scheme matches the tag carrying the
 /// new version — the shortest lead, preferring a release object.
+/// The tag before its version, by length — the script's
+/// `r["tag"][:len(tag) - len(version)]`, not a suffix check.
+fn tag_lead<'a>(tag: &'a str, version: &str) -> &'a str {
+    tag.get(..tag.len().saturating_sub(version.len()))
+        .unwrap_or("")
+}
+
 fn in_scheme(releases: &[Release], new: &str) -> Vec<Release> {
     let new_key = version_key(new);
     let mut own: Vec<(bool, usize, String)> = releases
         .iter()
         .filter(|r| version_key(&r.version) == new_key)
         .map(|r| {
-            let lead = r.tag.strip_suffix(&r.version).unwrap_or("").to_string();
+            let lead = tag_lead(&r.tag, &r.version).to_string();
             (!r.object, lead.len(), lead)
         })
         .collect();
@@ -2529,7 +2544,7 @@ fn in_scheme(releases: &[Release], new: &str) -> Vec<Release> {
     let lead = lead.clone();
     releases
         .iter()
-        .filter(|r| r.tag.strip_suffix(&r.version).unwrap_or("") == lead.as_str())
+        .filter(|r| tag_lead(&r.tag, &r.version) == lead.as_str())
         .cloned()
         .collect()
 }
@@ -4143,6 +4158,81 @@ mod tests {
     }
 
     #[test]
+    fn v13_amended_top_entry_does_not_repeat_itself() {
+        // Both files share one header pair, so the local top entry
+        // is the amended one. Its `- Version 1.1:` heading would
+        // read as REPEATED against the target's top entry describing
+        // 1.1 — unless the amended header is excluded from `known`.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.2\n- Version 1.1:", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.1", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        assert!(
+            v13_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v13_older_reports_on_an_empty_changes_file() {
+        // No entries at all: the version comparison still reports
+        // the downgrade, at line 0.
+        let local = snapshot(&[("foo.spec", &spec_with("1.1")), ("foo.changes", "")]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.2", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        let findings = v13_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("older than"));
+        assert_eq!(findings[0].line, 0);
+    }
+
+    #[test]
+    fn v13_skips_for_a_new_package() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::V13 && s.reason.contains("new package")),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
     #[test]
     fn v13_skips_naming_an_unreadable_version() {
         // The script raises UNKNOWN here; the port skips per pair,
@@ -4458,6 +4548,8 @@ mod tests {
         assert!(version_key("1.0.1-rc.1") < version_key("1.0.1"));
         assert!(version_key("1.0.1") < version_key("1.1"));
         assert!(version_key("1.2rc1") < version_key("1.2"));
+        // The script's PRE is `re.I`.
+        assert!(version_key("1.0.1.RC1") < version_key("1.0.1"));
     }
 
     #[test]
@@ -4468,6 +4560,9 @@ mod tests {
             find_mentions("see v1.2 and 1.3"),
             vec!["1.2".to_string(), "1.3".to_string()]
         );
+        // A capital `V` is never a mention: the script's MENTION
+        // has no `re.I`.
+        assert_eq!(find_mentions("see V1.2 and 1.3"), vec!["1.3".to_string()]);
     }
 
     #[test]
@@ -4490,7 +4585,14 @@ mod tests {
     #[test]
     fn heading_version_needs_a_terminator_and_lead_does_not() {
         assert_eq!(heading_version("- Update to 1.2:"), Some("1.2".to_string()));
+        assert_eq!(
+            heading_version("- Update to 1.2 - foo"),
+            Some("1.2".to_string())
+        );
         assert_eq!(heading_version("- Update to 1.2 and more"), None);
+        // A dash with no space before it is no terminator.
+        assert_eq!(heading_version("- Update to 1.2- foo"), None);
+        assert_eq!(heading_version("- Update to 1.2\u{2014} foo"), None);
         assert_eq!(heading_version("  4.0.7 (released ...)"), None);
         assert_eq!(
             lead_version("  4.0.7 (released ...)"),
