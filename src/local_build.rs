@@ -874,6 +874,19 @@ struct BuildLock {
     _file: File,
 }
 
+/// Outcome of a non-blocking pkg lock probe: the lock taken, a lock
+/// held past the retry budget, or a probe that failed before the
+/// budget could be paid — the lock file could not be opened, or
+/// flock failed with an error other than contention. Only `Held`
+/// proves a download holds the lock; `Failed` proves nothing about
+/// the lock. A failed probe carries the reason when one was
+/// produced; `None` means the path had no group to lock.
+enum PkgLockProbe {
+    Acquired(BuildLock),
+    Held,
+    Failed(Option<String>),
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -900,6 +913,11 @@ pub struct LocalBuild<'a> {
     warm_retry_budget: u32,
     /// Warm retries already taken from the per-build budget.
     warm_retries_used: AtomicU32,
+    /// Pkg lock probes taken through `pkg_lock_probe_for_path`.
+    /// Tests read it to pin the once-per-group budget without
+    /// wall-clock: a held group probes once however many files
+    /// it holds.
+    pkg_lock_probes: AtomicU32,
 }
 
 impl<'a> LocalBuild<'a> {
@@ -918,6 +936,7 @@ impl<'a> LocalBuild<'a> {
             warm_retry_delay: WARM_RETRY_DELAY,
             warm_retry_budget: WARM_RETRY_BUDGET,
             warm_retries_used: AtomicU32::new(0),
+            pkg_lock_probes: AtomicU32::new(0),
         }
     }
 
@@ -6907,9 +6926,9 @@ impl<'a> LocalBuild<'a> {
     }
 
     /// Take a project-repo-arch lock, non-blocking: eviction holds
-    /// it while deleting that dir's pkg files. None when a download
-    /// holds it — the file is skipped, not deleted under the
-    /// download. A lock that frees within a few milliseconds is
+    /// it while deleting that dir's pkg files. `Held` when a
+    /// download holds it — the file is skipped, not deleted under
+    /// the download. A lock that frees within a few milliseconds is
     /// retried, not refused: a `Command::spawn` in another thread
     /// forks the process, and the forked child holds a reference
     /// to the lock file's open file description until exec closes
@@ -6917,22 +6936,35 @@ impl<'a> LocalBuild<'a> {
     /// as held for a few milliseconds (see `acquire_root_lock`).
     /// A download holds the lock for the whole ensure, so a probe
     /// that lands while one runs still reads as held.
-    fn try_pkg_lock(&self, project: &str, repo: &str, arch: &str) -> Option<BuildLock> {
+    fn try_pkg_lock(&self, project: &str, repo: &str, arch: &str) -> PkgLockProbe {
         // A just-released lock can read as held for a few
         // milliseconds (see above): retry briefly, then refuse.
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         loop {
-            let file = self.open_pkg_lock(project, repo, arch).ok()?;
+            let file = match self.open_pkg_lock(project, repo, arch) {
+                Ok(file) => file,
+                Err(e) => return PkgLockProbe::Failed(Some(format!("{e}"))),
+            };
             match file.try_lock_exclusive() {
-                Ok(()) => return Some(BuildLock { _file: file }),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
-                {
-                    drop(file);
-                    std::thread::sleep(Duration::from_millis(1));
+                Ok(()) => return PkgLockProbe::Acquired(BuildLock { _file: file }),
+                Err(e) => {
+                    // On Windows, LockFileEx contention surfaces as
+                    // ERROR_LOCK_VIOLATION (raw 33), which std maps to
+                    // `ErrorKind::Uncategorized` rather than
+                    // `WouldBlock`: the raw code is the contention
+                    // signal there, so a held lock reads as held
+                    // instead of failing the probe.
+                    let contended = e.kind() == std::io::ErrorKind::WouldBlock
+                        || (cfg!(windows) && e.raw_os_error() == Some(33));
+                    if contended && std::time::Instant::now() < deadline {
+                        drop(file);
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else if contended {
+                        return PkgLockProbe::Held;
+                    } else {
+                        return PkgLockProbe::Failed(Some(format!("{e}")));
+                    }
                 }
-                Err(_) => return None,
             }
         }
     }
@@ -7401,6 +7433,13 @@ impl<'a> LocalBuild<'a> {
     fn apply_eviction_plan(&self, report: &mut EvictionReport) {
         let planned = std::mem::take(&mut report.evicted);
         let mut freed = 0u64;
+        // Groups whose lock proved held this run. Held-at-probe-time
+        // is treated as held for the run: a download holds its lock
+        // for the whole ensure, but one that ends mid-run — or a
+        // transient false-held from chained fork windows — leaves
+        // its files skipped, never deleted under a download. Worst
+        // case is under-eviction for one run.
+        let mut held_pkg_groups: BTreeSet<(String, String, String)> = BTreeSet::new();
         for item in planned {
             let result = if item.kind == "image" {
                 // Re-validate the plan-time image protections: the
@@ -7498,26 +7537,56 @@ impl<'a> LocalBuild<'a> {
                 let _held = held;
                 fs::remove_dir_all(&item.path)
             } else if item.kind == "pkg" {
-                match self.pkg_lock_for_path(Path::new(&item.path)) {
-                    Some(_lock) => fs::remove_file(&item.path),
-                    None => {
-                        // A `None` is either a lock held by a
-                        // download or a path of an unrecognised
-                        // shape — a legacy file the collector
-                        // recursed over, which no lock could ever
-                        // guard. Report them apart: the shape
-                        // case is not a concurrent download.
-                        if self.pkg_path_has_current_shape(Path::new(&item.path)) {
-                            report.failures.push(format!(
-                                "cannot delete {}: its project-repo-arch lock is held by a download",
-                                item.path
-                            ));
-                        } else {
-                            report.failures.push(format!(
-                                "cannot delete {}: its path has an unrecognised shape",
-                                item.path
-                            ));
-                        }
+                let path = Path::new(&item.path);
+                // No group to lock: the path has an unrecognised
+                // shape — a legacy file the collector recursed
+                // over, which no lock could ever guard. Report it
+                // apart: the shape case is not a concurrent
+                // download.
+                let Some(group) = self.pkg_group_for_path(path) else {
+                    report.failures.push(format!(
+                        "cannot delete {}: its path has an unrecognised shape",
+                        item.path
+                    ));
+                    continue;
+                };
+                // A group that already proved held skips the probe:
+                // the retry budget is paid once per group, not once
+                // per file.
+                if held_pkg_groups.contains(&group) {
+                    report.failures.push(format!(
+                        "cannot delete {}: its project-repo-arch lock is held by a download",
+                        item.path
+                    ));
+                    continue;
+                }
+                match self.pkg_lock_probe_for_path(path) {
+                    PkgLockProbe::Acquired(_lock) => fs::remove_file(&item.path),
+                    PkgLockProbe::Held => {
+                        held_pkg_groups.insert(group);
+                        report.failures.push(format!(
+                            "cannot delete {}: its project-repo-arch lock is held by a download",
+                            item.path
+                        ));
+                        continue;
+                    }
+                    PkgLockProbe::Failed(reason) => {
+                        // The probe failed before the budget could
+                        // be paid (the lock file could not be
+                        // opened, or flock failed with an error
+                        // other than contention): not a held lock,
+                        // so the group is not memoized — the next
+                        // file re-probes. Reported apart from a
+                        // held lock, since nothing about the lock
+                        // was proved; the reason, when the probe
+                        // produced one, says why.
+                        let detail = reason
+                            .map(|reason| format!(": {reason}"))
+                            .unwrap_or_default();
+                        report.failures.push(format!(
+                            "cannot delete {}: its project-repo-arch lock could not be probed{detail}",
+                            item.path
+                        ));
                         continue;
                     }
                 }
@@ -7547,27 +7616,19 @@ impl<'a> LocalBuild<'a> {
         report.shortfall_bytes = report.bytes_after.saturating_sub(report.low_water_bytes);
     }
 
-    /// Whether `path` is a current-layout pkg file: exactly
-    /// `pkg/<project>/<repo>/<arch>/<file>` under the cache dir.
-    /// The apply arm uses it to tell an unrecognised shape (a
-    /// legacy file that can never be evicted, and is not a
-    /// concurrent download) from a lock held by a download.
-    fn pkg_path_has_current_shape(&self, path: &Path) -> bool {
-        let Ok(rel) = path.strip_prefix(self.cache_dir.join("pkg")) else {
-            return false;
-        };
-        rel.components().count() == 4
-    }
-
-    /// The project-repo-arch lock for a pkg file path
-    /// (`pkg/<project>/<repo>/<arch>/<file>`), non-blocking. None
-    /// when the path is not under the pkg cache, has an
-    /// unrecognised shape, or a download holds the lock — the
-    /// caller skips the file. The shape is exact: a legacy
+    /// The project-repo-arch group of a pkg file path
+    /// (`pkg/<project>/<repo>/<arch>/<file>`), with the encoded
+    /// components decoded back to the real coordinates. None when
+    /// the path is not under the pkg cache or has an unrecognised
+    /// shape. The shape is exact: a legacy
     /// `pkg/<repo>/<arch>/<file>` path must not be read as
     /// project/repo/arch, or the lock taken would guard nothing
-    /// and the file would be deleted unguarded.
-    fn pkg_lock_for_path(&self, path: &Path) -> Option<BuildLock> {
+    /// and the file would be deleted unguarded. The components on
+    /// disk are the encoded forms: decode them back, or
+    /// `pkg_lock_path` would encode the `%` a second time
+    /// (`home%3Afoo` becoming `home%253Afoo`) and the lock would
+    /// never match the one the download holds.
+    fn pkg_group_for_path(&self, path: &Path) -> Option<(String, String, String)> {
         let rel = path.strip_prefix(self.cache_dir.join("pkg")).ok()?;
         let mut parts = rel.components();
         let project = parts.next()?.as_os_str().to_string_lossy().to_string();
@@ -7577,16 +7638,27 @@ impl<'a> LocalBuild<'a> {
         if parts.next().is_some() {
             return None;
         }
-        // The components on disk are the encoded forms: decode
-        // them back to the real coordinates before the lock lookup,
-        // or `pkg_lock_path` would encode the `%` a second time
-        // (`home%3Afoo` becoming `home%253Afoo`) and the lock would
-        // never match the one the download holds.
-        self.try_pkg_lock(
-            &crate::path_encoding::decode_path_segment(&project),
-            &crate::path_encoding::decode_path_segment(&repo),
-            &crate::path_encoding::decode_path_segment(&arch),
-        )
+        Some((
+            crate::path_encoding::decode_path_segment(&project),
+            crate::path_encoding::decode_path_segment(&repo),
+            crate::path_encoding::decode_path_segment(&arch),
+        ))
+    }
+
+    /// The project-repo-arch lock probe for a pkg file path
+    /// (`pkg/<project>/<repo>/<arch>/<file>`), non-blocking,
+    /// reporting why it refused instead of collapsing every
+    /// refusal into `None`: `Held` proves a download holds the
+    /// lock, `Failed` covers a path with no group to lock and a
+    /// probe that failed before the budget could be paid. The
+    /// apply arm parses the group once for its memo and probes
+    /// through here per file; the re-parse is string ops only.
+    fn pkg_lock_probe_for_path(&self, path: &Path) -> PkgLockProbe {
+        let Some(group) = self.pkg_group_for_path(path) else {
+            return PkgLockProbe::Failed(None);
+        };
+        self.pkg_lock_probes.fetch_add(1, Ordering::SeqCst);
+        self.try_pkg_lock(&group.0, &group.1, &group.2)
     }
 
     /// Select superseded images for the plan: digests of this
@@ -10788,13 +10860,15 @@ mod tests {
                 .unwrap();
             file.try_lock_shared().unwrap();
         }
-        assert!(vertical
-            .try_pkg_lock("testproject", "standard", host_arch())
-            .is_none());
+        assert!(matches!(
+            vertical.try_pkg_lock("testproject", "standard", host_arch()),
+            PkgLockProbe::Held
+        ));
         drop(first);
-        assert!(vertical
-            .try_pkg_lock("testproject", "standard", host_arch())
-            .is_some());
+        assert!(matches!(
+            vertical.try_pkg_lock("testproject", "standard", host_arch()),
+            PkgLockProbe::Acquired(_)
+        ));
     }
 
     #[test]
@@ -20357,7 +20431,7 @@ exit 0
         }
 
         #[test]
-        fn pkg_lock_for_path_rejects_a_legacy_two_level_path() {
+        fn pkg_lock_probe_for_path_rejects_a_legacy_two_level_path() {
             // A legacy pkg/<repo>/<arch>/<file> path must not be
             // read as project/repo/arch: the lock it would take
             // guards nothing, and the file would be deleted
@@ -20374,7 +20448,10 @@ exit 0
                 .join("standard")
                 .join(host_arch())
                 .join("old-1.0-1.x86_64.rpm");
-            assert!(vertical.pkg_lock_for_path(&legacy).is_none());
+            assert!(matches!(
+                vertical.pkg_lock_probe_for_path(&legacy),
+                PkgLockProbe::Failed(None)
+            ));
             assert!(!cache
                 .join("pkg")
                 .join("standard")
@@ -20387,12 +20464,15 @@ exit 0
                 .join("standard")
                 .join(host_arch())
                 .join("glibc-2.38-1.x86_64.rpm");
-            assert!(vertical.pkg_lock_for_path(&current).is_some());
+            assert!(matches!(
+                vertical.pkg_lock_probe_for_path(&current),
+                PkgLockProbe::Acquired(_)
+            ));
         }
 
         #[test]
-        fn pkg_lock_for_path_matches_the_download_lock_for_a_colon_project() {
-            // The lock `pkg_lock_for_path` takes for an encoded
+        fn pkg_lock_probe_for_path_matches_the_download_lock_for_a_colon_project() {
+            // The lock `pkg_lock_probe_for_path` takes for an encoded
             // `home:foo` file must be the same lock `acquire_pkg_lock`
             // takes for the real coordinates: the path components
             // are decoded before the lookup, or the lookup would
@@ -20415,13 +20495,19 @@ exit 0
             let held = vertical
                 .acquire_pkg_lock("home:foo", "standard", host_arch())
                 .unwrap();
-            assert!(vertical.pkg_lock_for_path(&current).is_none());
+            assert!(matches!(
+                vertical.pkg_lock_probe_for_path(&current),
+                PkgLockProbe::Held
+            ));
             drop(held);
-            assert!(vertical.pkg_lock_for_path(&current).is_some());
+            assert!(matches!(
+                vertical.pkg_lock_probe_for_path(&current),
+                PkgLockProbe::Acquired(_)
+            ));
         }
 
         #[test]
-        fn pkg_lock_for_path_survives_the_fork_window() {
+        fn pkg_lock_probe_for_path_survives_the_fork_window() {
             // A flock dropped just before a `Command::spawn` in
             // another thread forks still reads as held until the
             // forked child execs (see `acquire_root_lock`): the
@@ -20477,7 +20563,10 @@ exit 0
             let held = vertical
                 .acquire_pkg_lock("home:foo", "standard", host_arch())
                 .unwrap();
-            assert!(vertical.pkg_lock_for_path(&current).is_none());
+            assert!(matches!(
+                vertical.pkg_lock_probe_for_path(&current),
+                PkgLockProbe::Held
+            ));
             drop(held);
             let mut flakes = 0;
             for _ in 0..500 {
@@ -20485,7 +20574,10 @@ exit 0
                     .acquire_pkg_lock("home:foo", "standard", host_arch())
                     .unwrap();
                 drop(held);
-                if vertical.pkg_lock_for_path(&current).is_none() {
+                if !matches!(
+                    vertical.pkg_lock_probe_for_path(&current),
+                    PkgLockProbe::Acquired(_)
+                ) {
                     flakes += 1;
                 }
             }
@@ -20524,7 +20616,9 @@ exit 0
             // Hold the current file's project-repo-arch lock: the
             // apply run must see it as held, not as a shape
             // problem.
-            let _held = vertical.pkg_lock_for_path(&current).unwrap();
+            let PkgLockProbe::Acquired(_held) = vertical.pkg_lock_probe_for_path(&current) else {
+                panic!("expected the current file's lock to be free");
+            };
             let mut report = EvictionReport {
                 evicted: vec![
                     EvictedItem {
@@ -20549,6 +20643,115 @@ exit 0
             assert!(report.failures[1].contains("held by a download"));
             assert!(legacy.exists());
             assert!(current.exists());
+        }
+
+        #[test]
+        fn apply_eviction_plan_pays_the_held_lock_budget_once_per_group() {
+            // A held lock costs the retry budget once per
+            // project-repo-arch group, not once per planned file:
+            // all files under one group share one lock, and a
+            // download holds it for the whole ensure. Thirty files
+            // in one held group must not take thirty budgets
+            // (~3 s).
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let cache = dir.path().join("cache");
+            let mut items = Vec::new();
+            for i in 0..30 {
+                let path = cache
+                    .join("pkg")
+                    .join("testproject")
+                    .join("standard")
+                    .join(host_arch())
+                    .join(format!("pkg-{i}-1.0-1.x86_64.rpm"));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"x").unwrap();
+                items.push(EvictedItem {
+                    kind: "pkg".to_string(),
+                    path: path.display().to_string(),
+                    bytes: 1,
+                    reason: "lru".to_string(),
+                });
+            }
+            // Hold the group's lock the way a download does: every
+            // file's probe reads held.
+            let _held = vertical
+                .acquire_pkg_lock("testproject", "standard", host_arch())
+                .unwrap();
+            // One probe, counted: the apply run must not pay it
+            // once per planned file.
+            assert!(matches!(
+                vertical.pkg_lock_probe_for_path(std::path::Path::new(&items[0].path)),
+                PkgLockProbe::Held
+            ));
+            let mut report = EvictionReport {
+                evicted: items,
+                ..Default::default()
+            };
+            vertical.apply_eviction_plan(&mut report);
+            assert!(report.evicted.is_empty());
+            assert_eq!(report.failures.len(), 30);
+            assert!(report
+                .failures
+                .iter()
+                .all(|f| f.contains("held by a download")));
+            // One probe for thirty files, not one per file: the
+            // manual probe above paid the first, and the apply run
+            // paid the second for the first file — the other
+            // twenty-nine were skipped by the memo. Without it the
+            // apply run probes once per planned file, thirty-one
+            // in total. A count, not wall-clock: the budget is
+            // ~100 ms of retries, and under parallel CI load the
+            // clock is not the property under test.
+            let probes = vertical.pkg_lock_probes.load(Ordering::SeqCst);
+            assert_eq!(
+                probes, 2,
+                "held-lock budget paid per file: {probes} probes for 30 files in one group"
+            );
+        }
+
+        #[test]
+        fn apply_eviction_plan_reports_an_improbable_lock_with_its_reason() {
+            // A probe that fails before the budget could be paid
+            // must say why: the lock directory cannot be created
+            // here, so the failure names the open error instead
+            // of stopping at "could not be probed".
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let cache = dir.path().join("cache");
+            // Block the lock's parent: `testproject` is a file, so
+            // the lock directory cannot be created and the open
+            // fails.
+            fs::create_dir_all(cache.join("pkg")).unwrap();
+            fs::write(cache.join("pkg").join("testproject"), b"x").unwrap();
+            let item = EvictedItem {
+                kind: "pkg".to_string(),
+                path: cache
+                    .join("pkg")
+                    .join("testproject")
+                    .join("standard")
+                    .join(host_arch())
+                    .join("pkg-1.0-1.x86_64.rpm")
+                    .display()
+                    .to_string(),
+                bytes: 1,
+                reason: "lru".to_string(),
+            };
+            let mut report = EvictionReport {
+                evicted: vec![item],
+                ..Default::default()
+            };
+            vertical.apply_eviction_plan(&mut report);
+            assert!(report.evicted.is_empty());
+            assert_eq!(report.failures.len(), 1);
+            assert!(report.failures[0].contains("could not be probed"));
+            assert!(report.failures[0].contains("cannot create package cache"));
         }
 
         #[test]
