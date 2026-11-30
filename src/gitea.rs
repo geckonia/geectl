@@ -5614,7 +5614,7 @@ fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTre
 /// legacy package entry that is not a list; geectl fails the parse
 /// instead — a body that is not a maintainership document is an
 /// error, never a silently partial read.
-fn parse_maintainership(
+pub(crate) fn parse_maintainership(
     body: &str,
     owner: &str,
     repo: &str,
