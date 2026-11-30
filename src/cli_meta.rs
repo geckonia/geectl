@@ -41,9 +41,8 @@
 //! as `name: value` entries, like the `remote` set-meta leaves;
 //! the JSON payload remains the complete record in every case.
 
-use crate::auth::EnvObsAuth;
+use crate::auth::{Credentials, EnvObsAuth};
 use crate::cli_remote::{read_package_meta_file, read_project_meta_file};
-use crate::config;
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_gitea_repo, GiteaClient};
@@ -155,7 +154,7 @@ pub fn run_meta(
                         ));
                     }
                 };
-                let set = with_obs(debug, instance, |obs| {
+                let set = with_obs(debug, live, instance, |obs| {
                     let client = MetaClient::new(Some(obs), None);
                     client.set_whole_meta(&target, whole, &dry_run)
                 })?;
@@ -171,7 +170,7 @@ pub fn run_meta(
                 let field_list = fields.field_list();
                 let set = match &target {
                     MetaTarget::ObsProject { .. } | MetaTarget::ObsPackage { .. } => {
-                        with_obs(debug, instance, |obs| {
+                        with_obs(debug, live, instance, |obs| {
                             let client = MetaClient::new(Some(obs), None);
                             client.set_meta(&target, &fields, &dry_run)
                         })?
@@ -228,24 +227,25 @@ fn set_meta_target(args: &SetMetaArgs) -> Result<MetaTarget, GeectlError> {
 /// none and the dry-run plan prints without them, like the Gitea
 /// arm; a half-set or malformed set still fails fast here, in
 /// dry-run too. A live write without credentials fails closed in
-/// the library, naming them.
+/// the library, naming them. A dry run with nothing configured
+/// for any scope at all resolves none before the strict call
+/// runs (the pull-request group's gate): the strict call would
+/// fail the plan on a credential it throws away. A flagged
+/// instance stays strict whenever anything is configured
+/// anywhere — only nothing-configured-anywhere plans without one.
 fn with_obs<T>(
     debug: &Debug,
+    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let base = config::obs_base_url(instance, &file_config)?;
-    // With `--instance` the error propagates even in dry-run: the
-    // flagged instance's credentials are strict, and a dry run
-    // must not silently plan against an instance it cannot use.
-    let resolve = match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance(alias, &file_config.instances),
-        None => EnvObsAuth::credentials_for_url(&base, &base, &file_config.instances),
+    let (base, instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
+    let credentials = if !live && !EnvObsAuth::obs_has_any_credential(&instances)? {
+        Credentials::None
+    } else {
+        resolve?
     };
-    let credentials = resolve?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)
