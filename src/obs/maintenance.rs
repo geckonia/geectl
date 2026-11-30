@@ -14,21 +14,30 @@ use crate::url::build_url;
 
 /// Refuse a write into a maintained product: the target project
 /// is a released product (`*:Update`) or a maintenance project
-/// (`openSUSE:Maintenance*`), so a write that succeeded would
-/// land in a released product. The route is `maintenance
-/// maintenance-branch` plus a maintenance incident request, never
-/// a direct write. `operation` names the refused leaf (`commit`,
-/// `upload-file`, `copy-package`, `branch-package`).
+/// (`openSUSE:Maintenance`, or an incident project
+/// `openSUSE:Maintenance:<id>`). A write that succeeded would land
+/// in a released product, or bypass the maintenance incident
+/// process. The route is `maintenance maintenance-branch` plus a
+/// maintenance incident request, never a direct write. `operation`
+/// names the refused leaf (`commit`, `upload-file`, `copy-package`,
+/// `branch-package`, `maintenance-branch`, `branch create`,
+/// `detach-branch`).
 pub(crate) fn refuse_maintained_product_target(
     project: &str,
     operation: &str,
 ) -> Result<(), GeectlError> {
     if is_maintained_product(project) {
+        // A maintenance-project write would bypass the incident process;
+        // an `:Update` write would land in a released product.
+        let reason =
+            if project == "openSUSE:Maintenance" || project.starts_with("openSUSE:Maintenance:") {
+                "the write would bypass the maintenance incident process"
+            } else {
+                "the write would land in a released product"
+            };
         return Err(GeectlError::new(
             ErrorKind::MaintainedProductWrite,
-            format!(
-                "refusing to {operation} into maintained product {project}: the write would land in a released product"
-            ),
+            format!("refusing to {operation} into maintained product {project}: {reason}"),
         ));
     }
     Ok(())
