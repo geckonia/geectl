@@ -1992,7 +1992,8 @@ fn check_release_range(
             file: name.to_string(),
             line: file.entries.first().map(|e| e.header_line).unwrap_or(0),
             message: format!(
-                "{new} here is older than {old} in the target: a downgrade, or a checkout the                 target has moved past"
+                "{new} here is older than {old} in the target: a downgrade, or a checkout the \
+                target has moved past"
             ),
         });
         return;
@@ -3925,6 +3926,9 @@ mod tests {
         let findings = v13_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("older than"));
+        assert!(findings[0]
+            .message
+            .contains("checkout the target has moved past"));
     }
 
     #[test]
