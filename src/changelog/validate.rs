@@ -1,9 +1,11 @@
-//! The validation rules V1–V12 over a package snapshot.
+//! The validation rules V1–V13 over a package snapshot.
 //!
 //! V1–V4 are the `factory-auto` bot (`check_source.py`,
 //! `detect_mentioned_patches`); V5–V8 the source validator service;
-//! V9–V12 the review-team rules. V9 is a heuristic, the rest are
-//! exact. Where a rule is already owned by the packaging skill, the
+//! V9–V13 the review-team rules. V9 is a heuristic, the rest are
+//! exact. V13 is a port of the skill's `changes-range.py`, simplified
+//! where the script prints an undated release as `None`: here it
+//! prints `release`. Where a rule is already owned by the packaging skill, the
 //! rule text here stays minimal and the skill file owns the detail:
 //! format and content in `changelog-rules.md`, mechanics in
 //! `changelog-entry.md`, the mechanical gates in `changes-lint.sh` /
@@ -18,6 +20,7 @@
 
 use crate::changelog::changes::{normalize_changes_content, parse_changes, ChangesFile, Entry};
 use crate::changelog::spec::{parse_spec, SpecInfo};
+use crate::changelog::upstream::{Release, UpstreamReleases};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One validation rule.
@@ -35,10 +38,11 @@ pub enum Rule {
     V10,
     V11,
     V12,
+    V13,
 }
 
 impl Rule {
-    /// The stable id printed in findings (`V1` … `V12`).
+    /// The stable id printed in findings (`V1` … `V13`).
     pub fn id(self) -> &'static str {
         match self {
             Rule::V1 => "V1",
@@ -53,6 +57,7 @@ impl Rule {
             Rule::V10 => "V10",
             Rule::V11 => "V11",
             Rule::V12 => "V12",
+            Rule::V13 => "V13",
         }
     }
 }
@@ -167,6 +172,10 @@ pub struct ValidateOptions<'a> {
     /// only changes the message, never whether the rule fires: the
     /// author, not NEWS, decides there is nothing to say.
     pub news_section: Option<&'a str>,
+    /// The upstream release list for the V13 rule, fetched by the
+    /// caller. `None` means the caller did not fetch one — the rule
+    /// is skipped with a reason, never passed silently.
+    pub releases: Option<UpstreamReleases>,
     /// Ignored: the V9 rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the V9 rule reads `news_section` only"]
@@ -183,6 +192,7 @@ impl Default for ValidateOptions<'_> {
         ValidateOptions {
             entries: 1,
             news_section: None,
+            releases: None,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -540,6 +550,10 @@ pub fn validate(
                     Rule::V11,
                     "no target given — the older-entries-unchanged check did not run",
                 ),
+                (
+                    Rule::V13,
+                    "no target given — pass --target-project/--target-package to compare",
+                ),
             ] {
                 report.skipped.push(Skipped {
                     rule,
@@ -554,6 +568,13 @@ pub fn validate(
                 target_snapshot,
                 target_parsed,
                 entries,
+                &mut report,
+            );
+            check_release_coverage(
+                &parsed,
+                target_snapshot,
+                target_parsed,
+                options.releases.as_ref(),
                 &mut report,
             );
         }
@@ -1802,6 +1823,717 @@ fn contains_word(lower: &str, word: &str) -> bool {
     false
 }
 
+/// One `.changes` file present in both snapshots with a spec pair:
+/// the versions each side reads, when it can. The pairs
+/// `check_release_coverage` ranges over, and the gate for the
+/// upstream fetch — one pairing, so the gate and the check cannot
+/// drift apart.
+struct ReleasePair<'a> {
+    name: &'a str,
+    spec_name: String,
+    file: &'a ChangesFile,
+    target_file: &'a ChangesFile,
+    old: Option<&'a str>,
+    new: Option<&'a str>,
+}
+
+fn release_pairs<'a>(parsed: &'a Parsed, target_parsed: &'a Parsed) -> Vec<ReleasePair<'a>> {
+    let mut out = Vec::new();
+    for (name, file) in &parsed.changes {
+        let Some(target_file) = target_parsed.changes.get(name) else {
+            continue;
+        };
+        let stem = name.strip_suffix(".changes").unwrap_or(name);
+        let spec_name = format!("{stem}.spec");
+        let (Some(spec), Some(target_spec)) = (
+            parsed.specs.get(&spec_name),
+            target_parsed.specs.get(&spec_name),
+        ) else {
+            continue;
+        };
+        out.push(ReleasePair {
+            name,
+            spec_name,
+            file,
+            target_file,
+            old: target_spec.version.as_deref(),
+            new: spec.version.as_deref(),
+        });
+    }
+    out
+}
+
+/// Whether any pair the V13 check ranges over needs a release
+/// list: readable versions, the checkout newer than the target's,
+/// neither a snapshot, and the local `.changes` has at least one
+/// entry. The gate for the upstream fetch — a same-version
+/// validate, a downgrade, a snapshot validate, and a bump with an
+/// empty `.changes` all resolve without a list (the check returns
+/// OLDER, or the snapshot skip, or no entries, before touching
+/// it), so none of them burns anonymous quota. The predicates are
+/// the check's own, so gate and check cannot drift apart.
+pub(crate) fn has_version_delta(local: &PackageSnapshot, target: &PackageSnapshot) -> bool {
+    let parsed = parse_snapshot(local);
+    let target_parsed = parse_snapshot(target);
+    release_pairs(&parsed, &target_parsed).iter().any(|pair| {
+        matches!((pair.old, pair.new), (Some(old), Some(new))
+            if !old.contains('%')
+                && !new.contains('%')
+                && version_key(new) > version_key(old)
+                && !is_snapshot(old)
+                && !is_snapshot(new)
+                && !pair.file.entries.is_empty())
+    })
+}
+
+/// V13 — upstream-release coverage. A port of the skill's
+/// `changes-range.py`, in the deterministic half only: the versions
+/// the range crosses must each be named in the new entries, a version
+/// heading the new entries describe must not already be in the
+/// target's `.changes`, and the checkout version must not be older
+/// than the target's.
+///
+/// The script prints an undated release as `None`; here it prints
+/// `release` instead.
+fn check_release_coverage(
+    parsed: &Parsed,
+    target: &PackageSnapshot,
+    target_parsed: &Parsed,
+    releases: Option<&UpstreamReleases>,
+    report: &mut ValidationReport,
+) {
+    if target.files.is_empty() {
+        report.skipped.push(Skipped {
+            rule: Rule::V13,
+            reason: "target package does not exist (new package) — no range to check".to_string(),
+        });
+        return;
+    }
+    let mut any_pair = false;
+    for pair in release_pairs(parsed, target_parsed) {
+        let (old, new) = match (pair.old, pair.new) {
+            (Some(old), Some(new)) if !old.contains('%') && !new.contains('%') => (old, new),
+            (old, new) => {
+                // An unreadable Version is a per-pair skip naming
+                // it — the script raises UNKNOWN here — not a
+                // silent `continue`, or a multi-spec check goes
+                // partially silent. The target's Version is
+                // reported first, as the script checks it first.
+                let unreadable =
+                    |v: Option<&str>| v.is_none() || v.is_some_and(|v| v.contains('%'));
+                let (side, value) = if unreadable(old) {
+                    ("the target", old)
+                } else {
+                    ("here", new)
+                };
+                let shown = match value {
+                    Some(v) => format!("{v:?}"),
+                    None => "None".to_string(),
+                };
+                report.skipped.push(Skipped {
+                    rule: Rule::V13,
+                    reason: format!(
+                        "cannot read the Version of {} in {}: {}",
+                        pair.spec_name, side, shown
+                    ),
+                });
+                any_pair = true;
+                continue;
+            }
+        };
+        any_pair = true;
+        check_release_range(
+            pair.name,
+            pair.file,
+            pair.target_file,
+            old,
+            new,
+            releases,
+            report,
+        );
+    }
+    if !any_pair {
+        report.skipped.push(Skipped {
+            rule: Rule::V13,
+            reason: "no .changes file with a readable Version in both snapshots — no range \
+                to check"
+                .to_string(),
+        });
+    }
+}
+
+/// One `.changes` file's version range, in the script's order:
+/// no change → new entries + `REPEATED` → `OLDER` (alone, dropping
+/// `REPEATED` on that path) → `REPEATED` → snapshot skip → the
+/// release-list handling → `MISSING`.
+#[allow(clippy::too_many_arguments)]
+fn check_release_range(
+    name: &str,
+    file: &ChangesFile,
+    target_file: &ChangesFile,
+    old: &str,
+    new: &str,
+    releases: Option<&UpstreamReleases>,
+    report: &mut ValidationReport,
+) {
+    let old_key = version_key(old);
+    let new_key = version_key(new);
+    if old_key == new_key {
+        return;
+    }
+    let target_headers: BTreeSet<&str> = target_file
+        .entries
+        .iter()
+        .map(|e| e.header_raw.as_str())
+        .collect();
+    let mut fresh: Vec<&Entry> = Vec::new();
+    for entry in &file.entries {
+        if target_headers.contains(entry.header_raw.as_str()) {
+            break;
+        }
+        fresh.push(entry);
+    }
+    let mut amended: Option<&str> = None;
+    if fresh.is_empty() {
+        if let Some(top) = file.entries.first() {
+            fresh.push(top);
+            amended = Some(top.header_raw.as_str());
+        }
+    }
+    let Some(first) = fresh.first() else {
+        return;
+    };
+    let line = first.header_line;
+    // `REPEATED`: a version heading the new entries describe that
+    // the target's `.changes` already does. The target headings
+    // exclude the amended top entry, whose version moved — its
+    // heading is the new one, not a repeat.
+    let known: BTreeMap<VersionKey, String> = target_file
+        .entries
+        .iter()
+        .filter(|e| Some(e.header_raw.as_str()) != amended)
+        .flat_map(|e| heading_versions(&entry_text(e)))
+        .collect();
+    let mut repeated: Vec<(VersionKey, String)> = heading_versions(&entries_text(&fresh))
+        .into_iter()
+        .filter(|(key, _)| known.contains_key(key))
+        .collect();
+    repeated.sort();
+    if new_key < old_key {
+        // `OLDER`: the checkout version is older than the target's.
+        // The one finding for the pair; the repeats drop on this
+        // path, as the new entries describe the older version, not
+        // a second copy of it.
+        report.findings.push(Finding {
+            rule: Rule::V13,
+            file: name.to_string(),
+            line,
+            message: format!(
+                "{new} here is older than {old} in the target: a downgrade, or a checkout the \
+                target has moved past"
+            ),
+        });
+        return;
+    }
+    for (key, version) in repeated {
+        let _ = key;
+        report.findings.push(Finding {
+            rule: Rule::V13,
+            file: name.to_string(),
+            line,
+            message: format!(
+                "{version}: the new entries describe it, and the target's {name} already does"
+            ),
+        });
+    }
+    if is_snapshot(old) || is_snapshot(new) {
+        report.skipped.push(Skipped {
+            rule: Rule::V13,
+            reason: "a snapshot version: no upstream release range to check".to_string(),
+        });
+        return;
+    }
+    let (fetched, tag_prefix) = match releases {
+        None => {
+            report.skipped.push(Skipped {
+                rule: Rule::V13,
+                reason: "no upstream release list supplied — the validate caller did not fetch one"
+                    .to_string(),
+            });
+            return;
+        }
+        Some(UpstreamReleases::LookupFailed(reason)) => {
+            report.skipped.push(Skipped {
+                rule: Rule::V13,
+                reason: reason.clone(),
+            });
+            return;
+        }
+        Some(UpstreamReleases::NoUpstream) => {
+            report.skipped.push(Skipped {
+                rule: Rule::V13,
+                reason: "no upstream to ask: neither Source0, URL nor a _service obs_scm url \
+                    names GitHub, GitLab, PyPI, npm or crates.io"
+                    .to_string(),
+            });
+            return;
+        }
+        Some(UpstreamReleases::Fetched {
+            releases,
+            tag_prefix,
+        }) => (releases, tag_prefix),
+    };
+    let crossed = match crossed_releases(fetched, tag_prefix.as_deref(), old, new) {
+        Ok(crossed) => crossed,
+        Err(reason) => {
+            report.skipped.push(Skipped {
+                rule: Rule::V13,
+                reason,
+            });
+            return;
+        }
+    };
+    // `MISSING`: a crossed release the new entries never name.
+    let covered = named_versions(&entries_text(&fresh));
+    for release in crossed {
+        if covered.contains(&version_key(&release.version)) {
+            continue;
+        }
+        let how = if !release.object {
+            format!("tag {}, no release object", release.tag)
+        } else if let Some(date) = &release.date {
+            date.chars().take(10).collect()
+        } else {
+            "release".to_string()
+        };
+        report.findings.push(Finding {
+            rule: Rule::V13,
+            file: name.to_string(),
+            line,
+            message: format!(
+                "{} ({}): crossed, and the new entries never name it",
+                release.version, how
+            ),
+        });
+    }
+}
+
+/// The header line plus the body lines of one entry, as the script's
+/// `entries()` chunks the file text.
+fn entry_text(entry: &Entry) -> String {
+    let mut text = entry.header_raw.clone();
+    for (_, line) in &entry.body {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text
+}
+
+fn entries_text(entries: &[&Entry]) -> String {
+    entries
+        .iter()
+        .map(|e| entry_text(e))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A snapshot version: `+`/`~` plus a VCS marker and a date, as in
+/// `1.2+git20240101` or `1.2~hg20240101`.
+fn is_snapshot(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'+' | b'~') {
+            let rest = &version[i + 1..];
+            let lower = rest.to_ascii_lowercase();
+            for marker in ["git", "hg"] {
+                if let Some(after) = lower.strip_prefix(marker) {
+                    let after = after.strip_prefix('.').unwrap_or(after);
+                    if after.len() >= 8 && after.as_bytes()[..8].iter().all(|b| b.is_ascii_digit())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The script's version ordering: the release numbers with trailing
+/// zeros dropped, `0` for a pre-release and `1` otherwise, then the
+/// numbers after the release for the tiebreak. It orders
+/// `1.0 == 1.0.0 < 1.0.1-rc.1 < 1.0.1 < 1.1`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionKey(Vec<u64>, u8, Vec<u64>);
+
+fn version_key(version: &str) -> VersionKey {
+    let stripped = version.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    while i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    let mut numbers: Vec<u64> = stripped[..i]
+        .split('.')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    while numbers.last() == Some(&0) {
+        numbers.pop();
+    }
+    let rest = &stripped[i..];
+    let pre = u8::from(!is_pre_release_rest(rest));
+    let rest_numbers: Vec<u64> = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    VersionKey(numbers, pre, rest_numbers)
+}
+
+/// The script's `PRE`, matched against the part after the release
+/// numbers: a leading `-`/`~`, or a pre-release marker (optionally
+/// after `.`/`_`) followed by digits and then the end or `.`/`+`.
+fn is_pre_release_rest(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    if bytes.first().is_some_and(|b| matches!(b, b'-' | b'~')) {
+        return true;
+    }
+    let after_dot = if bytes.first().is_some_and(|b| matches!(b, b'.' | b'_')) {
+        &rest[1..]
+    } else {
+        rest
+    };
+    for marker in [
+        "rc", "alpha", "beta", "pre", "preview", "dev", "a", "b", "c",
+    ] {
+        if let Some(after) = after_dot.strip_prefix(marker) {
+            let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let tail = &after[digits..];
+            if tail.is_empty() || tail.starts_with(['.', '+']) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A word the script's `HEADING`/`LEAD` allows before the version
+/// in a heading line.
+fn is_heading_word(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "update"
+            | "updates"
+            | "updated"
+            | "upgrade"
+            | "upgraded"
+            | "bump"
+            | "bumped"
+            | "to"
+            | "the"
+            | "new"
+            | "upstream"
+            | "version"
+            | "versions"
+            | "release"
+            | "releases"
+            | "change"
+            | "changes"
+            | "in"
+            | "for"
+            | "from"
+            | "of"
+            | "with"
+            | "include"
+            | "includes"
+            | "including"
+            | "also"
+            | "and"
+    )
+}
+
+/// The script's `HEADING`: a line that opens a version section —
+/// the prefix plus a terminator (`:`, `(`, `,`, end of line,
+/// ` - `, or ` \u2014 `).
+fn heading_version(line: &str) -> Option<String> {
+    let (version, rest) = heading_prefix_with_rest(line, true)?;
+    let rest = rest.strip_prefix(']').unwrap_or(rest);
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let ok = rest.is_empty()
+        || rest.starts_with(':')
+        || rest.starts_with('(')
+        || rest.starts_with(',')
+        || (rest.starts_with('-') && rest[1..].starts_with([' ', '\t']))
+        || (rest.starts_with('\u{2014}') && rest['\u{2014}'.len_utf8()..].starts_with([' ', '\t']));
+    if ok {
+        Some(version)
+    } else {
+        None
+    }
+}
+
+/// The script's `LEAD`: a line that starts a version section — the
+/// prefix with no terminator needed (a pasted NEWS heading such as
+/// `  4.0.7 (released ...)`).
+fn lead_version(line: &str) -> Option<String> {
+    heading_prefix_with_rest(line, false).map(|(version, _)| version)
+}
+
+/// The version the heading prefix carries, with the text after
+/// it for the terminator check. An indented line needs the bullet
+/// for a heading; a lead also matches a bare indented version, as
+/// in a pasted NEWS heading (`  4.0.7 (released ...)`).
+fn heading_prefix_with_rest(line: &str, bullet_required: bool) -> Option<(String, &str)> {
+    let mut rest = line;
+    if rest.starts_with([' ', '\t']) {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = trimmed.strip_prefix(['-', '*', '+']) {
+            rest = after.trim_start_matches([' ', '\t']);
+        } else if bullet_required {
+            return None;
+        } else {
+            rest = trimmed;
+        }
+    } else if rest.starts_with(['-', '*', '+']) {
+        rest = rest[1..].trim_start_matches([' ', '\t']);
+    }
+    if rest.starts_with('#') {
+        rest = rest.trim_start_matches('#').trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return None;
+        }
+    }
+    if let Some(after) = rest.strip_prefix('[') {
+        rest = after;
+    }
+    let mut words = 0;
+    while words < 6 {
+        let token_end = rest.find([' ', '\t']).unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        if !is_heading_word(token) {
+            break;
+        }
+        words += 1;
+        rest = rest[token_end..].trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return None;
+        }
+    }
+    let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == 0 {
+        return None;
+    }
+    let mut dots = 0;
+    while j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+        dots += 1;
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+    }
+    if dots == 0 {
+        return None;
+    }
+    Some((rest[..j].to_string(), &rest[j..]))
+}
+
+/// All versions a text's heading lines carry, keyed by
+/// [`version_key`]; a later heading for the same key wins, as in
+/// the script's dict.
+fn heading_versions(text: &str) -> BTreeMap<VersionKey, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        if let Some(version) = heading_version(line) {
+            out.insert(version_key(&version), version);
+        }
+    }
+    out
+}
+
+/// The script's `MENTION`: a bare version anywhere in a text, not
+/// inside a longer number (`10.9.98` yields `10.9.98`, not `9.98`)
+/// and not after a dash-digit (`1.2-3` yields nothing).
+fn find_mentions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (start, digit_at) = if bytes[i].is_ascii_digit() {
+            (i, i)
+        } else if (bytes[i] == b'v' || bytes[i] == b'V')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            (i, i + 1)
+        } else {
+            i += 1;
+            continue;
+        };
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'.' | b'_' | b'-') {
+                i += 1;
+                continue;
+            }
+        }
+        let mut j = digit_at;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        while j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        if j < bytes.len() {
+            let next = bytes[j];
+            if next.is_ascii_alphanumeric() || next == b'_' {
+                i += 1;
+                continue;
+            }
+            if next == b'.' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            if next == b'-' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(text[digit_at..j].to_string());
+        i = j;
+    }
+    out
+}
+
+/// The versions a text names, by the script's `named()`: a line
+/// starts an item when it is a bullet or matches `LEAD` (or is the
+/// first line); a non-blank line otherwise continues the last item;
+/// a version is named when any item starting with `LEAD` mentions
+/// it, anywhere in the joined item.
+fn named_versions(text: &str) -> BTreeSet<VersionKey> {
+    let mut items: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let is_bullet = {
+            let trimmed = line.trim_start_matches([' ', '\t']);
+            trimmed.starts_with(['-', '*', '+']) && trimmed[1..].starts_with([' ', '\t'])
+        };
+        if is_bullet || lead_version(line).is_some() || items.is_empty() {
+            items.push(line.to_string());
+        } else if !line.trim().is_empty() {
+            if let Some(last) = items.last_mut() {
+                last.push('\n');
+                last.push_str(line);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for item in items {
+        if lead_version(item.lines().next().unwrap_or("")).is_some() {
+            for mention in find_mentions(&item) {
+                out.insert(version_key(&mention));
+            }
+        }
+    }
+    out
+}
+
+/// The releases strictly between the old and the new version, in
+/// the script's `between()`: deduped by key (a release object wins
+/// over a bare tag), the flagged track kept only when the old or
+/// the new release is flagged itself, and releases dated after the
+/// new one dropped. When the tag prefix is unknown, the list is
+/// first filtered to the tag scheme of the tag carrying the new
+/// version, per `in_scheme()`.
+fn crossed_releases(
+    releases: &[Release],
+    tag_prefix: Option<&str>,
+    old: &str,
+    new: &str,
+) -> Result<Vec<Release>, String> {
+    let releases: Vec<Release> = match tag_prefix {
+        Some(_) => releases.to_vec(),
+        None => in_scheme(releases, new),
+    };
+    let mut by_key: BTreeMap<VersionKey, &Release> = BTreeMap::new();
+    for release in &releases {
+        let key = version_key(&release.version);
+        if key.0.is_empty() {
+            continue;
+        }
+        match by_key.get(&key) {
+            Some(existing) if existing.object || !release.object => {}
+            _ => {
+                by_key.insert(key, release);
+            }
+        }
+    }
+    let lo = version_key(old);
+    let hi = version_key(new);
+    let Some(top) = by_key.get(&hi) else {
+        return Err(format!(
+            "{new} is not an upstream release there (a pre-release, a draft, or a tag outside \
+            the Source0 tag scheme): no range to check"
+        ));
+    };
+    let flagged_track = top.flagged || by_key.get(&lo).is_some_and(|r| r.flagged);
+    let mut out = Vec::new();
+    for (key, release) in &by_key {
+        if !(lo < *key && *key < hi) {
+            continue;
+        }
+        if release.flagged && !flagged_track {
+            continue;
+        }
+        if let (Some(date), Some(top_date)) = (&release.date, &top.date) {
+            if date > top_date {
+                continue;
+            }
+        }
+        out.push((*release).clone());
+    }
+    Ok(out)
+}
+
+/// The script's `in_scheme()`: when no tag prefix is known, keep
+/// only the releases whose tag scheme matches the tag carrying the
+/// new version — the shortest lead, preferring a release object.
+fn in_scheme(releases: &[Release], new: &str) -> Vec<Release> {
+    let new_key = version_key(new);
+    let mut own: Vec<(bool, usize, String)> = releases
+        .iter()
+        .filter(|r| version_key(&r.version) == new_key)
+        .map(|r| {
+            let lead = r.tag.strip_suffix(&r.version).unwrap_or("").to_string();
+            (!r.object, lead.len(), lead)
+        })
+        .collect();
+    own.sort();
+    let Some((_, _, lead)) = own.first() else {
+        return releases.to_vec();
+    };
+    let lead = lead.clone();
+    releases
+        .iter()
+        .filter(|r| r.tag.strip_suffix(&r.version).unwrap_or("") == lead.as_str())
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1849,7 +2581,7 @@ mod tests {
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(report.passed(), "findings: {:?}", report.findings);
         // Local-only mode skips the target-relative rules.
-        assert_eq!(report.skipped.len(), 4);
+        assert_eq!(report.skipped.len(), 5);
     }
 
     #[test]
@@ -2157,6 +2889,7 @@ mod tests {
             &ValidateOptions {
                 entries: 1,
                 news_section: None,
+                releases: None,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -3024,5 +3757,744 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(!report.findings.iter().any(|f| f.rule == Rule::V4));
+    }
+
+    fn spec_with(version: &str) -> String {
+        format!(
+            "Name:           foo\nVersion:        {version}\nLicense:        GPL-3.0-only\nSource0:        foo-{version}.tar.gz\nPatch0:         fix-crash.patch\n%changelog\n"
+        )
+    }
+
+    /// A two-entry `.changes` file with distinct headers, so the
+    /// local newest entry is new against the target's (the plain
+    /// `changes_file` helper shares one header pair, which is the
+    /// amended-top shape, not the usual one).
+    fn changes_file_dated(newest_header: &str, newest_body: &str, older_body: &str) -> String {
+        let sep = "-".repeat(67);
+        format!(
+            "{sep}\n{newest_header}\n\n{newest_body}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n{older_body}\n"
+        )
+    }
+
+    const LOCAL_HEADER: &str = "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>";
+    const TARGET_HEADER: &str = "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>";
+
+    fn release(version: &str, date: Option<&str>) -> Release {
+        Release {
+            version: version.to_string(),
+            tag: version.to_string(),
+            date: date.map(str::to_string),
+            object: true,
+            flagged: false,
+        }
+    }
+
+    fn fetched(rels: Vec<Release>) -> UpstreamReleases {
+        UpstreamReleases::Fetched {
+            releases: rels,
+            tag_prefix: None,
+        }
+    }
+
+    fn v13(
+        local_version: &str,
+        target_version: &str,
+        local_body: &str,
+        target_body: &str,
+        releases: Option<UpstreamReleases>,
+    ) -> ValidationReport {
+        let local = snapshot(&[
+            ("foo.spec", &spec_with(local_version)),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, local_body, "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with(target_version)),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, target_body, "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            releases,
+            ..ValidateOptions::default()
+        };
+        validate(&local, Some(&target), &options)
+    }
+
+    fn v13_findings(report: &ValidationReport) -> Vec<&Finding> {
+        report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V13)
+            .collect()
+    }
+
+    #[test]
+    fn v13_missing_names_the_crossed_release() {
+        let report = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        let findings = v13_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+        assert!(findings[0].message.contains("never name it"));
+    }
+
+    #[test]
+    fn v13_clean_when_every_crossed_release_is_named() {
+        let report = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2\n  - Includes 1.1",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        assert!(
+            v13_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            !report.skipped.iter().any(|s| s.rule == Rule::V13),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn v13_repeated_flags_a_version_the_target_already_describes() {
+        let report = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2\n- Version 1.1:",
+            "- Update to 1.1",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        let findings = v13_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+        assert!(findings[0].message.contains("already does"));
+    }
+
+    #[test]
+    fn v13_older_flags_a_downgrade_and_drops_the_repeats() {
+        let report = v13(
+            "1.1",
+            "1.2",
+            "- Update to 1.1\n- Version 1.2:",
+            "- Update to 1.2",
+            Some(fetched(vec![
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        let findings = v13_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("older than"));
+    }
+
+    #[test]
+    fn v13_skips_without_a_release_list() {
+        let report = v13("1.2", "1.0", "- Update to 1.2", "- Update to 1.0", None);
+        assert!(v13_findings(&report).is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::V13 && s.reason.contains("did not fetch one")),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn v13_skips_when_the_new_version_is_not_upstream() {
+        let report = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+            ])),
+        );
+        assert!(v13_findings(&report).is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::V13 && s.reason.contains("not an upstream release")),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn v13_skips_for_a_snapshot_version() {
+        let report = v13(
+            "1.2+git20260527",
+            "1.0",
+            "- Update to 1.2+git20260527",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        assert!(v13_findings(&report).is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::V13 && s.reason.contains("snapshot version")),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn v13_skips_lookup_failures_and_a_missing_upstream() {
+        let failed = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(UpstreamReleases::LookupFailed(
+                "the forge was unreachable".to_string(),
+            )),
+        );
+        assert!(v13_findings(&failed).is_empty());
+        assert!(
+            failed
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::V13 && s.reason.contains("unreachable")),
+            "skipped: {:?}",
+            failed.skipped
+        );
+        let none = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(UpstreamReleases::NoUpstream),
+        );
+        assert!(v13_findings(&none).is_empty());
+        assert!(
+            none.skipped
+                .iter()
+                .any(|s| s.rule == Rule::V13 && s.reason.contains("no upstream to ask")),
+            "skipped: {:?}",
+            none.skipped
+        );
+    }
+
+    #[test]
+    fn v13_flagged_releases_cross_only_on_a_flagged_track() {
+        // A flagged 1.1-rc.1 between a plain 1.0 and 1.2 is not
+        // crossed: neither end of the range is flagged itself.
+        let plain = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                Release {
+                    flagged: true,
+                    ..release("1.1-rc.1", Some("2026-03-01T00:00:00+00:00"))
+                },
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        assert!(
+            v13_findings(&plain).is_empty(),
+            "findings: {:?}",
+            plain.findings
+        );
+        // The same flagged release IS crossed when the new version
+        // is flagged too: the range is on the pre-release track.
+        let flagged = v13(
+            "1.2-rc.1",
+            "1.0",
+            "- Update to 1.2-rc.1",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                Release {
+                    flagged: true,
+                    ..release("1.1-rc.1", Some("2026-03-01T00:00:00+00:00"))
+                },
+                Release {
+                    flagged: true,
+                    ..release("1.2-rc.1", Some("2026-05-20T00:00:00+00:00"))
+                },
+            ])),
+        );
+        let findings = v13_findings(&flagged);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1-rc.1"));
+    }
+
+    #[test]
+    fn v13_drops_releases_dated_after_the_new_one() {
+        let report = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-06-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        assert!(
+            v13_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v13_filters_to_the_tag_scheme_of_the_new_version() {
+        // The `release-1.1` bare tag is crossed only on its own
+        // scheme; the new version's tag carries the `v` scheme, so
+        // the range crosses nothing.
+        let report = v13(
+            "1.2",
+            "1.0",
+            "- Update to 1.2",
+            "- Update to 1.0",
+            Some(fetched(vec![
+                Release {
+                    tag: "v1.0".to_string(),
+                    ..release("1.0", Some("2026-01-01T00:00:00+00:00"))
+                },
+                Release {
+                    tag: "release-1.1".to_string(),
+                    object: false,
+                    ..release("1.1", Some("2026-03-01T00:00:00+00:00"))
+                },
+                Release {
+                    tag: "v1.2".to_string(),
+                    ..release("1.2", Some("2026-05-20T00:00:00+00:00"))
+                },
+            ])),
+        );
+        assert!(
+            v13_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v13_amended_top_entry_is_the_new_one() {
+        // Both files share one header pair, so the local top entry
+        // carries the target's header: the version moved, no new
+        // header exists, and the top entry is the new one.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.2", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.1", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let findings = v13_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+    }
+
+    #[test]
+    #[test]
+    fn v13_skips_naming_an_unreadable_version() {
+        // The script raises UNKNOWN here; the port skips per pair,
+        // naming the unreadable Version, instead of silently
+        // continuing past the pair.
+        let report = v13(
+            "1.0%{?dist}",
+            "1.0",
+            "- Update to 1.0",
+            "- Update to 1.0",
+            None,
+        );
+        let skips: Vec<&Skipped> = report
+            .skipped
+            .iter()
+            .filter(|s| s.rule == Rule::V13)
+            .collect();
+        assert_eq!(skips.len(), 1, "skipped: {:?}", report.skipped);
+        assert!(
+            skips[0]
+                .reason
+                .contains("cannot read the Version of foo.spec"),
+            "{}",
+            skips[0].reason
+        );
+        assert!(skips[0].reason.contains("here"), "{}", skips[0].reason);
+        assert!(
+            skips[0].reason.contains("1.0%{?dist}"),
+            "{}",
+            skips[0].reason
+        );
+        assert!(v13_findings(&report).is_empty());
+
+        // A missing Version tag names the same way.
+        let local = snapshot(&[
+            (
+                "foo.spec",
+                "Name:           foo\nLicense:        GPL-3.0-only\nSource0:        foo-1.0.tar.gz\n%changelog\n",
+            ),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        let skips: Vec<&Skipped> = report
+            .skipped
+            .iter()
+            .filter(|s| s.rule == Rule::V13)
+            .collect();
+        assert_eq!(skips.len(), 1, "skipped: {:?}", report.skipped);
+        assert!(
+            skips[0]
+                .reason
+                .contains("cannot read the Version of foo.spec"),
+            "{}",
+            skips[0].reason
+        );
+        assert!(skips[0].reason.contains("None"), "{}", skips[0].reason);
+    }
+
+    #[test]
+    fn v13_unreadable_version_in_one_pair_does_not_silence_the_other() {
+        // Two pairs: foo's Version is unreadable, bar's has a delta
+        // with a crossed release the entries never name. The foo
+        // skip names its Version and the bar MISSING still fires.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.0%{?dist}")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+            ("bar.spec", &spec_with("2.0")),
+            (
+                "bar.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+            ("bar.spec", &spec_with("1.0")),
+            (
+                "bar.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.5", Some("2026-03-01T00:00:00+00:00")),
+                release("2.0", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let skips: Vec<&Skipped> = report
+            .skipped
+            .iter()
+            .filter(|s| s.rule == Rule::V13)
+            .collect();
+        assert_eq!(skips.len(), 1, "skipped: {:?}", report.skipped);
+        assert!(
+            skips[0]
+                .reason
+                .contains("cannot read the Version of foo.spec"),
+            "{}",
+            skips[0].reason
+        );
+        let findings = v13_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].file, "bar.changes");
+        assert!(
+            findings[0].message.contains("1.5"),
+            "{}",
+            findings[0].message
+        );
+        assert!(
+            findings[0].message.contains("crossed"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn v13_checks_every_pair_against_the_one_fetched_list() {
+        // The fetch runs once, for the first spec's upstream; every
+        // pair is ranged against that list.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("2.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 2.0", "- Initial package"),
+            ),
+            ("bar.spec", &spec_with("3.0")),
+            (
+                "bar.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 3.0", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+            ("bar.spec", &spec_with("1.0")),
+            (
+                "bar.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.5", Some("2026-02-01T00:00:00+00:00")),
+                release("2.0", Some("2026-03-01T00:00:00+00:00")),
+                release("2.5", Some("2026-04-01T00:00:00+00:00")),
+                release("3.0", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let findings = v13_findings(&report);
+        let missing: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| f.message.contains("crossed"))
+            .copied()
+            .collect();
+        assert_eq!(missing.len(), 4, "findings: {findings:?}");
+        assert!(missing
+            .iter()
+            .any(|f| f.file == "foo.changes" && f.message.contains("1.5")));
+        assert!(missing
+            .iter()
+            .any(|f| f.file == "bar.changes" && f.message.contains("1.5")));
+        assert!(missing
+            .iter()
+            .any(|f| f.file == "bar.changes" && f.message.contains("2.0")));
+        assert!(missing
+            .iter()
+            .any(|f| f.file == "bar.changes" && f.message.contains("2.5")));
+    }
+
+    #[test]
+    fn has_version_delta_gates_the_fetch() {
+        // Only a pair the check ranges against a release list
+        // fetches: a same-version pair, a downgrade, a snapshot
+        // pair, an unreadable pair, a pair with no spec on one
+        // side, and a pair with an empty local `.changes` need no
+        // release list.
+        let pair = |local_version: &str, target_version: &str| {
+            (
+                snapshot(&[
+                    ("foo.spec", &spec_with(local_version)),
+                    (
+                        "foo.changes",
+                        &changes_file_dated(LOCAL_HEADER, "- Update", "- Initial package"),
+                    ),
+                ]),
+                snapshot(&[
+                    ("foo.spec", &spec_with(target_version)),
+                    (
+                        "foo.changes",
+                        &changes_file_dated(TARGET_HEADER, "- Update", "- Initial package"),
+                    ),
+                ]),
+            )
+        };
+        let (local, target) = pair("1.0", "1.0");
+        assert!(!has_version_delta(&local, &target));
+        let (local, target) = pair("1.0", "1.0.0");
+        assert!(!has_version_delta(&local, &target));
+        let (local, target) = pair("2.0", "1.0");
+        assert!(has_version_delta(&local, &target));
+        // A version bump with an empty local `.changes` has no
+        // entries to range, so it needs no list either.
+        let local = snapshot(&[("foo.spec", &spec_with("2.0")), ("foo.changes", "")]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update", "- Initial package"),
+            ),
+        ]);
+        assert!(!has_version_delta(&local, &target));
+        let (local, target) = pair("1.0%{?dist}", "1.0");
+        assert!(!has_version_delta(&local, &target));
+        // A downgrade resolves as OLDER without a list, and a
+        // snapshot pair resolves as a skip without one — neither
+        // fetches, even though the versions differ.
+        let (local, target) = pair("1.0", "2.0");
+        assert!(!has_version_delta(&local, &target));
+        let (local, target) = pair("2.0~git20260101", "1.0");
+        assert!(!has_version_delta(&local, &target));
+        let (local, target) = pair("2.0", "1.0~git20260101");
+        assert!(!has_version_delta(&local, &target));
+        // A downgrade pair does not fetch on its own, but a real
+        // delta in another pair still does.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update", "- Initial package"),
+            ),
+            ("bar.spec", &spec_with("2.0")),
+            (
+                "bar.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("2.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update", "- Initial package"),
+            ),
+            ("bar.spec", &spec_with("1.0")),
+            (
+                "bar.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update", "- Initial package"),
+            ),
+        ]);
+        assert!(has_version_delta(&local, &target));
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("2.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[(
+            "foo.changes",
+            &changes_file_dated(TARGET_HEADER, "- Update", "- Initial package"),
+        )]);
+        assert!(!has_version_delta(&local, &target));
+    }
+
+    #[test]
+    fn v13_silent_when_the_version_does_not_change() {
+        let report = v13(
+            "1.0",
+            "1.0",
+            "- Update to 1.0",
+            "- Update to 1.0",
+            Some(fetched(vec![release(
+                "1.0",
+                Some("2026-01-01T00:00:00+00:00"),
+            )])),
+        );
+        assert!(v13_findings(&report).is_empty());
+        assert!(
+            !report.skipped.iter().any(|s| s.rule == Rule::V13),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn version_key_orders_releases_like_the_script() {
+        assert_eq!(version_key("1.0"), version_key("1.0.0"));
+        assert!(version_key("1.0.0") < version_key("1.0.1-rc.1"));
+        assert!(version_key("1.0.1-rc.1") < version_key("1.0.1"));
+        assert!(version_key("1.0.1") < version_key("1.1"));
+        assert!(version_key("1.2rc1") < version_key("1.2"));
+    }
+
+    #[test]
+    fn find_mentions_skips_versions_inside_longer_numbers() {
+        assert_eq!(find_mentions("10.9.98"), vec!["10.9.98"]);
+        assert!(find_mentions("1.2-3").is_empty());
+        assert_eq!(
+            find_mentions("see v1.2 and 1.3"),
+            vec!["1.2".to_string(), "1.3".to_string()]
+        );
+    }
+
+    #[test]
+    fn heading_version_ignores_a_dotless_version_like_the_script() {
+        // The script's HEADING needs a dotted version
+        // (`(\d+(?:\.\d+)+)`), so `- Update to 2:` names nothing
+        // there — and nothing here either. A dotless version is
+        // found only as a mention inside a dotted lead, as the
+        // script's MENTION finds it there.
+        assert_eq!(heading_version("- Update to 2:"), None);
+        assert_eq!(lead_version("- Update to 2:"), None);
+        assert!(heading_versions("- Update to 2:").is_empty());
+        assert!(named_versions("- Update to 2:").is_empty());
+        assert!(
+            named_versions("- Update to 1.3 (with 2):").contains(&version_key("2")),
+            "a dotless mention inside a dotted lead still counts"
+        );
+    }
+
+    #[test]
+    fn heading_version_needs_a_terminator_and_lead_does_not() {
+        assert_eq!(heading_version("- Update to 1.2:"), Some("1.2".to_string()));
+        assert_eq!(heading_version("- Update to 1.2 and more"), None);
+        assert_eq!(heading_version("  4.0.7 (released ...)"), None);
+        assert_eq!(
+            lead_version("  4.0.7 (released ...)"),
+            Some("4.0.7".to_string())
+        );
     }
 }
