@@ -49,10 +49,11 @@ use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debu
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::obs::{
-    parse_build_log_url, results_across_instances, valid_obs_filename, BinaryFile,
-    BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildResults, DryRun, ExtDependency, FileInfo,
-    InstanceBuildResults, JobHistoryEntry, JobStatus, ObsClient, PackageDeps, ProvidedBy,
-    Repository, ResultsQuery, WipeBinariesOptions, WipeCode,
+    parse_build_log_url, results_across_instances, summarize_build_log, valid_obs_filename,
+    BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
+    BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry,
+    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, WipeBinariesOptions,
+    WipeCode,
 };
 use crate::obs_name::valid_obs_name;
 use clap::{Args, Subcommand};
@@ -140,6 +141,17 @@ pub enum BuildCommand {
         /// Strip the leading `[timestamp] ` from each log line.
         #[arg(long)]
         strip_time: bool,
+        /// Summarize the fetched log instead of printing it: the
+        /// verdict over the build, the RPMLINT section, and the
+        /// post-build check findings. The verdict is data in the
+        /// payload (`summary.verdict`: green, failed, no-verdict,
+        /// no-log); the exit code stays 0 whenever the summary was
+        /// produced — gate on the verdict, not the exit code.
+        /// Refuses `--tail` and `--start`: a summary over an
+        /// arbitrary window can miss the verdict line itself and
+        /// misreport the build as never concluded.
+        #[arg(long, conflicts_with_all = ["tail", "start"])]
+        summarize: bool,
     },
     /// Read the build status code for a package.
     BuildStatus {
@@ -678,6 +690,7 @@ pub fn run_build(
             strip_time,
             tail,
             full,
+            summarize,
             ..
         } => {
             let (project, package, repository, arch) =
@@ -691,26 +704,51 @@ pub fn run_build(
                 full,
             };
             let log = client.build_log(&project, &package, &repository, &arch, &query)?;
-            // No coordinate header on the log itself: the text *is*
-            // the log content, verbatim (design rule 4) — prepending
-            // a header would corrupt piping the log to a file. The
-            // synthetic `no log` line is not content, so it carries
-            // the header; the coordinates and the truncation flag
-            // live in the JSON payload.
-            let text = match &log {
-                Some(log) => log.text.clone(),
-                None => with_header(&header, "no log".to_string()),
+            // `--summarize` renders the verdict over the fetched log
+            // instead of the log itself: the verdict is data in the
+            // payload, and the exit code stays 0 whenever the
+            // summary was produced — gate on `summary.verdict`.
+            let (payload, text) = if summarize {
+                let summary = summarize_build_log(
+                    log.as_ref().map(|log| log.text.as_str()),
+                    log.as_ref().is_some_and(|log| log.truncated),
+                );
+                let text = render_build_log_summary(&header, &summary);
+                let payload = json!({
+                    "project": project,
+                    "package": package,
+                    "repository": repository,
+                    "arch": arch,
+                    "tail": tail,
+                    "full": full,
+                    "log": log.as_ref().map(|log| log.text.clone()),
+                    "truncated": log.as_ref().map(|log| log.truncated),
+                    "summary": summary,
+                });
+                (payload, text)
+            } else {
+                // No coordinate header on the log itself: the text *is*
+                // the log content, verbatim (design rule 4) — prepending
+                // a header would corrupt piping the log to a file. The
+                // synthetic `no log` line is not content, so it carries
+                // the header; the coordinates and the truncation flag
+                // live in the JSON payload.
+                let text = match &log {
+                    Some(log) => log.text.clone(),
+                    None => with_header(&header, "no log".to_string()),
+                };
+                let payload = json!({
+                    "project": project,
+                    "package": package,
+                    "repository": repository,
+                    "arch": arch,
+                    "tail": tail,
+                    "full": full,
+                    "log": log.as_ref().map(|log| log.text.clone()),
+                    "truncated": log.as_ref().map(|log| log.truncated),
+                });
+                (payload, text)
             };
-            let payload = json!({
-                "project": project,
-                "package": package,
-                "repository": repository,
-                "arch": arch,
-                "tail": tail,
-                "full": full,
-                "log": log.as_ref().map(|log| log.text.clone()),
-                "truncated": log.as_ref().map(|log| log.truncated),
-            });
             Ok((payload, text))
         }
         BuildCommand::BuildStatus {
@@ -2176,6 +2214,85 @@ fn merged_results_payload(project: &str, outcomes: &[InstanceBuildResults]) -> V
 /// carrying that instance's own table, summary, and state hash —
 /// or, for a failed instance, an `error:` line in place of its
 /// table, so the failure is visible, never dropped.
+/// Render a build-log summary as text: the coordinate header, the
+/// verdict, the rpmlint section, the post-build check findings, and
+/// the user()/group() note. Mirrors the sections of the skill's
+/// `build-summary.sh`, minus the `%check` section, the "RPMs
+/// produced" section, and the `'Architecture is not included'`
+/// and `timeout`-killed trap hints — the verdict surface of this
+/// leaf is the build, rpmlint, and the post-build checks. The
+/// `timeout` hint's verdict fact is carried by the "build never
+/// concluded" note.
+fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
+    let mut lines = vec![header.to_string()];
+    let verdict = match summary.verdict {
+        BuildLogVerdict::Green => "GREEN",
+        BuildLogVerdict::Failed => "FAILED",
+        BuildLogVerdict::NoVerdict => "NO VERDICT",
+        BuildLogVerdict::NoLog => "NO LOG",
+    };
+    lines.push(format!("VERDICT: {verdict}"));
+    if let Some(line) = &summary.verdict_line {
+        lines.push(line.clone());
+    }
+    if let Some(line) = &summary.badness_abort {
+        lines.push(line.clone());
+    }
+    if let Some(line) = &summary.rpm_errors {
+        lines.push(line.clone());
+    }
+    for note in &summary.notes {
+        lines.push(format!("note: {note}"));
+    }
+    lines.push(String::new());
+    lines.push("### rpmlint".to_string());
+    match &summary.rpmlint_summary {
+        Some(line) => lines.push(line.clone()),
+        None => lines.push("(no rpmlint summary line)".to_string()),
+    }
+    if summary.rpmlint_errors.is_empty() && summary.rpmlint_warnings.is_empty() {
+        lines.push("(no E:/W: lines)".to_string());
+    } else {
+        // The script caps displayed issues at 40 with `sort -u |
+        // head -40`: one sorted union of errors and warnings, not
+        // errors first. The payload keeps every line, only the
+        // text render is capped.
+        let total = summary.rpmlint_errors.len() + summary.rpmlint_warnings.len();
+        let mut shown: Vec<&String> = summary
+            .rpmlint_errors
+            .iter()
+            .chain(summary.rpmlint_warnings.iter())
+            .collect();
+        shown.sort();
+        shown.truncate(40);
+        lines.extend(shown.into_iter().cloned());
+        if total > 40 {
+            lines.push(format!(
+                "(... {} more E:/W: lines in the payload)",
+                total - 40
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.push("### post-build checks".to_string());
+    if summary.post_build.is_empty() {
+        lines.push("(no post-build check findings)".to_string());
+    } else {
+        lines.extend(summary.post_build.iter().cloned());
+    }
+    lines.push(String::new());
+    lines.push("### user()/group() dependencies".to_string());
+    lines.push(format!(
+        "(not checked: {})",
+        summary
+            .user_group
+            .reason
+            .as_deref()
+            .unwrap_or("no built RPMs to query")
+    ));
+    lines.join("\n")
+}
+
 fn render_merged_results_text(outcomes: &[InstanceBuildResults]) -> String {
     outcomes
         .iter()
@@ -4679,6 +4796,137 @@ mod tests {
                 "--full",
             ])
             .is_err());
+    }
+
+    #[test]
+    fn clap_build_log_summarize() {
+        match parse_build(&["build-log", "p", "k", "r", "a", "--summarize"]) {
+            BuildCommand::BuildLog { summarize, .. } => assert!(summarize),
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Without the flag the leaf still prints the log itself.
+        match parse_build(&["build-log", "p", "k", "r", "a"]) {
+            BuildCommand::BuildLog { summarize, .. } => assert!(!summarize),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_build_log_summarize_refuses_tail_and_start() {
+        // A windowed summary can miss the verdict line itself, so
+        // the flag refuses both window flags.
+        for args in [
+            vec![
+                "build-log",
+                "p",
+                "k",
+                "r",
+                "a",
+                "--summarize",
+                "--tail",
+                "10",
+            ],
+            vec![
+                "build-log",
+                "p",
+                "k",
+                "r",
+                "a",
+                "--summarize",
+                "--start",
+                "100",
+            ],
+        ] {
+            let mut argv = vec!["build"];
+            argv.extend(args);
+            assert!(build_command().try_get_matches_from(argv).is_err());
+        }
+    }
+
+    #[test]
+    fn render_build_log_summary_green() {
+        let summary = summarize_build_log(
+            Some(
+                "[  12s] 2 packages and 0 specfiles checked; 0 errors, 1 warnings.\n[  13s] foo.x86_64: W: spurious-executable-perm /usr/bin/foo\n[  14s] buildhost finished \"build foo.spec\" at Thu Nov 30 12:00:00 UTC 2026\n",
+            ),
+            false,
+        );
+        let text =
+            render_build_log_summary("project: p package: k repository: r arch: a", &summary);
+        assert!(text.starts_with("project: p package: k repository: r arch: a\nVERDICT: GREEN\n"));
+        assert!(text.contains(
+            "### rpmlint\n2 packages and 0 specfiles checked; 0 errors, 1 warnings.\nfoo.x86_64: W: spurious-executable-perm /usr/bin/foo"
+        ));
+        assert!(text.contains("### post-build checks\n(no post-build check findings)"));
+        assert!(
+            text.contains("### user()/group() dependencies\n(not checked: no built RPMs to query)")
+        );
+    }
+
+    #[test]
+    fn render_build_log_summary_caps_rpmlint_lines_at_forty() {
+        let mut log =
+            String::from("[  10s] 2 packages and 0 specfiles checked; 0 errors, 41 warnings.\n");
+        for i in 0..41 {
+            log.push_str(&format!(
+                "[  11s] foo.x86_64: W: warning-{i:02} /usr/bin/foo\n"
+            ));
+        }
+        log.push_str(
+            "[  12s] buildhost finished \"build foo.spec\" at Thu Nov 30 12:00:00 UTC 2026\n",
+        );
+        let summary = summarize_build_log(Some(&log), false);
+        assert_eq!(summary.rpmlint_warnings.len(), 41);
+        let text =
+            render_build_log_summary("project: p package: k repository: r arch: a", &summary);
+        assert!(text.contains("(... 1 more E:/W: lines in the payload)"));
+        assert!(!text.contains("warning-40"));
+    }
+
+    #[test]
+    fn render_build_log_summary_cap_takes_the_sorted_union() {
+        // Errors and warnings interleave by line, as the script's
+        // `sort -u | head -40` does: warnings from aaa sort before
+        // errors from zzz, so the cap cuts errors, not warnings.
+        let mut log =
+            String::from("[  10s] 2 packages and 0 specfiles checked; 20 errors, 25 warnings.\n");
+        for i in 0..20 {
+            log.push_str(&format!(
+                "[  11s] zzz.x86_64: E: error-{i:02} /usr/bin/zzz\n"
+            ));
+        }
+        for i in 0..25 {
+            log.push_str(&format!(
+                "[  11s] aaa.x86_64: W: warning-{i:02} /usr/bin/aaa\n"
+            ));
+        }
+        log.push_str(
+            "[  12s] buildhost finished \"build foo.spec\" at Thu Nov 30 12:00:00 UTC 2026\n",
+        );
+        let summary = summarize_build_log(Some(&log), false);
+        assert_eq!(summary.rpmlint_errors.len(), 20);
+        assert_eq!(summary.rpmlint_warnings.len(), 25);
+        let text =
+            render_build_log_summary("project: p package: k repository: r arch: a", &summary);
+        assert!(text.contains("(... 5 more E:/W: lines in the payload)"));
+        assert!(text.contains("warning-24"));
+        assert!(text.contains("error-14"));
+        assert!(!text.contains("error-19"));
+    }
+
+    #[test]
+    fn render_build_log_summary_failed_names_the_finding() {
+        let summary = summarize_build_log(
+            Some(
+                "[  10s] libfoo is not allowed as Requires.\n[  11s] buildhost finished \"build foo.spec\" at Thu Nov 30 12:00:00 UTC 2026\n",
+            ),
+            false,
+        );
+        assert_eq!(summary.verdict, BuildLogVerdict::Failed);
+        let text =
+            render_build_log_summary("project: p package: k repository: r arch: a", &summary);
+        assert!(text.contains("VERDICT: FAILED"));
+        assert!(text.contains("libfoo is not allowed as Requires."));
     }
 
     #[test]
