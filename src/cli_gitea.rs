@@ -1058,10 +1058,10 @@ fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
 /// A tree as text: the tree SHA first — the stable identity of
 /// the contents — then the entries as a table. A truncated
 /// listing says so: the entries are partial then, the SHA exact.
-/// An empty tree reads `no entries`. Paths are server free text:
-/// terminal controls are stripped at the render, leaving a marker
-/// where characters were removed, and newlines are flattened —
-/// the table needs one line per entry.
+/// An empty tree reads `no entries`. Paths, modes, types, and
+/// entry SHAs are server free text: terminal controls are stripped
+/// at the render, leaving a marker where characters were removed,
+/// and newlines are flattened — the table needs one line per entry.
 fn render_tree(tree: &GiteaTree) -> String {
     let mut text = format!("tree: {}", tree.sha);
     if tree.truncated {
@@ -1077,13 +1077,13 @@ fn render_tree(tree: &GiteaTree) -> String {
         .map(|entry| {
             vec![
                 strip_terminal_controls_marked(&entry.path).replace('\n', " "),
-                entry.mode.clone(),
-                entry.entry_type.clone(),
+                strip_terminal_controls_marked(&entry.mode).replace('\n', " "),
+                strip_terminal_controls_marked(&entry.entry_type).replace('\n', " "),
                 entry
                     .size
                     .map(|size| size.to_string())
                     .unwrap_or_else(|| "-".to_string()),
-                entry.sha.clone(),
+                strip_terminal_controls_marked(&entry.sha).replace('\n', " "),
             ]
         })
         .collect();
@@ -2037,16 +2037,23 @@ mod tests {
             sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
             entries: vec![GiteaTreeEntry {
                 path: "a\x1b[31mred\nx".to_string(),
-                mode: "100644".to_string(),
-                entry_type: "blob".to_string(),
+                mode: "10\n0\x1b[644".to_string(),
+                entry_type: "bl\x1b[31mob\n".to_string(),
                 size: Some(1),
-                sha: "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0".to_string(),
+                sha: "d876a935\x1b[31m87c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a0\n1b0"
+                    .to_string(),
             }],
             truncated: false,
         };
         let text = render_tree(&tree);
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("a\u{2026}[31mred x"));
+        assert!(text.contains("10 0\u{2026}[644"));
+        assert!(text.contains("bl\u{2026}[31mob "));
+        // The newline inside the SHA flattens to a space mid-cell.
+        assert!(text.contains(
+            "d876a935\u{2026}[31m87c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a0 1b0"
+        ));
     }
 
     #[test]
