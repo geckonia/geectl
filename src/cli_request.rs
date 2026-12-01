@@ -64,9 +64,8 @@
 //! These omissions are decided, not gaps: do not expand the tables
 //! to echo the full payload.
 
-use crate::auth::{obs_alias_vars, snapshot_env, Credentials, EnvObsAuth, OBS_USERNAME_VAR};
+use crate::auth::{obs_alias_vars, snapshot_env, OBS_USERNAME_VAR};
 use crate::cli_gitea::gitea_client;
-use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
@@ -2201,12 +2200,10 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
 /// client borrows the transport, so both live in this scope and
 /// the caller runs inside it.
 ///
-/// Credentials resolve once per call: a call that discards its
-/// credentials (`plan`) with nothing configured for any scope at
-/// all resolves none before the strict call runs — the strict call
-/// would fail the plan on a credential it throws away.
-/// A flagged instance stays strict whenever anything is configured
-/// anywhere — only nothing-configured-anywhere plans without one. A
+/// Credentials resolve once per call through the shared
+/// absent-vs-misconfigured gate (`cli_arms::resolve_obs_for_plan`):
+/// a call that discards its credentials (`plan`) resolves none
+/// when nothing is configured for any scope at all. A
 /// half-configured, conflicting, or malformed set fails fast here
 /// with a `ConfigError`, and a read or a live mutation fails closed
 /// without credentials (see `ObsClient::try_change_state` and
@@ -2218,14 +2215,7 @@ pub(crate) fn with_client<T>(
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let base = config::obs_base_url(instance, &file_config)?;
-    let credentials = if plan && !EnvObsAuth::obs_has_any_credential(&file_config.instances)? {
-        Credentials::None
-    } else {
-        EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?
-    };
+    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(plan, instance)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)

@@ -42,7 +42,7 @@
 //! title (long free text) and no review detail — those are a
 //! `show` call away.
 
-use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
+use crate::auth::{Credentials, EnvGiteaAuth};
 use crate::config;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
@@ -815,26 +815,19 @@ fn with_obs<T>(
 
 /// The OBS client build behind `with_obs`: the configured base
 /// URL and its environment credentials, resolved through the one
-/// mode-independent rule (see `auth::resolve_for_call`). Absent
-/// credentials resolve to none — a dry-run plan prints without
-/// them. A dry run with nothing configured for any scope at all
-/// resolves nothing either: the strict call would fail the plan
-/// on a credential it throws away, so the gate below resolves
-/// none before the strict call runs. Half-set or malformed still
-/// fails fast — only no credential configured anywhere resolves
-/// to none.
+/// mode-independent rule (see `auth::resolve_for_call`) and the
+/// shared absent-vs-misconfigured gate
+/// (`cli_arms::resolve_obs_for_plan`). Absent credentials resolve
+/// to none — a dry-run plan prints without them. Half-set or
+/// malformed still fails fast — only no credential configured
+/// anywhere resolves to none.
 fn obs_client_from<'a>(
     http: &'a UreqClient,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let credentials = if !live && !EnvObsAuth::obs_has_any_credential(&instances)? {
-        Credentials::None
-    } else {
-        resolve?
-    };
+    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
     Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
 

@@ -42,7 +42,6 @@
 //! as `name: value` entries, like the `remote` set-meta leaves;
 //! the JSON payload remains the complete record in every case.
 
-use crate::auth::{Credentials, EnvObsAuth};
 use crate::cli_remote::{read_package_meta_file, read_project_meta_file};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -224,17 +223,12 @@ fn set_meta_target(args: &SetMetaArgs) -> Result<MetaTarget, GeectlError> {
 /// `auth::resolve_obs_for_url`), wiring the debug sink
 /// through. The client borrows the transport, so both live in this
 /// scope and the caller runs inside it. Credentials resolve once
-/// per call: a dry-run plan resolves to none when nothing is
-/// configured for any scope at all and prints without them, like
-/// the Gitea arm; a half-set or malformed set still fails fast
-/// here, in dry-run too. A live write without credentials fails
-/// closed in the library, naming them. A dry run with nothing
-/// configured for any scope at all resolves none before the
-/// strict call runs (the pull-request group's gate): the strict
-/// call would
-/// fail the plan on a credential it throws away. A flagged
-/// instance stays strict whenever anything is configured
-/// anywhere — only nothing-configured-anywhere plans without one.
+/// per call through the shared absent-vs-misconfigured gate
+/// (`cli_arms::resolve_obs_for_plan`): a dry-run plan resolves to
+/// none when nothing is configured for any scope at all and prints
+/// without them, like the Gitea arm; a half-set or malformed set
+/// still fails fast here, in dry-run too. A live write without
+/// credentials fails closed in the library, naming them.
 fn with_obs<T>(
     debug: &Debug,
     live: bool,
@@ -242,12 +236,7 @@ fn with_obs<T>(
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let credentials = if !live && !EnvObsAuth::obs_has_any_credential(&instances)? {
-        Credentials::None
-    } else {
-        resolve?
-    };
+    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)

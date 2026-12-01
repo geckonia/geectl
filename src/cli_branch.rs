@@ -28,7 +28,7 @@
 //! they need credentials. How the other groups handle a half-configured
 //! pair is stated in `docs/cli.md`.
 
-use crate::auth::{same_api_url, Credentials, EnvObsAuth};
+use crate::auth::{same_api_url, EnvObsAuth};
 use crate::cli_build::{render_results_text, results_payload};
 use crate::cli_gitea::gitea_client;
 use crate::config;
@@ -425,32 +425,20 @@ fn dry_run_for(live: bool, debug: &Debug) -> DryRun {
 /// An `ObsClient` for the call's OBS base (`--instance` when
 /// flagged, else config file / env / default) with the environment
 /// OBS credentials for that URL, reporting on the debug channel.
-/// A dry run with nothing configured for any scope at all resolves
-/// to `None` before the strict call runs (the pull-request/meta
-/// gate): the strict call would fail the plan on a credential it
-/// throws away. A flagged instance stays strict whenever anything
-/// is configured anywhere, and a live call always resolves
-/// strictly — a half-configured pair fails fast here, even in
-/// dry-run, and with `--instance`, a missing credential for the
-/// flagged instance fails fast here too. The operations fail closed
-/// themselves when they need credentials.
+/// Credentials resolve through the shared absent-vs-misconfigured
+/// gate (`cli_arms::resolve_obs_for_plan`): a dry run with nothing
+/// configured for any scope at all resolves to `None`, and a live
+/// call always resolves strictly — a half-configured pair fails
+/// fast here, even in dry-run, and with `--instance`, a missing
+/// credential for the flagged instance fails fast here too. The
+/// operations fail closed themselves when they need credentials.
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let (obs_url, credentials) =
-        if !live && !EnvObsAuth::obs_has_any_credential(&file_config.instances)? {
-            (
-                config::obs_base_url(instance, &file_config)?,
-                Credentials::None,
-            )
-        } else {
-            config::obs_endpoint(instance, &file_config)?
-        };
+    let (obs_url, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
 
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))
