@@ -8802,6 +8802,18 @@ impl<'a> LocalBuild<'a> {
         validate_cache_components(project, repo, arch, flavor)?;
         validate_path_component("package", package)?;
         let root = self.root_path(project, package, repo, arch, flavor);
+        Self::build_log_in_root(&root, tail, uncapped)
+    }
+
+    /// Read the build log inside `root`: the `<root>/.build.log`
+    /// read window is the `build_log` one. A missing log is
+    /// `InvalidInput`; an unreadable log in the whole-log arm is an
+    /// internal error.
+    fn build_log_in_root(
+        root: &Path,
+        tail: Option<usize>,
+        uncapped: bool,
+    ) -> Result<BuildLog, GeectlError> {
         let log_path = root.join(BUILD_LOG);
         if !log_path.exists() {
             return Err(GeectlError::new(
@@ -8872,7 +8884,186 @@ impl<'a> LocalBuild<'a> {
         let package = package_for_source(source_dir, flavor)?;
         self.build_log(project, &package, repo, arch, flavor, tail, uncapped)
     }
+
+    /// Read the newest build log for the source in `source_dir`:
+    /// the `<root>/.build.log` with the latest modification time
+    /// across the package's build roots in `project`, with the
+    /// coordinates it was read under. A root with no log is not a
+    /// candidate; with no candidate the call fails naming the
+    /// package, like `build_log` does for a root that never built.
+    /// The read window is the `build_log` one. The project (and the
+    /// flavor, when one is named) is validated as a single path
+    /// component first, like `build_log` does: a traversal value is
+    /// refused before any read.
+    pub fn build_log_newest_for_source(
+        &self,
+        source_dir: &Path,
+        project: &str,
+        flavor: &Option<String>,
+        tail: Option<usize>,
+        uncapped: bool,
+    ) -> Result<(BuildLog, String, String), GeectlError> {
+        validate_path_component("project", project)?;
+        if let Some(flavor) = flavor {
+            validate_path_component("flavor", flavor)?;
+        }
+        let package = package_for_source(source_dir, flavor)?;
+        let package_dir = self
+            .cache_dir
+            .join("build-roots")
+            .join(crate::path_encoding::encode_path_segment(project))
+            .join(crate::path_encoding::encode_path_segment(&package));
+        let entries = match fs::read_dir(&package_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("no build log for {package} in {project}; build the package first"),
+                ));
+            }
+            Err(e) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot list build roots under {}: {e}",
+                        package_dir.display()
+                    ),
+                ));
+            }
+        };
+        let mut newest: Option<(SystemTime, String, PathBuf, String, String)> = None;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let root = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((repo, arch)) = Self::root_coordinates(&root, &name, flavor) else {
+                continue;
+            };
+            let log_path = root.join(BUILD_LOG);
+            let Ok(metadata) = fs::metadata(&log_path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            let better = match &newest {
+                None => true,
+                Some((best_time, best_name, _, _, _)) => {
+                    modified > *best_time || (modified == *best_time && name > *best_name)
+                }
+            };
+            if better {
+                newest = Some((modified, name, root, repo, arch));
+            }
+        }
+        let Some((_, _, root, repo, arch)) = newest else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("no build log for {package} in {project}; build the package first"),
+            ));
+        };
+        let log = Self::build_log_in_root(&root, tail, uncapped)?;
+        Ok((log, repo, arch))
+    }
+
+    /// The (repo, arch) a build root was built for: the build
+    /// record's engine plan when the root carries one — the build's
+    /// own coordinates — else the root marker's, written at root
+    /// setup, which an interrupted build carries without a record —
+    /// else the root name split at its last `-` (an architecture
+    /// never carries one). The split is only trusted when the
+    /// trailing segment is a known architecture: a flavored root
+    /// without record or marker would otherwise misread its flavor
+    /// as the architecture ("standard-<arch>-flavor" as the repo,
+    /// "a" as the arch). A flavored root matches only its own
+    /// flavor; a root whose coordinates do not re-join to its name
+    /// is foreign and never a candidate.
+    fn root_coordinates(
+        root: &Path,
+        name: &str,
+        flavor: &Option<String>,
+    ) -> Option<(String, String)> {
+        if let Some(record) = fs::read_to_string(root.join(BUILD_RECORD))
+            .ok()
+            .and_then(|text| serde_json::from_str::<BuildRecord>(&text).ok())
+            .and_then(|record| record.plan)
+        {
+            if record.flavor.as_ref() != flavor.as_ref() {
+                return None;
+            }
+            if Self::root_name(&record.repo, &record.arch, flavor) != name {
+                return None;
+            }
+            return Some((record.repo, record.arch));
+        }
+        if let Ok(Some(marker)) = Self::read_root_marker(root) {
+            if marker.flavor.as_ref() != flavor.as_ref() {
+                return None;
+            }
+            if Self::root_name(&marker.repo, &marker.arch, flavor) != name {
+                return None;
+            }
+            return Some((marker.repo, marker.arch));
+        }
+        let rest = match flavor {
+            Some(flavor) => name.strip_suffix(&format!(
+                "-{}",
+                crate::path_encoding::encode_path_segment(flavor)
+            ))?,
+            None => name,
+        };
+        let (repo, arch) = rest.rsplit_once('-')?;
+        let repo = crate::path_encoding::decode_path_segment(repo);
+        let arch = crate::path_encoding::decode_path_segment(arch);
+        if !KNOWN_ARCHITECTURES.contains(&arch.as_str()) {
+            return None;
+        }
+        if Self::root_name(&repo, &arch, flavor) != name {
+            return None;
+        }
+        Some((repo, arch))
+    }
 }
+
+/// The architectures OBS builds for. The name-split fallback in
+/// `root_coordinates` trusts a trailing segment only when it names
+/// one of these — a flavored root without record or marker would
+/// otherwise misread its flavor as the architecture. A root for an
+/// architecture outside the list still reads with explicit
+/// `--repository`/`--arch`: the guard only covers the name-guessing
+/// fallback, never the coordinated read.
+const KNOWN_ARCHITECTURES: &[&str] = &[
+    "aarch64",
+    "armv5tel",
+    "armv6l",
+    "armv7l",
+    "armv8l",
+    "i586",
+    "loongarch64",
+    "mips",
+    "mips64",
+    "mips64el",
+    "mipsel",
+    "ppc",
+    "ppc64",
+    "ppc64le",
+    "riscv32",
+    "riscv64",
+    "s390",
+    "s390x",
+    "sparc",
+    "sparc64",
+    "x86_64",
+];
 
 /// The tarball suffixes a source directory may carry: a plain
 /// `.tar` and the compressed forms, including the short spellings.
@@ -16044,6 +16235,387 @@ exit 0
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+
+        fn set_log_mtime(path: &Path, secs: u64) {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+
+        fn write_record(root: &Path, repo: &str, arch: &str, flavor: Option<&str>) {
+            let record = BuildRecord {
+                verdict: "green".to_string(),
+                exit_code: 0,
+                log_path: root.join(BUILD_LOG),
+                rpms: vec![],
+                kept_rpms: vec![],
+                rpmlint: RpmlintSummary::default(),
+                checks: None,
+                image_digest: None,
+                engine_version: None,
+                root_path: root.to_path_buf(),
+                root_reused: false,
+                clean_forced: false,
+                privileged: false,
+                preserved_root_bytes: None,
+                sccache: None,
+                cache: CacheStats::default(),
+                eviction: EvictionReport::default(),
+                trusted_foreign_projects: vec![],
+                preinstall_image: None,
+                dry_run: false,
+                plan: Some(EnginePlan {
+                    image: "image".to_string(),
+                    root: root.to_path_buf(),
+                    repo: repo.to_string(),
+                    arch: arch.to_string(),
+                    flavor: flavor.map(str::to_string),
+                    alternative_project: None,
+                    trust_all_projects: false,
+                    privileged: false,
+                    keep_rpms: None,
+                    prefer_packages: None,
+                    argv: vec![],
+                }),
+            };
+            fs::write(
+                root.join(BUILD_RECORD),
+                serde_json::to_string(&record).unwrap(),
+            )
+            .unwrap();
+        }
+
+        fn newest_log_roots(dir: &TempDir) -> (PathBuf, PathBuf) {
+            let base = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo");
+            let older = base.join(format!("standard-{}", host_arch()));
+            let newer = base.join(format!("other-{}", other_arch()));
+            fs::create_dir_all(&older).unwrap();
+            fs::create_dir_all(&newer).unwrap();
+            fs::write(older.join(BUILD_LOG), b"older log\n").unwrap();
+            fs::write(newer.join(BUILD_LOG), b"newer log\n").unwrap();
+            set_log_mtime(&older.join(BUILD_LOG), 1000);
+            set_log_mtime(&newer.join(BUILD_LOG), 2000);
+            (older, newer)
+        }
+
+        #[test]
+        fn build_log_newest_for_source_reads_the_newest_log() {
+            // Two roots, no records: the newest log wins by
+            // modification time, and the returned coordinates name
+            // the root it was read from.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let (_older, newer) = newest_log_roots(&dir);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap();
+            assert_eq!(log.log_path, newer.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["newer log".to_string()]);
+            assert_eq!(repo, "other");
+            assert_eq!(arch, other_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_refuses_a_traversal_project() {
+            // The project becomes a cache path component: a traversal
+            // value is refused before any root is read, like build_log
+            // refuses it.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let err = vertical
+                .build_log_newest_for_source(&source, "../escape", &None, None, false)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+
+        #[test]
+        fn build_log_newest_for_source_refuses_a_traversal_flavor() {
+            // The flavor is validated with the project: a traversal
+            // value never reaches the root scan.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let err = vertical
+                .build_log_newest_for_source(
+                    &source,
+                    "testproject",
+                    &Some("../escape".to_string()),
+                    None,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+
+        #[test]
+        fn build_log_newest_for_source_breaks_equal_mtime_ties_by_root_name() {
+            // Two logs with the same modification time: the root with
+            // the greater name wins, so the choice is deterministic.
+            // "standard-..." sorts after "other-...", so the older
+            // root's log reads.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let (older, newer) = newest_log_roots(&dir);
+            set_log_mtime(&older.join(BUILD_LOG), 2000);
+            set_log_mtime(&newer.join(BUILD_LOG), 2000);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap();
+            assert_eq!(log.log_path, older.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["older log".to_string()]);
+            assert_eq!(repo, "standard");
+            assert_eq!(arch, host_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_skips_a_root_whose_record_does_not_rejoin() {
+            // The foreign root's log is newest, but its record names
+            // coordinates that do not re-join to its directory name,
+            // so it is never a candidate and the older valid root's
+            // log reads.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let base = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo");
+            let valid = base.join(format!("other-{}", other_arch()));
+            let foreign = base.join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&valid).unwrap();
+            fs::create_dir_all(&foreign).unwrap();
+            fs::write(valid.join(BUILD_LOG), b"valid log\n").unwrap();
+            fs::write(foreign.join(BUILD_LOG), b"foreign log\n").unwrap();
+            write_record(&foreign, "other", host_arch(), None);
+            set_log_mtime(&valid.join(BUILD_LOG), 2000);
+            set_log_mtime(&foreign.join(BUILD_LOG), 3000);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap();
+            assert_eq!(log.log_path, valid.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["valid log".to_string()]);
+            assert_eq!(repo, "other");
+            assert_eq!(arch, other_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_skips_a_flavored_root_without_a_flavor() {
+            // The flavored root is newest, but its record says it
+            // was built with a flavor: without `--flavor` it is not
+            // a candidate, so the older unflavored root's log reads.
+            // Without the record the name alone would misread the
+            // flavor as the architecture.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let (_older, newer) = newest_log_roots(&dir);
+            let flavored_root = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo")
+                .join(format!("standard-{}-flavor-a", host_arch()));
+            fs::create_dir_all(&flavored_root).unwrap();
+            fs::write(flavored_root.join(BUILD_LOG), b"flavored log\n").unwrap();
+            write_record(&flavored_root, "standard", host_arch(), Some("flavor-a"));
+            set_log_mtime(&flavored_root.join(BUILD_LOG), 3000);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap();
+            assert_eq!(log.log_path, newer.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["newer log".to_string()]);
+            assert_eq!(repo, "other");
+            assert_eq!(arch, other_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_skips_a_recordless_flavored_root_without_a_flavor() {
+            // The flavored root is newest but carries no record —
+            // an interrupted build that never finished — and no
+            // marker: without `--flavor` it is not a candidate, so
+            // the older unflavored root's log reads. The name alone
+            // would misread the flavor as the architecture
+            // ("standard-<arch>-flavor" as the repo, "a" as the arch).
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let (_older, newer) = newest_log_roots(&dir);
+            let flavored_root = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo")
+                .join(format!("standard-{}-flavor-a", host_arch()));
+            fs::create_dir_all(&flavored_root).unwrap();
+            fs::write(flavored_root.join(BUILD_LOG), b"flavored log\n").unwrap();
+            set_log_mtime(&flavored_root.join(BUILD_LOG), 3000);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap();
+            assert_eq!(log.log_path, newer.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["newer log".to_string()]);
+            assert_eq!(repo, "other");
+            assert_eq!(arch, other_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_reads_a_recordless_flavored_root_from_its_marker() {
+            // An interrupted flavored build carries a marker but no
+            // record: the marker is the build's own coordinates, so
+            // the named flavor's newest log reads with the right
+            // labels — and without `--flavor` the root is not a
+            // candidate.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let (_older, newer) = newest_log_roots(&dir);
+            let flavored_root = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo")
+                .join(format!("standard-{}-flavor-a", host_arch()));
+            fs::create_dir_all(&flavored_root).unwrap();
+            fs::write(flavored_root.join(BUILD_LOG), b"flavored log\n").unwrap();
+            let marker = RootMarker {
+                project: "testproject".to_string(),
+                package: "foo".to_string(),
+                repo: "standard".to_string(),
+                arch: host_arch().to_string(),
+                flavor: Some("flavor-a".to_string()),
+                image_digest: None,
+                engine_version: None,
+                created_unix: 0,
+                last_build_unix: 0,
+                last_success_digest: None,
+                invocation: false,
+            };
+            fs::write(
+                flavored_root.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            set_log_mtime(&flavored_root.join(BUILD_LOG), 3000);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap();
+            assert_eq!(log.log_path, newer.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["newer log".to_string()]);
+            assert_eq!(repo, "other");
+            assert_eq!(arch, other_arch());
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(
+                    &source,
+                    "testproject",
+                    &Some("flavor-a".to_string()),
+                    None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(log.log_path, flavored_root.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["flavored log".to_string()]);
+            assert_eq!(repo, "standard");
+            assert_eq!(arch, host_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_reads_only_the_named_flavor() {
+            // A multibuild source: the newest log among the named
+            // flavor's roots reads, never the other flavor's newer
+            // log.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            fs::write(
+                source.join("_multibuild"),
+                "<multibuild><package>flavor-a</package><package>flavor-b</package></multibuild>",
+            )
+            .unwrap();
+            let base = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo");
+            let flavor_a = base.join(format!("standard-{}-flavor-a", host_arch()));
+            let flavor_b = base.join(format!("standard-{}-flavor-b", host_arch()));
+            fs::create_dir_all(&flavor_a).unwrap();
+            fs::create_dir_all(&flavor_b).unwrap();
+            fs::write(flavor_a.join(BUILD_LOG), b"flavor-a log\n").unwrap();
+            fs::write(flavor_b.join(BUILD_LOG), b"flavor-b log\n").unwrap();
+            set_log_mtime(&flavor_a.join(BUILD_LOG), 1000);
+            set_log_mtime(&flavor_b.join(BUILD_LOG), 2000);
+            let (log, repo, arch) = vertical
+                .build_log_newest_for_source(
+                    &source,
+                    "testproject",
+                    &Some("flavor-a".to_string()),
+                    None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(log.log_path, flavor_a.join(BUILD_LOG));
+            assert_eq!(log.lines, vec!["flavor-a log".to_string()]);
+            assert_eq!(repo, "standard");
+            assert_eq!(arch, host_arch());
+        }
+
+        #[test]
+        fn build_log_newest_for_source_refuses_when_no_log_exists() {
+            // No roots at all: InvalidInput naming the package, like
+            // the coordinate-keyed read for a root that never built.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let err = vertical
+                .build_log_newest_for_source(&source, "testproject", &None, None, false)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.context.contains("foo"), "{}", err.context);
         }
 
         #[test]

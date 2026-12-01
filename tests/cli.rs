@@ -14620,11 +14620,13 @@ fn local_build_log_prints_the_last_build_log() {
             "text",
             "local-build",
             "log",
-            "standard",
-            arch,
             source.to_str().unwrap(),
             "--project",
             "home:foo",
+            "--repository",
+            "standard",
+            "--arch",
+            arch,
         ])
         .output()
         .unwrap();
@@ -14645,11 +14647,13 @@ fn local_build_log_prints_the_last_build_log() {
             "text",
             "local-build",
             "log",
-            "standard",
-            arch,
             source.to_str().unwrap(),
             "--project",
             "home:foo",
+            "--repository",
+            "standard",
+            "--arch",
+            arch,
             "--tail",
             "1",
         ])
@@ -14671,11 +14675,13 @@ fn local_build_log_prints_the_last_build_log() {
         .args([
             "local-build",
             "log",
-            "standard",
-            arch,
             source.to_str().unwrap(),
             "--project",
             "home:foo",
+            "--repository",
+            "standard",
+            "--arch",
+            arch,
         ])
         .output()
         .unwrap();
@@ -14695,6 +14701,32 @@ fn local_build_log_prints_the_last_build_log() {
         value["log"]["lines"],
         serde_json::json!(["first", "finished \"build foo.spec\""])
     );
+    // The bare form reads the newest log across the package's build
+    // roots — the same log here, with the coordinates resolved.
+    let out = geectl_isolated(&dir)
+        .env("XDG_CACHE_HOME", &dir.0)
+        .args([
+            "local-build",
+            "log",
+            source.to_str().unwrap(),
+            "--project",
+            "home:foo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["repo"], "standard");
+    assert_eq!(value["arch"], arch);
+    assert_eq!(
+        value["log"]["lines"],
+        serde_json::json!(["first", "finished \"build foo.spec\""])
+    );
 }
 
 #[test]
@@ -14710,11 +14742,13 @@ fn local_build_log_missing_log_fails_with_invalid_input() {
         .args([
             "local-build",
             "log",
-            "standard",
-            std::env::consts::ARCH,
             source.to_str().unwrap(),
             "--project",
             "home:foo",
+            "--repository",
+            "standard",
+            "--arch",
+            std::env::consts::ARCH,
         ])
         .output()
         .unwrap();
@@ -14730,6 +14764,49 @@ fn local_build_log_missing_log_fails_with_invalid_input() {
             .contains("no build log at"),
         "stderr: {stderr}"
     );
+}
+
+#[test]
+fn local_build_log_single_coordinate_is_refused() {
+    // One of --repository/--arch alone names no root: the leaf
+    // refuses both single-flag forms with the both-or-neither
+    // text, before any log read.
+    let dir = TempDir::new();
+    let source = dir.0.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("foo.spec"), "Name: foo\n").unwrap();
+    for flag in ["--repository", "--arch"] {
+        let value = if flag == "--repository" {
+            "standard"
+        } else {
+            std::env::consts::ARCH
+        };
+        let out = geectl_isolated(&dir)
+            .env("XDG_CACHE_HOME", &dir.0)
+            .args([
+                "local-build",
+                "log",
+                source.to_str().unwrap(),
+                "--project",
+                "home:foo",
+                flag,
+                value,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let parsed: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+        assert_eq!(parsed["error"]["code"], "invalid_input");
+        assert!(
+            parsed["error"]["context"]
+                .as_str()
+                .unwrap()
+                .contains("local-build log takes --repository and --arch together"),
+            "stderr: {stderr}"
+        );
+    }
 }
 
 // --- config import-oscrc integration tests (isolated env) ---

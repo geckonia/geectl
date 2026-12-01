@@ -1007,14 +1007,19 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 "local log reads do not strip time; read the root's `.build.log` directly",
             )?;
             let project = wc_required(ctx, "lbl")?;
+            // The leaf takes the coordinates as flags now
+            // (`log SPEC [--repository --arch]`): the old
+            // positional spelling no longer parses.
             let argv = vec![
                 "local-build".to_string(),
                 "log".to_string(),
-                repository.clone(),
-                arch.clone(),
                 ".".to_string(),
                 "--project".to_string(),
                 project,
+                "--repository".to_string(),
+                repository.clone(),
+                "--arch".to_string(),
+                arch.clone(),
             ];
             steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
         }
@@ -2029,11 +2034,13 @@ mod tests {
                 "geectl",
                 "local-build",
                 "log",
-                "standard",
-                "x86_64",
                 ".",
                 "--project",
                 "WP",
+                "--repository",
+                "standard",
+                "--arch",
+                "x86_64",
                 "--live",
             ]
         );
