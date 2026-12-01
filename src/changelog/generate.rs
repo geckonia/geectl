@@ -50,6 +50,7 @@ pub fn now_header(author: &str) -> Header {
         weekday: weekday_name(days).to_string(),
         month,
         day,
+        day_zero_padded: false,
         hour: (rest / 3600) as u32,
         minute: ((rest % 3600) / 60) as u32,
         second: (rest % 60) as u32,

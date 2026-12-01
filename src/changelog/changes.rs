@@ -19,6 +19,10 @@ pub struct Header {
     pub weekday: String,
     pub month: u32,
     pub day: u32,
+    /// True when the header line wrote the day zero-padded
+    /// (`Jul 09`); the canonical form is space-padded (`Jul  9`,
+    /// as `render` writes it).
+    pub day_zero_padded: bool,
     pub hour: u32,
     pub minute: u32,
     pub second: u32,
@@ -153,7 +157,9 @@ pub fn parse_header(line: &str) -> Option<Header> {
     let mut parts = date_part.split_whitespace();
     let weekday = parts.next()?;
     let month_name = parts.next()?;
-    let day: u32 = parts.next()?.parse().ok()?;
+    let day_token = parts.next()?;
+    let day: u32 = day_token.parse().ok()?;
+    let day_zero_padded = day_token.len() > 1 && day_token.starts_with('0');
     let time = parts.next()?;
     let zone = parts.next()?;
     let year: i32 = parts.next()?.parse().ok()?;
@@ -183,6 +189,7 @@ pub fn parse_header(line: &str) -> Option<Header> {
         weekday: weekday.to_string(),
         month,
         day,
+        day_zero_padded,
         hour,
         minute,
         second,
