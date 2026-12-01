@@ -3,7 +3,7 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (public reads,
-//! no credentials). `validate` runs the V1–V13 rules; `generate`
+//! no credentials). `validate` runs the V1–V14 rules; `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
 //! complete. Neither command files anything. `commit` runs the
 //! changelog gate on the staged `.changes` entries, before anything
@@ -38,14 +38,17 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
-    /// against the V1–V13 rules. Local-only by default; with
+    /// against the V1–V14 rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
     /// rules (V2, V4, V5 newest-vs-target, V11 older entries, V13
     /// release coverage) run against the target's current files.
     /// V13 fetches the upstream release list for the local spec's
     /// forge or registry, only when a spec's Version moved up to a
     /// non-snapshot release; a failed fetch skips the rule with a
-    /// reason instead of failing the validate. Exits non-zero naming
+    /// reason instead of failing the validate. V14 compares the
+    /// newest entry's author with the resolved submitter identity
+    /// (the `changelog identity` chain); with no identity resolved
+    /// the rule is skipped with a reason. Exits non-zero naming
     /// the failing rule.
     Validate {
         /// The package directory (default: the current directory).
@@ -343,6 +346,33 @@ fn lookup_releases_with(
     }
 }
 
+/// The resolved submitter identity for the V14 author check, or
+/// `None` when no level yields one. A lookup failure never fails
+/// the validate: the rule is skipped with a reason instead, and the
+/// failure is named on the debug channel.
+fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) -> Option<String> {
+    let resolved: Result<Option<String>, GeectlError> = (|| {
+        let config = crate::config::load_config()?;
+        let env = crate::auth::snapshot_env(&[VC_REALNAME_VAR, VC_MAILADDR_VAR])?;
+        let (identity, _) = resolve_identity_with_source(
+            &config,
+            crate::config::identity_from_env_map(&env),
+            dir,
+            Some(|| obs_identity(debug, instance)),
+        )?;
+        Ok(identity)
+    })();
+    match resolved {
+        Ok(identity) => identity,
+        Err(err) => {
+            debug.emit(&format!(
+                "changelog: identity lookup failed ({err}); V14 skipped"
+            ));
+            None
+        }
+    }
+}
+
 fn run_validate(
     dir: &Path,
     target_project: Option<String>,
@@ -370,10 +400,12 @@ fn run_validate(
             "changelog: upstream NEWS lookup failed ({reason})"
         ));
     }
+    let expected_author = resolve_validate_identity(debug, instance, dir);
     let options = ValidateOptions {
         entries,
         news_section: news.as_ref().map(|section| section.text.as_str()),
         releases,
+        expected_author: expected_author.as_deref(),
         ..Default::default()
     };
     let report = validate(&local, target_snapshot.as_ref(), &options);
