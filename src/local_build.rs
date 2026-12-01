@@ -539,9 +539,10 @@ pub enum ServiceRunMode {
     Run,
     /// `manualrun`: services with mode `manual` only.
     ManualRun,
-    /// `precommit`: services with mode `trylocal` or `localonly`
-    /// only — the services the precommit gate runs, before it runs
-    /// `pre_checkin.sh`. The mode alone is not the gate.
+    /// `precommit`: services with mode `trylocal`, `localonly`,
+    /// `disabled`, or `manual` — the services the precommit gate
+    /// runs, before it runs `pre_checkin.sh`. The mode alone is
+    /// not the gate.
     Precommit,
     /// `localrun`: `run` plus services with mode `serveronly`
     /// and mode `disabled`.
@@ -8604,7 +8605,9 @@ impl<'a> LocalBuild<'a> {
 /// placement mirror the reference implementation's
 /// `Serviceinfo._execute` (`osc/obs_scm/serviceinfo.py`) and the
 /// command-to-mode mapping of its `do_service`
-/// (`osc/commandline.py`).
+/// (`osc/commandline.py`). The mirror is not exact: the mode
+/// filter carries the deliberate divergences documented on
+/// `service_selected`.
 impl<'a> LocalBuild<'a> {
     /// Run the services of the `_service` file in `req.source_dir`
     /// in the container, filtered by `req.mode`. One container for
@@ -8628,7 +8631,13 @@ impl<'a> LocalBuild<'a> {
     /// The precommit gate: the `precommit`-mode service run, then
     /// `pre_checkin.sh` when the source directory carries one.
     /// The script step is part of the gate, not of the service
-    /// mode: the mode filter alone runs services only. Both steps
+    /// mode: the mode filter alone runs services only. This leaf
+    /// runs the full precommit selection - `trylocal`, `localonly`,
+    /// `disabled`, and `manual` - before the script; the build
+    /// flow's gate does not (see `precommit_with_deadline`): it is
+    /// script-only, so a script that needs a `manual` or
+    /// `disabled` service's output runs that service by hand
+    /// before building. Both steps
     /// share one timeout budget. A failing service fails the whole
     /// run with [`ErrorKind::ServiceFailed`]; a failing
     /// `pre_checkin.sh` with [`ErrorKind::PrecheckinFailed`]. A dry run returns the plan
@@ -8663,6 +8672,19 @@ impl<'a> LocalBuild<'a> {
     /// already covers `trylocal`/`localonly`, so the gate runs no
     /// service twice — it records the run step's services in
     /// `services_skipped` and runs only `pre_checkin.sh`.
+    /// That is the leaf/gate asymmetry: the standalone `precommit`
+    /// leaf (`run` is `None`) runs the full precommit selection -
+    /// `trylocal`, `localonly`, `disabled`, and `manual` - before
+    /// the script, while the build flow's gate (`run` is `Some`)
+    /// is script-only and never runs a `manual` or `disabled`
+    /// service. The build reproduces the server build, and the
+    /// server never runs either mode, so auto-running them in the
+    /// build flow would make local builds diverge from server
+    /// builds; the script in the build flow therefore sees only
+    /// the run-mode outputs. A script that needs a `manual` or
+    /// `disabled` service's output runs that service by hand
+    /// (`manualrun`, `disabledrun`, or the standalone leaf)
+    /// before building.
     pub fn precommit_with_deadline(
         &self,
         source_dir: &Path,
@@ -9639,15 +9661,26 @@ fn select_services(
 
 /// The mode filter, mirroring the reference implementation's
 /// skip chain (`Serviceinfo._execute`,
-/// `osc/obs_scm/serviceinfo.py`) with one deliberate divergence:
-/// `buildtime` never runs outside a `runall` run; `serveronly`
-/// runs only under `localrun`; `manual` runs only under its own
-/// mode; `disabled` runs under its own mode and under `localrun`,
-/// so a local run executes disabled services automatically
-/// instead of needing the `_service` file hand-edited first;
-/// under `precommit` only `trylocal` and `localonly` run (a
-/// service with no stored mode does not run there). Any other
-/// stored mode runs under `run` and `localrun`.
+/// `osc/obs_scm/serviceinfo.py`) with two deliberate divergences,
+/// both in which stored modes an automatic selection pulls in.
+/// The diverged pairs are `manual`@`trylocal`, `disabled`@`local`,
+/// and `disabled`@`trylocal`; everything else mirrors the
+/// reference - `buildtime` never runs outside a `runall` run,
+/// `serveronly` runs only under `localrun`, and the plain-output
+/// rule is verbatim. The `precommit` selection is the
+/// commit-preparation selection: the operator runs the gate by
+/// hand, and that invocation is the explicit ask for the manual
+/// services, so the gate runs `trylocal`, `localonly`, `disabled`,
+/// and `manual` alike (a service with no stored mode does not
+/// run there). The `localrun` selection is the local-build
+/// selection: `disabled` means the server never runs the service,
+/// so a local run executes it to complete the tree instead of
+/// needing the `_service` file hand-edited first - and it changes
+/// nothing server-side - while `manual` means "only when the
+/// operator asks for that service", so a bulk automatic selection
+/// never pulls it in; manual services run only under `manualrun`
+/// and under `precommit`. Any other stored mode runs under `run`
+/// and `localrun`.
 fn service_selected(mode: &str, callmode: Option<&str>) -> bool {
     // `all` is runall's callmode: no constructed mode yields it,
     // since runall is refused. The arm keeps the mirrored filter
@@ -9661,19 +9694,28 @@ fn service_selected(mode: &str, callmode: Option<&str>) -> bool {
     if mode == "serveronly" && callmode != Some("local") {
         return false;
     }
-    if mode == "manual" && callmode != Some("manual") {
+    if mode == "manual" && callmode != Some("manual") && callmode != Some("trylocal") {
         return false;
     }
     if mode != "manual" && callmode == Some("manual") {
         return false;
     }
-    if mode == "disabled" && callmode != Some("disabled") && callmode != Some("local") {
+    if mode == "disabled"
+        && callmode != Some("disabled")
+        && callmode != Some("local")
+        && callmode != Some("trylocal")
+    {
         return false;
     }
     if mode != "disabled" && callmode == Some("disabled") {
         return false;
     }
-    if mode != "trylocal" && mode != "localonly" && callmode == Some("trylocal") {
+    if mode != "trylocal"
+        && mode != "localonly"
+        && mode != "manual"
+        && mode != "disabled"
+        && callmode == Some("trylocal")
+    {
         return false;
     }
     true
@@ -21458,12 +21500,12 @@ exit 0
             // The mode filter, verified against every case it
             // covers: eight stored modes against six callmodes.
             // `runall` runs everything, including `buildtime`;
-            // `precommit` (trylocal) runs only `trylocal` and
-            // `localonly` — a service with no stored mode does not
-            // run there. `localrun` (local) also runs `disabled` —
-            // a deliberate divergence from the reference filter,
-            // so a local run executes disabled services
-            // automatically.
+            // `precommit` (trylocal) runs `trylocal`, `localonly`,
+            // `disabled`, and `manual` — a service with no stored
+            // mode does not run there. `localrun` (local) also
+            // runs `disabled` — a deliberate divergence from the
+            // reference filter, so a local run executes disabled
+            // services automatically.
             let modes = [
                 "",
                 "buildtime",
@@ -21490,7 +21532,7 @@ exit 0
                 ),
                 (
                     Some("trylocal"),
-                    [false, false, false, false, false, true, true, false],
+                    [false, false, false, true, true, true, true, false],
                 ),
                 (
                     Some("all"),
@@ -21643,7 +21685,7 @@ exit 0
             );
             assert_eq!(
                 names(select_services(&defs, ServiceRunMode::Precommit, None).unwrap()),
-                vec!["trylocalsvc"]
+                vec!["manualsvc", "disabledsvc", "trylocalsvc"]
             );
             assert_eq!(
                 names(select_services(&defs, ServiceRunMode::ManualRun, None).unwrap()),
@@ -21686,6 +21728,19 @@ exit 0
             let err = select_services(&defs, ServiceRunMode::Run, Some("disabledsvc")).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(err.to_string().contains("does not select it"), "got: {err}");
+            // A manual service named under `precommit` runs
+            // with its stored mode, and a disabled one does
+            // the same: the gate treats both modes equally.
+            let single =
+                select_services(&defs, ServiceRunMode::Precommit, Some("manualsvc")).unwrap();
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].name, "manualsvc");
+            assert_eq!(single[0].effective_mode, "manual");
+            let single =
+                select_services(&defs, ServiceRunMode::Precommit, Some("disabledsvc")).unwrap();
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].name, "disabledsvc");
+            assert_eq!(single[0].effective_mode, "disabled");
             // A service the file does not define fails closed,
             // like the server trigger — no synthesis with empty
             // parameters.
@@ -22611,13 +22666,17 @@ exit 0
         }
 
         #[test]
-        fn precommit_runs_trylocal_services_and_the_script() {
+        fn precommit_runs_precommit_services_and_the_script() {
+            // The gate runs the precommit selection — trylocal,
+            // localonly, manual, and disabled alike — plus the
+            // script; a
+            // service with no stored mode does not run there.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(
                 src.join("_service"),
-                "<services><service name=\"alpha\"/><service name=\"beta\" mode=\"trylocal\"/><service name=\"gamma\" mode=\"manual\"/></services>",
+                "<services><service name=\"alpha\"/><service name=\"beta\" mode=\"trylocal\"/><service name=\"gamma\" mode=\"manual\"/><service name=\"delta\" mode=\"disabled\"/></services>",
             )
             .unwrap();
             write_script(
@@ -22630,22 +22689,34 @@ exit 0
             let vertical = vertical(&client, dir.path(), podman);
             let record = vertical.precommit(&src, None, 3600, false).unwrap();
             assert!(!record.dry_run);
-            assert_eq!(record.services.ran.len(), 1);
+            assert_eq!(record.services.ran.len(), 3);
             assert_eq!(record.services.ran[0].name, "beta");
+            assert_eq!(record.services.ran[1].name, "gamma");
+            assert_eq!(record.services.ran[2].name, "delta");
             assert!(record.pre_checkin.ran);
             assert_eq!(record.pre_checkin.exit_code, Some(0));
             assert!(src.join("pre_checkin.marker").exists());
             assert!(src.join("beta.out").exists());
+            assert!(src.join("gamma.out").exists());
+            assert!(src.join("delta.out").exists());
             assert!(!src.join("_service:alpha:alpha.out").exists());
-            assert!(!src.join("gamma.out").exists());
         }
 
         #[test]
         fn precommit_with_deadline_skips_services_after_a_run_mode_step() {
             // The build leaf's gate: the run-mode step already ran
             // alpha and beta, so the gate runs only
-            // pre_checkin.sh — the union runs once — and the
-            // record names the run step's services.
+            // pre_checkin.sh — the run-mode services run once —
+            // and the record names the run step's services.
+            // Gamma (manual) is in the precommit selection but
+            // the build flow's gate never runs it: the build gate
+            // is script-only by design, so the script here sees
+            // only the run-mode outputs - unlike the standalone
+            // precommit leaf, which runs the full precommit
+            // selection first. The build reproduces the server
+            // build, and the server never runs a manual or
+            // disabled service; a script that needs one's output
+            // runs it by hand before building.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();

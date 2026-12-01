@@ -451,7 +451,12 @@ fn live_mode_filter_with_download_url() {
         (
             "precommit",
             ServiceRunMode::Precommit,
-            &[("file4.txt", true), ("file5.txt", true)],
+            &[
+                ("file2.txt", true),
+                ("file3.txt", true),
+                ("file4.txt", true),
+                ("file5.txt", true),
+            ],
         ),
         (
             "localrun",
