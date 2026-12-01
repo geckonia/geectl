@@ -19,8 +19,13 @@
 //! delete reads as a failure. `post_json` never retries — a retried
 //! mutation can create a duplicate.
 //! Within a retryable method, only transient failures are retried
-//! (timeouts, transport errors, 429, 5xx). Client errors (other 4xx),
-//! auth failures, and TLS failures are returned immediately.
+//! (transport errors, 429, 5xx). A timeout retries only for a
+//! download (`get_to_file`): a stalled transfer restarts from
+//! scratch. On an in-memory read a timeout returns at once — the
+//! attempt already consumed the timeout budget, and retrying it
+//! multiplies the documented total into a multi-minute stall
+//! (#747). Client errors (other 4xx), auth failures, and TLS
+//! failures are returned immediately.
 
 //!
 //! Proxy: the client honours the process proxy environment.
@@ -169,13 +174,20 @@ pub fn is_retryable_method(method: &str) -> bool {
 }
 
 /// True when a body-read failure may retry within [`RETRY_POLICY`]:
-/// a timeout (a stalled transfer) or a transport failure (a severed
-/// one). Anything else fails the same way on every attempt — an
-/// over-cap body stays over the cap, a disk failure stays a disk
-/// failure, an already-existing destination stays existing — so
-/// retrying it only repeats the failure.
-fn is_retryable_body_error(e: &GeectlError) -> bool {
-    matches!(e.kind(), ErrorKind::Timeout | ErrorKind::NetworkError)
+/// a transport failure (a severed transfer) always retries. A
+/// timeout retries only for a download (`retry_timeouts`): the read
+/// already consumed the timeout budget, and retrying it on an
+/// in-memory read multiplies the documented total into a
+/// multi-minute stall (#747). Anything else fails the same way on
+/// every attempt — an over-cap body stays over the cap, a disk
+/// failure stays a disk failure, an already-existing destination
+/// stays existing — so retrying it only repeats the failure.
+fn is_retryable_body_error(e: &GeectlError, retry_timeouts: bool) -> bool {
+    match e.kind() {
+        ErrorKind::NetworkError => true,
+        ErrorKind::Timeout => retry_timeouts,
+        _ => false,
+    }
 }
 
 /// True when an I/O error from a body read is a timeout: a bare
@@ -358,8 +370,10 @@ pub trait HttpClient: Sync {
     /// deleting the partial file. The per-attempt total deadline
     /// still bounds each attempt, so a download that needs more
     /// than one deadline of continuous transfer still fails: the
-    /// retry recovers a stalled or severed transfer, it does not
-    /// stretch the deadline. A read timeout surfaces as `Timeout`,
+    /// retry recovers a stalled or severed transfer, at up to four
+    /// attempts' cost — that is the download contract, and it is why
+    /// in-memory reads do not retry timeouts (#747). A read timeout
+    /// surfaces as `Timeout`,
     /// not `NetworkError`, so a stalled transfer is distinguishable
     /// from a severed one; other read failures stay `NetworkError`.
     /// Non-retryable body failures (an over-cap body, a disk write
@@ -721,6 +735,17 @@ impl UreqClient {
     /// lines: text reads emit them, binary downloads do not. The debug
     /// change instrumented text reads only, so a byte download stays
     /// silent even though it shares this loop.
+    ///
+    /// `retry_timeouts` selects whether a timed-out attempt retries:
+    /// a download retries it — a stalled transfer restarts from
+    /// scratch, which is the documented download contract. An
+    /// in-memory read does not: the attempt already consumed the
+    /// timeout budget, and retrying it multiplies the documented
+    /// total into a multi-minute stall (#747).
+    // Seven parameters: the loop is shared by every GET shape, and
+    // the timeout-retry flag is a deliberate per-caller policy knob,
+    // not a parameter to bundle away.
+    #[allow(clippy::too_many_arguments)]
     fn get_with_body<T>(
         &self,
         url: &str,
@@ -728,6 +753,7 @@ impl UreqClient {
         accept: Option<&str>,
         extra_headers: &[(&str, &str)],
         emit_debug_attempts: bool,
+        retry_timeouts: bool,
         mut read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
     ) -> Result<T, GeectlError> {
         // Credentials never travel over cleartext http, except to a
@@ -778,19 +804,24 @@ impl UreqClient {
                             );
                         }
                         // The body is read inside the retry loop, not
-                        // after it: a read that times out or drops
-                        // mid-body retries like a failed call, within
-                        // the same budget — the previous code returned
-                        // the read error at once, so a stalled or
-                        // severed download never retried. Only a
-                        // timeout or a transport failure retries: an
-                        // over-cap body, a disk failure, or a
-                        // destination that already exists fails the
-                        // same way on every attempt, so retrying it
-                        // would only repeat the failure.
+                        // after it: a read that drops mid-body retries
+                        // like a failed call, within the same budget —
+                        // a severed transfer retried, so it never
+                        // failed outright. A read that times out
+                        // returns at once on an in-memory read: the
+                        // read already consumed the timeout budget,
+                        // and retrying it multiplies the documented
+                        // total into a multi-minute stall (#747). A
+                        // download retries it instead (see
+                        // `retry_timeouts`). Only a transport failure
+                        // retries unconditionally: an over-cap body,
+                        // a disk failure, or a destination that
+                        // already exists fails the same way on every
+                        // attempt, so retrying it would only repeat
+                        // the failure.
                         match read_body(resp.into_body(), attempt) {
                             Ok(body) => return Ok(body),
-                            Err(e) if is_retryable_body_error(&e) => {
+                            Err(e) if is_retryable_body_error(&e, retry_timeouts) => {
                                 if emit_debug_attempts {
                                     let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                                     self.debug_attempt(
@@ -911,6 +942,19 @@ impl UreqClient {
                     ));
                 }
                 Err(ureq::Error::Timeout(_)) => {
+                    // A timeout is terminal for an in-memory read:
+                    // the attempt already consumed the timeout
+                    // budget, and retrying it multiplies the
+                    // documented total into a multi-minute stall
+                    // (#747) — a stalled server surfaces as a
+                    // Timeout at once, like a TLS failure surfaces
+                    // at once. A download retries it instead: a
+                    // stalled transfer restarts from scratch, which
+                    // is the documented download contract.
+                    let err = GeectlError::new(
+                        ErrorKind::Timeout,
+                        format!("request to {} timed out", sanitize_url_for_error(url)),
+                    );
                     if emit_debug_attempts {
                         let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                         self.debug_attempt(
@@ -919,14 +963,18 @@ impl UreqClient {
                             "timeout",
                             started.elapsed(),
                             attempt + 1,
-                            Some((backoff, "timeout")),
+                            if retry_timeouts {
+                                Some((backoff, "timeout"))
+                            } else {
+                                None
+                            },
                         );
                     }
+                    if !retry_timeouts {
+                        return Err(err);
+                    }
                     last_desc = "timeout".to_string();
-                    last_error = Some(GeectlError::new(
-                        ErrorKind::Timeout,
-                        format!("request to {} timed out", sanitize_url_for_error(url)),
-                    ));
+                    last_error = Some(err);
                 }
                 Err(ureq::Error::Io(e)) => {
                     if emit_debug_attempts {
@@ -2391,6 +2439,7 @@ impl HttpClient for UreqClient {
             Some("application/xml"),
             &[],
             true,
+            false,
             |body, _attempt| {
                 let text = self.read_response_body(body.into_reader(), "GET", url)?;
                 self.debug_body("response", "GET", url, &text);
@@ -2406,11 +2455,19 @@ impl HttpClient for UreqClient {
         // must not fail a fetch that needs no credentials at all.
         let credentials = Credentials::None;
         self.debug_endpoint(url, &credentials);
-        self.get_with_body(url, &credentials, None, headers, true, |body, _attempt| {
-            let text = self.read_response_body(body.into_reader(), "GET", url)?;
-            self.debug_body("response", "GET", url, &text);
-            Ok(text)
-        })
+        self.get_with_body(
+            url,
+            &credentials,
+            None,
+            headers,
+            true,
+            false,
+            |body, _attempt| {
+                let text = self.read_response_body(body.into_reader(), "GET", url)?;
+                self.debug_body("response", "GET", url, &text);
+                Ok(text)
+            },
+        )
     }
 
     fn get_transcoded(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
@@ -2422,6 +2479,7 @@ impl HttpClient for UreqClient {
             Some("application/xml"),
             &[],
             true,
+            false,
             |body, _attempt| {
                 let text = read_response_body_transcoded(body.into_reader())?;
                 self.debug_body("response", "GET", url, &text);
@@ -2431,9 +2489,15 @@ impl HttpClient for UreqClient {
     }
 
     fn get_bytes(&self, url: &str, credentials: &Credentials) -> Result<Vec<u8>, GeectlError> {
-        self.get_with_body(url, credentials, None, &[], false, |body, _attempt| {
-            read_body_bytes_capped(body.into_reader())
-        })
+        self.get_with_body(
+            url,
+            credentials,
+            None,
+            &[],
+            false,
+            false,
+            |body, _attempt| read_body_bytes_capped(body.into_reader()),
+        )
     }
 
     fn get_to_file(
@@ -2442,7 +2506,7 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
         path: &Path,
     ) -> Result<u64, GeectlError> {
-        self.get_with_body(url, credentials, None, &[], false, |body, attempt| {
+        self.get_with_body(url, credentials, None, &[], false, true, |body, attempt| {
             let mut file = std::fs::File::options()
                 .write(true)
                 .create_new(true)
@@ -3097,6 +3161,56 @@ mod tests {
     }
 
     #[test]
+    fn get_with_a_server_that_never_answers_fails_as_a_timeout() {
+        // #747: a server that accepts the connection and then never
+        // sends response headers must fail as a Timeout within the
+        // configured bounds, not hang the caller. The read timeout
+        // bounds the wait for headers, the way the per-read timeout
+        // bounds the body: a stalled header wait is a stalled
+        // transfer, not a slow one. The bound is the configured
+        // total (5s here) plus headroom — not the total times the
+        // retry budget: a timeout is terminal, so a stalled server
+        // must not cost four attempts' worth of waiting.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_nonblocking(false);
+            // Hold the connection open past the client's budget
+            // without sending anything: the client must time out
+            // on its own.
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        });
+        let timeout = Timeout::new(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let client = UreqClient::new(timeout).unwrap();
+        let started = std::time::Instant::now();
+        let err = client
+            .get_with(
+                &format!("http://127.0.0.1:{port}/api/v1/repos/o/r/pulls/1"),
+                &Credentials::None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "a stalled header wait must fail within one timeout budget, took {:?}",
+            started.elapsed()
+        );
+        let _ = server.join();
+    }
+
+    #[test]
     fn over_cap_body_read_is_not_retried() {
         // An over-cap body fails as a ServerError on the first
         // attempt: retrying it would return the same body.
@@ -3111,27 +3225,39 @@ mod tests {
     }
 
     #[test]
-    fn body_read_failures_retry_only_on_timeout_or_network_error() {
-        assert!(is_retryable_body_error(&GeectlError::new(
-            ErrorKind::Timeout,
-            "stalled"
-        )));
-        assert!(is_retryable_body_error(&GeectlError::new(
-            ErrorKind::NetworkError,
-            "severed"
-        )));
-        assert!(!is_retryable_body_error(&GeectlError::new(
-            ErrorKind::ServerError,
-            "over cap"
-        )));
-        assert!(!is_retryable_body_error(&GeectlError::new(
-            ErrorKind::InternalError,
-            "disk"
-        )));
-        assert!(!is_retryable_body_error(&GeectlError::new(
-            ErrorKind::AlreadyExists,
-            "exists"
-        )));
+    fn body_read_timeout_retries_only_for_downloads() {
+        // #747: a timed-out body read retries only for a download —
+        // on an in-memory read it returns at once, so a stalled
+        // server cannot multiply the documented total into a
+        // multi-minute stall. A severed transfer retries either way.
+        assert!(!is_retryable_body_error(
+            &GeectlError::new(ErrorKind::Timeout, "stalled"),
+            false
+        ));
+        assert!(is_retryable_body_error(
+            &GeectlError::new(ErrorKind::Timeout, "stalled"),
+            true
+        ));
+        assert!(is_retryable_body_error(
+            &GeectlError::new(ErrorKind::NetworkError, "severed"),
+            false
+        ));
+        assert!(is_retryable_body_error(
+            &GeectlError::new(ErrorKind::NetworkError, "severed"),
+            true
+        ));
+        assert!(!is_retryable_body_error(
+            &GeectlError::new(ErrorKind::ServerError, "over cap"),
+            true
+        ));
+        assert!(!is_retryable_body_error(
+            &GeectlError::new(ErrorKind::InternalError, "disk"),
+            true
+        ));
+        assert!(!is_retryable_body_error(
+            &GeectlError::new(ErrorKind::AlreadyExists, "exists"),
+            true
+        ));
     }
 
     #[test]
