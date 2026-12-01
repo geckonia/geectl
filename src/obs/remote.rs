@@ -3385,6 +3385,73 @@ impl<'a> ObsClient<'a> {
         self.http.get_with(&url, &self.credentials)
     }
 
+    /// Read file `file` of package `package` in project `project`
+    /// with the link expanded (`GET
+    /// /source/<project>/<package>/<file>?expand=1[&rev=...]`, or the
+    /// public route when the client holds no credentials): the text
+    /// counterpart of
+    /// [`ObsClient::download_source_expanded_to_file`], for reading a
+    /// file of the effective file set — a linked package's spec lives
+    /// in its link target, and the plain file routes 404 on the link
+    /// path. Same validation and `?rev=` forms as [`ObsClient::cat`]:
+    /// a revision number or a srcmd5 ([`RevisionSpec`]), passed
+    /// verbatim; a git SHA is refused, never sent as `?rev=`. A
+    /// missing file is an error, never an empty string. A `.changes`
+    /// file transcodes instead of failing on legacy bytes; any other
+    /// file stays strict.
+    pub(crate) fn cat_expanded(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<RevisionSpec>,
+    ) -> Result<String, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        if !valid_obs_filename(file) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS filename: {file:?}"),
+            ));
+        }
+        assert_obs_revision(rev.as_ref())?;
+        let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
+        let rev_text;
+        if let Some(rev) = rev {
+            rev_text = rev.to_string();
+            query.push(("rev", &rev_text));
+        }
+        // The `cat_routed` split, with the expand flag: the
+        // authenticated route when credentials are held, the public
+        // route otherwise — a hidden package's file 404s on the
+        // public route, so a caller that must see a hidden package
+        // holds credentials and reads authenticated.
+        let (segments, credentials) = if self.has_auth() {
+            (vec!["source", project, package, file], &self.credentials)
+        } else {
+            (
+                vec!["public", "source", project, package, file],
+                &Credentials::None,
+            )
+        };
+        let url = build_url(&self.base, &segments, &query);
+        if file
+            .get(file.len().saturating_sub(".changes".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".changes"))
+        {
+            let bytes = self.http.get_bytes(&url, credentials)?;
+            Ok(decode_legacy_text(&bytes))
+        } else {
+            self.http.get_with(&url, credentials)
+        }
+    }
+
     /// Download file `file` of package `package` in project `project`
     /// (`GET /public/source/<project>/<package>/<file>`), streaming
     /// the body to `dest` instead of buffering it: the binary
@@ -11911,6 +11978,92 @@ mod tests {
             .authed_cat("openSUSE:Factory", "foo", ".hidden")
             .is_err());
         assert!(client.authed_cat("openSUSE:Factory", "foo", "a/b").is_err());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_expanded_reads_the_effective_file_with_credentials() {
+        // The expanded text read: the same file through the
+        // `/source/` route with `?expand=1`, pinned to the listing's
+        // revision — a linked package's spec reads from its link
+        // target instead of 404ing on the link path.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+            "Name: foo\nVersion: 2.0\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .cat_expanded("home:alice", "foo", "foo.spec", Some(RevisionSpec::Rev(7)))
+                .unwrap(),
+            "Name: foo\nVersion: 2.0\n"
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7"
+                    .to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn cat_expanded_reads_the_public_route_without_credentials() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1",
+            "Name: foo\nVersion: 2.0\n",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .cat_expanded("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "Name: foo\nVersion: 2.0\n"
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn cat_expanded_transcodes_a_legacy_changes_file() {
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?expand=1",
+            b"Fix the th\xe9\n",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .cat_expanded("openSUSE:Factory", "foo", "foo.changes", None)
+                .unwrap(),
+            "Fix the th\u{e9}\n"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_expanded_rejects_bad_inputs_and_a_sha_rev() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .cat_expanded("openSUSE:Factory", "foo/bar", "foo.spec", None)
+            .is_err());
+        assert!(client
+            .cat_expanded("openSUSE:Factory", "foo", ".hidden", None)
+            .is_err());
+        assert!(client
+            .cat_expanded("openSUSE:Factory", "foo", "a/b", None)
+            .is_err());
+        let sha = RevisionSpec::parse(&"a".repeat(40)).unwrap();
+        assert!(client
+            .cat_expanded("openSUSE:Factory", "foo", "foo.spec", Some(sha))
+            .is_err());
         assert!(http.get_calls().is_empty());
     }
 

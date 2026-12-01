@@ -1,5 +1,6 @@
-//! Pre-submit checks over built packages: the install-conflict
-//! file-list diff.
+//! Pre-submit checks: the install-conflict file-list diff over built
+//! packages, and the `Source:`/`Patch:` cross-check against
+//! committed files.
 //!
 //! `check install-conflicts` downloads the built RPMs of two
 //! packages in one project, repository and architecture, and joins
@@ -26,14 +27,43 @@
 //! Obsoletes the other and `-32bit` pairs are not suppressed.
 //! Comparing a package with itself is rejected: the same package
 //! on both sides always conflicts by design.
+//!
+//! `check source-files` cross-checks a package's spec `Source:` and
+//! `Patch:` entries against the files actually committed, in both
+//! directions: every entry must resolve to a committed file, and every
+//! committed source file must be referenced by an entry. `Source:`
+//! values are usually bare filenames, sometimes URLs — only the
+//! basename is matched — and `%{name}`/`%{version}` pin to the spec's
+//! own tags, so a Source: naming one version while another is
+//! committed fails instead of passing on the glob. Other macros stay
+//! wildcards, as in changelog validation's V7 rule, which this leaf
+//! mirrors for the committed package (V7 only ever sees a local
+//! directory). The package itself (`.spec`, `.changes`), OBS state
+//! (`_`-prefixed files), hidden files, and the build-side files no
+//! spec ever names (`baselibs.conf`, `pre_checkin.sh`, `*.keyring`,
+//! `*-rpmlintrc`) need no entry. Links are expanded, so a linked
+//! package is checked against the files the build sees. Service and
+//! backend outputs (`.obscpio` archives — the `obs_scm` intermediate
+//! and the backend's `build.specials` dotfile pack — and the `.obsinfo`
+//! metadata `obs_scm` writes beside the archive) and spec templates
+//! (`.spec.in`, consumed by check-in-time generation) are exempt too:
+//! the archives are regenerated on every run, no spec can name the
+//! metadata file, and a spec cannot meaningfully name the template it
+//! was generated from. A `Source:` naming the tarball the buildtime
+//! `tar`/`recompress` services generate from a committed `.obscpio`
+//! resolves against that archive: the tarball is generated during
+//! the build and never committed, so the entry's stem is matched
+//! against the archive's stem instead of a committed file.
 
 use crate::auth::EnvObsAuth;
+use crate::changelog::spec::{parse_spec, source_value_matches_expanded};
 use crate::cli_remote::obs_endpoint;
 use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::obs::ObsClient;
+use crate::obs::RevisionSpec;
 use crate::rpm::{
     count_shared_paths, find_install_conflicts, read_rpm, render_conflict, InstallConflict, RpmFile,
 };
@@ -61,6 +91,18 @@ pub enum CheckCommand {
         repository: String,
         /// The architecture the packages were built for.
         arch: String,
+    },
+    /// Cross-check a package's spec `Source:`/`Patch:` entries
+    /// against the files actually committed: every entry must resolve
+    /// to a committed file, and every committed source file must be
+    /// referenced by an entry. A mismatch fails the run (exit 24);
+    /// clean exits 0 with `verdict: "pass"`. Links are expanded, so a
+    /// linked package is checked against the files the build sees.
+    SourceFiles {
+        /// The project the package is in.
+        project: String,
+        /// The package to check.
+        package: String,
     },
 }
 
@@ -97,6 +139,7 @@ pub fn run_check(
             &repository,
             &arch,
         ),
+        CheckCommand::SourceFiles { project, package } => source_files(&client, &project, &package),
     }
 }
 
@@ -215,6 +258,298 @@ fn install_conflicts(
         Err(GeectlError::new(
             ErrorKind::ValidationFailed,
             conflict_message(package, other_package, &conflicts),
+        ))
+    }
+}
+
+/// One `Source:`/`Patch:` entry of one spec: the spec file, the
+/// tag, the value as written, and the spec's own `Name:`/`Version:`
+/// for pinning the value's macros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceEntry {
+    spec: String,
+    kind: &'static str,
+    value: String,
+    name: Option<String>,
+    version: Option<String>,
+}
+
+/// A `Source:`/`Patch:` entry with no committed file behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingSource {
+    spec: String,
+    kind: &'static str,
+    value: String,
+}
+
+/// Whether a committed file needs no `Source:`/`Patch:` line: the
+/// package itself (`.spec`, `.changes`), OBS state (`_`-prefixed:
+/// `_link`, `_service`, `_service:*`, `_constraints`, `_multibuild`),
+/// hidden files, and the build-side files no spec ever names —
+/// `baselibs.conf` (the baselibs build config) and `pre_checkin.sh`
+/// (the check-in hook) — plus the keyring and rpmlintrc files the
+/// build reads by name from the source directory, not through the
+/// spec — plus the `.obscpio` archives (service and backend outputs:
+/// the `obs_scm` intermediate and the backend's `build.specials`
+/// dotfile pack, regenerated on every run) and the `.obsinfo`
+/// metadata `obs_scm` writes beside them (no spec can name it: it
+/// carries the checkout metadata, not a source) and the `.spec.in`
+/// templates (consumed by check-in-time generation, e.g.
+/// `change_spec` from `pre_checkin.sh`: a spec cannot meaningfully
+/// name the template it was generated from). Everything else
+/// unreferenced is a stray file.
+fn needs_no_source_line(file: &str) -> bool {
+    file.ends_with(".spec")
+        || file.ends_with(".changes")
+        || file.starts_with('_')
+        || file.starts_with('.')
+        || file == "baselibs.conf"
+        || file == "pre_checkin.sh"
+        || file.ends_with(".keyring")
+        || file.ends_with("-rpmlintrc")
+        || file.ends_with(".obscpio")
+        || file.ends_with(".obsinfo")
+        || file.ends_with(".spec.in")
+}
+
+/// The revision pin for a spec read off an expanded listing: the
+/// listing's revision, when it parses as an OBS revision number or
+/// srcmd5. A git SHA, an unparsable value, or no revision reads
+/// latest instead — the pin only guards the listing-to-read race, and
+/// an unpinnable listing never fails the check.
+fn expanded_rev_pin(rev: Option<&str>) -> Option<RevisionSpec> {
+    match rev.map(RevisionSpec::parse) {
+        Some(Ok(RevisionSpec::Sha(_))) | Some(Err(_)) | None => None,
+        Some(Ok(spec)) => Some(spec),
+    }
+}
+
+/// Read a spec from the effective file set: the expanded read, pinned
+/// to the listing's revision — a linked package's spec lives in its
+/// link target, and the plain file routes 404 on the link path.
+fn cat_spec(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    file: &str,
+    rev: Option<RevisionSpec>,
+) -> Result<String, GeectlError> {
+    client.cat_expanded(project, package, file, rev)
+}
+
+/// The clean-run payload: the coordinates, the specs checked, the
+/// committed file count, the entry count, and the empty mismatch
+/// lists.
+fn source_files_clean_payload(
+    project: &str,
+    package: &str,
+    specs: &[String],
+    files: usize,
+    entries: usize,
+) -> Value {
+    json!({
+        "project": project,
+        "package": package,
+        "specs": specs,
+        "files": files,
+        "entries": entries,
+        "missing": [],
+        "unreferenced": [],
+        "verdict": "pass",
+    })
+}
+
+/// The clean-run text: the coordinate header, then the verdict.
+fn source_files_clean_text(header: &str, files: usize, entries: usize) -> String {
+    format!(
+        "{header}\nOK: clean — {entries} Source:/Patch: entries resolve to {files} committed file(s), no mismatches"
+    )
+}
+
+/// The mismatch message: one summary line, then one line per
+/// `Source:`/`Patch:` entry with no committed file and per committed
+/// file with no entry.
+fn source_mismatch_message(
+    project: &str,
+    package: &str,
+    missing: &[MissingSource],
+    unreferenced: &[String],
+) -> String {
+    let mut text =
+        format!("Source: entries do not match the committed files of {package} in {project}");
+    for entry in missing {
+        text.push('\n');
+        text.push_str(&format!(
+            "{}: {} in {} matches no committed file",
+            entry.kind, entry.value, entry.spec
+        ));
+    }
+    for file in unreferenced {
+        text.push('\n');
+        text.push_str(&format!(
+            "{file} is in the package but referenced by no Source: or Patch: in the spec"
+        ));
+    }
+    text
+}
+
+/// The archive suffixes a buildtime service generates from an
+/// `.obscpio` archive: `tar` in `buildtime` mode packs the checkout
+/// and `recompress` compresses it, so the generated tarball carries
+/// one of these.
+const ARCHIVE_SUFFIXES: [&str; 10] = [
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".tar",
+];
+
+/// Whether a `Source:`/`Patch:` entry resolves to a committed
+/// `.obscpio` archive instead of a committed file: with `obs_scm` in
+/// `disabled` mode plus `tar`/`recompress` in `buildtime` mode, the
+/// tarball the entry names is generated from the committed archive
+/// during the build and never committed (OBS user guide §16.1.1), so
+/// the entry's stem is matched against the archive's stem under the
+/// same macro rules — the version pin still applies, so a drifted
+/// archive does not resolve.
+fn resolves_via_obscpio(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+    files: &[String],
+) -> bool {
+    let base = value.rsplit('/').next().unwrap_or(value);
+    let Some(suffix) = ARCHIVE_SUFFIXES
+        .iter()
+        .find(|suffix| base.ends_with(*suffix))
+    else {
+        return false;
+    };
+    let stem = &base[..base.len() - suffix.len()];
+    let probe = format!("{stem}.obscpio");
+    files
+        .iter()
+        .filter(|file| file.ends_with(".obscpio"))
+        .any(|file| source_value_matches_expanded(&probe, file, name, version))
+}
+
+/// Cross-check a package's spec `Source:`/`Patch:` entries against
+/// the files actually committed, in both directions. Every `.spec`
+/// file in the listing is checked; the entry counts carry every
+/// spec's entries, so a second spec's stray file is still flagged.
+fn source_files(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<(Value, String), GeectlError> {
+    let header = format!("project: {project} package: {package}");
+    // Links expanded: a linked package is checked against the files
+    // the build sees, not the lone `_link` the plain listing carries.
+    let (listing, expanded_rev) = client.directory_listing_expanded(project, package)?;
+    let pin = expanded_rev_pin(expanded_rev.0.as_deref());
+    let files: Vec<String> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let spec_names: Vec<String> = files
+        .iter()
+        .filter(|name| name.ends_with(".spec"))
+        .cloned()
+        .collect();
+    if spec_names.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no .spec file in {project}/{package}"),
+        ));
+    }
+    let mut entries: Vec<SourceEntry> = Vec::new();
+    for spec_name in &spec_names {
+        let text = cat_spec(client, project, package, spec_name, pin.clone())?;
+        let parsed = parse_spec(&text);
+        for value in parsed.sources {
+            entries.push(SourceEntry {
+                spec: spec_name.clone(),
+                kind: "Source",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+        for value in parsed.patches {
+            entries.push(SourceEntry {
+                spec: spec_name.clone(),
+                kind: "Patch",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+    }
+    // Every entry resolves to a committed file: the value's
+    // `%{name}`/`%{version}` pin to its own spec's tags, so a Source:
+    // naming one version while another is committed fails. A Source:
+    // naming the tarball a buildtime service generates from a
+    // committed `.obscpio` resolves against that archive instead.
+    let mut missing: Vec<MissingSource> = Vec::new();
+    for entry in &entries {
+        let resolves = files.iter().any(|file| {
+            source_value_matches_expanded(
+                &entry.value,
+                file,
+                entry.name.as_deref(),
+                entry.version.as_deref(),
+            )
+        }) || resolves_via_obscpio(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+            &files,
+        );
+        if !resolves {
+            missing.push(MissingSource {
+                spec: entry.spec.clone(),
+                kind: entry.kind,
+                value: entry.value.clone(),
+            });
+        }
+    }
+    // Every committed source file is referenced by an entry, with
+    // the same pinning: a file carrying another version than the spec
+    // names is unreferenced, and its Source: is missing — the two
+    // findings describe one drift from both sides.
+    let mut unreferenced: Vec<String> = Vec::new();
+    for file in &files {
+        if needs_no_source_line(file) {
+            continue;
+        }
+        let named = entries.iter().any(|entry| {
+            source_value_matches_expanded(
+                &entry.value,
+                file,
+                entry.name.as_deref(),
+                entry.version.as_deref(),
+            )
+        });
+        if !named {
+            unreferenced.push(file.clone());
+        }
+    }
+    if missing.is_empty() && unreferenced.is_empty() {
+        Ok((
+            source_files_clean_payload(project, package, &spec_names, files.len(), entries.len()),
+            source_files_clean_text(&header, files.len(), entries.len()),
+        ))
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::ValidationFailed,
+            source_mismatch_message(project, package, &missing, &unreferenced),
         ))
     }
 }
@@ -381,6 +716,7 @@ mod tests {
                 assert_eq!(repository, "standard");
                 assert_eq!(arch, "x86_64");
             }
+            _ => panic!("parsed as another leaf"),
         }
     }
 
@@ -845,5 +1181,400 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("../evil.rpm"), "{}", err.context);
         assert!(http.get_to_file_calls().is_empty());
+    }
+
+    /// A directory listing carrying exactly `names`, in server order.
+    fn directory_xml(names: &[&str]) -> String {
+        let mut xml = String::from(
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\">",
+        );
+        for name in names {
+            xml.push_str(&format!(
+                "<entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"{name}\" size=\"23\" />"
+            ));
+        }
+        xml.push_str("</directory>");
+        xml
+    }
+
+    const CLEAN_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
+
+    fn source_files_client(http: &FakeHttp) -> ObsClient<'_> {
+        ObsClient::with_credentials(http, basic_credentials()).unwrap()
+    }
+
+    #[test]
+    fn source_files_parses_the_form() {
+        match parse_check(&["source-files", "openSUSE:Factory", "foo"]) {
+            CheckCommand::SourceFiles { project, package } => {
+                assert_eq!(project, "openSUSE:Factory");
+                assert_eq!(package, "foo");
+            }
+            _ => panic!("parsed as another leaf"),
+        }
+    }
+
+    #[test]
+    fn source_files_needs_both_coordinates() {
+        assert!(check_command()
+            .try_get_matches_from(["check", "source-files", "openSUSE:Factory"])
+            .is_err());
+    }
+
+    /// Every entry resolves and every file is referenced: the URL
+    /// source, the patch, the changes file and the service state all
+    /// pass, and the reads carry the credentials.
+    #[test]
+    fn source_files_clean_when_everything_matches() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&[
+                    "foo.spec",
+                    "foo.changes",
+                    "foo-2.0.tar.gz",
+                    "fix-crash.patch",
+                    "_service",
+                ]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                CLEAN_SPEC,
+            );
+        let client = source_files_client(&http);
+        let (payload, rendered) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["specs"], json!(["foo.spec"]));
+        assert_eq!(payload["files"], 5);
+        assert_eq!(payload["entries"], 2);
+        assert_eq!(payload["missing"], json!([]));
+        assert_eq!(payload["unreferenced"], json!([]));
+        assert_eq!(
+            rendered,
+            "project: home:alice package: foo\nOK: clean — 2 Source:/Patch: entries resolve to 5 committed file(s), no mismatches"
+        );
+        // The expanded listing first, then the spec pinned to its revision — both authed.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    /// A Source: URL naming one version while another is committed
+    /// fails on both sides at once: the entry is missing, and the
+    /// committed file is unreferenced.
+    #[test]
+    fn source_files_flags_a_source_with_no_file() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-1.0.tar.gz", "fix-crash.patch"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                CLEAN_SPEC,
+            );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(err.exit_code(), 24);
+        assert_eq!(
+            err.context,
+            "Source: entries do not match the committed files of foo in home:alice\nSource: https://example.com/foo-2.0.tar.gz in foo.spec matches no committed file\nfoo-1.0.tar.gz is in the package but referenced by no Source: or Patch: in the spec"
+        );
+    }
+
+    /// The drift the plain glob would miss: `%{version}` pins to the
+    /// spec's Version:, so the committed 1.0 tarball matches neither
+    /// direction.
+    #[test]
+    fn source_files_flags_a_version_drift_behind_a_macro() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: %{name}-%{version}.tar.gz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-1.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(
+            err.context,
+            "Source: entries do not match the committed files of foo in home:alice\nSource: %{name}-%{version}.tar.gz in foo.spec matches no committed file\nfoo-1.0.tar.gz is in the package but referenced by no Source: or Patch: in the spec"
+        );
+    }
+
+    /// A committed file no entry names fails on its own: the missing
+    /// list stays empty.
+    #[test]
+    fn source_files_flags_an_unreferenced_file() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz", "stray.txt"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(
+            err.context,
+            "Source: entries do not match the committed files of foo in home:alice\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
+        );
+    }
+
+    /// The build-side files no spec ever names are exempt: the
+    /// baselibs config, the check-in hook, the keyring, the rpmlintrc,
+    /// the obscpio archive and its obsinfo metadata, the link and
+    /// service state, and hidden files.
+    #[test]
+    fn source_files_exempts_package_infrastructure() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&[
+                    "foo.spec",
+                    "foo-2.0.tar.gz",
+                    "baselibs.conf",
+                    "pre_checkin.sh",
+                    "foo.keyring",
+                    "foo-rpmlintrc",
+                    "build.specials.obscpio",
+                    "foo.obsinfo",
+                    "gcc.spec.in",
+                    "_link",
+                    "_service",
+                    ".gitignore",
+                ]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["files"], 12);
+    }
+
+    /// The `obs_scm` + buildtime `tar`/`recompress` shape (live:
+    /// `openSUSE:Factory/openmoji-fonts`): the `Source:` names the
+    /// tarball the build generates from the committed `.obscpio`,
+    /// and the `.obsinfo` metadata beside it needs no entry either —
+    /// the package passes.
+    #[test]
+    fn source_files_resolves_a_buildtime_tarball_via_its_obscpio() {
+        let spec = "Name: openmoji-fonts\nVersion: 13.1.0+git.1605265744.4a80b536e\n%define fontname openmoji\nSource0: %{fontname}-%{version}.tar.xz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&[
+                    "openmoji-fonts.spec",
+                    "openmoji-fonts.changes",
+                    "openmoji-13.1.0+git.1605265744.4a80b536e.obscpio",
+                    "openmoji.obsinfo",
+                    "_service",
+                ]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/openmoji-fonts.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["files"], 5);
+        assert_eq!(payload["entries"], 1);
+    }
+
+    /// The version pin still applies through the archive: an
+    /// `.obscpio` carrying another version than the spec names does
+    /// not resolve the entry, and the archive itself stays exempt —
+    /// only the missing entry is reported.
+    #[test]
+    fn source_files_flags_a_drifted_buildtime_tarball() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-%{version}.tar.xz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-1.0.obscpio", "foo.obsinfo"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(
+            err.context,
+            "Source: entries do not match the committed files of foo in home:alice\nSource: foo-%{version}.tar.xz in foo.spec matches no committed file"
+        );
+    }
+
+    /// A package with no spec cannot be checked: the listing alone
+    /// carries nothing to cross-check against.
+    #[test]
+    fn source_files_with_no_spec_is_invalid_input() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            &directory_xml(&["_link"]),
+        );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.context, "no .spec file in home:alice/foo");
+        // No spec, so no spec read was attempted.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    /// Without credentials the spec reads on the public route: a
+    /// public package stays checkable with no login.
+    #[test]
+    fn source_files_without_credentials_reads_the_spec_publicly() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n",
+            );
+        let client = ObsClient::new(&http);
+        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?expand=1&rev=7"
+                        .to_string(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn needs_no_source_line_exempts_infrastructure_only() {
+        for exempt in [
+            "foo.spec",
+            "foo.changes",
+            "_link",
+            "_service",
+            "_service:download_files:foo.tar.gz",
+            "_constraints",
+            ".gitignore",
+            "baselibs.conf",
+            "pre_checkin.sh",
+            "foo.keyring",
+            "foo-rpmlintrc",
+            "build.specials.obscpio",
+            "foo-1.0.obscpio",
+            "foo.obsinfo",
+            "openmoji.obsinfo",
+            "gcc.spec.in",
+        ] {
+            assert!(needs_no_source_line(exempt), "{exempt}");
+        }
+        for needed in ["foo-2.0.tar.gz", "fix-crash.patch", "stray.txt", "README"] {
+            assert!(!needs_no_source_line(needed), "{needed}");
+        }
+    }
+
+    #[test]
+    fn source_files_clean_text_carries_the_counts() {
+        assert_eq!(
+            source_files_clean_text("project: p package: foo", 5, 2),
+            "project: p package: foo\nOK: clean — 2 Source:/Patch: entries resolve to 5 committed file(s), no mismatches"
+        );
+    }
+
+    #[test]
+    fn source_mismatch_message_renders_both_directions() {
+        assert_eq!(
+            source_mismatch_message(
+                "p",
+                "foo",
+                &[MissingSource {
+                    spec: "foo.spec".to_string(),
+                    kind: "Patch",
+                    value: "gone.patch".to_string(),
+                }],
+                &["stray.txt".to_string()],
+            ),
+            "Source: entries do not match the committed files of foo in p\nPatch: gone.patch in foo.spec matches no committed file\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
+        );
+    }
+
+    /// A listing with no revision reads the spec latest: the pin only
+    /// guards the listing-to-read race, and an unpinnable listing
+    /// never fails the check.
+    #[test]
+    fn source_files_without_a_listing_revision_reads_latest() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                "<directory name=\"foo\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo.spec\" size=\"23\" /><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo-2.0.tar.gz\" size=\"23\" /></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n",
+            );
+        let client = source_files_client(&http);
+        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1".to_string(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn expanded_rev_pin_pins_numbers_and_md5s_only() {
+        assert_eq!(expanded_rev_pin(Some("7")), Some(RevisionSpec::Rev(7)));
+        assert_eq!(
+            expanded_rev_pin(Some("dddddddddddddddddddddddddddddddd")),
+            Some(RevisionSpec::Md5(
+                "dddddddddddddddddddddddddddddddd".to_string()
+            ))
+        );
+        // A git SHA, an unparsable value, or no revision: latest.
+        assert_eq!(expanded_rev_pin(Some(&"a".repeat(40))), None);
+        assert_eq!(expanded_rev_pin(Some("not-a-revision")), None);
+        assert_eq!(expanded_rev_pin(None), None);
     }
 }
