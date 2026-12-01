@@ -1958,6 +1958,60 @@ fn request_refile_maintenance_incident_dry_run_returns_a_null_id() {
 }
 
 #[test]
+fn request_file_live_invalid_payload_fails_before_credentials() {
+    // The payload is validated before any credential or network step:
+    // a live filing with an invalid source name fails as InvalidInput
+    // even with no OBS credentials configured, instead of failing
+    // closed on the missing credentials.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--live",
+            "request",
+            "file",
+            "--source-project",
+            "bad name",
+            "--source-package",
+            "foo",
+            "--description",
+            "Fix foo",
+            "--changes-entry",
+            "- Fix foo",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn request_refile_maintenance_incident_live_malformed_supersede_fails_before_credentials() {
+    // A malformed --supersede is a local field: it fails as
+    // InvalidInput before any credential or network step.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--live",
+            "request",
+            "refile-maintenance-incident",
+            "--source-project",
+            "home:scarabeus_iv:branches:openSUSE:Maintenance",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "openSUSE:Maintenance",
+            "--description",
+            "Fix foo again",
+            "--supersede",
+            "abc",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
 fn request_supersede_dry_run_validates_ids_before_planning() {
     // A malformed, zero, or identical pair must fail in dry-run
     // too: the plan would otherwise print success for a supersede
