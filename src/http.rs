@@ -548,6 +548,12 @@ pub struct UreqClient {
     agent: ureq::Agent,
     auth: Option<Box<dyn AuthProvider>>,
     debug: Debug,
+    /// The timeouts this client was built with: the event stream
+    /// reuses the connect timeout instead of the default.
+    timeout: Timeout,
+    /// The proxy this client was built with: the event stream
+    /// reuses it instead of re-reading the environment.
+    proxy: Option<ureq::Proxy>,
 }
 
 /// Read the proxy from the process environment, if any: see the
@@ -645,7 +651,7 @@ impl UreqClient {
             timeout.connect,
             timeout.read,
             Some(timeout.total),
-            proxy,
+            proxy.clone(),
             None,
             None,
         );
@@ -653,6 +659,8 @@ impl UreqClient {
             agent,
             auth,
             debug: Debug::disabled(),
+            timeout,
+            proxy,
         })
     }
 
@@ -2325,7 +2333,11 @@ fn open_event_stream(
     if !(200..300).contains(&status.as_u16()) {
         return Err(GeectlError::new(
             ErrorKind::ServerError,
-            format!("event feed {url} returned HTTP {}", status.as_u16()),
+            format!(
+                "event feed {} returned HTTP {}",
+                sanitize_url_for_error(url),
+                status.as_u16()
+            ),
         ));
     }
     let content_type = response
@@ -2334,10 +2346,22 @@ fn open_event_stream(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    if !content_type.starts_with("text/event-stream") {
+    // The media type is case-insensitive, and parameters follow
+    // it (`text/event-stream; charset=utf-8`): compare the type
+    // before the first `;`, not the raw header.
+    let is_event_stream = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("text/event-stream");
+    if !is_event_stream {
         return Err(GeectlError::new(
             ErrorKind::ServerError,
-            format!("event feed {url} returned content type {content_type}"),
+            format!(
+                "event feed {} returned content type {content_type}",
+                sanitize_url_for_error(url)
+            ),
         ));
     }
     Ok(Box::new(std::io::BufReader::new(
@@ -2495,30 +2519,60 @@ impl HttpClient for UreqClient {
         // the caller has already given up on it. The returned
         // reader keeps the
         // 90 s per-read timeout, so the feed can idle between
-        // events once it is open.
+        // events once it is open. The stream agent reuses this
+        // client's construction-time connect timeout and proxy,
+        // not the defaults — a client built for a proxy must
+        // stream through it. Credentials are resolved for the
+        // transport guard only: the stream carries none, and a
+        // userinfo http URL would cleartext them, so it is
+        // refused here like on every other read.
+        let credentials = match &self.auth {
+            Some(auth) => auth.credentials()?,
+            None => Credentials::None,
+        };
+        require_credentials_transport(url, &credentials)?;
         let stream_agent = build_agent(
-            DEFAULT_CONNECT_TIMEOUT,
+            self.timeout.connect,
             EVENT_STREAM_READ_TIMEOUT,
             None,
-            proxy_from_env(),
-            Some(DEFAULT_CONNECT_TIMEOUT),
+            self.proxy.clone(),
+            Some(self.timeout.connect),
             Some(open_timeout),
         );
         let url = url.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         let thread_url = url.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(open_event_stream(stream_agent, &thread_url));
-        });
+        // A thread that cannot start is a failed open, not a
+        // panic: the caller falls back to polling.
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(open_event_stream(stream_agent, &thread_url));
+            })
+            .is_err()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "event feed {} could not start its open thread",
+                    sanitize_url_for_error(&url)
+                ),
+            ));
+        }
         match rx.recv_timeout(open_timeout) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
                 ErrorKind::Timeout,
-                format!("event feed {url} did not answer within {open_timeout:?}"),
+                format!(
+                    "event feed {} did not answer within {open_timeout:?}",
+                    sanitize_url_for_error(&url)
+                ),
             )),
+            // The open errors arrive as `Ok`: a disconnect means
+            // the open thread died without answering, an internal
+            // failure, not a network one.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GeectlError::new(
-                ErrorKind::NetworkError,
-                format!("event feed {url} open failed"),
+                ErrorKind::InternalError,
+                format!("event feed {} open failed", sanitize_url_for_error(&url)),
             )),
         }
     }
@@ -2742,6 +2796,65 @@ mod tests {
         };
         assert!(UreqClient::new(bad).is_err());
         assert!(UreqClient::with_auth(Timeout::default(), None).is_ok());
+    }
+
+    #[test]
+    fn event_stream_content_type_is_case_insensitive() {
+        // The media type is case-insensitive, and parameters
+        // follow it: `Text/Event-Stream` and
+        // `text/event-stream; charset=utf-8` both open the stream.
+        use std::io::BufRead;
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        for content_type in ["Text/Event-Stream", "TEXT/EVENT-STREAM; charset=utf-8"] {
+            let body = "data: {}\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            let server = LoopbackServer::serve_raw(response.into_bytes());
+            let mut stream = client
+                .get_event_stream(&server.url(), std::time::Duration::from_secs(5))
+                .unwrap_or_else(|err| panic!("{content_type} should open the stream: {err}"));
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            assert!(line.starts_with("data:"), "stream read {line:?}");
+            drop(stream);
+            let _ = server.request();
+        }
+    }
+
+    #[test]
+    fn event_stream_rejects_a_wrong_content_type() {
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let body = "data: {}\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        let server = LoopbackServer::serve_raw(response.into_bytes());
+        // Box<dyn BufRead> is not Debug, so no unwrap_err: match.
+        let err = match client.get_event_stream(&server.url(), std::time::Duration::from_secs(5)) {
+            Ok(_) => panic!("a wrong content type should refuse the stream"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let _ = server.request();
+    }
+
+    #[test]
+    fn event_stream_refuses_userinfo_over_http() {
+        // The transport guard runs before any connect: a userinfo
+        // http URL is refused without touching the network.
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        // Box<dyn BufRead> is not Debug, so no unwrap_err: match.
+        let err = match client.get_event_stream(
+            "http://user:secret@example.com/events",
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(_) => panic!("a userinfo http URL should be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
