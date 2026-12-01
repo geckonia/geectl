@@ -68,7 +68,8 @@ skipped. Any other fetch failure is a hard error.
   stating there is no change counts as no claim).
 - V11 — the newest N entries (default 1) pass the format lint
   (bullets `- ` at indent 0, `* ` nested at indent 2; the header day
-  space-padded, `Jul  9` not `Jul 09`), the file ends
+  space-padded, `Jul  9` not `Jul 09`; no request numbers, staging
+  orders, review status, or branch/scratch project names), the file ends
   with exactly one newline, a newest entry carries at most ~20
   non-blank body lines, and the submission carries at most N new
   entries vs the target; older

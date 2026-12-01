@@ -882,8 +882,9 @@ fn check_entry_format(
                 }
             }
         }
-        // No request numbers, staging orders, or review status in the
-        // entry: those go in the SR message, not in the shipped file.
+        // No request numbers, staging orders, review status, or
+        // branch/scratch-project names in the entry: those go in
+        // the SR message, not in the shipped file.
         for (line_no, text) in entry.body_nonblank() {
             if names_request(text) {
                 report.findings.push(Finding {
@@ -901,9 +902,38 @@ fn check_entry_format(
                     message: "bullet reports submission or review status — that goes in the SR message, not in .changes, which ships in the RPM"
                         .to_string(),
                 });
+            } else if let Some(project) = names_branch_project(text) {
+                report.findings.push(Finding {
+                    rule: Rule::V11,
+                    file: changes_name.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "bullet names a branch or scratch project ({project}) — put it in the SR message, not in .changes, which ships in the RPM"
+                    ),
+                });
             }
         }
     }
+}
+
+/// A bullet names a branch or scratch project: a `home:` project
+/// path (`home:user:branches:...`, or a bare `home:user` scratch
+/// project) or any `:branches:` project. The entry ships in the
+/// RPM and outlives the branch, so the name goes in the SR message,
+/// not in `.changes`. Returns the project name as written.
+fn names_branch_project(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let token = token
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        let token = token.trim_end_matches('.');
+        let lower = token.to_lowercase();
+        if (lower.starts_with("home:") && lower.len() > "home:".len())
+            || lower.contains(":branches:")
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
 }
 
 /// A bullet names an OBS request (`sr#N`, `SR N`, `rq N`,
@@ -4207,6 +4237,47 @@ mod tests {
             "skipped: {:?}",
             report.skipped
         );
+    }
+
+    #[test]
+    fn v11_flags_a_branch_or_scratch_project_name_in_the_entry() {
+        // #731: a branch or scratch-project name in the entry body
+        // is a V11 finding, like an SR number — the entry ships in
+        // the RPM and outlives the branch.
+        for body in [
+            "- Update to 2.0 (from home:scarabeus_iv:branches:foo)",
+            "- Fix the build in home:scarabeus_iv",
+            "- Backport from openSUSE:Factory:branches:foo",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report.findings.iter().any(|f| f.rule == Rule::V11
+                    && f.message.contains("branch or scratch project")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        for body in [
+            "- Update to 2.0\n  * Fix a crash",
+            "- Fix the home directory handling",
+            "- Homemade fix for the crash",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                !report.findings.iter().any(|f| f.rule == Rule::V11
+                    && f.message.contains("branch or scratch project")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
     }
 
     #[test]
