@@ -2102,7 +2102,7 @@ fn check_license(
     let spec_tokens = license_tokens_in_tag(spec_license);
     let mut flagged: BTreeSet<String> = BTreeSet::new();
     for (line_no, text) in entry.body_nonblank() {
-        let mentions_license = contains_ci(text, "license");
+        let mentions_license = contains_ci(text, "license") || contains_ci(text, "licence");
         for token in entry_tokens(text) {
             let Some(normalized) = normalize_license(&token) else {
                 continue;
@@ -2123,9 +2123,11 @@ fn check_license(
             }
         }
     }
-    // The change direction, only when no token finding fired above:
-    // the entry claims a license change while the spec `License:`
-    // is unchanged vs the target.
+    // The change directions, only when no token finding fired
+    // above: the entry claims a license change while the spec
+    // `License:` is unchanged vs the target — and the reverse, a
+    // spec `License:` changed vs the target with an entry that
+    // never mentions a license change.
     if flagged.is_empty() {
         if let Some(target_spec) = target_spec {
             if spec.license == target_spec.license {
@@ -2138,7 +2140,10 @@ fn check_license(
                         || contains_word(&lower, "change")
                         || contains_word(&lower, "changes");
                     let negated = contains_word(&lower, "unchanged") || lower.contains("no change");
-                    if lower.contains("license") && claims_change && !negated {
+                    if (lower.contains("license") || lower.contains("licence"))
+                        && claims_change
+                        && !negated
+                    {
                         report.findings.push(Finding {
                             rule: Rule::V10,
                             file: changes_name.to_string(),
@@ -2149,9 +2154,35 @@ fn check_license(
                         break;
                     }
                 }
+            } else if !entry_mentions_license(entry) {
+                let old = target_spec
+                    .license
+                    .as_deref()
+                    .unwrap_or("(no License: tag)");
+                let new = spec.license.as_deref().unwrap_or("(no License: tag)");
+                report.findings.push(Finding {
+                    rule: Rule::V10,
+                    file: changes_name.to_string(),
+                    line: entry.header_line,
+                    message: format!(
+                        "spec License: tag changed vs the target ({old} -> {new}) but the entry does not mention a license change"
+                    ),
+                });
             }
         }
     }
+}
+
+/// Whether the entry mentions a license change at all: a line
+/// containing `license` or `licence`, or a known license id.
+fn entry_mentions_license(entry: &Entry) -> bool {
+    entry.body_nonblank().iter().any(|(_, text)| {
+        contains_ci(text, "license")
+            || contains_ci(text, "licence")
+            || entry_tokens(text)
+                .iter()
+                .any(|token| normalize_license(token).is_some_and(|n| is_known_license(&n)))
+    })
 }
 
 /// Tokens of a text: runs of letters, digits, `+`, `-`, `.`.
@@ -4430,6 +4461,65 @@ mod tests {
     }
 
     #[test]
+    fn v10_flags_a_license_change_the_entry_does_not_mention() {
+        // #734: the reverse direction — a spec License: tag changed
+        // vs the target with an entry that never mentions a license
+        // change is a finding. Mentioning the license, by word or
+        // by a known license id, covers it.
+        let target_spec = SPEC.replace("GPL-3.0-only", "MIT");
+        let target = snapshot(&[
+            ("foo.spec", &target_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        for (body, fires) in [
+            ("- Update to 2.0\n  * Fix a crash", true),
+            ("- Update to 2.0\n  * Change License to GPL-3.0", false),
+            ("- Update to 2.0\n  * Switch to GPL-3.0-only", false),
+            ("- Update to 2.0\n  * Change the licence", false),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V10
+                    && f.message.contains("does not mention a license change")),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // Without a target the reverse direction cannot run.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0\n  * Fix a crash"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V10
+                    && f.message.contains("does not mention a license change")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
     fn v10_direction_ignores_a_line_saying_no_change() {
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -4466,6 +4556,47 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == Rule::V10 && f.message.contains("claims a license change")));
+    }
+
+    #[test]
+    fn v10_licence_spelling_claims_a_change() {
+        // The `licence` spelling counts like `license` in both
+        // directions: a claim with an unchanged spec License: fires,
+        // and a licence-named token the spec does not carry fires.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0\n- Change the licence", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V10 && f.message.contains("claims a license change")));
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Change Licence: GPLv3 -> SEGV-1.1",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V10 && f.message.contains("SEGV-1.1")));
     }
 
     #[test]

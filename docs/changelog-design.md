@@ -65,7 +65,10 @@ skipped. Any other fetch failure is a hard error.
   stripped; a token must carry a letter and a digit, or be a known
   short name). A license change claimed in the entry while the spec
   `License:` is unchanged vs the target is also a finding (a line
-  stating there is no change counts as no claim).
+  stating there is no change counts as no claim). The reverse is
+  also a finding: a spec `License:` changed vs the target with an
+  entry that never mentions a license change (by word or by a known
+  license id).
 - V11 — the newest N entries (default 1) pass the format lint
   (bullets `- ` at indent 0, `* ` nested at indent 2; the header day
   space-padded, `Jul  9` not `Jul 09`; no request numbers, staging
