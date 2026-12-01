@@ -257,7 +257,7 @@ impl SrPayload {
 
     /// Refuse a cleanup value on a non-home source: cleanup deletes
     /// the source package on accept and applies to home projects
-    /// only (see #737). This runs on the filing path, not at
+    /// only. This runs on the filing path, not at
     /// construction — a caller builds the payload with the default
     /// and then opts out with [`SrPayload::without_cleanup`], so a
     /// constructor-time refusal would make the opt-out unreachable
@@ -2940,11 +2940,11 @@ mod tests {
 
     #[test]
     fn cleanup_refused_from_a_non_home_source() {
-        // SR 1401757 filed devel:tools/geectl -> Factory with the
-        // default cleanup and accept deleted the devel package:
-        // cleanup applies to home projects only, so filing the same
-        // payload is refused, naming the source and the rule — on
-        // the file path, before anything is read or filed.
+        // Filing a devel source with the default cleanup deleted
+        // the package on accept: cleanup applies to home projects
+        // only, so filing the same payload is refused, naming the
+        // source and the rule — on the file path, before anything
+        // is read or filed.
         let payload = SrPayload::new(
             "devel:tools",
             "geectl",

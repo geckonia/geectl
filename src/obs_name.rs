@@ -2,7 +2,7 @@
 /// (`home:<user>`, including branch subprojects like
 /// `home:<user>:branches:<project>`). Cleanup applies to home
 /// projects only: a submit from anywhere else must opt out, or the
-/// accept would delete a package that must keep existing (see #737).
+/// accept would delete a package that must keep existing.
 /// A top-level `branches:` project is not a home project — it is no
 /// user's namespace — so cleanup from one is refused too.
 pub fn is_home_project(project: &str) -> bool {
