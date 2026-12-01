@@ -2484,15 +2484,19 @@ impl<'a> SrFiling<'a> {
     /// comparison semantics ([`rpmvercmp`]), not string comparison:
     /// `1.0.1-rc.1` files over `1.0.1` (a further segment is newer
     /// to rpm), while `1.0~rc1` refuses under `1.0` (a tilde sorts
-    /// before the release). A target package that does not exist
-    /// yet has no version to compare against, so a first submission
-    /// proceeds. An unreadable version on either side — no spec, no
-    /// `Version:`, or a macro in the version — refuses fail-closed
-    /// with the side named, rather than filing blind. The reads go
-    /// through the route the credentials allow, so a hidden package
-    /// reads when credentials are held; without them a hidden
-    /// package reads as absent, and only the target side treats
-    /// that as "no version yet" — the source side refuses.
+    /// before the release). A source with no filed Version — no
+    /// source package, or a source carrying no spec file — has
+    /// nothing to compare, so the guard is skipped and filing
+    /// proceeds; a target package that does not exist yet likewise
+    /// has no version to compare against, so a first submission
+    /// proceeds. A spec that exists without a readable `Version:`
+    /// — missing, or a macro in the version — refuses fail-closed
+    /// with the side named, rather than filing blind, and a present
+    /// target carrying no spec file refuses the same way. The reads
+    /// go through the route the credentials allow, so a hidden
+    /// package reads when credentials are held; without them a
+    /// hidden package reads as absent, which is a side with no
+    /// version to compare.
     ///
     /// The check runs on the live path only, after the dry-run
     /// branch (see `file_with_supersede`): it reads both specs
@@ -2514,21 +2518,17 @@ impl<'a> SrFiling<'a> {
                     ),
                 ));
             }
-            SpecVersion::NoSpec => {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to submit {source} to {target}: cannot read the Version of the source package {source} (the package carries no spec file)"
-                    ),
+            SpecVersion::NoSpec | SpecVersion::Absent => {
+                // No filed Version to compare: a spec-less source
+                // carries none, and an absent source is not readable
+                // at all. With no filed version there is nothing to
+                // compare, so the guard is skipped and filing
+                // proceeds — the same "no version yet" the target
+                // side already treats as proceeding.
+                self.debug.emit(&format!(
+                    "decision: {source} carries no filed Version, so there is no version to compare against; filing"
                 ));
-            }
-            SpecVersion::Absent => {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to submit {source} to {target}: cannot read the Version of the source package {source} (the package does not exist or is not readable)"
-                    ),
-                ));
+                return Ok(());
             }
         };
         if filed.contains('%') {
@@ -4095,6 +4095,32 @@ mod tests {
     }
 
     #[test]
+    fn file_live_refuses_when_the_source_version_is_empty() {
+        // The source spec carries an empty `Version:`: nothing
+        // parses out of it, so the filing refuses fail-closed
+        // instead of filing blind, before reading the target at
+        // all.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+            "Name: foo\nVersion: \nRelease: 1\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the source package home:scarabeus_iv/foo (its spec carries no Version:)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_live_refuses_when_the_target_version_is_missing() {
         // The target spec carries no Version: the filing refuses
         // fail-closed instead of filing blind.
@@ -4231,10 +4257,17 @@ mod tests {
     }
 
     #[test]
-    fn file_live_refuses_when_the_source_package_is_absent() {
+    fn file_live_files_when_the_source_package_is_absent() {
         // The source package does not exist for this caller: the
         // spec read 404s and the expanded listing 404s too, so
-        // the filing refuses instead of filing blind.
+        // there is no filed Version to compare and the guard is
+        // skipped — the filing proceeds, the same "no version yet"
+        // the target side already treats as proceeding.
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
@@ -4243,21 +4276,26 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
                 ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
-        let err = filing.file(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains(
-                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the source package home:scarabeus_iv/foo (the package does not exist or is not readable)"
-            ),
-            "{}",
-            err.context
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
         );
-        assert_eq!(http.get_calls().len(), 2);
-        assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -4283,10 +4321,15 @@ mod tests {
     }
 
     #[test]
-    fn file_live_refuses_when_the_source_package_carries_no_spec() {
+    fn file_live_files_when_the_source_package_carries_no_spec() {
         // The source package exists but carries no spec file at
-        // all: the refusal says so, rather than asserting a spec
-        // exists without a `Version:`.
+        // all: there is no filed Version to compare, so the guard
+        // is skipped and the filing proceeds.
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
@@ -4295,21 +4338,26 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
                 "<directory name=\"home:scarabeus_iv/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
-        let err = filing.file(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains(
-                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the source package home:scarabeus_iv/foo (the package carries no spec file)"
-            ),
-            "{}",
-            err.context
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
         );
-        assert_eq!(http.get_calls().len(), 2);
-        assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -4486,6 +4534,48 @@ mod tests {
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry.plan().iter().any(|line| line
+                == "[dry-run] would: file submit request for foo to devel:languages:python"),
+            "plan: {:?}",
+            dry.plan()
+        );
+    }
+
+    #[test]
+    fn refile_dry_run_still_prints_would_file_for_a_downgrade() {
+        // The version guard runs live-only, on the refile path
+        // too: a dry-run plan reads nothing, so it still prints
+        // "would file" for a filing the live path would refuse as
+        // a downgrade.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(filing.refile(&payload(), "1397357").unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry.plan().iter().any(|line| line
+                == "[dry-run] would: file submit request for foo to devel:languages:python"),
+            "plan: {:?}",
+            dry.plan()
+        );
+    }
+
+    #[test]
+    fn file_forward_dry_run_still_prints_would_file_for_a_downgrade() {
+        // The version guard runs live-only, on the forward path
+        // too: a dry-run plan reads nothing, so it still prints
+        // "would file" for a filing the live path would refuse as
+        // a downgrade.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
         assert!(

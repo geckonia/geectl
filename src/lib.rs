@@ -96,7 +96,7 @@ pub mod periodic;
 pub mod person;
 pub mod pull_request;
 pub mod rpm;
-pub mod rpmvercmp;
+pub(crate) mod rpmvercmp;
 pub mod url;
 pub mod working_copy;
 

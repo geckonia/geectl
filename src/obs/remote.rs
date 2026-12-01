@@ -441,7 +441,9 @@ pub(crate) enum SpecVersion {
     /// merely hidden — with credentials the authenticated read
     /// 404s only on a genuinely absent package, and without them
     /// a hidden package reads as absent, the same fail-open the
-    /// forward check's tree read uses.
+    /// forward check's tree read uses. The downgrade guard treats
+    /// that absence the same way: no version to compare against,
+    /// so filing proceeds.
     Absent,
     /// The package exists but carries no spec file at all, so
     /// there is no `Version:` to read — distinct from a spec
