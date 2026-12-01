@@ -633,12 +633,23 @@ fn render_config_init_text(payload: &serde_json::Value) -> String {
 }
 
 /// The `config import-oscrc` payload: the oscrc sections found
-/// (apiurl + username, never a password), the selected section, the
-/// alias and URL written (or planned), and the env lines to set. The
+/// (apiurl + username, never a password), the imports (one per
+/// section carrying a username — every such section when no
+/// `--apiurl` is passed, just the picked one otherwise), and the env
+/// lines to set per import. A single import keeps the 0.3.0 scalar
+/// fields (`alias`, `apiurl`, `username`, `username_var`,
+/// `password_var`, `set_username`, `outcome`), mirroring
+/// `imports[0]`; a multi-import reports only `imports`. The
 /// username is reported because it is not a secret (`config show`
 /// reports usernames too); the password is never stored, never
 /// printed, and never read into a value — only its variable name is
 /// reported.
+///
+/// Every import is planned before anything is written: the alias
+/// for each section is derived, duplicates within the run (one alias
+/// or one URL named twice) fail the run, and each import is checked
+/// against the config file — so a conflict aborts before the first
+/// write lands.
 fn config_import_oscrc_payload(
     oscrc: Option<&Path>,
     apiurl: Option<&str>,
@@ -648,7 +659,7 @@ fn config_import_oscrc_payload(
 ) -> Result<serde_json::Value, GeectlError> {
     let oscrc_path = match oscrc {
         Some(path) => path.to_path_buf(),
-        None => oscrc::default_oscrc_path()?,
+        None => oscrc::locate_oscrc_path()?,
     };
     let text = oscrc::read_oscrc(&oscrc_path)?;
     let sections = oscrc::parse_oscrc(&text, &oscrc_path)?;
@@ -657,7 +668,7 @@ fn config_import_oscrc_payload(
         .filter(|s| s.username.is_some())
         .cloned()
         .collect();
-    let selected = match apiurl {
+    let selected: Vec<oscrc::OscrcSection> = match apiurl {
         Some(wanted) => {
             let found = sections
                 .iter()
@@ -682,12 +693,11 @@ fn config_import_oscrc_payload(
                         ),
                     ));
                 }
-                Some(section) => section.clone(),
+                Some(section) => vec![section.clone()],
             }
         }
-        None => match importable.as_slice() {
-            [only] => only.clone(),
-            [] => {
+        None => {
+            if importable.is_empty() {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
                     format!(
@@ -696,37 +706,83 @@ fn config_import_oscrc_payload(
                     ),
                 ));
             }
-            _ => {
+            importable
+        }
+    };
+    // `--alias` names one instance: it only applies to a single
+    // import. A multi-import derives each alias from the section.
+    if selected.len() > 1 && alias.is_some() {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{}: --alias names one instance; pass --apiurl to import one section with --alias, or drop --alias to import every section",
+                oscrc_path.display()
+            ),
+        ));
+    }
+    // The selection guarantees a username: every path above returns
+    // importable sections or errors.
+    let config_path = config::config_path()?;
+    let mut planned: Vec<(String, String, String, config::AddInstance)> = Vec::new();
+    for section in &selected {
+        let username = section.username.clone().unwrap_or_default();
+        let section_alias = match alias {
+            Some(alias) => alias.to_string(),
+            None => match &section.aliases {
+                Some(named) => named.clone(),
+                None => config::alias_from_url(&section.apiurl)?,
+            },
+        };
+        for (other_alias, other_url, _, _) in &planned {
+            if other_alias.eq_ignore_ascii_case(&section_alias) {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
                     format!(
-                        "{}: more than one oscrc section carries a username; pass --apiurl to pick one: {}",
+                        "{}: oscrc sections {other_url} and {} both derive the alias {section_alias:?}; pass --apiurl to import one with --alias",
                         oscrc_path.display(),
-                        list_apiurls(&importable),
+                        section.apiurl
                     ),
                 ));
             }
-        },
-    };
-    // The selection guarantees a username: every path above returns
-    // an importable section or errors.
-    let username = selected.username.clone().unwrap_or_default();
-    let alias = match alias {
-        Some(alias) => alias.to_string(),
-        None => config::alias_from_url(&selected.apiurl)?,
-    };
-    let (username_var, password_var, _, _, _) = obs_alias_vars(&alias);
-    let config_path = config::config_path()?;
-    let outcome = if live {
-        config::add_instance(&config_path, &alias, &selected.apiurl, force)?
-    } else {
-        config::check_add_instance(&config_path, &alias, &selected.apiurl, force)?
-    };
-    let outcome_str = match outcome {
-        config::AddInstance::Added => "added",
-        config::AddInstance::Replaced => "replaced",
-        config::AddInstance::AlreadyPresent => "already_present",
-    };
+            if same_api_url(other_url, &section.apiurl).unwrap_or(false) {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{}: oscrc sections {other_url} and {} name the same instance; pass --apiurl to import one",
+                        oscrc_path.display(),
+                        section.apiurl
+                    ),
+                ));
+            }
+        }
+        let outcome =
+            config::check_add_instance(&config_path, &section_alias, &section.apiurl, force)?;
+        planned.push((section_alias, section.apiurl.clone(), username, outcome));
+    }
+    let mut imports_json = Vec::new();
+    for (section_alias, apiurl, username, planned_outcome) in &planned {
+        let outcome = if live {
+            config::add_instance(config_path.as_path(), section_alias, apiurl, force)?
+        } else {
+            *planned_outcome
+        };
+        let outcome_str = match outcome {
+            config::AddInstance::Added => "added",
+            config::AddInstance::Replaced => "replaced",
+            config::AddInstance::AlreadyPresent => "already_present",
+        };
+        let (username_var, password_var, _, _, _) = obs_alias_vars(section_alias);
+        imports_json.push(json!({
+            "alias": section_alias,
+            "apiurl": apiurl,
+            "username": username,
+            "username_var": username_var,
+            "password_var": password_var,
+            "set_username": format!("{username_var}={username}"),
+            "outcome": outcome_str,
+            "written": live && outcome != config::AddInstance::AlreadyPresent,
+        }));
+    }
     let mut sections_json = Vec::new();
     for section in &sections {
         sections_json.push(json!({
@@ -734,20 +790,42 @@ fn config_import_oscrc_payload(
             "username": section.username,
         }));
     }
-    Ok(json!({
+    let written = imports_json
+        .iter()
+        .any(|import| import["written"].as_bool().unwrap_or(false));
+    let mut payload = json!({
         "config_file": config_path.to_string_lossy(),
         "oscrc_file": oscrc_path.to_string_lossy(),
         "live": live,
-        "written": live && outcome != config::AddInstance::AlreadyPresent,
-        "outcome": outcome_str,
-        "alias": alias,
-        "apiurl": selected.apiurl,
-        "username": username,
-        "username_var": username_var,
-        "password_var": password_var,
-        "set_username": format!("{username_var}={username}"),
+        "written": written,
+        "imports": imports_json,
         "sections": sections_json,
-    }))
+    });
+    // A single import keeps the 0.3.0 scalar fields, mirroring
+    // `imports[0]`; a multi-import reports only `imports`.
+    if let Some(only) = payload["imports"].as_array().and_then(|imports| {
+        if imports.len() == 1 {
+            imports.first()
+        } else {
+            None
+        }
+    }) {
+        let only = only.clone();
+        if let Some(object) = payload.as_object_mut() {
+            for key in [
+                "alias",
+                "apiurl",
+                "username",
+                "username_var",
+                "password_var",
+                "set_username",
+                "outcome",
+            ] {
+                object.insert(key.to_string(), only[key].clone());
+            }
+        }
+    }
+    Ok(payload)
 }
 
 /// The apiurls of oscrc sections, comma-separated, for error
@@ -777,37 +855,39 @@ fn render_config_import_oscrc_text(payload: &serde_json::Value) -> String {
                 .join(", ")
         })
         .unwrap_or_default();
-    let outcome = payload["outcome"].as_str().unwrap_or("");
     let live = payload["live"].as_bool().unwrap_or(false);
-    let action = match (live, outcome) {
-        (true, "added") => "added".to_string(),
-        (true, "replaced") => "replaced".to_string(),
-        (true, "already_present") => "already present".to_string(),
-        (false, "added") => "would add (dry run; pass --live to write)".to_string(),
-        (false, "replaced") => "would replace (dry run; pass --live to write)".to_string(),
-        (false, "already_present") => "already present".to_string(),
-        _ => outcome.to_string(),
-    };
-    [
+    let mut lines = vec![
         format!("oscrc: {}", payload["oscrc_file"].as_str().unwrap_or("")),
         format!("found: {sections}"),
-        format!(
+    ];
+    for import in payload["imports"].as_array().cloned().unwrap_or_default() {
+        let outcome = import["outcome"].as_str().unwrap_or("");
+        let action = match (live, outcome) {
+            (true, "added") => "added".to_string(),
+            (true, "replaced") => "replaced".to_string(),
+            (true, "already_present") => "already present".to_string(),
+            (false, "added") => "would add (dry run; pass --live to write)".to_string(),
+            (false, "replaced") => "would replace (dry run; pass --live to write)".to_string(),
+            (false, "already_present") => "already present".to_string(),
+            _ => outcome.to_string(),
+        };
+        lines.push(format!(
             "import: {} -> {} (username {}), {action} in {}",
-            payload["alias"].as_str().unwrap_or(""),
-            payload["apiurl"].as_str().unwrap_or(""),
-            payload["username"].as_str().unwrap_or(""),
+            import["alias"].as_str().unwrap_or(""),
+            import["apiurl"].as_str().unwrap_or(""),
+            import["username"].as_str().unwrap_or(""),
             payload["config_file"].as_str().unwrap_or("")
-        ),
-        format!(
+        ));
+        lines.push(format!(
             "set: export {}",
-            payload["set_username"].as_str().unwrap_or("")
-        ),
-        format!(
+            import["set_username"].as_str().unwrap_or("")
+        ));
+        lines.push(format!(
             "set: export {}=... (set this yourself; geectl never stores the password)",
-            payload["password_var"].as_str().unwrap_or("")
-        ),
-    ]
-    .join("\n")
+            import["password_var"].as_str().unwrap_or("")
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Write a payload to stdout, terminated with a trailing newline
@@ -1535,5 +1615,233 @@ remediation: record the devel project first: geectl request file-change-devel"
         );
         assert_eq!(argv[0], "geectl");
         assert!(argv[1].contains('\u{FFFD}'), "argv[1]: {:?}", argv[1]);
+    }
+
+    /// Serializes the import tests that point `HOME` /
+    /// `XDG_CONFIG_HOME` at fake homes: the variables are
+    /// process-global, so a guard drop in one test would change
+    /// what another test's config lookup reads mid-call.
+    static IMPORT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A scratch directory under the system temp dir, removed on
+    /// drop. The counter keeps parallel tests in one process apart.
+    struct ImportTempDir(std::path::PathBuf);
+
+    impl ImportTempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "geectl-import-oscrc-{tag}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            ImportTempDir(dir)
+        }
+    }
+
+    impl Drop for ImportTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An environment variable restored (or removed) on drop:
+    /// process-wide variables must not leak into later tests. The
+    /// library's helper is `pub(crate)` to the library, so the
+    /// binary carries its own copy.
+    struct RestoreVar(&'static str, Option<std::ffi::OsString>);
+
+    impl RestoreVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(name);
+            std::env::set_var(name, value);
+            RestoreVar(name, old)
+        }
+    }
+
+    impl Drop for RestoreVar {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(old) => std::env::set_var(self.0, old),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// Point the config lookup at a fake home: `XDG_CONFIG_HOME`
+    /// at the temp dir, `HOME` at a temp home with no config, so
+    /// the import reads and writes only the scratch config.
+    fn guard_import_config(dir: &ImportTempDir) -> (RestoreVar, RestoreVar) {
+        let home = dir.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        (
+            RestoreVar::set("XDG_CONFIG_HOME", dir.0.to_str().unwrap()),
+            RestoreVar::set("HOME", home.to_str().unwrap()),
+        )
+    }
+
+    const IMPORT_TWO_SECTIONS: &str = "\
+[general]
+apiurl = https://api.opensuse.org
+
+[https://api.opensuse.org]
+user = fakeuser@example.com
+pass = fake-password-7XQ2
+aliases = opensuse
+
+[https://api.suse.de]
+user = otheruser
+pass = fake-password-9ZQ4
+";
+
+    fn write_import_oscrc(dir: &ImportTempDir, text: &str) -> std::path::PathBuf {
+        let path = dir.0.join("oscrc");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_imports_every_section() {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("multi");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
+        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap();
+        let imports = payload["imports"].as_array().unwrap();
+        assert_eq!(imports.len(), 2);
+        assert_eq!(imports[0]["alias"], "opensuse");
+        assert_eq!(imports[0]["apiurl"], "https://api.opensuse.org");
+        assert_eq!(imports[0]["username"], "fakeuser@example.com");
+        assert_eq!(imports[0]["outcome"], "added");
+        assert_eq!(imports[0]["username_var"], "GEECTL_OBS_USERNAME_OPENSUSE");
+        assert_eq!(imports[0]["password_var"], "GEECTL_OBS_PASSWORD_OPENSUSE");
+        assert_eq!(imports[1]["alias"], "api_suse_de");
+        assert_eq!(imports[1]["apiurl"], "https://api.suse.de");
+        assert_eq!(imports[1]["username"], "otheruser");
+        // A multi-import reports only `imports`: no scalar mirrors.
+        assert!(payload["alias"].is_null(), "{payload}");
+        assert!(payload["outcome"].is_null(), "{payload}");
+        assert!(!payload["written"].as_bool().unwrap());
+        // The password is never in the payload.
+        assert!(
+            !payload.to_string().contains("fake-password-7XQ2"),
+            "{payload}"
+        );
+        assert!(
+            !payload.to_string().contains("fake-password-9ZQ4"),
+            "{payload}"
+        );
+        let text = render_config_import_oscrc_text(&payload);
+        assert!(text.contains("import: opensuse -> https://api.opensuse.org (username fakeuser@example.com), would add (dry run; pass --live to write)"), "{text}");
+        assert!(text.contains("import: api_suse_de -> https://api.suse.de (username otheruser), would add (dry run; pass --live to write)"), "{text}");
+        assert!(
+            text.contains("set: export GEECTL_OBS_USERNAME_OPENSUSE=fakeuser@example.com"),
+            "{text}"
+        );
+        assert!(
+            text.contains("set: export GEECTL_OBS_USERNAME_API_SUSE_DE=otheruser"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_single_import_keeps_scalar_fields() {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("single");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(
+            &dir,
+            "[https://api.opensuse.org]\nuser = fakeuser@example.com\npass = fake-password-7XQ2\n",
+        );
+        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap();
+        assert_eq!(payload["imports"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["alias"], "api_opensuse_org");
+        assert_eq!(payload["apiurl"], "https://api.opensuse.org");
+        assert_eq!(payload["username"], "fakeuser@example.com");
+        assert_eq!(payload["outcome"], "added");
+        let text = render_config_import_oscrc_text(&payload);
+        assert!(text.contains("import: api_opensuse_org -> https://api.opensuse.org (username fakeuser@example.com), would add (dry run; pass --live to write)"), "{text}");
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_apiurl_picks_one() {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("apiurl");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
+        let payload = config_import_oscrc_payload(
+            Some(&oscrc),
+            Some("https://api.suse.de"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let imports = payload["imports"].as_array().unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0]["alias"], "api_suse_de");
+        assert_eq!(imports[0]["apiurl"], "https://api.suse.de");
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_alias_with_many_sections_is_an_error() {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("alias-many");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
+        let err = config_import_oscrc_payload(Some(&oscrc), None, Some("both"), false, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("--alias"), "{}", err.context);
+        assert!(err.context.contains("--apiurl"), "{}", err.context);
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_live_writes_every_instance() {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("live");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(&dir, IMPORT_TWO_SECTIONS);
+        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, true).unwrap();
+        assert!(payload["written"].as_bool().unwrap());
+        assert_eq!(payload["imports"][0]["outcome"], "added");
+        assert_eq!(payload["imports"][1]["outcome"], "added");
+        let config_text =
+            std::fs::read_to_string(dir.0.join("geectl").join("config.toml")).unwrap();
+        assert!(
+            config_text.contains("opensuse = \"https://api.opensuse.org\""),
+            "{config_text}"
+        );
+        assert!(
+            config_text.contains("api_suse_de = \"https://api.suse.de\""),
+            "{config_text}"
+        );
+        // A second live run finds both already present.
+        let payload = config_import_oscrc_payload(Some(&oscrc), None, None, false, true).unwrap();
+        assert!(!payload["written"].as_bool().unwrap());
+        assert_eq!(payload["imports"][0]["outcome"], "already_present");
+        assert_eq!(payload["imports"][1]["outcome"], "already_present");
+    }
+
+    #[test]
+    fn config_import_oscrc_payload_duplicate_derived_alias_fails_before_writing() {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("dup-alias");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(
+            &dir,
+            "[https://api.opensuse.org]\nuser = fakeuser\n\n[https://api.opensuse.org:443]\nuser = otheruser\n",
+        );
+        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("both derive the alias"),
+            "{}",
+            err.context
+        );
+        // Nothing was written: the plan failed before the first write.
+        assert!(!dir.0.join("geectl").join("config.toml").exists());
     }
 }

@@ -24,6 +24,11 @@ pub const MAX_OSCRC_BYTES: usize = 64 * 1024;
 /// One apiurl section of an oscrc file: the instance URL and the
 /// username for it, when the section carries one. There is no password
 /// field by design: the parser drops `pass` values on sight.
+///
+/// `aliases` is the section's first `aliases` alias, when it names
+/// one: osc's host option, a space-separated list (`aliases = foo,
+/// bar` in the template spelling) naming the instance. The import
+/// uses it as the geectl alias, falling back to the apiurl host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OscrcSection {
     /// The instance API URL: the section name, or the `apiurl` key of
@@ -31,6 +36,9 @@ pub struct OscrcSection {
     pub apiurl: String,
     /// The `user` key of the section, when present and non-empty.
     pub username: Option<String>,
+    /// The first alias of the section's `aliases` key, when present
+    /// and non-empty.
+    pub aliases: Option<String>,
 }
 
 /// The default oscrc path: `$XDG_CONFIG_HOME/osc/oscrc` when set,
@@ -49,6 +57,52 @@ pub fn default_oscrc_path() -> Result<PathBuf, GeectlError> {
             env.get("USERPROFILE").map(String::as_str),
         ),
     )
+}
+
+/// The legacy oscrc path, `~/.oscrc` — osc's older location, still
+/// read by osc. `None` when no home is known.
+fn legacy_oscrc_path() -> Result<Option<PathBuf>, GeectlError> {
+    let env = snapshot_env(&[
+        "HOME",
+        #[cfg(windows)]
+        "USERPROFILE",
+    ])?;
+    Ok(home_dir(
+        env.get("HOME").map(String::as_str),
+        env.get("USERPROFILE").map(String::as_str),
+    )
+    .map(|home| PathBuf::from(home).join(".oscrc")))
+}
+
+/// The oscrc to read when no `--oscrc` is passed: the default path
+/// when it exists, else the legacy `~/.oscrc` when that exists. When
+/// neither exists the error names both paths and the `--oscrc`
+/// option, so the run does not just report the default as missing.
+pub fn locate_oscrc_path() -> Result<PathBuf, GeectlError> {
+    let default = default_oscrc_path()?;
+    if default.exists() {
+        return Ok(default);
+    }
+    if let Some(legacy) = legacy_oscrc_path()? {
+        if legacy.exists() {
+            return Ok(legacy);
+        }
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "{}: no oscrc file found (also looked for {}); pass --oscrc to name the file",
+                default.display(),
+                legacy.display()
+            ),
+        ));
+    }
+    Err(GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "{}: no oscrc file found; pass --oscrc to name the file",
+            default.display()
+        ),
+    ))
 }
 
 /// Pure path resolution, for tests: the XDG path wins when set and
@@ -134,7 +188,10 @@ pub fn read_oscrc(path: &Path) -> Result<String, GeectlError> {
 /// section named by an `http(s)` URL contributes itself, and any
 /// other section is ignored (it names no instance). A section's
 /// username is its `user` key, when present and non-empty; the
-/// `pass` value is dropped on sight and never retained.
+/// `pass` value is dropped on sight and never retained. A section's
+/// alias is the first token of its `aliases` key (a host option —
+/// a `[general]` entry is ignored); without one the import derives
+/// the alias from the apiurl host.
 ///
 /// A malformed line, a key before the first section, or a duplicate
 /// section fails closed with the line number only — never the line
@@ -233,16 +290,34 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
                 .map(|(_, value)| value.trim().to_string())
                 .filter(|value| !value.is_empty())
             {
-                merge_section(&mut merged, apiurl, username);
+                // `aliases` is a host option: a `[general]` entry
+                // names no instance, so it is ignored here.
+                merge_section(&mut merged, apiurl, username, None);
             }
             continue;
         }
         if name.starts_with("http://") || name.starts_with("https://") {
-            merge_section(&mut merged, name, username);
+            let aliases = keys
+                .iter()
+                .find(|(key, _)| key == "aliases")
+                .and_then(|(_, value)| first_alias(value));
+            merge_section(&mut merged, name, username, aliases);
         }
         // Any other section names no instance; ignored.
     }
     Ok(merged)
+}
+
+/// The first alias of an oscrc `aliases` value: osc spells the list
+/// space-separated, the shipped template comma-separated, so both
+/// separators split — the first token wins, and an empty or
+/// separator-only value names none.
+fn first_alias(value: &str) -> Option<String> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .find(|token| !token.is_empty())
+        .map(str::to_string)
 }
 
 /// Strip an inline comment: a `#` or `;` at the start, or preceded by
@@ -262,16 +337,29 @@ fn strip_inline_comment(line: &str) -> &str {
 }
 
 /// Merge one parsed section into the result by apiurl: a second
-/// section for the same URL fills in a missing username only — the
-/// first username wins, so the order is deterministic.
-fn merge_section(merged: &mut Vec<OscrcSection>, apiurl: String, username: Option<String>) {
+/// section for the same URL fills in a missing username or alias
+/// only — the first username and the first alias win, so the order
+/// is deterministic.
+fn merge_section(
+    merged: &mut Vec<OscrcSection>,
+    apiurl: String,
+    username: Option<String>,
+    aliases: Option<String>,
+) {
     if let Some(existing) = merged.iter_mut().find(|s| s.apiurl == apiurl) {
         if existing.username.is_none() {
             existing.username = username;
         }
+        if existing.aliases.is_none() {
+            existing.aliases = aliases;
+        }
         return;
     }
-    merged.push(OscrcSection { apiurl, username });
+    merged.push(OscrcSection {
+        apiurl,
+        username,
+        aliases,
+    });
 }
 
 /// A malformed oscrc line: the path and line number only, never the
@@ -313,10 +401,12 @@ pass = fake-password-9ZQ4
                 OscrcSection {
                     apiurl: "https://api.opensuse.org".to_string(),
                     username: Some("fakeuser@example.com".to_string()),
+                    aliases: None,
                 },
                 OscrcSection {
                     apiurl: "https://obs.example.com".to_string(),
                     username: Some("otheruser".to_string()),
+                    aliases: None,
                 },
             ]
         );
@@ -342,6 +432,7 @@ pass = fake-password-9ZQ4
             vec![OscrcSection {
                 apiurl: "https://api.opensuse.org".to_string(),
                 username: None,
+                aliases: None,
             }]
         );
     }
@@ -358,6 +449,7 @@ pass = fake-password-9ZQ4
             vec![OscrcSection {
                 apiurl: "https://api.opensuse.org".to_string(),
                 username: Some("fakeuser@example.com".to_string()),
+                aliases: None,
             }]
         );
     }
@@ -376,6 +468,7 @@ pass = fake-password-9ZQ4
             vec![OscrcSection {
                 apiurl: "https://api.opensuse.org".to_string(),
                 username: Some("fakeuser@example.com".to_string()),
+                aliases: None,
             }]
         );
     }
@@ -447,6 +540,7 @@ pass = fake-password-9ZQ4
             vec![OscrcSection {
                 apiurl: "https://api.opensuse.org".to_string(),
                 username: Some("fakeuser".to_string()),
+                aliases: None,
             }]
         );
     }
@@ -494,5 +588,117 @@ pass = fake-password-9ZQ4
                 .join("oscrc")
         );
         assert!(resolve_oscrc_path(None, None).is_err());
+    }
+
+    #[test]
+    fn parse_aliases_takes_the_first_token() {
+        // Space-separated (the man page spelling) and
+        // comma-separated (the shipped template spelling) both
+        // split; the first token wins.
+        for value in ["opensuse suse", "opensuse, suse", "  opensuse  "] {
+            let text = format!(
+                "[https://api.opensuse.org]\nuser = fakeuser\npass = fake-password-7XQ2\naliases = {value}\n"
+            );
+            let sections = parse_oscrc(&text, &oscrc_path()).unwrap();
+            assert_eq!(
+                sections,
+                vec![OscrcSection {
+                    apiurl: "https://api.opensuse.org".to_string(),
+                    username: Some("fakeuser".to_string()),
+                    aliases: Some("opensuse".to_string()),
+                }],
+                "aliases = {value:?}"
+            );
+        }
+        let sections = parse_oscrc(
+            "[https://api.opensuse.org]\nuser = fakeuser\naliases = , ;\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(sections[0].aliases, None);
+    }
+
+    #[test]
+    fn parse_aliases_ignored_in_general() {
+        // `aliases` is a host option: a `[general]` entry names no
+        // instance, so it never becomes the merged section's alias.
+        let sections = parse_oscrc(
+            "[general]\napiurl = https://api.opensuse.org\naliases = general-alias\nuser = fakeuser\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(sections[0].aliases, None);
+    }
+
+    #[test]
+    fn parse_general_and_section_merge_keeps_section_alias() {
+        // The general section names the URL; the URL-named section
+        // carries the username and the alias. One merged entry.
+        let sections = parse_oscrc(
+            "[general]\napiurl = https://api.opensuse.org\n\n[https://api.opensuse.org]\nuser = fakeuser@example.com\naliases = opensuse\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            sections,
+            vec![OscrcSection {
+                apiurl: "https://api.opensuse.org".to_string(),
+                username: Some("fakeuser@example.com".to_string()),
+                aliases: Some("opensuse".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn locate_oscrc_path_prefers_the_default() {
+        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = TestTempDir::new("default");
+        let xdg = home.0.join("xdg");
+        let default = xdg.join("osc").join("oscrc");
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(&default, "[general]\n").unwrap();
+        std::fs::write(home.0.join(".oscrc"), "[general]\n").unwrap();
+        let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
+        let _xdg = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+        assert_eq!(locate_oscrc_path().unwrap(), default);
+    }
+
+    #[test]
+    fn locate_oscrc_path_falls_back_to_the_legacy_file() {
+        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = TestTempDir::new("legacy");
+        let legacy = home.0.join(".oscrc");
+        std::fs::write(&legacy, "[general]\n").unwrap();
+        let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
+        let _xdg = RestoreVar::remove("XDG_CONFIG_HOME");
+        assert_eq!(locate_oscrc_path().unwrap(), legacy);
+    }
+
+    #[test]
+    fn locate_oscrc_path_names_both_paths_and_oscrc_when_neither_exists() {
+        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = TestTempDir::new("neither");
+        let xdg = home.0.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
+        let _xdg = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+        let err = locate_oscrc_path().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("--oscrc"), "{}", err.context);
+        assert!(
+            err.context
+                .contains(&xdg.join("osc").join("oscrc").to_string_lossy().into_owned()),
+            "error names the default path: {}",
+            err.context
+        );
+        assert!(
+            err.context
+                .contains(&home.0.join(".oscrc").to_string_lossy().into_owned()),
+            "error names the legacy path: {}",
+            err.context
+        );
     }
 }

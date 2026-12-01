@@ -14747,7 +14747,9 @@ fn config_import_oscrc_live_writes_instance() {
 }
 
 #[test]
-fn config_import_oscrc_two_sections_requires_apiurl() {
+fn config_import_oscrc_two_sections_imports_both() {
+    // Every section carrying a username is imported in one run:
+    // no --apiurl needed. A dry run plans both and writes nothing.
     let dir = TempDir::new();
     let oscrc = write_oscrc(&dir, OSRC_TWO);
     let out = geectl_isolated(&dir)
@@ -14755,13 +14757,83 @@ fn config_import_oscrc_two_sections_requires_apiurl() {
         .arg(&oscrc)
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--apiurl"), "{stderr}");
-    assert!(stderr.contains("https://api.opensuse.org"), "{stderr}");
-    assert!(stderr.contains("https://obs.example.com"), "{stderr}");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["live"], false);
+    assert_eq!(value["written"], false);
+    let imports = value["imports"].as_array().unwrap();
+    assert_eq!(imports.len(), 2);
+    assert_eq!(imports[0]["alias"], "api_opensuse_org");
+    assert_eq!(imports[0]["apiurl"], "https://api.opensuse.org");
+    assert_eq!(imports[0]["username"], "fakeuser@example.com");
+    assert_eq!(imports[0]["outcome"], "added");
+    assert_eq!(imports[1]["alias"], "obs_example_com");
+    assert_eq!(imports[1]["apiurl"], "https://obs.example.com");
+    assert_eq!(imports[1]["username"], "otheruser");
+    assert_eq!(imports[1]["outcome"], "added");
+    // A multi-import reports only `imports`: no scalar mirrors.
+    assert!(value["alias"].is_null(), "{value}");
+    assert!(value["outcome"].is_null(), "{value}");
     assert_no_fake_password(&out);
+    // The config file is not created by a dry run.
     assert!(!dir.0.join("geectl").join("config.toml").exists());
+    // The text rendering carries both imports and no password.
+    let out = geectl_isolated(&dir)
+        .args(["config", "import-oscrc", "--format", "text", "--oscrc"])
+        .arg(&oscrc)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("import: api_opensuse_org -> https://api.opensuse.org"),
+        "{text}"
+    );
+    assert!(
+        text.contains("import: obs_example_com -> https://obs.example.com"),
+        "{text}"
+    );
+    assert!(text.contains("would add"), "{text}");
+    assert_no_fake_password(&out);
+}
+
+#[test]
+fn config_import_oscrc_two_sections_live_writes_both() {
+    let dir = TempDir::new();
+    let oscrc = write_oscrc(&dir, OSRC_TWO);
+    let out = geectl_isolated(&dir)
+        .args(["config", "import-oscrc", "--live", "--oscrc"])
+        .arg(&oscrc)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["live"], true);
+    assert_eq!(value["written"], true);
+    assert_eq!(value["imports"][0]["outcome"], "added");
+    assert_eq!(value["imports"][1]["outcome"], "added");
+    assert_no_fake_password(&out);
+    let config_text = fs::read_to_string(dir.0.join("geectl").join("config.toml")).unwrap();
+    assert!(
+        config_text.contains("api_opensuse_org = \"https://api.opensuse.org\""),
+        "{config_text}"
+    );
+    assert!(
+        config_text.contains("obs_example_com = \"https://obs.example.com\""),
+        "{config_text}"
+    );
+    assert!(!config_text.contains("fake-password-7XQ2"), "{config_text}");
+    assert!(!config_text.contains("fake-password-9ZQ4"), "{config_text}");
 }
 
 #[test]

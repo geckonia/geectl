@@ -21,6 +21,37 @@ pub(crate) static OBS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(())
 /// no process state.
 pub(crate) static GITEA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Serializes the tests that point `HOME` / `XDG_CONFIG_HOME`
+/// at a fake home: the variables are process-global, so a guard
+/// drop in one test would change what another test's config
+/// lookup reads mid-call. One lock for every module that flips
+/// these variables — per-module locks would not serialize
+/// against each other.
+pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A scratch directory under the system temp dir, removed on
+/// drop. The counter keeps parallel tests in one process apart.
+pub(crate) struct TestTempDir(pub(crate) std::path::PathBuf);
+
+impl TestTempDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "geectl-test-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TestTempDir(dir)
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// An environment variable restored (or removed) on drop: process-wide variables must not leak into later tests.
 pub(crate) struct RestoreVar(&'static str, Option<std::ffi::OsString>);
 

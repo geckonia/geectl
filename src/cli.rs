@@ -293,10 +293,11 @@ pub enum ConfigCommand {
     /// Write the config template (endpoints only). Refuses if the
     /// file already exists.
     Init,
-    /// Import one instance mapping from an oscrc file (one-time
+    /// Import instance mappings from an oscrc file (one-time
     /// migration). Reads the oscrc file once, on explicit request —
     /// geectl never reads it at runtime — and writes only the alias
-    /// to apiurl mapping into the config `[instances]` table. The
+    /// to apiurl mappings into the config `[instances]` table: every
+    /// section carrying a username, one named instance each. The
     /// password is never stored and never printed: set it with the
     /// printed `GEECTL_OBS_PASSWORD_<ALIAS>` variable yourself. The
     /// username is not written into the config either: it stays in
@@ -305,15 +306,17 @@ pub enum ConfigCommand {
     /// writes the config.
     ImportOscrc {
         /// The oscrc file to read (default
-        /// `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`).
+        /// `$XDG_CONFIG_HOME/osc/oscrc`, else `~/.config/osc/oscrc`,
+        /// else the legacy `~/.oscrc`).
         #[arg(long)]
         oscrc: Option<PathBuf>,
-        /// The apiurl section to import. Required when the file holds
-        /// more than one section with a username; the only such
-        /// section otherwise.
+        /// The apiurl section to import. Without it, every section
+        /// with a username is imported; with it, only that section.
         #[arg(long)]
         apiurl: Option<String>,
-        /// The instance alias to write. Defaults to the apiurl host
+        /// The instance alias to write. Names one instance: only
+        /// with `--apiurl` or a single importable section. Defaults
+        /// to the section's `aliases` entry, else the apiurl host
         /// with non-alphanumerics as `_`.
         #[arg(long)]
         alias: Option<String>,

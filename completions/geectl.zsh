@@ -88,9 +88,9 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (import-oscrc)
 _arguments "${_arguments_options[@]}" : \
-'--oscrc=[The oscrc file to read (default \`\$XDG_CONFIG_HOME/osc/oscrc\`, else \`~/.config/osc/oscrc\`)]:OSCRC:_files' \
-'--apiurl=[The apiurl section to import. Required when the file holds more than one section with a username; the only such section otherwise]:APIURL:_default' \
-'--alias=[The instance alias to write. Defaults to the apiurl host with non-alphanumerics as \`_\`]:ALIAS:_default' \
+'--oscrc=[The oscrc file to read (default \`\$XDG_CONFIG_HOME/osc/oscrc\`, else \`~/.config/osc/oscrc\`, else the legacy \`~/.oscrc\`)]:OSCRC:_files' \
+'--apiurl=[The apiurl section to import. Without it, every section with a username is imported; with it, only that section]:APIURL:_default' \
+'--alias=[The instance alias to write. Names one instance\: only with \`--apiurl\` or a single importable section. Defaults to the section'\''s \`aliases\` entry, else the apiurl host with non-alphanumerics as \`_\`]:ALIAS:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--force[Replace the alias when it already names another URL]' \
@@ -5678,7 +5678,7 @@ _geectl__subcmd__config_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
 'init:Write the config template (endpoints only). Refuses if the file already exists' \
-'import-oscrc:Import one instance mapping from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mapping into the config \`\[instances\]\` table. The password is never stored and never printed\: set it with the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable yourself. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
+'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set it with the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable yourself. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl config commands' commands "$@"
@@ -5688,7 +5688,7 @@ _geectl__subcmd__config__subcmd__help_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
 'init:Write the config template (endpoints only). Refuses if the file already exists' \
-'import-oscrc:Import one instance mapping from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mapping into the config \`\[instances\]\` table. The password is never stored and never printed\: set it with the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable yourself. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
+'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set it with the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable yourself. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl config help commands' commands "$@"
@@ -6292,7 +6292,7 @@ _geectl__subcmd__help__subcmd__config_commands() {
     local commands; commands=(
 'show:Show the effective config\: endpoint URLs with their source, and credential status (never a secret value)' \
 'init:Write the config template (endpoints only). Refuses if the file already exists' \
-'import-oscrc:Import one instance mapping from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mapping into the config \`\[instances\]\` table. The password is never stored and never printed\: set it with the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable yourself. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
+'import-oscrc:Import instance mappings from an oscrc file (one-time migration). Reads the oscrc file once, on explicit request — geectl never reads it at runtime — and writes only the alias to apiurl mappings into the config \`\[instances\]\` table\: every section carrying a username, one named instance each. The password is never stored and never printed\: set it with the printed \`GEECTL_OBS_PASSWORD_<ALIAS>\` variable yourself. The username is not written into the config either\: it stays in the environment as \`GEECTL_OBS_USERNAME_<ALIAS>\`. Dry-run is the default (only the plan is printed); \`--live\` writes the config' \
     )
     _describe -t commands 'geectl help config commands' commands "$@"
 }
