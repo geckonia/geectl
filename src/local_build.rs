@@ -29,7 +29,11 @@
 //!   roots, so two concurrent builds of the same package in
 //!   different roots never write one tar).
 //! - `build-roots/<project>/<package>/<repo>-<arch>[-<flavor>]/` — the
-//!   build root, with a `.geectl-build-root` marker file.
+//!   build root, with a `.geectl-build-root` marker file. A build
+//!   whose derived root is locked by a concurrent build mints a
+//!   per-invocation root next to it,
+//!   `<repo>-<arch>[-<flavor>]-<pid>-<counter>/`, with its own
+//!   sccache store, instead of refusing.
 //!
 //! Eviction is a size cap (default 20 GiB, low-water 80%) enforced at
 //! build start, LRU within class, pkg files first, then sccache
@@ -201,6 +205,8 @@ pub struct BuildRequest {
     pub alternative_project: Option<String>,
     /// A build root of its own, instead of the derived cache-dir
     /// root. Parallel builds of the same package do not share one.
+    /// Without it, a build whose derived root is locked mints a
+    /// per-invocation root instead of refusing.
     pub root: Option<PathBuf>,
     /// Skip the root initialization: start the build
     /// immediately in the existing root. Needs an initialized
@@ -267,6 +273,15 @@ impl BuildRequest {
     /// own project.
     pub fn fetch_project(&self) -> &str {
         self.alternative_project.as_deref().unwrap_or(&self.project)
+    }
+
+    /// Whether a build with this request that found its derived
+    /// root locked allocates a per-invocation root instead of
+    /// refusing: only a normal init build in a derived root — a
+    /// custom `--root` is the caller's named root, and `--no-init`
+    /// needs the derived root's files.
+    fn allocates_on_contention(&self) -> bool {
+        self.root.is_none() && !self.noinit
     }
 }
 
@@ -854,6 +869,13 @@ pub struct RootMarker {
     /// any. An image digest is superseded only once a newer digest
     /// has a successful build behind it.
     pub last_success_digest: Option<String>,
+    /// Whether this root is a per-invocation root minted for one
+    /// parallel build. Such roots never hold the newest-root
+    /// protection slot for their (project, package) — the canonical
+    /// root keeps it — and they evict like any other non-newest
+    /// root once out of the grace period.
+    #[serde(default)]
+    pub invocation: bool,
 }
 
 /// The coordinates a source-derived wipe expects the root's marker
@@ -1344,7 +1366,7 @@ impl<'a> LocalBuild<'a> {
         // store all live under it. It is absolute: the engine runs
         // with its cwd in the source dir, so a relative root would
         // resolve against the source dir.
-        let root = match &req.root {
+        let mut root = match &req.root {
             Some(dir) => std::path::absolute(dir).map_err(|e| {
                 GeectlError::new(
                     ErrorKind::InvalidInput,
@@ -1353,14 +1375,14 @@ impl<'a> LocalBuild<'a> {
             })?,
             None => self.root_path(&req.project, &package, &req.repo, &req.arch, &req.flavor),
         };
-        let log_path = root.join(BUILD_LOG);
-        let root_existed = root.join(ROOT_MARKER).exists();
+        let mut log_path = root.join(BUILD_LOG);
+        let mut root_existed = root.join(ROOT_MARKER).exists();
         // The engine root is the in-container root in the default
         // rootless shape: computed once per build and reused for
         // the plan, the engine argv, and the sync — a fresh
         // in-container root is minted on each call, so the value
         // must not be recomputed.
-        let engine_root = BuildContainer::engine_root(req.privileged, &root);
+        let mut engine_root = BuildContainer::engine_root(req.privileged, &root);
         // A rerun after a failed build in the same root rebuilds
         // from a clean state: the skill's `osc build` rule, enforced
         // here instead of left to the caller. The dry-run plan
@@ -1535,9 +1557,50 @@ impl<'a> LocalBuild<'a> {
                 format!("cannot create build root {}: {e}", root.display()),
             )
         })?;
-        // The lock is held for the whole build: a second invocation
-        // for the same root refuses immediately with BuildInProgress.
-        let _lock = self.acquire_root_lock(&root, &package)?;
+        // The lock is held for the whole build. A second invocation
+        // for the same derived root mints a per-invocation root next
+        // to it and builds there, so parallel builds never share one
+        // root and never fail just because a sibling is running. A
+        // custom `--root` is the caller's named root, and `--no-init`
+        // needs the derived root's files, so both still refuse with
+        // BuildInProgress.
+        let mut allocated_invocation = false;
+        let _lock = match self.acquire_root_lock(&root, &package) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == ErrorKind::BuildInProgress && req.allocates_on_contention() => {
+                let (invocation_root, lock) = self.allocate_invocation_root(&root, &package)?;
+                self.debug.emit(&format!(
+                    "local-build: build root {} is locked; building in per-invocation root {}",
+                    root.display(),
+                    invocation_root.display()
+                ));
+                if req.clean {
+                    // The clean the caller asked for names the
+                    // derived root, which is locked: it is not
+                    // cleaned. The fresh root below is wiped
+                    // instead, so the build itself still runs
+                    // from a clean state — say so, rather than
+                    // letting the clean read as applied.
+                    self.debug.emit(&format!(
+                        "local-build: the clean applies to the fresh per-invocation root {}; the derived root {} was not cleaned",
+                        invocation_root.display(),
+                        root.display()
+                    ));
+                }
+                root = invocation_root;
+                log_path = root.join(BUILD_LOG);
+                // Fresh by construction: allocation wiped any dead
+                // build's files, so nothing of a previous build
+                // survives in this root.
+                root_existed = false;
+                allocated_invocation = true;
+                if req.privileged {
+                    engine_root = root.clone();
+                }
+                lock
+            }
+            Err(e) => return Err(e),
+        };
         if req.clean {
             // Re-check under the lock: the validation-time gate
             // raced the wipe — a marker removed, or files added to
@@ -1547,6 +1610,13 @@ impl<'a> LocalBuild<'a> {
                 check_clean_custom_root(&root)?;
             }
             self.wipe_root_contents(&root)?;
+        }
+        if allocated_invocation {
+            // Mark the fresh root at once: a build dying between
+            // the allocation and the marker below would leave a
+            // root no cleanup path sees. The engine version is
+            // not known yet; the marker below refreshes it.
+            self.ensure_marker(&root, req, &package, &image, &None, true)?;
         }
         // The build container carries the engine: it starts here,
         // installs the `build` package and `git`, and reports its version
@@ -1565,7 +1635,14 @@ impl<'a> LocalBuild<'a> {
             self.debug
                 .emit("local-build: engine reported no version; recording unknown");
         }
-        self.ensure_marker(&root, req, &package, &image, &engine_version)?;
+        self.ensure_marker(
+            &root,
+            req,
+            &package,
+            &image,
+            &engine_version,
+            allocated_invocation,
+        )?;
         // The rootless root is always fresh (a new container per
         // build): only the privileged shape reuses a root.
         let root_reused = root_existed && !req.clean && req.privileged;
@@ -1657,7 +1734,17 @@ impl<'a> LocalBuild<'a> {
                 format!("cannot create sccache store {}: {e}", sccache_dir.display()),
             )
         })?;
-        let sccache_uri = self.sccache_uri_for_req(req, &package, &engine_root);
+        // The store the engine reads: under the engine root for a
+        // custom root, under the cache dir for the derived root —
+        // the cache dir is bind-mounted, so the host path resolves
+        // inside the container. A per-invocation root's store names
+        // the invocation, like the root.
+        let sccache_root = if req.root.is_some() {
+            &engine_root
+        } else {
+            &root
+        };
+        let sccache_uri = self.sccache_uri_for_req(req, &package, sccache_root);
         // The rootless container reads its inputs from the
         // in-container root: the rpmlist and buildconfig the host
         // just wrote are copied in. The privileged container reads
@@ -1669,7 +1756,7 @@ impl<'a> LocalBuild<'a> {
         if !req.privileged {
             container.copy_into(&rpmlist_path, &engine_root.join(RPMLIST), deadline)?;
             container.copy_into(&buildconfig_path, &engine_root.join(BUILDCONFIG), deadline)?;
-            let engine_sccache_dir = self.sccache_dir_for_req(req, &package, &engine_root);
+            let engine_sccache_dir = self.sccache_dir_for_req(req, &package, sccache_root);
             let output = container.exec(
                 &[
                     "mkdir".to_string(),
@@ -1823,11 +1910,33 @@ impl<'a> LocalBuild<'a> {
     /// custom `--root` it lives inside the root, so two builds of
     /// the same package in different roots never share a tar (the
     /// tar is guarded by its root's lock, and different roots hold
-    /// different locks). Otherwise the derived cache-dir store.
+    /// different locks). Otherwise the cache-dir store for the
+    /// actual root: the derived store for the derived root, a
+    /// per-invocation store for a per-invocation root. Any other
+    /// path — the in-container engine root at the engine call
+    /// sites — takes the derived store, as before.
     fn sccache_dir_for_req(&self, req: &BuildRequest, package: &str, root: &Path) -> PathBuf {
         match &req.root {
             Some(_) => root.join("sccache"),
-            None => self.sccache_dir(&req.project, package, &req.repo, &req.arch, &req.flavor),
+            None => {
+                let derived =
+                    self.root_path(&req.project, package, &req.repo, &req.arch, &req.flavor);
+                let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if root == derived
+                    || !is_per_invocation_name(
+                        &Self::root_name(&req.repo, &req.arch, &req.flavor),
+                        name,
+                    )
+                {
+                    self.sccache_dir(&req.project, package, &req.repo, &req.arch, &req.flavor)
+                } else {
+                    self.cache_dir
+                        .join("sccache")
+                        .join(crate::path_encoding::encode_path_segment(&req.project))
+                        .join(crate::path_encoding::encode_path_segment(package))
+                        .join(name)
+                }
+            }
         }
     }
 
@@ -2075,6 +2184,7 @@ impl<'a> LocalBuild<'a> {
         package: &str,
         image: &ImageInfo,
         engine_version: &Option<String>,
+        invocation: bool,
     ) -> Result<RootMarker, GeectlError> {
         let path = root.join(ROOT_MARKER);
         let now = now_unix();
@@ -2096,10 +2206,12 @@ impl<'a> LocalBuild<'a> {
                 created_unix: now,
                 last_build_unix: now,
                 last_success_digest: None,
+                invocation,
             },
         };
         marker.image_digest = image.digest.clone();
         marker.engine_version = engine_version.clone();
+        marker.invocation = invocation;
         marker.last_build_unix = now;
         let text = serde_json::to_string(&marker).map_err(|e| {
             GeectlError::new(
@@ -2586,6 +2698,92 @@ impl<'a> LocalBuild<'a> {
                 }
             }
         }
+    }
+
+    /// Mint a fresh per-invocation build root next to the derived
+    /// root and lock it: `<root-name>-<pid>-<counter>`, so parallel
+    /// builds of the same package never share one root. The name
+    /// cannot collide with a live holder: pids are unique among
+    /// live processes and the counter is monotonic in this process,
+    /// so a collision is only a stale directory from a dead pid —
+    /// and a stale lock is free, so the acquire succeeds. The
+    /// directory may still hold the dead build's files, so anything
+    /// besides the lock file is wiped under the held lock before
+    /// the root is returned. The retries are defense only, bounded,
+    /// and the last error stands.
+    fn allocate_invocation_root(
+        &self,
+        derived: &Path,
+        package: &str,
+    ) -> Result<(PathBuf, BuildLock), GeectlError> {
+        let parent = derived.parent().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "cannot allocate a per-invocation root next to {}; it has no parent",
+                    derived.display()
+                ),
+            )
+        })?;
+        let name = derived
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot allocate a per-invocation root next to {}; it has no file name",
+                        derived.display()
+                    ),
+                )
+            })?;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let n = INVOCATION_ROOT_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let root = parent.join(format!("{name}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&root).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot create build root {}: {e}", root.display()),
+                )
+            })?;
+            match self.acquire_root_lock(&root, package) {
+                Ok(lock) => {
+                    // A name minted in this process is fresh by
+                    // construction, but a dead pid's directory can
+                    // carry the same name: pid reuse — including
+                    // across pid namespaces sharing one cache dir —
+                    // makes `create_dir_all` succeed on the stale
+                    // dir, and its free lock acquires, so the new
+                    // build would inherit a dead build's files.
+                    // Anything besides the lock file created above
+                    // is stale: wipe it under the held lock.
+                    let stale = fs::read_dir(&root).map(|entries| {
+                        entries
+                            .flatten()
+                            .any(|entry| entry.file_name() != ROOT_LOCK)
+                    });
+                    if stale.unwrap_or(false) {
+                        self.debug.emit(&format!(
+                            "local-build: per-invocation root {} holds a dead build's files; wiping",
+                            root.display()
+                        ));
+                        self.wipe_root_contents(&root)?;
+                    }
+                    return Ok((root, lock));
+                }
+                Err(e) if e.kind() == ErrorKind::BuildInProgress => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                "cannot allocate a per-invocation build root".to_string(),
+            )
+        }))
     }
 }
 
@@ -4656,6 +4854,11 @@ const CONTAINER_BUILD_ROOT: &str = "/tmp/geectl-build-root";
 /// The in-container root counter: each rootless build mints a
 /// fresh in-container root, so parallel builds never share one.
 static CONTAINER_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The per-invocation root counter: each build that finds its
+/// derived root locked mints a fresh root below it, so parallel
+/// builds never share one.
+static INVOCATION_ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One patch-in-place hunk for the installed engine scripts: the
 /// anchor line the installed text must carry exactly once, and the
@@ -7418,20 +7621,38 @@ impl<'a> LocalBuild<'a> {
             let mut roots = collect_root_entries(&roots_base, &roots_base, now, &mut protected);
             // The most recent root per (project, package) is
             // protected, whatever its last build's outcome: a failed
-            // root is still the root the next build reuses.
+            // root is still the root the next build reuses. A
+            // per-invocation root never holds that slot: it carries
+            // its package's coordinates and its last build is now,
+            // so it would steal the protection from the warm
+            // canonical store. Invocation roots evict like any other
+            // non-newest root once out of the grace period and
+            // unlocked — that, not a count, is the bound on how
+            // many linger: the grace period plus the next eviction
+            // run. The same-coordinate key would otherwise skew
+            // eviction toward starving the warm store.
             let mut newest: HashMap<(String, String), u64> = HashMap::new();
             for entry in &roots {
+                if entry.invocation {
+                    continue;
+                }
                 let key = (entry.project.clone(), entry.package.clone());
                 let best = newest.entry(key).or_insert(0);
                 *best = (*best).max(entry.last_build_unix);
             }
             for entry in &roots {
+                if entry.invocation {
+                    continue;
+                }
                 let key = (entry.project.clone(), entry.package.clone());
                 if newest.get(&key).copied().unwrap_or(0) == entry.last_build_unix {
                     protected += dir_size(&entry.path);
                 }
             }
             roots.retain(|entry| {
+                if entry.invocation {
+                    return true;
+                }
                 let key = (entry.project.clone(), entry.package.clone());
                 newest.get(&key).copied().unwrap_or(0) != entry.last_build_unix
             });
@@ -10344,6 +10565,7 @@ struct RootEntry {
     last_build_unix: u64,
     project: String,
     package: String,
+    invocation: bool,
 }
 
 /// Whether a build root's lock is held by a running build: a
@@ -10466,7 +10688,9 @@ fn collect_pkg_files(
 /// marker must be a regular file directly inside a
 /// `build-roots/<project>/<package>/<repo>-<arch>[-<flavor>]/`
 /// directory, and the directory must name the key the marker
-/// records. The directory spelling is the current percent-encoded
+/// records, or that key's per-invocation form
+/// (`<repo>-<arch>[-<flavor>]-<pid>-<counter>`). The directory
+/// spelling is the current percent-encoded
 /// one, or the legacy raw one for roots written before the encoding
 /// — a marker that matches neither spelling is planted and is
 /// ignored everywhere markers are trusted. A symlinked marker is
@@ -10499,9 +10723,10 @@ fn marker_belongs_to_root(roots_base: &Path, marker_path: &Path, marker: &RootMa
         return false;
     }
     // Current spelling: percent-encoded segments.
+    let base = LocalBuild::root_name(&marker.repo, &marker.arch, &marker.flavor);
     if project == crate::path_encoding::encode_path_segment(&marker.project)
         && package == crate::path_encoding::encode_path_segment(&marker.package)
-        && root_name == LocalBuild::root_name(&marker.repo, &marker.arch, &marker.flavor)
+        && (root_name == base || is_per_invocation_name(&base, root_name))
     {
         return true;
     }
@@ -10512,7 +10737,28 @@ fn marker_belongs_to_root(roots_base: &Path, marker_path: &Path, marker: &RootMa
         legacy.push('-');
         legacy.push_str(flavor);
     }
-    project == marker.project && package == marker.package && root_name == legacy
+    project == marker.project
+        && package == marker.package
+        && (root_name == legacy || is_per_invocation_name(&legacy, root_name))
+}
+
+/// Whether `name` is the per-invocation form of the build-root
+/// name `base`: `base-<pid>-<counter>`, both suffixes decimal.
+/// A plain root name never matches: it equals `base` exactly.
+fn is_per_invocation_name(base: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(base) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some((pid, counter)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !counter.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && counter.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Read a marker file and trust it only when it belongs to the root
@@ -10572,6 +10818,7 @@ fn collect_root_entries(
                 last_build_unix: marker.last_build_unix,
                 project: marker.project,
                 package: marker.package,
+                invocation: marker.invocation,
             });
         } else {
             out.extend(collect_root_entries(roots_base, &path, now, skipped));
@@ -14297,15 +14544,20 @@ exit 0
         }
 
         #[test]
-        fn concurrent_build_of_the_same_root_refuses() {
+        fn concurrent_build_of_the_same_package_allocates_a_per_invocation_root() {
+            // A second build for the same package no longer refuses
+            // with BuildInProgress: it mints a per-invocation root
+            // next to the derived one and builds there, with its
+            // own sccache store, so the two builds never share a
+            // root or a tar.
             let dir = TempDir::new();
-            let (podman, _, _) = stub_podman(dir.path(), true);
+            let (podman, _, argv_log) = stub_podman(dir.path(), true);
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), podman);
             let source = write_source(dir.path(), "foo.spec");
             let req = BuildRequest::new(source, "testproject", "standard", host_arch());
-            // Hold the root's lock before the build starts.
+            // Hold the derived root's lock before the build starts.
             let root = dir
                 .path()
                 .join("cache")
@@ -14322,8 +14574,309 @@ exit 0
                 .open(root.join(ROOT_LOCK))
                 .unwrap();
             lock_file.try_lock_exclusive().unwrap();
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            assert!(!record.root_reused);
+            // The build ran in a per-invocation root next to the
+            // derived one, never in the derived root itself.
+            assert_ne!(record.root_path, root);
+            assert_eq!(record.root_path.parent(), root.parent());
+            let name = record
+                .root_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            assert!(
+                is_per_invocation_name(&format!("standard-{}", host_arch()), name),
+                "root name: {name}"
+            );
+            assert!(!root.join(ROOT_MARKER).exists());
+            assert!(record.root_path.join(ROOT_MARKER).exists());
+            // The marker in the per-invocation root is trusted: the
+            // package lists it as one of its roots.
+            let roots = vertical.roots_for_package("testproject", "foo").unwrap();
+            assert!(roots.contains(&record.root_path), "roots: {roots:?}");
+            // The engine ran with the per-invocation sccache store,
+            // not the derived one.
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            let expected = format!(
+                "--sccache-uri={}/sccache/testproject/foo/{}/sccache.tar",
+                dir.path().join("cache").display(),
+                name
+            );
+            assert!(argv.contains(&expected), "argv: {argv}");
+        }
+
+        #[test]
+        fn concurrent_build_with_a_custom_root_refuses() {
+            // A custom `--root` is the caller's named root: a second
+            // build for it refuses with BuildInProgress instead of
+            // building elsewhere — the caller asked for that root.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let custom = dir.path().join("custom-root");
+            fs::create_dir_all(&custom).unwrap();
+            let lock_file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(custom.join(ROOT_LOCK))
+                .unwrap();
+            lock_file.try_lock_exclusive().unwrap();
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.root = Some(custom);
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildInProgress);
+        }
+
+        #[test]
+        fn allocates_on_contention_only_for_a_normal_derived_root_build() {
+            let dir = TempDir::new();
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            assert!(req.allocates_on_contention());
+            let mut custom =
+                BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            custom.root = Some(dir.path().join("custom-root"));
+            assert!(!custom.allocates_on_contention());
+            let mut noinit = BuildRequest::new(source, "testproject", "standard", host_arch());
+            noinit.noinit = true;
+            assert!(!noinit.allocates_on_contention());
+        }
+
+        #[test]
+        fn allocate_invocation_root_wipes_a_dead_builds_files() {
+            // A restarted process reuses a dead pid's directory
+            // names: the counter restarts at 0 per process and
+            // `create_dir_all` succeeds on the existing dir, so
+            // without a freshness check the new build inherits the
+            // dead build's files — including a marker that would
+            // make `ensure_marker` fail closed on corruption or
+            // read as a previous build. Allocation wipes anything
+            // besides the lock file it just created, under the
+            // held lock. The counter is process-global and shared
+            // with parallel tests, so the stale dirs cover the
+            // next 64 counter values rather than one assumed
+            // value.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            let name = derived.file_name().unwrap().to_str().unwrap().to_string();
+            let parent = derived.parent().unwrap().to_path_buf();
+            let start = INVOCATION_ROOT_COUNTER.load(Ordering::SeqCst);
+            for n in start..start + 64 {
+                let stale = parent.join(format!("{name}-{}-{n}", std::process::id()));
+                fs::create_dir_all(&stale).unwrap();
+                fs::write(
+                    stale.join(ROOT_MARKER),
+                    serde_json::to_string(&valid_marker()).unwrap(),
+                )
+                .unwrap();
+                fs::write(stale.join("stale-output"), b"stale").unwrap();
+            }
+            let (root, _lock) = vertical.allocate_invocation_root(&derived, "foo").unwrap();
+            // The allocator must have taken one of the pre-created
+            // stale names: otherwise the wipe below asserts on a
+            // fresh directory and the test proves nothing.
+            let picked: u64 = root
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                (start..start + 64).contains(&picked),
+                "allocator picked counter {picked} outside the pre-created stale range {}..{}",
+                start,
+                start + 64
+            );
+            assert!(!root.join("stale-output").exists());
+            assert!(!root.join(ROOT_MARKER).exists());
+            assert!(root.join(ROOT_LOCK).exists());
+        }
+
+        #[test]
+        fn clean_build_under_contention_announces_the_fresh_root() {
+            // `--clean` under contention used to silently skip the
+            // clean: the fresh root was wiped instead of the
+            // derived root the caller asked to clean, and nothing
+            // said so. The build still runs from a clean state —
+            // the fresh root is wiped — but the announcement names
+            // which root the clean applies to, and the derived
+            // root's files survive.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.clean = true;
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            fs::create_dir_all(&derived).unwrap();
+            fs::write(derived.join("sentinel"), b"keep").unwrap();
+            let _lock = match vertical.acquire_root_lock(&derived, "foo") {
+                Ok(lock) => lock,
+                Err(e) => panic!("derived lock acquire failed: {e}"),
+            };
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            // The derived root was never cleaned.
+            assert!(derived.join("sentinel").exists());
+            // The build ran in a per-invocation root whose marker
+            // says so.
+            let marker: RootMarker = serde_json::from_str(
+                &fs::read_to_string(record.root_path.join(ROOT_MARKER)).unwrap(),
+            )
+            .unwrap();
+            assert!(marker.invocation);
+            let lines = lines.lock().expect("debug lines readable");
+            assert!(
+                lines.iter().any(|line| line
+                    .contains("local-build: the clean applies to the fresh per-invocation root")),
+                "debug misses the clean announcement:\n{}",
+                lines.join("\n")
+            );
+            assert!(
+                lines.iter().any(|line| line.contains("was not cleaned")),
+                "debug misses the derived-root note:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        #[test]
+        fn failed_build_under_contention_leaves_a_marked_invocation_root() {
+            // A build dying between allocation and the marker used
+            // to leave a marker-less root that eviction,
+            // `roots_for_package`, and `build-wipe` all skip —
+            // lingering forever. The fresh root is marked at
+            // allocation, so even a build that dies installing
+            // the engine leaves a root the cleanup paths see.
+            let dir = TempDir::new();
+            let mut opts = PodmanStubOpts::new(true);
+            opts.install_fails = true;
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            fs::create_dir_all(&derived).unwrap();
+            let _lock = match vertical.acquire_root_lock(&derived, "foo") {
+                Ok(lock) => lock,
+                Err(e) => panic!("derived lock acquire failed: {e}"),
+            };
+            let err = vertical.build(&req).unwrap_err();
+            assert_ne!(err.kind(), ErrorKind::BuildInProgress);
+            let package_dir = derived.parent().unwrap();
+            let prefix = format!("standard-{}-{}", host_arch(), std::process::id());
+            let mut found = false;
+            for entry in fs::read_dir(package_dir).unwrap().flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(&prefix) {
+                    continue;
+                }
+                found = true;
+                let marker: RootMarker =
+                    serde_json::from_str(&fs::read_to_string(path.join(ROOT_MARKER)).unwrap())
+                        .unwrap();
+                assert!(marker.invocation);
+            }
+            assert!(found, "no invocation root was allocated");
+        }
+
+        #[test]
+        fn sccache_dir_for_req_names_the_per_invocation_store() {
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            // The derived root keeps the derived store.
+            assert_eq!(
+                vertical.sccache_dir_for_req(&req, "foo", &derived),
+                vertical.sccache_dir("testproject", "foo", "standard", host_arch(), &None)
+            );
+            // A per-invocation root gets its own store, named like
+            // the root, so two concurrent builds never share a tar.
+            let invocation = derived.with_file_name(format!(
+                "standard-{}-{}-0",
+                host_arch(),
+                std::process::id()
+            ));
+            assert_eq!(
+                vertical.sccache_dir_for_req(&req, "foo", &invocation),
+                dir.path()
+                    .join("cache")
+                    .join("sccache")
+                    .join("testproject")
+                    .join("foo")
+                    .join(format!("standard-{}-{}-0", host_arch(), std::process::id()))
+            );
+            // Any other path — the in-container engine root at the
+            // engine call sites — takes the derived store.
+            let engine = PathBuf::from(format!("/tmp/geectl-build-root-{}-0", std::process::id()));
+            assert_eq!(
+                vertical.sccache_dir_for_req(&req, "foo", &engine),
+                vertical.sccache_dir("testproject", "foo", "standard", host_arch(), &None)
+            );
+        }
+
+        #[test]
+        fn trusted_marker_accepts_a_per_invocation_root() {
+            // A per-invocation root's marker belongs to the root:
+            // the coordinates match, only the name carries the
+            // `-<pid>-<counter>` suffix. A non-numeric suffix or a
+            // mismatched base does not belong.
+            let dir = TempDir::new();
+            let roots_base = dir.path().join("cache").join("build-roots");
+            let package_dir = roots_base.join("testproject").join("foo");
+            let invocation = package_dir.join(format!("standard-{}-123-0", host_arch()));
+            fs::create_dir_all(&invocation).unwrap();
+            fs::write(
+                invocation.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            assert!(trusted_marker_at(&roots_base, &invocation.join(ROOT_MARKER)).is_some());
+            // A non-numeric suffix is not a per-invocation root.
+            let fake = package_dir.join(format!("standard-{}-abc-0", host_arch()));
+            fs::create_dir_all(&fake).unwrap();
+            fs::write(
+                fake.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            assert!(trusted_marker_at(&roots_base, &fake.join(ROOT_MARKER)).is_none());
+            // A per-invocation suffix on another base does not match.
+            let other = package_dir.join(format!("repo2-{}-123-0", host_arch()));
+            fs::create_dir_all(&other).unwrap();
+            fs::write(
+                other.join(ROOT_MARKER),
+                serde_json::to_string(&valid_marker()).unwrap(),
+            )
+            .unwrap();
+            assert!(trusted_marker_at(&roots_base, &other.join(ROOT_MARKER)).is_none());
         }
 
         #[test]
@@ -14442,6 +14995,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                invocation: false,
             }
         }
 
@@ -14583,6 +15137,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                invocation: false,
             };
             fs::write(
                 root.join(ROOT_MARKER),
@@ -16231,6 +16786,7 @@ exit 0
                 created_unix: now_unix(),
                 last_build_unix: now_unix(),
                 last_success_digest: None,
+                invocation: false,
             };
             fs::write(
                 root.join(ROOT_MARKER),
@@ -20535,6 +21091,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: None,
+                    invocation: false,
                 };
                 fs::write(
                     root.join(ROOT_MARKER),
@@ -20640,6 +21197,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: None,
+                    invocation: false,
                 };
                 fs::write(
                     root.join(ROOT_MARKER),
@@ -20673,6 +21231,67 @@ exit 0
             assert!(!old_foo.exists());
             assert!(new_foo.exists());
             assert!(bar.exists());
+        }
+
+        #[test]
+        fn prune_keeps_the_canonical_root_over_a_newer_invocation_root() {
+            // A per-invocation root carries its package's
+            // coordinates with last build now, so it used to take
+            // the newest-root protection slot and expose the warm
+            // canonical store to eviction. Invocation roots never
+            // hold that slot: the canonical root keeps it, and the
+            // invocation root evicts like any other non-newest root
+            // once out of the grace period.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), false);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_cache_cap_bytes(1024 * 1024);
+            let now = now_unix();
+            let roots_base = dir.path().join("cache").join("build-roots");
+            let mk_root = |name: &str, last_build: u64, invocation: bool| -> PathBuf {
+                let root = roots_base.join("testproject").join("foo").join(name);
+                fs::create_dir_all(&root).unwrap();
+                fs::write(root.join("blob"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+                let marker = RootMarker {
+                    project: "testproject".to_string(),
+                    package: "foo".to_string(),
+                    repo: "standard".to_string(),
+                    arch: host_arch().to_string(),
+                    flavor: None,
+                    image_digest: None,
+                    engine_version: None,
+                    created_unix: last_build,
+                    last_build_unix: last_build,
+                    last_success_digest: None,
+                    invocation,
+                };
+                fs::write(
+                    root.join(ROOT_MARKER),
+                    serde_json::to_string(&marker).unwrap(),
+                )
+                .unwrap();
+                root
+            };
+            let canonical = mk_root(&format!("standard-{}", host_arch()), now - 3 * 86400, false);
+            let invocation = mk_root(
+                &format!("standard-{}-{}-0", host_arch(), std::process::id()),
+                now - 2 * 86400,
+                true,
+            );
+            let plan = vertical.prune_plan().unwrap();
+            assert!(plan.ran);
+            let evicted_paths: Vec<&str> = plan.evicted.iter().map(|i| i.path.as_str()).collect();
+            assert_eq!(plan.evicted.len(), 1, "plan: {plan:?}");
+            assert_eq!(plan.evicted[0].kind, "root");
+            assert!(
+                evicted_paths.iter().any(|p| Path::new(p) == invocation),
+                "plan: {plan:?}"
+            );
+            assert!(
+                !evicted_paths.iter().any(|p| Path::new(p) == canonical),
+                "plan: {plan:?}"
+            );
         }
 
         #[test]
@@ -20832,6 +21451,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                invocation: false,
             };
             fs::write(
                 root.join(ROOT_MARKER),
@@ -20878,6 +21498,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                invocation: false,
             };
             for (root, project) in [(&colon_root, "home:foo"), (&plain_root, "home_foo")] {
                 fs::create_dir_all(root).unwrap();
@@ -20961,6 +21582,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: Some(format!("{digest}-success")),
+                    invocation: false,
                 }
             };
             let write_marker = |root: &Path, marker: &RootMarker| {
@@ -21100,6 +21722,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                invocation: false,
             };
             let real_root =
                 vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
@@ -21159,6 +21782,7 @@ exit 0
                 created_unix: now - 3 * 86400,
                 last_build_unix: now - 3 * 86400,
                 last_success_digest: None,
+                invocation: false,
             };
             fs::write(
                 fake.join(ROOT_MARKER),

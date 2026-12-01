@@ -3901,6 +3901,7 @@ mod tests {
             created_unix: 0,
             last_build_unix: 0,
             last_success_digest: None,
+            invocation: false,
         };
         std::fs::write(
             root.join(".geectl-build-root"),
