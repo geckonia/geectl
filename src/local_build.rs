@@ -5611,11 +5611,24 @@ fn run_engine_in_container_with_stdin(
     }
 }
 
-/// Spawn attempts, at most: a momentary fork failure clears in
-/// milliseconds, so a short backoff is enough.
+/// Spawn attempts, at most: three attempts bound the retry tail
+/// at ~200 ms of waiting (two pauses at the delay below).
 const SPAWN_RETRY_ATTEMPTS: u32 = 3;
-/// Pause between spawn retries.
-const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(10);
+/// Pause between spawn retries: 100 ms, not 10. The window a
+/// retry waits out is the fork-to-exec window of a concurrent
+/// child holding the executable open for writing — the same
+/// window class the root lock's ghost budget covers, and the lock's
+/// own rationale notes it outlasts 100 ms under parallel load.
+/// A 10 ms pause (a ~20 ms budget) is shorter than the window
+/// it waits out, so a busy file recurs past the retries; 100 ms
+/// a try is a 10x increase: one try covers windows to ~100 ms,
+/// and the two pauses bound the wait at ~200 ms, covering windows
+/// just past 100 ms, with the attempt count unchanged. A window
+/// past ~200 ms still fails loudly instead of retrying forever —
+/// the ghost budget (2 s) for the same window class concedes
+/// windows reach seconds, so the retry covers windows to ~200 ms,
+/// not every fork race.
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Warm attempts, at most, per dependency: one listing blocks
 /// until the server fetches the binary, and a cold
@@ -5689,7 +5702,9 @@ fn is_transient_spawn_error(e: &std::io::Error) -> bool {
 /// descriptor table) while the test suite runs in parallel must
 /// not fail a build whose podman is fine. Permanent failures
 /// return on the first attempt, and the original error is kept
-/// when the retries run out.
+/// when the retries run out. The budget is the attempt count and
+/// delay above: the fork-to-exec window an ETXTBSY retry waits
+/// out is the same window class the root lock's ghost budget covers.
 fn spawn_with_retry(
     mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
 ) -> std::io::Result<std::process::Child> {
