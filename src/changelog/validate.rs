@@ -592,6 +592,7 @@ pub fn validate(
             .as_ref()
             .and_then(|parsed| parsed.specs.get(&spec_name));
         check_bare_update(changes_name, entry, spec, target_spec, options, &mut report);
+        check_url_only_body(changes_name, entry, &mut report);
         if let Some(spec) = spec {
             check_license(changes_name, entry, spec, target_spec, &mut report);
         }
@@ -1336,9 +1337,14 @@ fn check_bare_update(
     if !version_moved {
         return;
     }
+    // A URL-only bullet is not substantive detail either: a link
+    // points at detail, it is not the detail — so an update line
+    // plus only release-note links is still a bare update.
     let other: Vec<&(usize, String, usize)> = bullets
         .iter()
-        .filter(|(_, text, _)| !update(text) && !is_mechanical_bullet(text))
+        .filter(|(_, text, _)| {
+            !update(text) && !is_mechanical_bullet(text) && !is_url_only_line(text)
+        })
         .collect();
     let states_no_change = entry.body_nonblank().iter().any(|(_, line)| {
         contains_ci(line, "no user-visible change")
@@ -1368,6 +1374,100 @@ fn check_bare_update(
             message: message.to_string(),
         });
     }
+}
+
+/// V9: an entry whose body is only URLs carries no human-readable
+/// summary — a link points at detail, it is not the detail. Blank
+/// lines and bullet markers do not count as text: every non-blank
+/// body line must hold nothing but URLs for the finding to fire, so
+/// any human-readable line alongside the URLs passes. A leftover
+/// generation slot fires its own V9 finding instead — one finding
+/// per entry.
+fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut ValidationReport) {
+    let lines = entry.body_nonblank();
+    // A leftover generation slot already fires its own V9 finding
+    // in `check_bare_update`: one finding per entry, not two.
+    if lines.iter().any(|(_, line)| is_unfilled_slot(line)) {
+        return;
+    }
+    if lines.is_empty() || !lines.iter().all(|(_, line)| is_url_only_line(line)) {
+        return;
+    }
+    report.findings.push(Finding {
+        rule: Rule::V9,
+        file: changes_name.to_string(),
+        line: lines.first().map(|(n, _)| *n).unwrap_or(entry.header_line),
+        message: "entry body is only URLs — add a human-readable summary of the changes; a link is not a summary"
+            .to_string(),
+    });
+}
+
+/// A body line that holds nothing but URLs: one or more `http://`
+/// or `https://` links with no other text on the line. An optional
+/// bullet marker — `-`, `*`, `+`, or a numbered `N. ` / `N) ` — is
+/// stripped, as is one layer of angle brackets or parentheses
+/// around the links. Schemes are case-insensitive (RFC 3986); a
+/// bare domain without a scheme is not a URL.
+fn is_url_only_line(line: &str) -> bool {
+    let mut rest = line.trim();
+    rest = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+        .unwrap_or(rest);
+    rest = strip_numbered_marker(rest).unwrap_or(rest);
+    rest = rest.trim();
+    // One wrapper layer around the links, re-trimmed: `< https://…
+    // >` holds spaces inside the brackets.
+    if let Some(inner) = strip_one_wrapper(rest, '<', '>') {
+        rest = inner;
+    }
+    if let Some(inner) = strip_one_wrapper(rest, '(', ')') {
+        rest = inner;
+    }
+    !rest.is_empty() && rest.split_whitespace().all(is_url_token)
+}
+
+/// A numbered-list marker: leading digits plus `. ` or `) `.
+fn strip_numbered_marker(line: &str) -> Option<&str> {
+    let end = line.find(|c: char| !c.is_ascii_digit())?;
+    if end == 0 {
+        return None;
+    }
+    line[end..]
+        .strip_prefix(". ")
+        .or_else(|| line[end..].strip_prefix(") "))
+}
+
+/// Strip one wrapper layer (`<…>` or `(…)`) when the inside holds
+/// no further closer of the same kind — a genuinely wrapped group,
+/// not two wrapped URLs side by side.
+fn strip_one_wrapper(rest: &str, open: char, close: char) -> Option<&str> {
+    let inner = rest.strip_prefix(open)?.strip_suffix(close)?;
+    if inner.contains(close) {
+        None
+    } else {
+        Some(inner.trim())
+    }
+}
+
+/// One token that is nothing but a URL, with one layer of angle
+/// brackets or parentheses stripped. The scheme is matched
+/// case-insensitively (RFC 3986) and must carry an address after
+/// it — a bare `https://` is not a URL.
+fn is_url_token(token: &str) -> bool {
+    let mut token = token;
+    if let Some(inner) = strip_one_wrapper(token, '<', '>') {
+        token = inner;
+    }
+    if let Some(inner) = strip_one_wrapper(token, '(', ')') {
+        token = inner;
+    }
+    let lower = token.to_ascii_lowercase();
+    lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .is_some_and(|after| !after.is_empty())
 }
 
 /// V10: a license named in the entry matches the spec `License:`
@@ -3343,6 +3443,208 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::V9 && f.message.contains("unfilled generation slots")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v9_flags_an_entry_body_of_only_urls() {
+        // A body of bare links carries no human-readable summary:
+        // blank lines and bullet markers around the URLs do not
+        // count as text.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- https://github.com/example/foo/releases/tag/v2.0\n- https://github.com/example/foo/compare/v1.0...v2.0",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A single angle-bracketed URL and a bare continuation line
+        // are the same shape.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- <https://example.com/foo-2.0-release-notes>\n\n  https://example.com/foo-2.0-changelog",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v9_passes_when_a_url_sits_beside_human_text() {
+        // Any human-readable line alongside the URLs is a summary:
+        // the link is a pointer, not the whole entry.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Fix a crash (boo#123456)\n- https://github.com/example/foo/releases/tag/v2.0",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V9),
+            "findings: {:?}",
+            report.findings
+        );
+        // A URL with words on its own line is prose, not a bare link.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- See https://example.com/foo-2.0-notes for details",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V9),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v9_flags_a_bare_update_with_only_url_bullets() {
+        // The most likely real-world shape: a version bump as an
+        // update line plus release-note links. Links are not detail,
+        // so the bare-update finding fires — once, with its accurate
+        // message, not the URL-only one.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n- https://github.com/example/foo/releases/tag/v2.0",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        let v9: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V9)
+            .collect();
+        assert_eq!(v9.len(), 1, "findings: {:?}", report.findings);
+        assert!(
+            v9[0].message.contains("bare 'Update"),
+            "findings: {:?}",
+            report.findings
+        );
+        // A URL bullet wrapped over two lines joins to one bullet
+        // holding two URLs — still not substantive detail.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n- https://example.com/foo-2.0-notes\n  https://example.com/foo-2.0-changelog",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v9_flags_url_only_bodies_in_other_shapes() {
+        // Uppercase schemes, several URLs on one line, numbered
+        // lists, parenthesised and spaced-angle URLs are the same
+        // shape: a body of bare links, no human-readable summary.
+        for body in [
+            "- HTTPS://example.com/foo-2.0-notes\n- HTTP://example.com/foo-2.0-changelog",
+            "- https://example.com/a https://example.com/b",
+            "1. https://example.com/foo-2.0-notes\n2. https://example.com/foo-2.0-changelog",
+            "- (https://example.com/foo-2.0-notes)\n- (https://example.com/foo-2.0-changelog)",
+            "- < https://example.com/foo-2.0-notes >\n- < https://example.com/foo-2.0-changelog >",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn v9_todo_slot_suppresses_the_url_only_finding() {
+        // A URL-only line that itself carries a generation-slot
+        // marker is both shapes at once: the TODO finding fires and
+        // the URL-only one is suppressed — one V9 finding per entry.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- https://example.com/TODO:release-notes",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        let v9: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V9)
+            .collect();
+        assert_eq!(v9.len(), 1, "findings: {:?}", report.findings);
+        assert!(
+            v9[0].message.contains("unfilled generation slots"),
             "findings: {:?}",
             report.findings
         );
