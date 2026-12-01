@@ -16086,15 +16086,18 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
 /// rule is pinned by the person/gitea read tests.
 ///
 /// The table asserts the resolution outcome, not the operation:
-/// half-configured and conflicting credentials fail with a
-/// `ConfigError` in both modes (the context names the credential
-/// variable, proving the failure is the resolution, not the
-/// operation); absent and valid credentials pass resolution in both
-/// modes, so the dry run plans (or reaches the leaf's own failure)
-/// and the live run reaches the operation (which fails closed
-/// without credentials, or on the dead URL with them). A malformed
-/// credential value (a NUL byte in the password) cannot cross
-/// execve, so that state is covered by the lib-level table
+/// half-configured credentials fail with a `ConfigError` in both
+/// modes (the context names the credential variable, proving the
+/// failure is the resolution, not the operation); conflicting
+/// credentials — a token and a Basic pair set for one scope —
+/// resolve to the token (issue #718), so they behave like valid
+/// credentials in both modes; absent and valid credentials pass
+/// resolution in both modes, so the dry run plans (or reaches the
+/// leaf's own failure) and the live run reaches the operation
+/// (which fails closed without credentials, or on the dead URL
+/// with them). A malformed credential value (a NUL byte in the
+/// password) cannot cross execve, so that state is covered by the
+/// lib-level table
 /// `resolve_for_call_is_mode_independent_across_credential_states`.
 #[test]
 fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
@@ -16379,12 +16382,16 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                         Expected::Plan
                     }
                 } else {
+                    // "conflicting" resolves like "valid": the token
+                    // takes precedence over the Basic pair (issue
+                    // #718), so the password is ignored and the run
+                    // proceeds on the token.
                     match (*state, live) {
-                        ("half" | "conflicting", _) => Expected::ResolutionConfigError,
+                        ("half", _) => Expected::ResolutionConfigError,
                         ("absent", false) => row.dry_absent,
-                        ("valid", false) => row.dry_valid,
+                        ("valid" | "conflicting", false) => row.dry_valid,
                         ("absent", true) => row.live_absent,
-                        ("valid", true) => row.live_valid,
+                        ("valid" | "conflicting", true) => row.live_valid,
                         _ => unreachable!(),
                     }
                 };

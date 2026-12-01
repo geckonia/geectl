@@ -22,6 +22,13 @@
 //!   the server rejects it until that lands.
 //! - Gitea: API token (Bearer), plus SSH keys for git operations.
 //!
+//! Bearer-token contract: within one scope a configured token takes
+//! precedence over a configured username/password pair, a 401 on a
+//! token request fails closed (never a silent retry with the
+//! password), and a token is never printed or logged — [`Credentials`]
+//! redacts it in `Debug`, the debug channel prints no headers, and
+//! error messages name the variable, never the value.
+//!
 //! [`NoAuth`] is the only provider that supplies no credentials.
 //! It exists so the HTTP client compiles and runs without
 //! credentials; it is not a credential store.
@@ -768,9 +775,13 @@ pub fn resolve_obs_basic_for_url(
 
 /// Resolve one scope's OBS credentials: an API token when any token
 /// variable is set, a Basic pair when any Basic variable is set,
-/// [`Credentials::None`] when neither is. Both kinds set is a
-/// `ConfigError`: the credential source must be unambiguous, the
-/// same rule as both password sources set.
+/// [`Credentials::None`] when neither is. The token takes
+/// precedence over the Basic pair: both kinds set for one scope
+/// still resolves to the token, and the password is never fallen
+/// back to — a 401 on the token fails closed. Two sources for the
+/// token kind (token and token file) is still a `ConfigError`; two
+/// Basic sources are one only when no token is set, since a set
+/// token short-circuits before Basic validation runs.
 fn resolve_obs_scope(
     apikey_var: &str,
     apikey_file_var: &str,
@@ -784,14 +795,6 @@ fn resolve_obs_scope(
     let basic_set = vars(username_var).is_some()
         || vars(password_var).is_some()
         || vars(password_file_var).is_some();
-    if token_set && basic_set {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!(
-                "both an OBS API key ({apikey_var} or {apikey_file_var}) and Basic credentials ({username_var} and {password_var} or {password_file_var}) are set; set exactly one credential type"
-            ),
-        ));
-    }
     if token_set {
         return resolve_obs_bearer_with(apikey_var, apikey_file_var, vars, read_file);
     }
@@ -920,8 +923,9 @@ pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
 /// Precedence, in order:
 /// 1. The matching alias's variables win when any of them is set —
 ///    resolved strictly from that set: a token when any token
-///    variable is set, a Basic pair when any Basic variable is
-///    set. Both kinds set for one alias is a `ConfigError`.
+///    variable is set — the token takes precedence over a Basic
+///    pair set for the same alias — else a Basic pair when any
+///    Basic variable is set.
 ///    The alias is the one whose configured URL matches this URL
 ///    under [`same_api_url`].
 /// 2. Otherwise the plain variables apply when the URL is the
@@ -1003,9 +1007,12 @@ pub fn resolve_obs_for_url(
 /// one matches, else the plain variables for the call's URL —
 /// `url` is both the call URL and its own default here, so the
 /// plain variables belong to it. Absent credentials resolve to
-/// [`Credentials::None`]; half-configured, conflicting, or
-/// malformed credentials are a `ConfigError` — in every mode, so
-/// no group needs its own dry-run leniency branch.
+/// [`Credentials::None`]; half-configured or malformed
+/// credentials are a `ConfigError` — in every mode, so no group
+/// needs its own dry-run leniency branch — unless a token is set
+/// for the same scope, in which case a half-configured Basic pair
+/// is ignored. A token and a Basic pair set for one scope resolve
+/// to the token (see `resolve_obs_scope`).
 pub fn resolve_for_call(
     url: &str,
     instance: Option<&str>,
@@ -1039,10 +1046,10 @@ fn resolve_obs_unmatched_url(
                 "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
             ),
         )),
-        // A half-configured plain pair, or both credential types
-        // set, errors about the plain variables — but for a
-        // different URL those are not the ones to fix, so the
-        // error carries the guidance too.
+        // A half-configured or malformed plain credential
+        // errors about the plain variables — but for a different
+        // URL those are not the ones to fix, so the error carries
+        // the guidance too.
         Err(err) => Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!("{} — for {url}, {guidance}", err.context),
@@ -3713,9 +3720,121 @@ mod tests {
     }
 
     #[test]
-    fn obs_token_and_basic_both_set_for_one_alias_is_config_error() {
+    fn obs_token_takes_precedence_over_basic_for_one_alias() {
+        // The token contract: a token and a Basic pair set for one
+        // alias resolve to the token — the password is never fallen
+        // back to, so its presence changes nothing.
         let map = vars(&[
             ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alias-user"),
+            ("GEECTL_OBS_PASSWORD_EXAMPLE", "alias-secret"),
+        ]);
+        let creds = resolve_obs_for_url(
+            "https://api.example.org",
+            "https://api.opensuse.org",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
+    }
+
+    #[test]
+    fn obs_token_takes_precedence_over_a_half_configured_basic_pair() {
+        // Precedence resolves before validation of the losing kind:
+        // a username with no password is ignored when a token is
+        // set, not a half-configured pair error.
+        let map = vars(&[
+            (OBS_APIKEY_VAR, "plain-token"),
+            (OBS_USERNAME_VAR, "plain-user"),
+        ]);
+        let creds = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances(&[]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Bearer { ref token } if token == "plain-token"));
+    }
+
+    #[test]
+    fn obs_token_takes_precedence_over_a_password_only_basic_pair() {
+        // The mirror of the username-only half: a password with no
+        // username is ignored when a token is set, not a
+        // half-configured pair error.
+        let map = vars(&[
+            (OBS_APIKEY_VAR, "plain-token"),
+            (OBS_PASSWORD_VAR, "plain-secret"),
+        ]);
+        let creds = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances(&[]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Bearer { ref token } if token == "plain-token"));
+    }
+
+    #[test]
+    fn obs_malformed_token_with_valid_basic_fails_closed() {
+        // The sharp edge of "never falls back to the password": a
+        // token that fails validation is a ConfigError even when a
+        // valid Basic pair is set — the password is not silently
+        // used instead.
+        let map = vars(&[
+            (OBS_APIKEY_VAR, "   \n"),
+            (OBS_USERNAME_VAR, "plain-user"),
+            (OBS_PASSWORD_VAR, "plain-secret"),
+        ]);
+        let err = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances(&[]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains(OBS_APIKEY_VAR));
+        assert!(!err.context.contains("plain-secret"));
+    }
+
+    #[test]
+    fn obs_unreadable_token_file_with_valid_basic_fails_closed() {
+        // Same rule, file-backed: a token file that cannot be read
+        // fails closed naming the path, even with a valid Basic
+        // pair set.
+        let map = vars(&[
+            (OBS_APIKEY_FILE_VAR, "/run/secrets/obs-token"),
+            (OBS_USERNAME_VAR, "plain-user"),
+            (OBS_PASSWORD_VAR, "plain-secret"),
+        ]);
+        let err = resolve_obs_for_url(
+            "https://api.opensuse.org",
+            "https://api.opensuse.org",
+            &instances(&[]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("/run/secrets/obs-token"));
+        assert!(!err.context.contains("plain-secret"));
+    }
+
+    #[test]
+    fn obs_both_token_sources_with_valid_basic_fails_closed_for_one_alias() {
+        // Within-kind ambiguity stays an error at scope level too:
+        // both token sources set for one alias fail closed naming
+        // the token variables, even with a valid Basic pair set.
+        let map = vars(&[
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+            ("GEECTL_OBS_APIKEY_FILE_EXAMPLE", "/run/secrets/alias-token"),
             ("GEECTL_OBS_USERNAME_EXAMPLE", "alias-user"),
             ("GEECTL_OBS_PASSWORD_EXAMPLE", "alias-secret"),
         ]);
@@ -3729,8 +3848,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("GEECTL_OBS_APIKEY_EXAMPLE"));
-        assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
-        assert!(!err.context.contains("alias-token"));
         assert!(!err.context.contains("alias-secret"));
     }
 
@@ -4159,6 +4276,23 @@ mod tests {
     }
 
     #[test]
+    fn instance_flag_prefers_the_token_when_both_kinds_set() {
+        let map = vars(&[
+            ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
+            ("GEECTL_OBS_USERNAME_EXAMPLE", "alias-user"),
+            ("GEECTL_OBS_PASSWORD_EXAMPLE", "alias-secret"),
+        ]);
+        let creds = resolve_obs_for_instance(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Credentials::Bearer { ref token } if token == "alias-token"));
+    }
+
+    #[test]
     fn instance_flag_never_borrows_another_instances_keys() {
         // Plain credentials are set, and a different alias's
         // variables are set; neither may serve the flagged instance.
@@ -4233,13 +4367,29 @@ mod tests {
     }
 
     #[test]
-    fn optional_instance_credentials_fail_closed_on_a_misconfigured_alias() {
-        // Both credential kinds set is a misconfiguration, not an
-        // absence: the optional form fails like the strict one.
+    fn optional_instance_credentials_prefer_the_token_when_both_kinds_set() {
+        // The token contract, in the optional form: a token and a
+        // Basic pair set for one alias resolve to the token.
         let map = vars(&[
             ("GEECTL_OBS_APIKEY_EXAMPLE", "alias-token"),
             ("GEECTL_OBS_USERNAME_EXAMPLE", "alice"),
         ]);
+        let creds = resolve_obs_for_instance_optional(
+            "example",
+            &instances(&[("example", "https://api.example.org")]),
+            &lookup(&map),
+            &reader(&empty_files()),
+        )
+        .unwrap();
+        assert!(matches!(creds, Some(Credentials::Bearer { ref token }) if token == "alias-token"));
+    }
+
+    #[test]
+    fn optional_instance_credentials_fail_closed_on_a_half_configured_alias() {
+        // A misconfigured alias still fails closed in the optional
+        // form: a username with no password and no token is a
+        // misconfiguration, not an absence.
+        let map = vars(&[("GEECTL_OBS_USERNAME_EXAMPLE", "alice")]);
         let err = resolve_obs_for_instance_optional(
             "example",
             &instances(&[("example", "https://api.example.org")]),
@@ -4248,7 +4398,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.context.contains("GEECTL_OBS_APIKEY_EXAMPLE"));
+        assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
     }
 
     #[test]

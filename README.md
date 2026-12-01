@@ -75,9 +75,15 @@ only — never from a config file, never prompted, never logged.
 The `*_FILE` variables name a file whose whole content is the secret
 (trailing newlines are trimmed); they are how a mounted secret (e.g.
 a container secret) is used. Setting both a variable and its `_FILE`
-form is an error, as is a half-configured pair or setting both a token
-and a Basic pair for one instance. A malformed value fails
-at startup as a config error naming the variable, never the value.
+form is an error, as is a half-configured pair with no token set
+for the same instance. For a Basic pair, both cases apply only when
+no token is set, since a set token short-circuits Basic validation.
+A token takes precedence over a Basic pair for the same instance:
+both set resolve to the token, and a 401 on the token fails closed
+instead of falling back to the password. A malformed value fails at
+startup as a config error naming the variable, never the value —
+except a malformed Basic value, which is ignored when a token is set
+for the same instance.
 
 A `.env` file in the working directory supplies the same variables, when the run opts in with `GEECTL_DOTENV=1` in the real process environment:
 geectl loads it at startup and merges it into the environment, with a
