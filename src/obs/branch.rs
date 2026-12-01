@@ -78,6 +78,9 @@ fn branch_option_suffix(options: &BranchOptions) -> String {
     if options.maintenance {
         parts.push("maintenance".to_string());
     }
+    if options.with_rpmcrab {
+        parts.push("with rpmcrab".to_string());
+    }
     if parts.is_empty() {
         String::new()
     } else {
@@ -112,6 +115,7 @@ pub(crate) fn parse_branch_result(body: &str) -> Option<BranchResult> {
         source_package,
         target_project,
         target_package,
+        rpmcrab: None,
     })
 }
 
@@ -148,6 +152,7 @@ pub(crate) fn parse_fork_result(body: &str, package: &str) -> Option<BranchResul
         source_package,
         target_project,
         target_package,
+        rpmcrab: None,
     })
 }
 
@@ -421,6 +426,15 @@ impl<'a> ObsClient<'a> {
     /// source's meta read (and its obsinfo read when its meta
     /// carries no scmsync).
     ///
+    /// With `with_rpmcrab`, the rpmcrab stanza is injected into the
+    /// branch project's prjconf after the branch lands, so rpmcrab
+    /// is the default linter for every package build in it. The
+    /// target is the server-resolved one: a fresh branch project
+    /// gets the stanza added, an existing project gets it only when
+    /// it is missing, and a partially-present stanza is completed
+    /// rather than duplicated. The branch stands even when the
+    /// inject fails — the error names the target and the failure.
+    ///
     /// Success is the server's `<status code="ok"/>` carrying the
     /// branch target as `<data>` elements; any other body is a server
     /// error, never success.
@@ -593,7 +607,32 @@ impl<'a> ObsClient<'a> {
             }
         })?;
         match parse_branch_result(&body) {
-            Some(result) => Ok(Some(result)),
+            Some(mut result) => {
+                if options.with_rpmcrab {
+                    // The branch already landed: the inject runs
+                    // after it, on the server-resolved target
+                    // project — a fresh branch project or an
+                    // existing one the branch was aimed at. When the
+                    // stanza is already there, nothing is written.
+                    // An inject failure fails the command, but the
+                    // branch stands: the error says so, naming the
+                    // target, so the branch is never silently lost.
+                    let inject = self
+                        .inject_rpmcrab_into_project_config(&result.target_project, dry_run)
+                        .map_err(|err| {
+                            GeectlError::new(
+                                err.kind(),
+                                format!(
+                                    "branched {project}/{package} to {target_project}/{target_package}, but injecting the rpmcrab stanza into {target_project} failed: {err}",
+                                    target_project = result.target_project,
+                                    target_package = result.target_package,
+                                ),
+                            )
+                        })?;
+                    result.rpmcrab = Some(inject);
+                }
+                Ok(Some(result))
+            }
             None => Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS branch response for package {project}/{package}"),
@@ -2337,6 +2376,7 @@ mod tests {
                 source_package: "test-pkgA".to_string(),
                 target_project: "home:scarabeus_iv:branches:test:factory".to_string(),
                 target_package: "test-pkgA".to_string(),
+                rpmcrab: None,
             })
         );
         let posts = http.post_calls();
@@ -2355,6 +2395,140 @@ mod tests {
         // check, plus the obsinfo fallback read when the meta
         // carries no scmsync), then makes a single POST.
         assert_eq!(http.get_calls().len(), 2);
+    }
+
+    /// The rpmcrab stanza, byte-identical to `home:scarabeus_iv`'s
+    /// prjconf. The branch inject tests pin it as a literal, not via
+    /// the prjconf constants, so a drift from the home stanza fails
+    /// here.
+    const RPMCRAB_STANZA: &str = "# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.\n# The rpmcrab-rpmlint-compat subpackage Provides: rpmlint and rpmlint-mini,\n# so when a branched package BuildRequires either of them, the solver picks\n# rpmcrab-rpmlint-compat instead. This makes rpmcrab the default linter for\n# all package builds in this project.\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat";
+
+    fn with_rpmcrab_http(config: &str) -> FakeHttp {
+        let body = "<status code=\"ok\"><summary>Ok</summary>\
+            <data name=\"target_project\">home:scarabeus_iv:branches:test:factory</data>\
+            <data name=\"target_package\">test-pkgA</data>\
+            <data name=\"project\">test:factory</data>\
+            <data name=\"package\">test-pkgA</data></status>";
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test package</title></package>",
+            )
+            .with_get_error("https://api.opensuse.org/source/test:factory/test-pkgA/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_post(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch",
+                body,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/_config",
+                config,
+            )
+    }
+
+    fn with_rpmcrab_put(http: FakeHttp) -> FakeHttp {
+        http.with_put(
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/_config",
+            "<status code=\"ok\"/>",
+        )
+    }
+
+    fn branch_with_rpmcrab(http: &FakeHttp) -> BranchResult {
+        let client = ObsClient::with_credentials(http, basic_credentials()).unwrap();
+        client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions {
+                    with_rpmcrab: true,
+                    ..BranchOptions::default()
+                },
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a live branch returns a result")
+    }
+
+    #[test]
+    fn branch_package_with_rpmcrab_injects_into_a_fresh_branch_project() {
+        let http = with_rpmcrab_put(with_rpmcrab_http(""));
+        let result = branch_with_rpmcrab(&http);
+        let inject = result
+            .rpmcrab
+            .expect("with-rpmcrab carries the inject result");
+        assert!(inject.applied);
+        assert!(!inject.already_present);
+        assert_eq!(inject.project, "home:scarabeus_iv:branches:test:factory");
+        assert_eq!(inject.added, RPMCRAB_STANZA);
+        assert_eq!(inject.config, format!("{RPMCRAB_STANZA}\n"));
+        assert_eq!(http.put_calls().len(), 1);
+        assert_eq!(http.put_calls()[0].1, inject.config);
+    }
+
+    #[test]
+    fn branch_package_with_rpmcrab_into_existing_project_without_stanza_adds_it() {
+        let http = with_rpmcrab_put(with_rpmcrab_http("Prefer: foo\n"));
+        let result = branch_with_rpmcrab(&http);
+        let inject = result
+            .rpmcrab
+            .expect("with-rpmcrab carries the inject result");
+        assert!(inject.applied);
+        assert!(!inject.already_present);
+        assert_eq!(inject.config, format!("Prefer: foo\n\n{RPMCRAB_STANZA}\n"));
+        assert_eq!(http.put_calls().len(), 1);
+        assert_eq!(http.put_calls()[0].1, inject.config);
+    }
+
+    #[test]
+    fn branch_package_with_rpmcrab_into_existing_project_with_stanza_is_a_noop() {
+        let own = format!("Prefer: foo\n\n{RPMCRAB_STANZA}\n");
+        let http = with_rpmcrab_http(&own);
+        let result = branch_with_rpmcrab(&http);
+        let inject = result
+            .rpmcrab
+            .expect("with-rpmcrab carries the inject result");
+        assert!(!inject.applied);
+        assert!(inject.already_present);
+        assert!(inject.added.is_empty());
+        assert_eq!(inject.config, own);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_with_rpmcrab_inject_failure_names_the_branch() {
+        let http = with_rpmcrab_http("").with_put_error_sequence(
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/_config",
+            &[ErrorKind::ServerError],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions {
+                    with_rpmcrab: true,
+                    ..BranchOptions::default()
+                },
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        // The branch landed (one POST) and the inject was attempted
+        // (one PUT); the error says both, so the branch is never
+        // silently lost.
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.put_calls().len(), 1);
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "branched test:factory/test-pkgA to home:scarabeus_iv:branches:test:factory/test-pkgA"
+            ),
+            "message: {message}"
+        );
+        assert!(
+            message.contains(
+                "injecting the rpmcrab stanza into home:scarabeus_iv:branches:test:factory failed"
+            ),
+            "message: {message}"
+        );
     }
 
     #[test]
@@ -2648,6 +2822,33 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_dry_run_with_rpmcrab_names_the_option() {
+        // The option is named in the plan, and a dry run with it
+        // on performs no read or write at all.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let options = BranchOptions {
+            with_rpmcrab: true,
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package("test:factory", "test-pkgA", &options, &dry_run)
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: branch package test:factory/test-pkgA to the server default branch project/test-pkgA (with rpmcrab)"
+                    .to_string()
+            ]
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -3015,6 +3216,7 @@ mod tests {
                 source_package: "test-pkgA".to_string(),
                 target_project: "home:alice:branches:test:factory".to_string(),
                 target_package: "test-pkgA".to_string(),
+                rpmcrab: None,
             })
         );
     }
@@ -3033,6 +3235,7 @@ mod tests {
                 source_package: "test-pkgA".to_string(),
                 target_project: "home:alice:branches:test:factory".to_string(),
                 target_package: "test-pkgA".to_string(),
+                rpmcrab: None,
             })
         );
     }
@@ -3083,6 +3286,7 @@ mod tests {
                 source_package: "descent3".to_string(),
                 target_project: "home:fbui:branches:games".to_string(),
                 target_package: "descent3".to_string(),
+                rpmcrab: None,
             })
         );
     }
@@ -3111,6 +3315,7 @@ mod tests {
             source_package: "kvm-client-container".to_string(),
             target_project: "home:scarabeus_iv:geectl-refork-probe-20261125".to_string(),
             target_package: "kvm-client-container".to_string(),
+            rpmcrab: None,
         };
         assert_eq!(
             client
@@ -3157,6 +3362,7 @@ mod tests {
                 source_package: "_project".to_string(),
                 target_project: "home:fbui:branches:network:messaging:xmpp".to_string(),
                 target_package: "_project".to_string(),
+                rpmcrab: None,
             })
         );
         // The same answer for a package fork is malformed: the

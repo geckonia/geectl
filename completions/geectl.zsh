@@ -1671,6 +1671,7 @@ _arguments "${_arguments_options[@]}" : \
 '--add-repositories[Add the source project'\''s repositories to the branch project]' \
 '--extend-package-names[Extend the branch package names with the source project name]' \
 '--maintenance[Branch as a maintenance incident]' \
+'--with-rpmcrab[Inject rpmcrab as the default linter into the branch project'\''s prjconf after branching. When the stanza is already there, nothing is written]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \

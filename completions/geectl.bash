@@ -1854,7 +1854,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__branch__subcmd__package)
-            opts="-h --project --package --target-project --target-package --no-devel-project --new-package --force --revision --link-rev --comment --no-access --add-repositories --add-repositories-block --add-repositories-rebuild --extend-package-names --maintenance --format --debug --debug-body --live --instance --help"
+            opts="-h --project --package --target-project --target-package --no-devel-project --new-package --force --revision --link-rev --comment --no-access --add-repositories --add-repositories-block --add-repositories-rebuild --extend-package-names --maintenance --with-rpmcrab --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
