@@ -530,6 +530,65 @@ The `request file` JSON's `cve` field carries the `--cve` values
 parsed and normalized to uppercase `CVE-<year>-<number>` (year 1999
 or later, number at least 4 digits); raw strings become normalized values.
 
+## The `osc` shim
+
+A compact osc-compatible frontend to the same leaves: create a
+symlink named `osc` pointing at the geectl binary (for example
+`ln -s geectl ~/bin/osc`) and invocations through it translate a
+daily-driver osc surface into geectl calls. No file named `osc`
+ships with this package (it would conflict with the `osc`
+package); the symlink is user-created, never installed.
+
+```sh
+ln -s "$(command -v geectl)" ~/bin/osc
+osc st
+osc co openSUSE:Factory vim
+osc rbl openSUSE:Factory vim standard x86_64 --last
+```
+
+The translated verbs: `co`, `up`, `st`, `diff`, `log`, `add`,
+`commit` (`ci`, `checkin`), `submit-request` (`sr`, `submitreq`),
+`lbl`, `rbl` (plus `rbuildlog`, `remotebuildlog`), `mbranch`,
+`maintained`, `sm`, `mr`. The mapping is mechanical
+(group + kebab-case leaf, positionals first): `osc rbl P Q R A -o
+-100 -s` reads the same log as `geectl build build-log P Q R A
+--start -100 --strip-time`. `-A/--apiurl` resolves a configured
+instance alias (the oscrc bridge is `config import-oscrc`;
+oscrc is never read at runtime). `-q/--quiet` is accepted for
+script compatibility and changes nothing; `--debug` maps
+through; `--dry-run` opts every mutation out of live mode.
+
+Pinned semantics (deliberate inversions of the geectl defaults,
+scoped to the shim): mutations run live, like osc does — `osc
+ci -m` files, `osc sr` files, `osc mbranch` branches; pass
+`--dry-run` (or `sr -d`) for the plan instead. Output is always
+text, errors included. Translated checkouts are geectl working
+copies, which real osc cannot read back: the one-way door is
+inherent to the git working copy, not a bug. `osc co` takes `PROJECT [PACKAGE]`
+only (no single-file, DISTURL, or project-directory forms);
+`osc up`, `st`, and `diff` take no positionals (run inside each
+package directory); `osc log` takes `PROJECT PACKAGE`
+together and resolves both from the checkout when omitted;
+`osc commit` requires `-m` (empty messages are never filed);
+`osc sr` requires an explicit target project
+(`DESTPRJ [DESTPKG]` or the four-positional form; the source
+defaults to the checkout) and files with `--without-cleanup`
+(update: the source survives accept) unless `--cleanup` is
+passed, matching osc, which sends no sourceupdate by default;
+`osc lbl` requires `REPOSITORY
+ARCH` (newest-last inference is not shimmed); `osc mr`
+without `--incident-project` resolves the maintenance project
+over the network, so dry-run plans require the explicit flag.
+The `mr` home-branches auto-cleanup matches any
+`home:<user>:branches:` source; osc limits it to the current
+user's own tree (a user-aware match is a follow-up).
+`mbranch -c` branches and then checks out the new coordinates
+(`mbranch PACKAGE [TARGET]`; `--target-project` is the same
+target by flag — pass one or the other, not both).
+Unmapped flags and unknown verbs fail naming what exists;
+`sr -r/-s`, `commit -n/-f`, and `mr --enforce-branching` name
+the geectl leaf that covers the intent instead.
+
 ## How it differs from osc
 
 geectl differs from osc: one noun per operation family,

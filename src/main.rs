@@ -18,6 +18,7 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::OBS_API_BASE;
 use geectl::oscrc;
 use serde_json::json;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -900,6 +901,15 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> ExitCode {
+    // The osc compatibility shim: argv[0] naming `osc` parses a
+    // separate tree and runs the translated geectl steps instead.
+    // A non-UTF-8 argv[0] never shims (stem match fails closed).
+    if std::env::args_os()
+        .next()
+        .is_some_and(|arg0| geectl::osc_shim::is_osc_argv0(&arg0))
+    {
+        return real_main_osc(std::env::args_os().collect());
+    }
     // Parse errors go through the single error path, not clap's
     // default (usage on stderr, exit 2, no JSON). Help and version are
     // the exception: they print clap's text to stdout and exit 0.
@@ -1037,6 +1047,254 @@ fn real_main() -> ExitCode {
     // here, after the command ran and before the process exits.
     geectl::working_copy::close_ssh_control_masters();
     code
+}
+
+/// The osc entry: parse the shim tree, translate to geectl steps,
+/// and run each through the normal pipeline in text mode.
+/// Mutations run live (osc semantics) unless `--dry-run` opted out;
+/// a first failing step stops the run with its exit code.
+fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
+    use geectl::osc_shim::{self, OscCli, OscStep};
+    // The lossy strings feed the debug startup line only; parsing
+    // uses the raw argv, like the geectl path, so non-UTF-8 file
+    // names survive into the leaf instead of becoming U+FFFD.
+    let argv: Vec<String> = argv_os
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // Parse errors mirror the geectl path: help and version print
+    // clap's text to stdout and exit 0, anything else is a text
+    // invalid-input error (the shim has no `--format` flag, so
+    // text is always the selected format).
+    let osc = match OscCli::try_parse_from(&argv_os) {
+        Ok(osc) => osc,
+        Err(e) => {
+            use clap::error::ErrorKind as ClapErrorKind;
+            match e.kind() {
+                ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion => {
+                    match write_payload(e.render().to_string().trim_end()) {
+                        Ok(()) => return ExitCode::from(0),
+                        Err(err) => {
+                            write_error(&err, Format::Text);
+                            return ExitCode::from(err.exit_code() as u8);
+                        }
+                    }
+                }
+                _ => {
+                    let err = GeectlError::new(ErrorKind::InvalidInput, e.to_string());
+                    write_error(&err, Format::Text);
+                    return ExitCode::from(err.exit_code() as u8);
+                }
+            }
+        }
+    };
+    // The .env file loads like the geectl path does (opt-in via
+    // `GEECTL_DOTENV=1`); a bad file fails the run the same way.
+    let dotenv = match load_dotenv() {
+        Ok(dotenv) => dotenv,
+        Err(err) => {
+            write_error(&err, Format::Text);
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    let dotenv_loaded = dotenv.is_some();
+    let debug_env = std::env::var("GEECTL_DEBUG").ok().or_else(|| {
+        dotenv
+            .as_ref()
+            .and_then(|map| map.get("GEECTL_DEBUG").cloned())
+    });
+    let (debug_enabled, debug_bodies) =
+        resolve_debug(osc.debug || osc.verbose, false, debug_env.as_deref());
+    let debug = Debug::new(debug_enabled, debug_bodies);
+    if debug.enabled() {
+        debug.emit(&osc_shim::startup_line_osc(&argv));
+        if dotenv_loaded {
+            debug.emit("loaded .env");
+        }
+    }
+    // An alternate oscrc is never read: the one-time bridge is
+    // `config import-oscrc`, and runtime reads would split the
+    // credential story in two.
+    if let Some(path) = &osc.config {
+        let err = GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("osc -c {path} names another oscrc; geectl never reads oscrc at runtime — bridge once with `geectl config import-oscrc`"),
+        );
+        write_error(&err, Format::Text);
+        return ExitCode::from(err.exit_code() as u8);
+    }
+    // The -m/-F pair travels raw: translation resolves it after
+    // every cheap refusal, so usage errors never block on `-F -`
+    // stdin. One helper names the filing verbs and their message
+    // flags, shared with the translator.
+    let (message_opt, file_opt) = osc_shim::message_source(&osc);
+    let config_path = match config::config_path() {
+        Ok(path) => path,
+        Err(err) => {
+            write_error(&err, Format::Text);
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    let file_config = match config::load_config_at(&config_path) {
+        Ok(file_config) => file_config,
+        Err(err) => {
+            write_error(&err, Format::Text);
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    let instances = file_config.instances;
+    // The maintenance-project lookup closes over the debug channel
+    // and the -A alias: it runs only for live `mr` filings that
+    // name no `--incident-project` (a dry-run plan never reads).
+    // Without -A the default instance resolves, like every other
+    // read: only an explicit apiurl needs alias resolution first.
+    let apiurl = osc.apiurl.clone();
+    let instances_ref = &instances;
+    let lookup = || match apiurl.as_deref() {
+        Some(url) => {
+            let alias = osc_shim::alias_for_apiurl(url, instances_ref)?;
+            osc_shim::resolve_incident_target(&debug, Some(&alias))
+        }
+        None => osc_shim::resolve_incident_target(&debug, None),
+    };
+    let ctx = osc_shim::OscContext {
+        instances: &instances,
+        working_copy: &|| osc_shim::working_copy_identity(Path::new(".")),
+        message: message_opt.map(str::to_string),
+        message_file: file_opt.map(str::to_string),
+        read_file: &osc_shim::read_message_file,
+        maintenance_project: Some(&lookup),
+    };
+    let plan = match osc_shim::translate(&osc, &ctx) {
+        Ok(plan) => plan,
+        Err(err) => {
+            write_error(&err, Format::Text);
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    if debug.enabled() {
+        // The config line names what the steps would use: the
+        // translated `--instance` when `-A` resolved, else the
+        // default resolution.
+        if let Some(line) = debug_config_line(plan.instance.as_deref()) {
+            debug.emit(&line);
+        }
+    }
+    for step in &plan.steps {
+        let code = match step {
+            OscStep::Run(argv) => run_osc_step(&debug, argv),
+            OscStep::BranchThenCheckout { branch, live } => {
+                run_branch_checkout(&debug, branch, *live, plan.instance.as_deref())
+            }
+        };
+        if code != ExitCode::from(0) {
+            geectl::working_copy::close_ssh_control_masters();
+            return code;
+        }
+    }
+    geectl::working_copy::close_ssh_control_masters();
+    ExitCode::from(0)
+}
+
+/// Parse one translated step argv into the geectl CLI. A step
+/// argv that fails to parse is an internal error: the shim built
+/// it, so the user cannot fix it.
+fn parse_osc_step(argv: &[OsString]) -> Result<Cli, ExitCode> {
+    match Cli::try_parse_from(argv.iter().map(|s| s.as_os_str())) {
+        Ok(cli) => Ok(cli),
+        Err(e) => {
+            let err = GeectlError::new(
+                ErrorKind::InternalError,
+                format!("the osc shim built an unparsable geectl command: {e}"),
+            );
+            write_error(&err, Format::Text);
+            Err(ExitCode::from(err.exit_code() as u8))
+        }
+    }
+}
+
+/// Run one translated step through the normal pipeline in text
+/// mode: the payload prints to stdout, or the error stops the run
+/// with its exit code.
+fn run_osc_step(debug: &Debug, argv: &[OsString]) -> ExitCode {
+    let cli = match parse_osc_step(argv) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+    match run(cli, debug, Format::Text, "osc-shim") {
+        Ok(payload) => match write_payload(&payload) {
+            Ok(()) => ExitCode::from(0),
+            Err(err) => {
+                write_error(&err, Format::Text);
+                ExitCode::from(err.exit_code() as u8)
+            }
+        },
+        Err(err) => {
+            write_error(&err, Format::Text);
+            ExitCode::from(err.exit_code() as u8)
+        }
+    }
+}
+
+/// Run `mbranch -c`: the branch first, then a checkout of the
+/// branched coordinates read back out of the live result. A dry
+/// run plans only the branch (there is nothing to check out yet)
+/// and says to rerun live for the checkout.
+fn run_branch_checkout(
+    debug: &Debug,
+    branch: &[OsString],
+    live: bool,
+    instance: Option<&str>,
+) -> ExitCode {
+    let cli = match parse_osc_step(branch) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+    let text = match run(cli, debug, Format::Text, "osc-shim") {
+        Ok(text) => text,
+        Err(err) => {
+            write_error(&err, Format::Text);
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    if let Err(err) = write_payload(&text) {
+        // A closed pipe is not an error (see `write_payload`); any
+        // other write failure reports through the text channel.
+        write_error(&err, Format::Text);
+        return ExitCode::from(err.exit_code() as u8);
+    }
+    if !live {
+        // The plan above names the branch that would land; the
+        // checkout waits for a live run that really branches. The
+        // note write propagates failures like every other write:
+        // swallowing ENOSPC here would exit 0 on a truncated run.
+        match write_payload("dry run: rerun live to branch and check out the new package") {
+            Ok(()) => return ExitCode::from(0),
+            Err(err) => {
+                write_error(&err, Format::Text);
+                return ExitCode::from(err.exit_code() as u8);
+            }
+        }
+    }
+    let (project, package) = match geectl::osc_shim::branch_targets(&text) {
+        Ok(targets) => targets,
+        Err(err) => {
+            write_error(&err, Format::Text);
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    let mut checkout = vec![
+        OsString::from("geectl"),
+        OsString::from("checkout"),
+        OsString::from(project),
+        OsString::from(package),
+        OsString::from("--live"),
+    ];
+    if let Some(alias) = instance {
+        checkout.push(OsString::from("--instance"));
+        checkout.push(OsString::from(alias));
+    }
+    run_osc_step(debug, &checkout)
 }
 
 #[cfg(test)]

@@ -4698,6 +4698,42 @@ impl<'a> ObsClient<'a> {
         Ok(projects.into_iter().map(|project| project.name).next())
     }
 
+    /// The instance's maintenance project: the project carrying the
+    /// `OBS:MaintenanceProject` attribute, the incident target `osc
+    /// mr` files into when it names none. First match wins; none is
+    /// an error, never an empty answer. Requires credentials.
+    pub(crate) fn maintenance_project(&self) -> Result<String, GeectlError> {
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
+            ));
+        }
+        let match_expr = "attribute/@name='OBS:MaintenanceProject'";
+        let url = build_url(
+            &self.base,
+            &["search", "project", "id"],
+            &[("match", match_expr)],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let projects = parse_project_search(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS maintenance-project search response",
+            )
+        })?;
+        projects
+            .into_iter()
+            .map(|project| project.name)
+            .next()
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "no project on this instance carries the OBS:MaintenanceProject attribute; check -A/the configured instance",
+                )
+            })
+    }
+
     /// The owners of package `package` in project `project` (`GET
     /// /search/owner?project=...&package=...`). Requires credentials;
     /// without them the search fails loudly before any request. An
@@ -14854,6 +14890,34 @@ mod tests {
                 .unwrap(),
             Some("openSUSE:Maintenance:1234".to_string())
         );
+    }
+
+    #[test]
+    fn maintenance_project_returns_the_attribute_carrier() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3AMaintenanceProject%27",
+            "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.maintenance_project().unwrap(),
+            "openSUSE:Maintenance".to_string()
+        );
+    }
+
+    #[test]
+    fn maintenance_project_errors_without_a_carrier() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3AMaintenanceProject%27",
+            "<collection matches=\"0\"></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.maintenance_project().unwrap_err();
+        // Not a server fault and never a retry-later: the instance
+        // simply has no maintenance project (or the wrong instance
+        // was selected).
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("MaintenanceProject"));
     }
 
     #[test]
