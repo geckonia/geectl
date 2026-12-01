@@ -90,6 +90,7 @@ pub mod maintenance;
 pub mod meta;
 pub mod obs;
 pub mod obs_name;
+pub mod osc_shim;
 pub mod oscrc;
 pub mod path_encoding;
 pub mod periodic;
