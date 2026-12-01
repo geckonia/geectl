@@ -303,6 +303,20 @@ fn package_file_list(
             }
         })?;
         entries.extend(package.files);
+        // Parse-then-delete: the file is no longer needed once
+        // parsed, so it goes now instead of lingering until the
+        // scratch directory is dropped — the peak disk for a side
+        // is one RPM, not every RPM of both sides (#744). A delete
+        // failure is an internal error: the scratch directory is
+        // removed on drop either way, but a file just created in
+        // our own scratch refusing deletion means the disk is
+        // failing under us, and the run must say so.
+        std::fs::remove_file(dest).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot delete parsed RPM {}: {e}", dest.display()),
+            )
+        })?;
         names.push(name.to_string());
     }
     Ok(PackageFileList {
@@ -545,6 +559,48 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A parsed RPM is deleted at once: the side directory holds
+    /// no RPM after the call, so the peak disk for a side is one
+    /// RPM, not every RPM of both sides (#744).
+    #[test]
+    fn package_file_list_deletes_each_rpm_after_parsing() {
+        let rpm = build_rpm_with_flags("foo", &[], &[("/usr/bin/x", 0o100755, 0, "")]);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/standard/x86_64/foo",
+                "<binarylist><binary filename=\"foo-1.0-1.x86_64.rpm\" size=\"10\" mtime=\"1\"/></binarylist>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/build/testproject/standard/x86_64/foo/foo-1.0-1.x86_64.rpm",
+                &rpm,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let list = package_file_list(
+            &client,
+            &temp,
+            "a",
+            "testproject",
+            "foo",
+            "standard",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(list.rpms, vec!["foo-1.0-1.x86_64.rpm".to_string()]);
+        assert_eq!(
+            list.entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/usr/bin/x"]
+        );
+        let left: Vec<_> = std::fs::read_dir(temp.path().join("a"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "parsed RPMs must not linger: {left:?}");
     }
 
     /// A package whose binary list holds no installable RPM is not
