@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-refile \- File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH SYNOPSIS
-\fBgeectl request refile\fR [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-target\-project\fR> <\fB\-\-target\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
+\fBgeectl request refile\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
 .SH DESCRIPTION
 File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH OPTIONS
@@ -16,10 +16,10 @@ The project the change comes from (the branch)
 The package in the source project
 .TP
 \fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
-The project the request targets: the devel project, or openSUSE:Factory when the source is the recorded devel project and package
+The project the request targets: the devel project, or openSUSE:Factory when the source is the recorded devel project and package. Omit it to resolve the recorded devel project and package of the source in openSUSE:Factory
 .TP
 \fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
-The package in the target project
+The package in the target project. Omit it to default to the source package, like osc
 .TP
 \fB\-\-description\fR \fI<DESCRIPTION>\fR
 The request description: one headline of at most 160 characters, then `\- ` lines of at most 100 characters for staging, needs, and rebuilds; 1000 characters in all. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
