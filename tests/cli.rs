@@ -15035,6 +15035,25 @@ fn bump_version_regenerates_assets() {
     );
 }
 
+/// The checked-in `_service` tar_scm URL names the org repo: the
+/// repo moved from scarabeusiv/geectl to geckonia/geectl, and a
+/// regeneration from the stale URL would pull the redirect, not
+/// the org repo.
+#[test]
+fn checked_in_service_points_at_the_org_repo() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let service = fs::read_to_string(repo.join("packaging/obs/_service"))
+        .expect("read packaging/obs/_service");
+    assert!(
+        service.contains("<param name=\"url\">https://github.com/geckonia/geectl</param>"),
+        "tar_scm URL must name geckonia/geectl"
+    );
+    assert!(
+        !service.contains("scarabeusiv/geectl"),
+        "no stale scarabeusiv/geectl URL may remain in _service"
+    );
+}
+
 /// The `_service` verification is per service, not file-wide: a
 /// minified single-line `_service` still verifies (one srcdir per
 /// service), a header comment naming the tarball is never rewritten
