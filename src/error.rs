@@ -96,6 +96,13 @@ pub enum ErrorKind {
     /// from [`ErrorKind::ServiceFailed`]: the fix is in the script,
     /// not in a source service.
     PrecheckinFailed,
+    /// `pre_checkin.sh` is not idempotent: it exited zero twice,
+    /// but the second run changed files in the source directory.
+    /// Distinct from [`ErrorKind::PrecheckinFailed`]: the script
+    /// did not fail — it generated something different the second
+    /// time, so a generated file was hand-edited or the script
+    /// generates non-deterministically.
+    PrecheckinNotIdempotent,
     /// A `.changes` validation failed (one or more V-rules), or a
     /// generation was refused (an incomplete draft must not be
     /// written). The context names the findings.
@@ -167,6 +174,7 @@ impl ErrorKind {
             ErrorKind::ServiceFailed => "service_failed",
             ErrorKind::SpecCleanerFailed => "spec_cleaner_failed",
             ErrorKind::PrecheckinFailed => "precheckin_failed",
+            ErrorKind::PrecheckinNotIdempotent => "precheckin_not_idempotent",
             ErrorKind::ValidationFailed => "validation_failed",
             ErrorKind::WorkingCopyNotFound => "working_copy_not_found",
             ErrorKind::WorkingCopyOutdated => "working_copy_outdated",
@@ -217,6 +225,9 @@ impl ErrorKind {
             ErrorKind::ServiceFailed => "a source service failed",
             ErrorKind::SpecCleanerFailed => "spec-cleaner failed",
             ErrorKind::PrecheckinFailed => "pre_checkin.sh failed",
+            ErrorKind::PrecheckinNotIdempotent => {
+                "pre_checkin.sh is not idempotent: a second run changed files"
+            }
             ErrorKind::ValidationFailed => "the validation failed",
             ErrorKind::WorkingCopyNotFound => "the directory is not a geectl working copy",
             ErrorKind::WorkingCopyOutdated => "the checkout's base revision is behind the server",
@@ -305,6 +316,9 @@ impl ErrorKind {
             ErrorKind::PrecheckinFailed => {
                 "read the script's output in the run record; fix pre_checkin.sh and retry"
             }
+            ErrorKind::PrecheckinNotIdempotent => {
+                "make pre_checkin.sh idempotent — a generated file must be identical after the second run; never hand-edit a generated file"
+            }
             ErrorKind::ValidationFailed => "fix the findings and retry",
             ErrorKind::WorkingCopyNotFound => {
                 "run checkout PROJECT PACKAGE first; it creates the checkout under the current directory"
@@ -367,6 +381,7 @@ impl ErrorKind {
             ErrorKind::ServiceFailed => 22,
             ErrorKind::SpecCleanerFailed => 36,
             ErrorKind::PrecheckinFailed => 37,
+            ErrorKind::PrecheckinNotIdempotent => 41,
             ErrorKind::ValidationFailed => 24,
             ErrorKind::WorkingCopyNotFound => 25,
             ErrorKind::WorkingCopyOutdated => 26,
@@ -413,6 +428,7 @@ impl ErrorKind {
             ErrorKind::ServiceFailed,
             ErrorKind::SpecCleanerFailed,
             ErrorKind::PrecheckinFailed,
+            ErrorKind::PrecheckinNotIdempotent,
             ErrorKind::ValidationFailed,
             ErrorKind::WorkingCopyNotFound,
             ErrorKind::WorkingCopyOutdated,
@@ -654,7 +670,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 38);
+        assert_eq!(ErrorKind::all().len(), 39);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
