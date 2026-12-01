@@ -2371,7 +2371,15 @@ impl<'a> LocalBuild<'a> {
     /// probe: `Command` reproduces it, raw `posix_spawnp` does
     /// not). A real concurrent build holds the lock for the whole
     /// build, far past this budget, so it still refuses promptly
-    /// with the holder named.
+    /// with the holder named. On Unix, a holder in this process
+    /// is a fork-window ghost, not a second build: under parallel
+    /// load the fork-to-exec window outlasts the short budget, so
+    /// a lock held by this process retries for seconds, while a
+    /// lock held by another process still refuses after the short
+    /// budget. On Windows there is no fork, so an own-pid holder
+    /// is a real second build and refuses after the short budget.
+    /// A genuine same-process holder waits out the ghost budget
+    /// before refusing.
     fn acquire_root_lock(&self, root: &Path, package: &str) -> Result<BuildLock, GeectlError> {
         let path = root.join(ROOT_LOCK);
         // The lock file is opened with create(true) and then
@@ -2404,8 +2412,13 @@ impl<'a> LocalBuild<'a> {
                 .open(&path)
         };
         // A just-released lock can read as held for a few
-        // milliseconds (see above): retry briefly, then refuse.
-        let deadline = std::time::Instant::now() + Duration::from_millis(100);
+        // milliseconds (see above): retry briefly, then refuse —
+        // unless the holder is this process, which is a
+        // fork-window ghost (see the doc comment): the ghost
+        // outlasts the short budget under load, so it retries
+        // for seconds instead.
+        let short_deadline = std::time::Instant::now() + Duration::from_millis(100);
+        let ghost_deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             let file = match open_lock() {
                 Ok(file) => file,
@@ -2464,27 +2477,44 @@ impl<'a> LocalBuild<'a> {
                     // reports BuildInProgress instead of InternalError.
                     let contended = e.kind() == std::io::ErrorKind::WouldBlock
                         || (cfg!(windows) && e.raw_os_error() == Some(33));
-                    if contended && std::time::Instant::now() < deadline {
+                    if !contended {
+                        return Err(GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("cannot lock build root {}: {e}", path.display()),
+                        ));
+                    }
+                    // The holder line names the pid that took the
+                    // lock: on Unix, our own pid means a fork-window
+                    // ghost (a child of this process holds the fd);
+                    // any other pid means a real concurrent build.
+                    // Windows has no fork, so there is no ghost to
+                    // outlast and an own-pid holder refuses fast.
+                    let holder = fs::read_to_string(&path)
+                        .unwrap_or_default()
+                        .lines()
+                        .next()
+                        .unwrap_or("unknown holder")
+                        .to_string();
+                    let own_ghost = holder
+                        .strip_prefix("pid=")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        == Some(std::process::id());
+                    let deadline = if own_ghost && cfg!(unix) {
+                        ghost_deadline
+                    } else {
+                        short_deadline
+                    };
+                    if std::time::Instant::now() < deadline {
                         drop(file);
                         std::thread::sleep(Duration::from_millis(1));
-                    } else if contended {
-                        let holder = fs::read_to_string(&path)
-                            .unwrap_or_default()
-                            .lines()
-                            .next()
-                            .unwrap_or("unknown holder")
-                            .to_string();
+                    } else {
                         return Err(GeectlError::new(
                             ErrorKind::BuildInProgress,
                             format!(
                                 "build root {} is locked ({holder}); a build of this package is already running",
                                 root.display()
                             ),
-                        ));
-                    } else {
-                        return Err(GeectlError::new(
-                            ErrorKind::InternalError,
-                            format!("cannot lock build root {}: {e}", path.display()),
                         ));
                     }
                 }
@@ -5560,15 +5590,19 @@ static STREAM_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Whether an I/O error from spawning a child is transient and
 /// worth one more attempt: resource exhaustion (EAGAIN/ENOMEM, or
 /// a full file-descriptor table, EMFILE/ENFILE) under parallel
-/// load, not a missing binary or a denied exec. A spawn refused
-/// for descriptors clears as soon as the other in-flight
-/// children exit, so the same short backoff applies.
+/// load, or the executable momentarily busy (ETXTBSY: a concurrent
+/// fork holds the file open for writing between fork and exec),
+/// not a missing binary or a denied exec. A spawn refused for
+/// descriptors clears as soon as the other in-flight children
+/// exit, so the same short backoff applies — and the busy file
+/// clears as soon as the forked child execs.
 fn is_transient_spawn_error(e: &std::io::Error) -> bool {
     if matches!(
         e.kind(),
         std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::ResourceBusy
             | std::io::ErrorKind::OutOfMemory
+            | std::io::ErrorKind::ExecutableFileBusy
     ) {
         return true;
     }
@@ -13684,6 +13718,62 @@ exit 0
             assert!(vertical.acquire_root_lock(&root, "foo").is_ok());
         }
 
+        #[test]
+        fn acquire_root_lock_retries_a_fork_window_ghost() {
+            // The fork window: a Command::spawn in another thread
+            // forks while this thread holds the root lock, and the
+            // forked child holds a reference to the lock file's
+            // open file description until exec closes it — so a
+            // flock dropped just before that fork still reads as
+            // held. A child that keeps the fd for a second (a slow
+            // exec under load) must not make the next acquire
+            // refuse: the holder is this process, so the retry
+            // outlasts the ghost instead of refusing after 100 ms.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let root = dir
+                .path()
+                .join("cache")
+                .join("build-roots")
+                .join("testproject")
+                .join("foo")
+                .join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&root).unwrap();
+            let lock = match vertical.acquire_root_lock(&root, "foo") {
+                Ok(lock) => lock,
+                Err(e) => panic!("first lock acquire failed: {e}"),
+            };
+            // Hand the lock's fd to a child that sleeps before it
+            // exits: the child holds the open file description the
+            // flock sits on, exactly as a forked-but-not-yet-execed
+            // child does.
+            // Stdio::from takes the dup by value: the child
+            // inherits it as stdin and holds the open file
+            // description until it exits.
+            let dup = lock._file.try_clone().unwrap();
+            let mut child = Command::new("sleep")
+                .arg("1")
+                .stdin(std::process::Stdio::from(dup))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            drop(lock);
+            // The lock still reads as held (the child holds the fd),
+            // but the holder is this process: retry until the child
+            // exits instead of refusing. The child is reaped before
+            // the acquire verdict is reported, on either path.
+            let reacquired = vertical.acquire_root_lock(&root, "foo");
+            let _ = child.wait();
+            let _lock = match reacquired {
+                Ok(lock) => lock,
+                Err(e) => panic!("re-acquire after the fork window failed: {e}"),
+            };
+        }
+
         /// A valid marker for the wipe fixture coordinates.
         fn valid_marker() -> RootMarker {
             RootMarker {
@@ -16446,6 +16536,54 @@ exit 0
             .unwrap_err();
             assert_eq!(attempts.get(), 3);
             assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        }
+
+        #[test]
+        fn spawn_with_retry_retries_text_file_busy() {
+            // ETXTBSY ("Text file busy") on spawn is a transient
+            // fork-window failure like EAGAIN/EMFILE: a concurrent
+            // fork holds the executable open for writing between
+            // fork and exec, so the same spawn succeeds a moment
+            // later. The first two attempts fail, the third spawns
+            // fine, so the caller never sees the transient error.
+            let attempts = std::cell::Cell::new(0);
+            let mut child = spawn_with_retry(|| {
+                let n = attempts.get() + 1;
+                attempts.set(n);
+                if n < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    // /usr/bin/true, not /bin/true: the latter
+                    // does not exist on macOS.
+                    Command::new("/usr/bin/true").spawn()
+                }
+            })
+            .unwrap();
+            assert_eq!(attempts.get(), 3);
+            assert!(child.wait().unwrap().success());
+        }
+
+        // Linux-only: macOS lets exec run on a file open for
+        // writing, so the ETXTBSY shape below never fires there —
+        // the CI flakes were all on Linux (ubuntu-latest).
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn spawned_script_fails_while_open_for_writing() {
+            // The OS behavior the ETXTBSY retry relies on: exec of
+            // a file open for writing fails with "Text file busy"
+            // (ETXTBSY, kind ExecutableFileBusy) — a forked child
+            // that inherited a write fd holds the file busy until
+            // exec closes it, so a spawn in that window fails even
+            // though the file itself is fine.
+            let dir = TempDir::new();
+            let script = dir.path().join("busy-script");
+            write_script(&script, "#!/bin/sh\nexit 0\n");
+            // Hold the script open for writing, as a forked child
+            // does between fork and exec.
+            let _held = std::fs::File::options().write(true).open(&script).unwrap();
+            let err = Command::new(&script).output().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            assert_eq!(err.raw_os_error(), Some(libc::ETXTBSY));
         }
 
         #[test]
