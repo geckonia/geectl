@@ -261,7 +261,9 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
 /// XML, and a path the WebUI also serves (the owner search proved it)
 /// would otherwise come back as an HTML page. `get_with_headers`
 /// carries extra request headers instead — for JSON APIs, an
-/// identifying `User-Agent` and `Accept: application/json`.
+/// identifying `User-Agent` and `Accept: application/json`. It never
+/// sends credentials: the JSON APIs it reads are public, so no
+/// credentials travel to them.
 /// `get_bytes` sends no `Accept` header: a binary download is not an XML document, and
 /// asking for XML could invite an XML error document in place of the
 /// file.
@@ -296,13 +298,16 @@ pub trait HttpClient: Sync {
     /// GET a URL carrying extra request headers — for JSON APIs, an
     /// identifying `User-Agent` and `Accept: application/json`,
     /// which the shared `get` never sends (it asks for
-    /// `application/xml`, the OBS API's answer). The default is a
-    /// plain `get`: callers that send no extra headers never see
-    /// it, and fakes that record only `get` keep working.
+    /// `application/xml`, the OBS API's answer). Never
+    /// authenticated: the JSON APIs are public, so no credentials
+    /// travel to them — neither the client's auth seam nor an
+    /// explicit one. The default is a plain unauthenticated `get`:
+    /// callers that send no extra headers never see it, and fakes
+    /// that record only `get` keep working.
     /// [`UreqClient`] overrides it.
     fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
         let _ = headers;
-        self.get(url)
+        self.get_with(url, &Credentials::None)
     }
     /// GET a URL and return the response body transcoded to UTF-8 instead of failing the call: the transcoding counterpart of [`HttpClient::get_with`], for bodies that are not machine-read (a build log), where one bad byte must not fail the whole read.
     fn get_transcoded(&self, url: &str, credentials: &Credentials) -> Result<String, GeectlError> {
@@ -2259,12 +2264,11 @@ impl HttpClient for UreqClient {
     }
 
     fn get_with_headers(&self, url: &str, headers: &[(&str, &str)]) -> Result<String, GeectlError> {
-        // Resolve credentials once per call, like `get`: the JSON
-        // fetch is unauthenticated, but the seam stays uniform.
-        let credentials = match &self.auth {
-            Some(auth) => auth.credentials()?,
-            None => Credentials::None,
-        };
+        // Unauthenticated by design, never resolved from the auth
+        // seam: the JSON APIs are public, so OBS credentials must
+        // not travel to github/pypi/npm/crates — and a failing seam
+        // must not fail a fetch that needs no credentials at all.
+        let credentials = Credentials::None;
         self.debug_endpoint(url, &credentials);
         self.get_with_body(url, &credentials, None, headers, true, |body, _attempt| {
             let text = self.read_response_body(body.into_reader(), "GET", url)?;
@@ -3582,6 +3586,49 @@ mod tests {
         .unwrap();
         assert_eq!(client.get(&server.url()).unwrap(), "hello");
         assert_eq!(server.authorization().as_deref(), Some("Bearer tok3n"));
+    }
+
+    #[test]
+    fn get_with_headers_never_sends_credentials() {
+        // The JSON fetch is public: even an authenticated client
+        // sends no Authorization header to the forge/registry APIs.
+        let server = LoopbackServer::serve("hello");
+        let client = UreqClient::with_auth(
+            Timeout::default(),
+            Some(Box::new(FixedAuth(Credentials::Basic {
+                username: "alice".to_string(),
+                password: "s3cr3t".to_string(),
+            }))),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .get_with_headers(&server.url(), &[("Accept", "application/json")])
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(server.authorization(), None);
+    }
+
+    #[test]
+    fn get_with_headers_survives_a_failing_auth_seam() {
+        // The fetch needs no credentials, so a failing seam must
+        // not fail it: the seam is never consulted.
+        struct FailingAuth;
+        impl AuthProvider for FailingAuth {
+            fn credentials(&self) -> Result<Credentials, GeectlError> {
+                Err(GeectlError::new(ErrorKind::AuthFailed, "seam down"))
+            }
+        }
+        let server = LoopbackServer::serve("hello");
+        let client =
+            UreqClient::with_auth(Timeout::default(), Some(Box::new(FailingAuth))).unwrap();
+        assert_eq!(
+            client
+                .get_with_headers(&server.url(), &[("Accept", "application/json")])
+                .unwrap(),
+            "hello"
+        );
     }
 
     #[test]
