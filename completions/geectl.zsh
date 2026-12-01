@@ -3963,6 +3963,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-service[Skip the local service gate and the server-side services\: the combined shorthand for \`--no-local-services\` and \`--no-server-services\`]' \
 '--no-local-services[Skip the local service gate (source services and \`pre_checkin.sh\`) only; the server still runs its services for the commit]' \
 '--no-server-services[Skip the server-side services for the commit only (\`noservice=1\` on the commit); the local service gate still runs. OBS-native commits only\: a git-backed commit has no server-side services switch, so the flag has no effect there]' \
+'--no-meta-sync[Skip the package-meta sync after the commit lands (Summary to title, Url to URL, %description to description). On by default\: pass this to leave a hand-curated meta alone]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
