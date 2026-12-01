@@ -295,21 +295,28 @@ pub enum LocalBuildCommand {
         timeout_secs: u64,
     },
     /// Read the log of the last local build: the `<root>/.build.log`
-    /// the build's coordinates name. A read: no `--live` needed. The
+    /// the build's coordinates name, or — with no coordinates —
+    /// the newest log across the package's build roots.
+    /// A read: no `--live` needed. The
     /// text is the log verbatim (design rule 4);
     /// the verdict, exit code, log path, and truncation flag ride in
     /// the JSON payload.
     Log {
-        /// The repository the root was built for.
-        repo: String,
-        /// The architecture the root was built for.
-        arch: String,
         /// The source directory (spec + sources); the package comes
         /// from the spec file in it, like the build.
         spec: PathBuf,
         /// The OBS project the package belongs to.
         #[arg(long)]
         project: String,
+        /// The repository the root was built for. Omit together
+        /// with the architecture to read the newest log instead.
+        /// The flag spelling matches the build leaf.
+        #[arg(long = "repository", alias = "repo", value_name = "REPOSITORY")]
+        repo: Option<String>,
+        /// The architecture the root was built for. Omit together
+        /// with the repository to read the newest log instead.
+        #[arg(long)]
+        arch: Option<String>,
         /// The multibuild flavor; required when the source carries
         /// a `_multibuild` file.
         #[arg(long)]
@@ -774,11 +781,29 @@ pub fn run_local_build(
             tail,
             full,
         } => {
-            let log = vertical
-                .build_log_for_source(&spec, &project, &repo, &arch, &flavor, tail, full)?;
-            Ok(log_result(
-                &spec, &project, &repo, &arch, &flavor, tail, full, &log,
-            ))
+            // Both coordinates or neither: one alone names no root,
+            // and the newest-log read takes no coordinates at all.
+            match (repo, arch) {
+                (Some(repo), Some(arch)) => {
+                    let log = vertical.build_log_for_source(
+                        &spec, &project, &repo, &arch, &flavor, tail, full,
+                    )?;
+                    Ok(log_result(
+                        &spec, &project, &repo, &arch, &flavor, tail, full, &log,
+                    ))
+                }
+                (None, None) => {
+                    let (log, repo, arch) =
+                        vertical.build_log_newest_for_source(&spec, &project, &flavor, tail, full)?;
+                    Ok(log_result(
+                        &spec, &project, &repo, &arch, &flavor, tail, full, &log,
+                    ))
+                }
+                _ => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "local-build log takes --repository and --arch together: pass both, or neither to read the newest log",
+                )),
+            }
         }
     }
 }
@@ -2542,11 +2567,13 @@ mod tests {
             "geectl",
             "local-build",
             "log",
-            "standard",
-            "x86_64",
             "/tmp/pkg",
             "--project",
             "home:foo",
+            "--repository",
+            "standard",
+            "--arch",
+            "x86_64",
         ]) {
             LocalBuildCommand::Log {
                 repo,
@@ -2557,8 +2584,8 @@ mod tests {
                 tail,
                 full,
             } => {
-                assert_eq!(repo, "standard");
-                assert_eq!(arch, "x86_64");
+                assert_eq!(repo.as_deref(), Some("standard"));
+                assert_eq!(arch.as_deref(), Some("x86_64"));
                 assert_eq!(spec, PathBuf::from("/tmp/pkg"));
                 assert_eq!(project, "home:foo");
                 assert_eq!(flavor, None);
@@ -2567,15 +2594,41 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+        // No coordinates reads the newest log; the `--repo` alias
+        // spells the repository flag.
         match parse(&[
             "geectl",
             "local-build",
             "log",
-            "standard",
-            "x86_64",
             "/tmp/pkg",
             "--project",
             "home:foo",
+        ]) {
+            LocalBuildCommand::Log {
+                repo,
+                arch,
+                spec,
+                project,
+                ..
+            } => {
+                assert_eq!(repo, None);
+                assert_eq!(arch, None);
+                assert_eq!(spec, PathBuf::from("/tmp/pkg"));
+                assert_eq!(project, "home:foo");
+            }
+            _ => panic!("wrong variant"),
+        }
+        match parse(&[
+            "geectl",
+            "local-build",
+            "log",
+            "/tmp/pkg",
+            "--project",
+            "home:foo",
+            "--repo",
+            "standard",
+            "--arch",
+            "x86_64",
             "--flavor",
             "lib",
             "--tail",
@@ -2591,8 +2644,39 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
-        // Coordinates are required.
+        // The exact argv the osc shim emits for `osc lbl REPO ARCH`
+        // parses: spec `.`, project, and the long flag spellings.
+        match parse(&[
+            "geectl",
+            "local-build",
+            "log",
+            ".",
+            "--project",
+            "home:foo",
+            "--repository",
+            "standard",
+            "--arch",
+            "x86_64",
+        ]) {
+            LocalBuildCommand::Log {
+                spec,
+                project,
+                repo,
+                arch,
+                ..
+            } => {
+                assert_eq!(spec, PathBuf::from("."));
+                assert_eq!(project, "home:foo");
+                assert_eq!(repo.as_deref(), Some("standard"));
+                assert_eq!(arch.as_deref(), Some("x86_64"));
+            }
+            _ => panic!("wrong variant"),
+        }
+        // The source directory and the project are required.
         assert!(Cli::try_parse_from(["geectl", "local-build", "log"]).is_err());
+        assert!(Cli::try_parse_from(["geectl", "local-build", "log", "/tmp/pkg"]).is_err());
+        // The old positional shape — `log REPO ARCH SPEC` — is refused:
+        // the coordinates moved to --repository/--arch flags.
         assert!(Cli::try_parse_from([
             "geectl",
             "local-build",
@@ -2600,6 +2684,8 @@ mod tests {
             "standard",
             "x86_64",
             "/tmp/pkg",
+            "--project",
+            "home:foo",
         ])
         .is_err());
         // A negative tail is not a line count: usize rejects it at parse.
@@ -2607,8 +2693,6 @@ mod tests {
             "geectl",
             "local-build",
             "log",
-            "standard",
-            "x86_64",
             "/tmp/pkg",
             "--project",
             "home:foo",

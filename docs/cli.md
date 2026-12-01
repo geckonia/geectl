@@ -320,7 +320,7 @@ or a not-installed flag). Text output renders each dependency as
 - `geectl local-build periodic-uninstall` — Remove the daily periodic cleanup for this platform: disable the scheduler entry, then remove its files.
 - `geectl local-build periodic-status` — Show whether the daily periodic cleanup is installed and enabled on this platform.
 - `geectl local-build chroot --project <PROJECT> --repository <REPOSITORY> <DIRECTORY>` — Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with `&&` into one shell command; key flags: --arch <ARCH>, --flavor <FLAVOR>, --timeout-secs <TIMEOUT_SECS>
-- `geectl local-build log --project <PROJECT> <REPO> <ARCH> <SPEC>` — Read the log of the last local build: the `<root>/.build.log` the build's coordinates name; key flags: --flavor <FLAVOR>, --tail <TAIL>, --full
+- `geectl local-build log <SPEC> --project <PROJECT>` — Read the log of the last local build: the `<root>/.build.log` the build's coordinates name, or the newest log across the package's build roots when no coordinates are given; key flags: --repository <REPOSITORY>, --arch <ARCH>, --flavor <FLAVOR>, --tail <TAIL>, --full
 
 `local-build build --trust-all-projects` allows build dependencies from
 other users' `home:` projects: their packages run code in the build root,
