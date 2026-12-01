@@ -5551,7 +5551,9 @@ mod tests {
     use crate::auth::Credentials;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, payload, search_without_states, FakeHttp};
+    use crate::obs::test_support::{
+        basic_credentials, payload, search_without_states, with_filing_spec_versions, FakeHttp,
+    };
 
     #[test]
     fn has_open_sr_detects_request() {
@@ -5737,20 +5739,28 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
-            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
-            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
-            .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+        .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client.forward_request("1398492", None, &dry_run).unwrap();
@@ -5880,24 +5890,32 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
-            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
-            .with_get(
-                FORWARD_DIR_URL,
-                "<directory><entry name=\"foo.spec\" /></directory>",
-            )
-            .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
-            .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+        .with_get(
+            FORWARD_DIR_URL,
+            "<directory><entry name=\"foo.spec\" /></directory>",
+        )
+        .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client.forward_request("1398492", None, &dry_run).unwrap();
@@ -6127,28 +6145,36 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
-            .with_get(FORWARD_SHOW_URL, &two_action_request_xml())
-            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
-            .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(
-                FORWARD_DIR_BAR_URL,
-                "<directory><entry name=\"bar.spec\" /></directory>",
-            )
-            .with_get(
-                FORWARD_FACTORY_PUBLIC_META_BAR_URL,
-                FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL,
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(FORWARD_SHOW_URL, &two_action_request_xml())
+        .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            FORWARD_DIR_BAR_URL,
+            "<directory><entry name=\"bar.spec\" /></directory>",
+        )
+        .with_get(
+            FORWARD_FACTORY_PUBLIC_META_BAR_URL,
+            FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client.forward_request("1398492", None, &dry_run).unwrap();
@@ -6331,19 +6357,27 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
-            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
-            .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let action = client
@@ -6509,23 +6543,31 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
-            .with_get(
-                FORWARD_DIR_URL,
-                "<directory><entry name=\"foo.spec\" /></directory>",
-            )
-            .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
-            .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            FORWARD_DIR_URL,
+            "<directory><entry name=\"foo.spec\" /></directory>",
+        )
+        .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let action = client
@@ -6875,20 +6917,28 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
-            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
-            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
-            .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+        .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            FORWARD_CREATE_URL,
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client.forward_request("1398492", None, &dry_run).unwrap();
@@ -6931,7 +6981,15 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
             .with_get(FORWARD_SHOW_URL, &three_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -7013,7 +7071,15 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
             .with_get(FORWARD_SHOW_URL, &three_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)

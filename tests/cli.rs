@@ -8985,6 +8985,10 @@ fn serve_obs_gitea_merge_forward(
                 (200, search_xml.to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/source/devel:systemd/systemd/systemd.spec") {
+                (200, "Name: systemd\nVersion: 257\n".to_string())
+            } else if target.contains("/source/openSUSE:Factory/systemd/systemd.spec") {
+                (200, "Name: systemd\nVersion: 256\n".to_string())
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {
@@ -9124,6 +9128,10 @@ fn serve_obs_aliased_filing(
                 (200, source_meta.clone())
             } else if target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/source/science/gsl/gsl.spec") {
+                (200, "Name: gsl\nVersion: 2.0\n".to_string())
+            } else if target.contains("/source/devel:languages:python/gsl/gsl.spec") {
+                (200, "Name: gsl\nVersion: 1.0\n".to_string())
             } else {
                 (404, "<status code=\"not_found\" />".to_string())
             };
@@ -9331,6 +9339,10 @@ fn serve_obs_aliased_submit(
                 (200, source_meta.clone())
             } else if target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/source/home:alice/foo/foo.spec") {
+                (200, "Name: foo\nVersion: 2.0\n".to_string())
+            } else if target.contains("/source/home:devel/foo/foo.spec") {
+                (200, "Name: foo\nVersion: 1.0\n".to_string())
             } else if target.contains("/source/home:alice/foo") {
                 (200, listing.to_string())
             } else {
@@ -9711,6 +9723,10 @@ fn serve_obs_gitea_merge_cleanup(
                 (200, empty_collection.to_string())
             } else if target.contains("/public/source/") {
                 (200, empty_directory.to_string())
+            } else if target.contains("/source/devel:systemd/systemd/systemd.spec") {
+                (200, "Name: systemd\nVersion: 257\n".to_string())
+            } else if target.contains("/source/openSUSE:Factory/systemd/systemd.spec") {
+                (200, "Name: systemd\nVersion: 256\n".to_string())
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {
@@ -10140,6 +10156,10 @@ fn serve_obs_gitea_merge_forward_outcomes(
                 }
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/source/devel:systemd/systemd/systemd.spec") {
+                (200, "Name: systemd\nVersion: 257\n".to_string())
+            } else if target.contains("/source/openSUSE:Factory/systemd/systemd.spec") {
+                (200, "Name: systemd\nVersion: 256\n".to_string())
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else {

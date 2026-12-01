@@ -1309,6 +1309,34 @@ pub(crate) fn search_without_states() -> RequestSearch {
     RequestSearch::new().states(Vec::new())
 }
 
+/// Register the spec reads a live filing's version guard sends:
+/// the authenticated `<package>.spec` cats for the source at
+/// `source_version` and the target at `target_version`. The guard
+/// reads the source first, then the target, and files when the
+/// filed version is not older than the target's.
+pub(crate) fn with_filing_spec_versions(
+    http: FakeHttp,
+    source_project: &str,
+    source_package: &str,
+    source_version: &str,
+    target_project: &str,
+    target_package: &str,
+    target_version: &str,
+) -> FakeHttp {
+    http.with_get(
+        &format!(
+            "https://api.opensuse.org/source/{source_project}/{source_package}/{source_package}.spec"
+        ),
+        &format!("Name: {source_package}\nVersion: {source_version}\nRelease: 1\n"),
+    )
+    .with_get(
+        &format!(
+            "https://api.opensuse.org/source/{target_project}/{target_package}/{target_package}.spec"
+        ),
+        &format!("Name: {target_package}\nVersion: {target_version}\nRelease: 1\n"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
