@@ -13614,6 +13614,32 @@ fn changelog_validate_bare_update_with_news_exits_24() {
 }
 
 #[test]
+fn changelog_validate_author_mismatch_exits_24() {
+    // #730: the fixture entry is authored by Jane Packager; an
+    // env-resolved identity for someone else flags V14.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .env("VC_REALNAME", "Someone Else")
+        .env("VC_MAILADDR", "else@example.com")
+        .args(["changelog", "validate"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(24));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "validation_failed");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(context.contains("V14"), "context: {context}");
+    assert!(context.contains("foo.changes:2:"), "context: {context}");
+}
+
+#[test]
 fn changelog_validate_missing_dir_fails_with_invalid_input() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)

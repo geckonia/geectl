@@ -1,8 +1,8 @@
-//! The validation rules V1–V13 over a package snapshot.
+//! The validation rules V1–V14 over a package snapshot.
 //!
 //! V1–V4 are the `factory-auto` bot (`check_source.py`,
 //! `detect_mentioned_patches`); V5–V8 the source validator service;
-//! V9–V13 the review-team rules. V9 is a heuristic, the rest are
+//! V9–V14 the review-team rules. V9 is a heuristic, the rest are
 //! exact. V13 is a port of the skill's `changes-range.py`, simplified
 //! where the script prints an undated release as `None`: here it
 //! prints `release`. Where a rule is already owned by the packaging skill, the
@@ -39,6 +39,7 @@ pub enum Rule {
     V11,
     V12,
     V13,
+    V14,
 }
 
 impl Rule {
@@ -58,6 +59,7 @@ impl Rule {
             Rule::V11 => "V11",
             Rule::V12 => "V12",
             Rule::V13 => "V13",
+            Rule::V14 => "V14",
         }
     }
 }
@@ -176,6 +178,10 @@ pub struct ValidateOptions<'a> {
     /// caller. `None` means the caller did not fetch one — the rule
     /// is skipped with a reason, never passed silently.
     pub releases: Option<UpstreamReleases>,
+    /// The resolved submitter identity (`Name <email>`) for the V14
+    /// author check. `None` means no identity resolved — the rule
+    /// is skipped with a reason, never passed silently.
+    pub expected_author: Option<&'a str>,
     /// Ignored: the V9 rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the V9 rule reads `news_section` only"]
@@ -193,6 +199,7 @@ impl Default for ValidateOptions<'_> {
             entries: 1,
             news_section: None,
             releases: None,
+            expected_author: None,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -518,8 +525,19 @@ pub fn validate(
         }
     }
 
-    // V9, V10, V12: the newest entry of each `.changes` file — the
-    // entry this submission adds.
+    // V14: the newest entry's author against the resolved
+    // submitter identity. Without an identity the rule cannot run
+    // — skipped with a reason, never passed silently.
+    if options.expected_author.is_none() {
+        report.skipped.push(Skipped {
+            rule: Rule::V14,
+            reason: "no submitter identity resolved — pass the resolved identity to compare the entry author against"
+                .to_string(),
+        });
+    }
+
+    // V9, V10, V12, V14: the newest entry of each `.changes` file —
+    // the entry this submission adds.
     for (changes_name, file) in &parsed.changes {
         let Some(entry) = newest_entry(file) else {
             continue;
@@ -535,6 +553,9 @@ pub fn validate(
             check_license(changes_name, entry, spec, target_spec, &mut report);
         }
         check_bug_refs(changes_name, entry, &mut report);
+        if let Some(expected) = options.expected_author {
+            check_entry_author(changes_name, entry, expected, &mut report);
+        }
     }
 
     report
@@ -1711,6 +1732,56 @@ fn license_tokens_in_tag(tag: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// V14: the newest entry's author matches the resolved submitter
+/// identity. The email identifies the submitter: when both the
+/// entry author and the resolved identity carry an `<email>`, the
+/// emails compare case-insensitively (a name spelled without
+/// diacritics is the same submitter); otherwise the whole author
+/// lines compare case-insensitively. An entry with no parsable
+/// header has no author to compare — V5 already flags it.
+fn check_entry_author(
+    changes_name: &str,
+    entry: &Entry,
+    expected_author: &str,
+    report: &mut ValidationReport,
+) {
+    let Some(header) = &entry.header else {
+        return;
+    };
+    if author_matches_identity(&header.author, expected_author) {
+        return;
+    }
+    report.findings.push(Finding {
+        rule: Rule::V14,
+        file: changes_name.to_string(),
+        line: entry.header_line,
+        message: format!(
+            "entry author '{}' does not match the resolved submitter identity '{}' — file the entry under the submitter's identity",
+            header.author, expected_author
+        ),
+    });
+}
+
+/// The `<email>` of an author line, when it carries one.
+fn author_email(author: &str) -> Option<&str> {
+    let start = author.find('<')?;
+    let rest = &author[start + 1..];
+    let end = rest.find('>')?;
+    let email = &rest[..end];
+    if email.is_empty() {
+        None
+    } else {
+        Some(email)
+    }
+}
+
+fn author_matches_identity(author: &str, expected: &str) -> bool {
+    match (author_email(author), author_email(expected)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => author.trim().eq_ignore_ascii_case(expected.trim()),
+    }
+}
+
 /// V12: bug references use the tracker abbreviations (`boo#`,
 /// `bsc#`, `CVE-...`). Simplified port of `changes-lint.sh`: the
 /// full script's not-affected attribution (which id a phrase names,
@@ -2765,8 +2836,9 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(report.passed(), "findings: {:?}", report.findings);
-        // Local-only mode skips the target-relative rules.
-        assert_eq!(report.skipped.len(), 5);
+        // Local-only mode skips the target-relative rules, plus
+        // V14 (no identity passed).
+        assert_eq!(report.skipped.len(), 6);
     }
 
     #[test]
@@ -3075,6 +3147,7 @@ mod tests {
                 entries: 1,
                 news_section: None,
                 releases: None,
+                expected_author: None,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -4021,6 +4094,118 @@ mod tests {
                 .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
             "findings: {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn v14_flags_an_entry_authored_under_another_name() {
+        // #730: the newest entry's author is matched against the
+        // resolved submitter identity. A different name and email
+        // flags; the same identity, an email that differs only by
+        // case, and a name spelled differently with the same email
+        // all pass.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash (boo#123456)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        for (expected, fires) in [
+            ("John Packager <john@example.com>", true),
+            ("Jane Packager <jane@example.com>", false),
+            ("Jane Packager <JANE@EXAMPLE.COM>", false),
+            ("J Packager <jane@example.com>", false),
+            // No `<email>` on the expected side takes the
+            // whole-line fallback: the entry still carries its
+            // email, so the lines differ and V14 fires — a
+            // name-prefix match must not pass this silently.
+            ("Jane Packager", true),
+        ] {
+            let options = ValidateOptions {
+                expected_author: Some(expected),
+                ..Default::default()
+            };
+            let report = validate(&local, None, &options);
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V14),
+                fires,
+                "expected {expected:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // The no-email fallback: when either side carries no
+        // `<email>`, the whole author lines compare. A bare name
+        // matches only itself — not by prefix, and not across a
+        // one-sided email. (The bare author also trips V11's
+        // full-form rule; this assertion only reads V14.)
+        let sep = "-".repeat(67);
+        let bare_author = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &bare_author)]);
+        for (expected, fires) in [
+            ("Jane Packager", false),
+            ("Jane Packager <jane@example.com>", true),
+        ] {
+            let options = ValidateOptions {
+                expected_author: Some(expected),
+                ..Default::default()
+            };
+            let report = validate(&local, None, &options);
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V14),
+                fires,
+                "expected {expected:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // An entry with no parsable header has no author to compare
+        // — V5 flags it, V14 stays silent.
+        let sep = "-".repeat(67);
+        let bad_header = format!(
+            "{sep}\nNot a header\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &bad_header)]);
+        let options = ValidateOptions {
+            expected_author: Some("John Packager <john@example.com>"),
+            ..Default::default()
+        };
+        let report = validate(&local, None, &options);
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V14),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V5),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v14_skips_without_an_identity() {
+        // #730: with no resolved identity the rule is skipped with
+        // a reason, never passed silently.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash (boo#123456)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report.skipped.iter().any(|s| s.rule == Rule::V14),
+            "skipped: {:?}",
+            report.skipped
         );
     }
 

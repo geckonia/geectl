@@ -15,7 +15,7 @@ geectl changelog identity [<dir>]
 `dir` defaults to `.`. The target flags pass as a pair.
 `--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a missing credential for the named instance falls through to git only when nothing is configured anywhere — anything set anywhere is a misconfiguration and fails closed naming the alias variables; a half-set or malformed credential and an authentication failure are errors; any other failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
 
-## Rules (V1–V13)
+## Rules (V1–V14)
 
 Validation runs over a package snapshot (file name → text) plus an
 optional target snapshot. A `.changes` snapshot is the normalized
@@ -98,8 +98,15 @@ skipped. Any other fetch failure is a hard error.
   dotless version counts only as a mention under such a line. A snapshot version and a new version that
   is not an upstream release skip the rule; with no version change
   the rule does not run.
+- V14 — the newest entry's author matches the resolved submitter
+  identity (the identity chain `changelog identity` prints:
+  config `[identity]`, then `VC_REALNAME`/`VC_MAILADDR`, then the
+  OBS account, then git identity). The email identifies the
+  submitter: matching emails pass whatever the name spelling;
+  without an email on either side the whole author lines compare.
+  With no identity resolved the rule is skipped with a reason.
 
-Rules skipped for lack of a target are listed in the report with the reason. V13's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips V13 with the reason, never fails the validate. `validate` exits 0 with verdict
+Rules skipped for lack of a target are listed in the report with the reason, as is V14 when no submitter identity resolves. V13's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips V13 with the reason, never fails the validate. `validate` exits 0 with verdict
 `pass`, or 24 (`validation_failed`) with one
 `file:line: V#: message` line per finding in the error context.
 
