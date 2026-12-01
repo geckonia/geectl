@@ -246,6 +246,12 @@ pub enum Command {
         /// flag has no effect there.
         #[arg(long)]
         no_server_services: bool,
+        /// Bypass the opted-in devel write guard for this one
+        /// commit (`GEECTL_REFUSE_DEVEL_WRITES=1`): commit into
+        /// the non-home devel project without refusing. The
+        /// maintained-product refusal has no bypass.
+        #[arg(long)]
+        force: bool,
     },
     /// Pull a linked package to the link target's latest revision.
     Pull,
@@ -330,6 +336,15 @@ mod tests {
                 noservice: true,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn commit_parses_force() {
+        let cli = Cli::parse_from(["geectl", "commit", "--message", "x", "--force"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit { force: true, .. })
         ));
     }
 }

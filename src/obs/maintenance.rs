@@ -43,6 +43,70 @@ pub(crate) fn refuse_maintained_product_target(
     Ok(())
 }
 
+/// The opt-in variable for the devel write guard:
+/// `GEECTL_REFUSE_DEVEL_WRITES=1` in the real process
+/// environment. Only the literal value `1` opts in, like
+/// `GEECTL_DOTENV` (see `dotenv_opted_in_from` in `auth.rs`):
+/// the guard is off by default, so the hotfix loop — committing
+/// straight to devel — keeps working unless the user asks for
+/// the guard.
+pub(crate) const DEVEL_WRITE_GUARD_VAR: &str = "GEECTL_REFUSE_DEVEL_WRITES";
+
+/// Whether the value of the opt-in variable opts into the devel
+/// write guard. Pure, for tests: the real-environment read is in
+/// [`devel_write_guard_enabled`].
+pub(crate) fn devel_write_guard_enabled_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether the devel write guard is opted in for this process.
+pub(crate) fn devel_write_guard_enabled() -> bool {
+    devel_write_guard_enabled_from(std::env::var(DEVEL_WRITE_GUARD_VAR).ok().as_deref())
+}
+
+/// Refuse a write into a non-home devel project, when the guard
+/// is opted in: the target project is the recorded devel project
+/// of the package being written (its package meta carries
+/// `<devel project="<target>"/>`), so writing there iterates in
+/// the devel project directly instead of branching into a home
+/// project first. The refusal runs before the dry-run plan, so
+/// the plan refuses a write the live path would refuse — the
+/// same position as the maintained-product refusal above. The
+/// determination is the recorded relation, read with the public
+/// `devel_project` lookup, so no credentials are needed; a
+/// package with no recorded devel, or a missing package, is not
+/// refused. A `home:` target is never refused: a home project is
+/// the user's own namespace, even a branch of a devel project.
+/// `force` bypasses the refusal for this one write, without
+/// changing the opt-in. When the guard is not opted in, no
+/// server read runs at all.
+///
+/// The boundary is deliberately the package being written, not
+/// "a project that develops any package": that would need a
+/// credentialed package search, which would refuse dry-run
+/// planning without credentials. A project that develops other
+/// packages but not this one is not refused.
+pub(crate) fn refuse_devel_project_target(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    operation: &str,
+    force: bool,
+) -> Result<(), GeectlError> {
+    if force || !devel_write_guard_enabled() || project.starts_with("home:") {
+        return Ok(());
+    }
+    match client.devel_project(project, package)? {
+        Some((devel_project, _)) if devel_project == project => Err(GeectlError::new(
+            ErrorKind::DevelProjectWrite,
+            format!(
+                "refusing to {operation} into devel project {project}: {project} is the recorded devel project of {package}"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The maintained instances in a dry-run branch report:
 /// `<collection><package project package><devel project package/>?
 /// <target project package/></package>...</collection>`. None when
@@ -294,7 +358,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, DEVEL_GUARD_ENV_LOCK};
 
     fn dry_run_report() -> &'static str {
         "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><devel project=\"devel:languages:python\" package=\"foo\" /><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\" /></package><package project=\"openSUSE:Leap:15.5:Update\" package=\"foo\"><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.5:Update\" /></package></collection>"
@@ -641,5 +705,124 @@ mod tests {
         }
         assert!(refuse_maintained_product_target("home:alice", "commit").is_ok());
         assert!(refuse_maintained_product_target("openSUSE:Factory", "commit").is_ok());
+    }
+
+    #[test]
+    fn devel_write_guard_enabled_from_only_literal_one_opts_in() {
+        assert!(devel_write_guard_enabled_from(Some("1")));
+        assert!(!devel_write_guard_enabled_from(Some("true")));
+        assert!(!devel_write_guard_enabled_from(Some("yes")));
+        assert!(!devel_write_guard_enabled_from(Some("")));
+        assert!(!devel_write_guard_enabled_from(None));
+    }
+
+    /// The canned meta read for a package whose recorded devel
+    /// project is `devel_project`: the guard's only server read.
+    fn devel_meta_http(devel_project: &str) -> FakeHttp {
+        FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/devel:tools/foo/_meta",
+            &format!(
+                "<package name=\"foo\" project=\"devel:tools\"><devel project=\"{devel_project}\" package=\"foo\"/></package>"
+            ),
+        )
+    }
+
+    #[test]
+    fn devel_target_refusal_names_the_operation_and_the_package() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        // The target is the package's recorded devel project.
+        let http = devel_meta_http("devel:tools");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = refuse_devel_project_target(&client, "devel:tools", "foo", "upload-file", false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert_eq!(err.exit_code(), 41);
+        assert!(err.to_string().contains("devel:tools"));
+        assert!(err.to_string().contains("upload-file"));
+        assert!(err.to_string().contains("foo"));
+        // The refusal is the one meta read: no PUT runs.
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+        // The package's devel is elsewhere: the target is not its
+        // devel project, so no refusal.
+        let http = devel_meta_http("devel:languages:python");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            refuse_devel_project_target(&client, "devel:tools", "foo", "commit", false).is_ok()
+        );
+        // No recorded devel at all: not refused.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/devel:tools/foo/_meta",
+            "<package name=\"foo\" project=\"devel:tools\"></package>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            refuse_devel_project_target(&client, "devel:tools", "foo", "commit", false).is_ok()
+        );
+        // A missing package has no recorded devel: not refused.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/devel:tools/foo/_meta",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            refuse_devel_project_target(&client, "devel:tools", "foo", "commit", false).is_ok()
+        );
+    }
+
+    #[test]
+    fn devel_target_not_refused_without_opt_in_and_without_a_read() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_out = RestoreVar::remove(DEVEL_WRITE_GUARD_VAR);
+        // No canned responses at all: the guard runs no server
+        // read when it is not opted in, so reaching the HTTP
+        // client would error differently.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(
+            refuse_devel_project_target(&client, "devel:tools", "foo", "commit", false).is_ok()
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn devel_target_home_is_never_refused() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        // A home branch of a devel project, whose recorded devel
+        // is the branch itself: the home check short-circuits
+        // before any server read.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(refuse_devel_project_target(
+            &client,
+            "home:alice:branches:devel:tools",
+            "foo",
+            "commit",
+            false
+        )
+        .is_ok());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn devel_target_force_bypasses_the_refusal_without_a_read() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        // No canned responses: `--force` short-circuits before
+        // the meta read, like the opt-out.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(refuse_devel_project_target(&client, "devel:tools", "foo", "commit", true).is_ok());
+        assert!(http.get_calls().is_empty());
     }
 }

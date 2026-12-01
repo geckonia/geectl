@@ -10,6 +10,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
+/// Serializes the tests that read or mutate the process-wide devel
+/// write guard variable (`GEECTL_REFUSE_DEVEL_WRITES`): the
+/// variable is process-global, so a guard drop in one test would
+/// change what another test's guard read mid-call.
+pub(crate) static DEVEL_GUARD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Serializes the tests that read or mutate the process-wide OBS credential variables.
 pub(crate) static OBS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -134,6 +134,12 @@ pub enum ErrorKind {
     /// project (`openSUSE:Maintenance`, or an incident project `openSUSE:Maintenance:<id>`). The context names the
     /// refused target and the operation.
     MaintainedProductWrite,
+    /// A write into a devel project was refused: the target
+    /// project is the recorded devel project of the package being
+    /// written, and the guard is opted in
+    /// (`GEECTL_REFUSE_DEVEL_WRITES=1`). The context names the
+    /// refused target and the operation.
+    DevelProjectWrite,
 }
 
 impl ErrorKind {
@@ -178,6 +184,7 @@ impl ErrorKind {
             ErrorKind::NoGit => "no_git",
             ErrorKind::TooManyRepositories => "too_many_repositories",
             ErrorKind::MaintainedProductWrite => "maintained_product_write",
+            ErrorKind::DevelProjectWrite => "devel_project_write",
         }
     }
 
@@ -230,6 +237,7 @@ impl ErrorKind {
                 "the project has more repositories than the operation supports"
             }
             ErrorKind::MaintainedProductWrite => "writing into a maintained product is refused",
+            ErrorKind::DevelProjectWrite => "writing into a devel project is refused",
         }
     }
 
@@ -332,6 +340,9 @@ impl ErrorKind {
             ErrorKind::MaintainedProductWrite => {
                 "branch the package with maintenance maintenance-branch and file it with request file-maintenance-incident instead of writing into the maintained product"
             }
+            ErrorKind::DevelProjectWrite => {
+                "branch the package into your home project and write there instead of writing into the devel project"
+            }
         }
     }
 
@@ -381,6 +392,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories => 32,
             ErrorKind::UnsupportedOs => 33,
             ErrorKind::MaintainedProductWrite => 40,
+            ErrorKind::DevelProjectWrite => 41,
         }
     }
 
@@ -425,6 +437,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories,
             ErrorKind::UnsupportedOs,
             ErrorKind::MaintainedProductWrite,
+            ErrorKind::DevelProjectWrite,
         ]
     }
 }
@@ -654,7 +667,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 38);
+        assert_eq!(ErrorKind::all().len(), 39);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

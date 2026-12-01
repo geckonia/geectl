@@ -142,11 +142,13 @@ fn run(
             noservice,
             no_local_services,
             no_server_services,
+            force,
         }) => geectl::cli_working_copy::commit(
             &message,
             noservice,
             no_local_services,
             no_server_services,
+            force,
             debug,
             cli.live,
             instance,

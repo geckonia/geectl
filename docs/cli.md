@@ -202,7 +202,7 @@ directory's `.env` only.
 - `geectl remote devel-project <PACKAGE>` — Show the devel project and devel package of a package, when it has one; key flags: --target-project <TARGET_PROJECT>
 - `geectl remote repo-add --arch <ARCH> --path <PATH> <PROJECT> <NAME>` — Add a repository to a project; key flags: --disable-publish
 - `geectl remote repo-remove <PROJECT> <NAME>` — Remove a repository from a project.
-- `geectl remote upload-file --from <FROM> <PROJECT> <PACKAGE> <FILE>` — Upload a file into a package; key flags: --binary; refuses a maintained-product target, exit 40
+- `geectl remote upload-file --from <FROM> <PROJECT> <PACKAGE> <FILE>` — Upload a file into a package; key flags: --binary, --force; refuses a maintained-product target, exit 40; refuses a non-home devel-project target when the devel write guard is opted in (`GEECTL_REFUSE_DEVEL_WRITES=1`), exit 41, bypassed by --force
 - `geectl remote create-project --title <TITLE> --description <DESCRIPTION> <PROJECT>` — Create a project.
 - `geectl remote create-package --title <TITLE> --description <DESCRIPTION> <PROJECT> <PACKAGE>` — Create a package; key flags: --scmsync <SCMSYNC>, --force
 - `geectl remote create-token --operation <OPERATION>` — Create an operation-scoped trigger token for the authenticated user; key flags: --project <PROJECT>, --package <PACKAGE>, --description <DESCRIPTION>, --scm-token <TOKEN>; without --scm-token the SCM token comes from GEECTL_SCM_TOKEN (or GEECTL_SCM_TOKEN_FILE), which keeps it out of ps and shell history
@@ -405,7 +405,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl add <FILES>...` — Stage files for commit.
 - `geectl rm <FILES>...` — Remove files from the working copy.
 - `geectl addremove` — Stage new files and worktree deletions.
-- `geectl commit --message <MESSAGE>` — Commit the staged changes; key flags: --no-service; refuses a maintained-product target, exit 40
+- `geectl commit --message <MESSAGE>` — Commit the staged changes; key flags: --no-service, --force; refuses a maintained-product target, exit 40; refuses a non-home devel-project target when the devel write guard is opted in (`GEECTL_REFUSE_DEVEL_WRITES=1`), exit 41, bypassed by --force
 - `geectl pull` — Pull a linked package to the link target's latest revision.
 - `geectl resolve` — Stage the resolved files and continue a stopped rebase.
 - `geectl push` — Push the working copy's branch to its origin, lease-guarded; the leaf that completes a rebase.

@@ -5,7 +5,7 @@ use super::common::{parse_obsinfo_commit, parse_obsinfo_scmsync};
 use super::element_text;
 use super::elements;
 use super::filter_history;
-use super::maintenance::refuse_maintained_product_target;
+use super::maintenance::{refuse_devel_project_target, refuse_maintained_product_target};
 use super::meta_envelope;
 use super::meta_roles;
 use super::parse_search_matches;
@@ -2691,7 +2691,10 @@ impl<'a> ObsClient<'a> {
     /// dry-run the upload is recorded in the plan and nothing is
     /// uploaded — the guard runs before the credentials check, like
     /// `delete_package` — and the result is `None`, like
-    /// `SrFiling::file` in dry-run.
+    /// `SrFiling::file` in dry-run. A maintained product target is
+    /// refused, and a non-home devel project target is refused when
+    /// the devel write guard is opted in (`force` bypasses that
+    /// refusal); both refusals run before the dry-run plan.
     ///
     /// An agent uploads the files it submits — the spec, the
     /// `.changes` entry — into the branch package before filing, so
@@ -2713,6 +2716,7 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         content: &str,
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<Option<u64>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -2732,6 +2736,12 @@ impl<'a> ObsClient<'a> {
         // refusal runs before the dry-run plan, so the plan refuses
         // an upload the live path would refuse.
         refuse_maintained_product_target(project, "upload-file")?;
+        // A non-home devel project is refused the same way, but
+        // only when the guard is opted in
+        // (`GEECTL_REFUSE_DEVEL_WRITES=1`); `force` bypasses it.
+        // The guard runs before the dry-run plan too, so the plan
+        // refuses an upload the live path would refuse.
+        refuse_devel_project_target(self, project, package, "upload-file", force)?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
@@ -2765,7 +2775,9 @@ impl<'a> ObsClient<'a> {
     /// instead of failing the UTF-8 check a text upload would hit.
     /// Binary content is why this exists: the cross-instance copy
     /// downloads each file as bytes and uploads it the same way.
-    /// Returns the new revision number, like `upload_file`.
+    /// Returns the new revision number, like `upload_file`. The
+    /// maintained-product and opted-in devel-project refusals
+    /// apply here too (`force` bypasses the devel refusal).
     pub fn upload_file_bytes(
         &self,
         project: &str,
@@ -2773,6 +2785,7 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         content: &[u8],
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<Option<u64>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -2792,6 +2805,12 @@ impl<'a> ObsClient<'a> {
         // refusal runs before the dry-run plan, so the plan refuses
         // an upload the live path would refuse.
         refuse_maintained_product_target(project, "upload-file")?;
+        // A non-home devel project is refused the same way, but
+        // only when the guard is opted in
+        // (`GEECTL_REFUSE_DEVEL_WRITES=1`); `force` bypasses it.
+        // The guard runs before the dry-run plan too, so the plan
+        // refuses an upload the live path would refuse.
+        refuse_devel_project_target(self, project, package, "upload-file", force)?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
@@ -6290,7 +6309,10 @@ mod tests {
     use super::*;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, search_without_states, FakeHttp};
+    use crate::obs::maintenance::DEVEL_WRITE_GUARD_VAR;
+    use crate::obs::test_support::{
+        basic_credentials, search_without_states, FakeHttp, RestoreVar, DEVEL_GUARD_ENV_LOCK,
+    };
     use crate::obs::TokenOperation;
 
     #[test]
@@ -10133,7 +10155,8 @@ mod tests {
                     "foo",
                     "foo.spec",
                     "Name: foo\n",
-                    &DryRun::new(false)
+                    &DryRun::new(false),
+                    false
                 )
                 .unwrap(),
             Some(1)
@@ -10728,7 +10751,8 @@ mod tests {
                 "foo",
                 "foo.spec",
                 "Name: foo\n",
-                &DryRun::new(false)
+                &DryRun::new(false),
+                false
             )
             .is_err());
         assert!(http.put_calls().is_empty());
@@ -10743,17 +10767,17 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let live = DryRun::new(false);
         assert!(client
-            .upload_file("home/alice", "foo", "foo.spec", "x", &live)
+            .upload_file("home/alice", "foo", "foo.spec", "x", &live, false)
             .is_err());
         assert!(client
-            .upload_file("home:alice", "foo/bar", "foo.spec", "x", &live)
+            .upload_file("home:alice", "foo/bar", "foo.spec", "x", &live, false)
             .is_err());
         // The server's filename rule (^[^./][^/]+$): a slash anywhere,
         // a leading dot, and a one-character name are all invalid.
         for bad in ["foo/bar.spec", ".hidden", "x", "", "_meta", "_attribute"] {
             assert!(
                 client
-                    .upload_file("home:alice", "foo", bad, "x", &live)
+                    .upload_file("home:alice", "foo", bad, "x", &live, false)
                     .is_err(),
                 "filename {bad:?} must be rejected"
             );
@@ -10778,6 +10802,7 @@ mod tests {
                 "foo.spec",
                 "Name: foo\n",
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -10792,7 +10817,7 @@ mod tests {
         let dry = DryRun::default();
         assert_eq!(
             client
-                .upload_file("home:alice", "foo", "foo.spec", "Name: foo\n", &dry)
+                .upload_file("home:alice", "foo", "foo.spec", "Name: foo\n", &dry, false)
                 .unwrap(),
             None
         );
@@ -10814,23 +10839,113 @@ mod tests {
         let dry = DryRun::default();
         for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance:1234"] {
             let err = client
-                .upload_file(project, "foo", "foo.spec", "x", &live)
+                .upload_file(project, "foo", "foo.spec", "x", &live, false)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
             let err = client
-                .upload_file_bytes(project, "foo", "foo.spec", b"x", &live)
+                .upload_file_bytes(project, "foo", "foo.spec", b"x", &live, false)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
             let err = client
-                .upload_file(project, "foo", "foo.spec", "x", &dry)
+                .upload_file(project, "foo", "foo.spec", "x", &dry, false)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
             let err = client
-                .upload_file_bytes(project, "foo", "foo.spec", b"x", &dry)
+                .upload_file_bytes(project, "foo", "foo.spec", b"x", &dry, false)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         }
         assert!(http.put_calls().is_empty());
+    }
+
+    /// The canned meta read for a package whose recorded devel
+    /// project is `devel:tools`: the devel guard's only server read.
+    fn devel_target_http() -> FakeHttp {
+        FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/devel:tools/foo/_meta",
+            "<package name=\"foo\" project=\"devel:tools\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+        )
+    }
+
+    #[test]
+    fn upload_file_refuses_a_devel_project_target_when_opted_in() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        let live = DryRun::new(false);
+        let dry = DryRun::default();
+        for (dry_run, force) in [(&live, false), (&dry, false)] {
+            let http = devel_target_http();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .upload_file("devel:tools", "foo", "foo.spec", "x", dry_run, force)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+            assert_eq!(err.exit_code(), 41);
+            let http = devel_target_http();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .upload_file_bytes("devel:tools", "foo", "foo.spec", b"x", dry_run, force)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+            assert!(http.put_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn upload_file_devel_target_force_bypasses_when_opted_in() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        let http = devel_target_http().with_put(
+            "https://api.opensuse.org/source/devel:tools/foo/foo.spec",
+            "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" version=\"1\" time=\"123\" user=\"Admin\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .upload_file(
+                    "devel:tools",
+                    "foo",
+                    "foo.spec",
+                    "Name: foo\n",
+                    &DryRun::new(false),
+                    true,
+                )
+                .unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn upload_file_devel_target_not_refused_without_opt_in() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_out = RestoreVar::remove(DEVEL_WRITE_GUARD_VAR);
+        // No canned meta read at all: with the guard off, the
+        // upload runs no devel lookup and lands.
+        let http = FakeHttp::new().with_put(
+            "https://api.opensuse.org/source/devel:tools/foo/foo.spec",
+            "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" version=\"1\" time=\"123\" user=\"Admin\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .upload_file(
+                    "devel:tools",
+                    "foo",
+                    "foo.spec",
+                    "Name: foo\n",
+                    &DryRun::new(false),
+                    false,
+                )
+                .unwrap(),
+            Some(1)
+        );
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]

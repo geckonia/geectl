@@ -3713,7 +3713,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__commit)
-            opts="-m -h --message --no-service --no-local-services --no-server-services --format --debug --debug-body --live --instance --help"
+            opts="-m -h --message --no-service --no-local-services --no-server-services --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -11413,7 +11413,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__upload__subcmd__file)
-            opts="-h --from --binary --format --debug --debug-body --live --instance --help"
+            opts="-h --from --binary --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

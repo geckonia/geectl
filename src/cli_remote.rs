@@ -591,6 +591,12 @@ pub enum RemoteCommand {
         /// instead of failing the UTF-8 check a text upload would hit.
         #[arg(long)]
         binary: bool,
+        /// Bypass the opted-in devel write guard for this one
+        /// upload (`GEECTL_REFUSE_DEVEL_WRITES=1`): upload into
+        /// the non-home devel project without refusing. The
+        /// maintained-product refusal has no bypass.
+        #[arg(long)]
+        force: bool,
     },
     /// Create a project. A mutation: dry-run is the default (only
     /// the plan is printed); `--live` performs the creation.
@@ -1679,14 +1685,15 @@ pub fn run_remote(
             file,
             from,
             binary,
+            force,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let rev = if binary {
                 let bytes = read_local_file_bytes(&from)?;
-                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run)?
+                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run, force)?
             } else {
                 let content = read_local_file_text(&from)?;
-                client.upload_file(&project, &package, &file, &content, &dry_run)?
+                client.upload_file(&project, &package, &file, &content, &dry_run, force)?
             };
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -5848,6 +5855,25 @@ mod tests {
         assert!(matches!(
             parse(&["geectl", "remote", "repo-remove", "P", "standard"]),
             RemoteCommand::RepoRemove { .. }
+        ));
+    }
+
+    #[test]
+    fn upload_file_parses_force() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "upload-file",
+            "P",
+            "K",
+            "vim.spec",
+            "--from",
+            "vim.spec",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::UploadFile { force: true, .. }
         ));
     }
 

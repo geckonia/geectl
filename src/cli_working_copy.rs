@@ -1100,11 +1100,13 @@ fn addremove_result(wc: &WorkingCopy, dry_run: bool, plan: Option<Vec<String>>) 
 }
 
 /// Commit the staged changes.
+#[allow(clippy::too_many_arguments)]
 pub fn commit(
     message: &str,
     noservice: bool,
     no_local_services: bool,
     no_server_services: bool,
+    force: bool,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
@@ -1141,6 +1143,7 @@ pub fn commit(
         skips,
         auth.as_ref(),
         &dry_run,
+        force,
     )?;
     Ok(commit_result(
         &wc,
@@ -2014,9 +2017,29 @@ mod tests {
 
     #[test]
     fn commit_rejects_an_empty_message_before_any_resolution() {
-        let err = commit("", false, false, false, &Debug::disabled(), false, None).unwrap_err();
+        let err = commit(
+            "",
+            false,
+            false,
+            false,
+            false,
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let err = commit("   ", false, false, false, &Debug::disabled(), false, None).unwrap_err();
+        let err = commit(
+            "   ",
+            false,
+            false,
+            false,
+            false,
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 

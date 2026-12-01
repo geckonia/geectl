@@ -5082,7 +5082,10 @@ impl ServiceSkips {
 /// pushes the local commits and polls the OBS side until the sync
 /// picks the pushed head up. A successful commit updates this
 /// checkout's recorded base, on disk and in the struct. Returns
-/// `None` in dry-run.
+/// `None` in dry-run. A maintained product checkout is refused,
+/// and a checkout in a non-home devel project is refused when
+/// the devel write guard is opted in (`force` bypasses that
+/// refusal); both refusals run before the dry-run plan.
 #[allow(clippy::too_many_arguments)]
 pub fn commit(
     wc: &mut WorkingCopy,
@@ -5092,6 +5095,7 @@ pub fn commit(
     skips: ServiceSkips,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
+    force: bool,
 ) -> Result<Option<CommitReport>, GeectlError> {
     // An empty message aborts `git commit` on the git path and
     // sends an empty comment on the OBS path: refuse it up front,
@@ -5107,6 +5111,17 @@ pub fn commit(
     // incident request. The refusal runs before the dry-run plan,
     // so the plan refuses a commit the live path would refuse.
     crate::obs::maintenance::refuse_maintained_product_target(&wc.project, "commit")?;
+    // A non-home devel project is refused the same way, but only
+    // when the guard is opted in (`GEECTL_REFUSE_DEVEL_WRITES=1`);
+    // `force` bypasses it. The guard runs before the dry-run plan
+    // too, so the plan refuses a commit the live path would refuse.
+    crate::obs::maintenance::refuse_devel_project_target(
+        client,
+        &wc.project,
+        &wc.package,
+        "commit",
+        force,
+    )?;
     if !dry_run.allow(&format!(
         "commit working copy {}/{}: {message}",
         wc.project, wc.package
@@ -8490,7 +8505,8 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
 mod tests {
     use super::*;
     use crate::auth::Credentials;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
+    use crate::obs::maintenance::DEVEL_WRITE_GUARD_VAR;
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, DEVEL_GUARD_ENV_LOCK};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -10491,6 +10507,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -10516,6 +10533,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -10544,6 +10562,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &dry,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -10552,6 +10571,146 @@ mod tests {
             calls_before
         );
         assert!(dry.plan().is_empty());
+        let _ = dir;
+    }
+
+    /// The canned meta read for a package whose recorded devel
+    /// project is `devel:tools`: the devel guard's only server read.
+    fn devel_checkout_http() -> FakeHttp {
+        checkout_http().with_get(
+            "https://api.opensuse.org/public/source/devel:tools/foo/_meta",
+            "<package name=\"foo\" project=\"devel:tools\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+        )
+    }
+
+    #[test]
+    fn commit_refuses_a_devel_project_checkout_when_opted_in() {
+        // The guard runs before the dry-run plan: the only server
+        // read is the meta read, live and dry-run.
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        for dry_run in [false, true] {
+            let http = devel_checkout_http();
+            let (dir, mut wc) = do_checkout(&http);
+            wc.project = "devel:tools".to_string();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let calls_before = http.post_calls().len() + http.get_calls().len();
+            let dry = DryRun::new(dry_run);
+            let err = commit(
+                &mut wc,
+                &client,
+                &Config::default(),
+                "test",
+                ServiceSkips::all(),
+                None,
+                &dry,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+            assert_eq!(
+                http.post_calls().len() + http.get_calls().len(),
+                calls_before + 1,
+                "only the meta read runs before the refusal"
+            );
+            assert!(dry.plan().is_empty());
+            let _ = dir;
+        }
+    }
+
+    #[test]
+    fn commit_devel_project_checkout_force_bypasses_when_opted_in() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_in = RestoreVar::set(DEVEL_WRITE_GUARD_VAR, "1");
+        // `--force` skips the guard, so the dry-run plan runs: the
+        // outdated check reads the devel listing, not the meta.
+        let http = devel_checkout_http().with_get(
+            "https://api.opensuse.org/public/source/devel:tools/foo",
+            &listing_rev1(),
+        );
+        let (dir, mut wc) = do_checkout(&http);
+        wc.project = "devel:tools".to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            None,
+            &dry,
+            true,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("would: commit working copy devel:tools/foo: test")),
+            "plan: {:?}",
+            dry.plan()
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url
+                    == "https://api.opensuse.org/public/source/devel:tools/foo/_meta"),
+            "no devel meta read runs under --force: {:?}",
+            http.get_calls()
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_devel_project_checkout_not_refused_without_opt_in() {
+        let _lock = DEVEL_GUARD_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _opt_out = RestoreVar::remove(DEVEL_WRITE_GUARD_VAR);
+        // No meta read is canned: with the guard off, the dry-run
+        // plan runs without the devel lookup.
+        let http = checkout_http().with_get(
+            "https://api.opensuse.org/public/source/devel:tools/foo",
+            &listing_rev1(),
+        );
+        let (dir, mut wc) = do_checkout(&http);
+        wc.project = "devel:tools".to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            None,
+            &dry,
+            false,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("would: commit working copy devel:tools/foo: test")),
+            "plan: {:?}",
+            dry.plan()
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url
+                    == "https://api.opensuse.org/public/source/devel:tools/foo/_meta"),
+            "no devel meta read runs with the guard off: {:?}",
+            http.get_calls()
+        );
         let _ = dir;
     }
 
@@ -11171,6 +11330,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11249,6 +11409,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11519,6 +11680,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -11559,6 +11721,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11615,6 +11778,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11679,6 +11843,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11780,6 +11945,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServiceFailed);
@@ -11857,6 +12023,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -11938,6 +12105,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
@@ -11996,6 +12164,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -12015,6 +12184,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NothingToCommit);
@@ -12743,6 +12913,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -12793,6 +12964,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -12845,6 +13017,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -12906,6 +13079,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -12933,6 +13107,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -12990,6 +13165,7 @@ mod tests {
             },
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13035,6 +13211,7 @@ mod tests {
             },
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13073,6 +13250,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13118,6 +13296,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13157,6 +13336,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13192,6 +13372,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13240,6 +13421,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13265,6 +13447,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13314,6 +13497,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13345,6 +13529,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -15507,6 +15692,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -15629,6 +15815,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -15911,6 +16098,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -15985,6 +16173,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(true),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16032,6 +16221,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16123,6 +16313,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16192,6 +16383,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16261,6 +16453,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16309,6 +16502,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -16394,6 +16588,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16473,6 +16668,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16526,6 +16722,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16561,6 +16758,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -16610,6 +16808,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16671,6 +16870,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -16727,6 +16927,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16769,6 +16970,7 @@ mod tests {
             ServiceSkips::none(),
             Some(&auth),
             &dry_run,
+            false,
         )
         .unwrap();
         assert!(report.is_none());
@@ -17918,6 +18120,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -18267,6 +18470,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &dry_run,
+            false,
         )
         .unwrap();
         assert!(out.is_none());
@@ -18312,6 +18516,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &dry_run,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -18347,6 +18552,7 @@ mod tests {
             ServiceSkips::all(),
             None,
             &dry_run,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -18767,6 +18973,7 @@ mod tests {
             ServiceSkips::none(),
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -19248,6 +19455,7 @@ mod tests {
                 ServiceSkips::none(),
                 None,
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19301,6 +19509,7 @@ mod tests {
                 ServiceSkips::none(),
                 None,
                 &DryRun::new(dry),
+                false,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "dry: {dry}");
@@ -19496,6 +19705,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -19538,6 +19748,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -19584,6 +19795,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -19646,6 +19858,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -19703,6 +19916,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -19771,6 +19985,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -19848,6 +20063,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -19908,6 +20124,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -19972,6 +20189,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20025,6 +20243,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20101,6 +20320,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -20171,6 +20391,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20230,6 +20451,7 @@ mod tests {
             ServiceSkips::all(),
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();

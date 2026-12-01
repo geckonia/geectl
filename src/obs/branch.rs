@@ -1084,6 +1084,7 @@ impl<'a> ObsClient<'a> {
                 &entry.name,
                 &bytes,
                 dry_run,
+                false,
             )?;
             if let Some(revision) = revision {
                 last_revision = Some(revision);
