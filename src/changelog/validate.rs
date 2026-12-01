@@ -632,6 +632,10 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
     }
 }
 
+/// The entry-length ceiling (non-blank body lines): the skill's
+/// summarise-every-bump rule caps an entry at ~20 lines.
+const MAX_ENTRY_BODY_LINES: usize = 20;
+
 /// V11, newest N entries: the format port of `changes-lint.sh`
 /// (separators, blank lines, bullets, line length, author form, no
 /// request/staging/status mentions). Historical entries are out of
@@ -692,6 +696,20 @@ fn check_entry_format(
                     message: "missing blank line after the entry header".to_string(),
                 });
             }
+        }
+        // Entry length: the skill's summarise-every-bump rule caps
+        // an entry at ~20 lines. Non-blank body lines are the
+        // content; blank lines are not counted.
+        let body_lines = entry.body_nonblank().len();
+        if body_lines > MAX_ENTRY_BODY_LINES {
+            report.findings.push(Finding {
+                rule: Rule::V11,
+                file: changes_name.to_string(),
+                line: entry.header_line,
+                message: format!(
+                    "entry has {body_lines} non-blank body lines, over the ~20-line ceiling — summarise the changes instead of listing every item"
+                ),
+            });
         }
         // Blank line before the next separator (the boundary after
         // the newest entry is in scope even when the next entry is
@@ -3894,6 +3912,51 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::V11 && f.message.contains("entry has no body")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v11_flags_an_entry_over_the_20_line_ceiling() {
+        // #728: the ~20-line summarise rule is a check now, over
+        // non-blank body lines. 21 lines flag; 20 pass.
+        let long_body = (1..=21)
+            .map(|n| format!("- Item {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(&long_body, "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V11
+                && f.message.contains("21 non-blank body lines")
+                && f.message.contains("~20-line ceiling")),
+            "findings: {:?}",
+            report.findings
+        );
+        let at_ceiling = (1..=20)
+            .map(|n| format!("- Item {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(&at_ceiling, "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("ceiling")),
             "findings: {:?}",
             report.findings
         );

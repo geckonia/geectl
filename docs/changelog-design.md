@@ -68,7 +68,8 @@ skipped. Any other fetch failure is a hard error.
   stating there is no change counts as no claim).
 - V11 — the newest N entries (default 1) pass the format lint
   (bullets `- ` at indent 0, `* ` nested at indent 2), the file ends
-  with exactly one newline, and the submission carries at most N new
+  with exactly one newline, a newest entry carries at most ~20
+  non-blank body lines, and the submission carries at most N new
   entries vs the target; older
   entries match the target's up to the whole-file normalization
   `generate --write` applies (sanctioned exceptions are named in
