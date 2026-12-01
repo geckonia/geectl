@@ -5,8 +5,8 @@
 //! completions can never drift from the CLI.
 
 use crate::{
-    cli_branch, cli_build, cli_changelog, cli_gitea, cli_local_build, cli_meta, cli_person,
-    cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service, maintenance,
+    cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_meta,
+    cli_person, cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service, maintenance,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -115,6 +115,12 @@ pub enum Command {
     Build {
         #[command(subcommand)]
         command: cli_build::BuildCommand,
+    },
+    /// OBS only. Pre-submit checks over built packages: the
+    /// install-conflict file-list diff.
+    Check {
+        #[command(subcommand)]
+        command: cli_check::CheckCommand,
     },
     /// Local builds in the podman build vertical: build a package,
     /// run its `_service` services, the precommit gate,

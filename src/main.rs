@@ -44,6 +44,9 @@ fn run(
         Some(Command::Build { command }) => {
             geectl::cli_build::run_build(debug, command, cli.live, instance)?
         }
+        Some(Command::Check { command }) => {
+            geectl::cli_check::run_check(debug, command, cli.live, instance)?
+        }
         Some(Command::LocalBuild { command }) => {
             geectl::cli_local_build::run_local_build(debug, command, cli.live, instance)?
         }

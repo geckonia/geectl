@@ -50,15 +50,16 @@
 use crate::auth::{alias_for_url, same_api_url, Credentials, EnvObsAuth};
 use crate::config;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
+use crate::download::{contained_dest, is_safe_download_name};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::default_cache_dir;
 use crate::obs::{
-    parse_build_log_url, results_across_instances, summarize_build_log, valid_obs_filename,
-    BinaryFile, BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict,
-    BuildResults, DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry,
-    JobStatus, ObsClient, PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome,
-    VerdictScope, WipeBinariesOptions, WipeCode,
+    parse_build_log_url, results_across_instances, summarize_build_log, BinaryFile,
+    BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict, BuildResults,
+    DryRun, ExtDependency, FileInfo, InstanceBuildResults, JobHistoryEntry, JobStatus, ObsClient,
+    PackageDeps, ProvidedBy, Repository, ResultsQuery, VerdictOutcome, VerdictScope,
+    WipeBinariesOptions, WipeCode,
 };
 use crate::obs_name::valid_obs_name;
 use crate::rpm;
@@ -1932,16 +1933,6 @@ fn mutation_result(
     (payload, lines.join("\n"))
 }
 
-/// A server-reported binary name is safe to join onto the output
-/// directory when it is a valid OBS filename with no backslash, NUL,
-/// or colon: `valid_obs_filename` rejects `/` and a leading `.`, the
-/// backslash is the Windows separator, and NUL and `:` (a
-/// drive-relative name on Windows) can never be a file name — so a
-/// safe name is a single path component on every platform.
-fn is_safe_download_name(name: &str) -> bool {
-    valid_obs_filename(name) && !name.contains('\\') && !name.contains('\0') && !name.contains(':')
-}
-
 /// Fail fast on the names a `--all` run would download: every name
 /// must be safe to join onto the output directory (see
 /// [`is_safe_download_name`]). A bad server name fails the run
@@ -2029,34 +2020,6 @@ fn recheck_skipped(
         }
     });
     missing
-}
-
-/// Join a validated binary name onto the output directory, confined
-/// to it: the name is one path component (see
-/// [`is_safe_download_name`]), so joining it onto the canonical
-/// directory cannot escape it; the `starts_with` check is the runtime
-/// proof of that, against the resolved directory — a symlinked
-/// `--output` cannot fool it. The returned path keeps the caller's
-/// spelling of the directory.
-fn contained_dest(
-    output: &Path,
-    output_canonical: &Path,
-    name: &str,
-) -> Result<PathBuf, GeectlError> {
-    if !is_safe_download_name(name) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid OBS binary filename: {name:?}"),
-        ));
-    }
-    let canonical_dest = output_canonical.join(name);
-    if !canonical_dest.starts_with(output_canonical) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("download name {name:?} escapes the output directory"),
-        ));
-    }
-    Ok(output.join(name))
 }
 
 /// Download one file, cleaning up only what this run created: the
@@ -4661,21 +4624,6 @@ mod tests {
     }
 
     #[test]
-    fn download_name_safety_rejects_separators_and_reserved_names() {
-        assert!(is_safe_download_name("foo-1.0-1.x86_64.rpm"));
-        assert!(is_safe_download_name("_buildenv"));
-        assert!(!is_safe_download_name("../../victim"));
-        assert!(!is_safe_download_name("a/b.rpm"));
-        assert!(!is_safe_download_name("a\\b.rpm"));
-        assert!(!is_safe_download_name(".hidden"));
-        assert!(!is_safe_download_name("_log"));
-        assert!(!is_safe_download_name("x"));
-        assert!(!is_safe_download_name("C:"));
-        assert!(!is_safe_download_name("a:b.rpm"));
-        assert!(!is_safe_download_name("a\0b.rpm"));
-    }
-
-    #[test]
     fn validate_download_names_fails_fast_naming_the_bad_name() {
         let files = vec![
             BinaryFile {
@@ -4728,23 +4676,6 @@ mod tests {
             },
         ];
         assert!(total_download_size(&overflowing).is_err());
-    }
-
-    #[test]
-    fn contained_dest_keeps_the_caller_spelling_and_confines() {
-        let dir = std::env::temp_dir().join(format!(
-            "geectl-cli-build-test-{}-contained",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let canonical = std::fs::canonicalize(&dir).unwrap();
-        assert_eq!(
-            contained_dest(&dir, &canonical, "foo.rpm").unwrap(),
-            dir.join("foo.rpm")
-        );
-        assert!(contained_dest(&dir, &canonical, "../foo.rpm").is_err());
-        assert!(contained_dest(&dir, &canonical, "a\\b.rpm").is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

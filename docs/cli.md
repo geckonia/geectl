@@ -153,6 +153,7 @@ directory's `.env` only.
 - `geectl request` — OBS only. Read and act on OBS submit requests, and file new ones.
 - `geectl branch` — OBS only. Branch, copy, and link packages.
 - `geectl build` — OBS only. Build-status commands: results, logs, histories, binaries, buildconfig.
+- `geectl check` — OBS only. Pre-submit checks over built packages: the install-conflict file-list diff.
 - `geectl local-build` — Local builds in the podman build vertical: build a package, run its `_service` services, the precommit gate, `spec-cleaner`, wipe a build root, prune the cache, manage the daily periodic cleanup, enter the preserved build root, and read the log of the last local build.
 - `geectl maintenance` — OBS only. Maintenance operations: maintained-instances listing and maintenance branching.
 - `geectl service` — OBS only. Service reads and trigger: list a package's services, their run state, and trigger a server-side run.
@@ -292,6 +293,10 @@ and the project each resolves from in the parallel `bdep_projects` array,
 aligned by index (`null` for a silent server — a virtual provide
 or a not-installed flag). Text output renders each dependency as
 `name (project)` when the server said one.
+
+## `check` — pre-submit checks
+
+- `geectl check install-conflicts <PROJECT> <PACKAGE> <OTHER_PACKAGE> <REPOSITORY> <ARCH>` — Compare the built file lists of two packages the way Factory installcheck does: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with `verdict: "pass"`. A pre-check only — Factory installcheck already does this server-side when the packages land. Known gaps: directory/file overlaps are not reported; `/bin`, `/sbin`, `/lib`, `/lib64` are not merged into `/usr` on usrmerged systems; and pairs where one package Conflicts with or Obsoletes the other and `-32bit` pairs are not suppressed; comparing a package with itself is rejected.
 
 ## `local-build` — podman build vertical
 

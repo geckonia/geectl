@@ -2410,6 +2410,69 @@ esac
     ;;
 esac
 ;;
+(check)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_geectl__subcmd__check_commands" \
+"*::: :->check" \
+&& ret=0
+
+    case $state in
+    (check)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:geectl-check-command-$line[1]:"
+        case $line[1] in
+            (install-conflicts)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project both packages are in:_default' \
+':package -- The package to check:_default' \
+':other_package -- The other package to compare against:_default' \
+':repository -- The repository the packages were built in:_default' \
+':arch -- The architecture the packages were built for:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_geectl__subcmd__check__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:geectl-check-help-command-$line[1]:"
+        case $line[1] in
+            (install-conflicts)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (local-build)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -4552,6 +4615,26 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(check)
+_arguments "${_arguments_options[@]}" : \
+":: :_geectl__subcmd__help__subcmd__check_commands" \
+"*::: :->check" \
+&& ret=0
+
+    case $state in
+    (check)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:geectl-help-check-command-$line[1]:"
+        case $line[1] in
+            (install-conflicts)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (local-build)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__help__subcmd__local-build_commands" \
@@ -4998,6 +5081,7 @@ _geectl_commands() {
 'request:Read and act on OBS submit requests, and file new ones' \
 'branch:OBS only. Branch, copy, and link packages' \
 'build:OBS only. Build-status commands\: results, logs, histories, binaries, buildconfig' \
+'check:OBS only. Pre-submit checks over built packages\: the install-conflict file-list diff' \
 'local-build:Local builds in the podman build vertical\: build a package, run its \`_service\` services, the precommit gate, \`spec-cleaner\`, wipe a build root, prune the cache, manage the daily periodic cleanup, enter the preserved build root, and read the log of the last local build' \
 'maintenance:OBS only. Maintenance operations\: maintained-instances listing and maintenance branching' \
 'service:OBS only. Service reads and trigger\: list a package'\''s services, their run state, and trigger a server-side run' \
@@ -5522,6 +5606,37 @@ _geectl__subcmd__changelog__subcmd__validate_commands() {
     local commands; commands=()
     _describe -t commands 'geectl changelog validate commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__check_commands] )) ||
+_geectl__subcmd__check_commands() {
+    local commands; commands=(
+'install-conflicts:Compare the built file lists of two packages in a project, the way Factory installcheck does\: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/\`-32bit\` suppression are not covered; comparing a package with itself is rejected' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'geectl check commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__check__subcmd__help_commands] )) ||
+_geectl__subcmd__check__subcmd__help_commands() {
+    local commands; commands=(
+'install-conflicts:Compare the built file lists of two packages in a project, the way Factory installcheck does\: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/\`-32bit\` suppression are not covered; comparing a package with itself is rejected' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'geectl check help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__check__subcmd__help__subcmd__help_commands] )) ||
+_geectl__subcmd__check__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl check help help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__check__subcmd__help__subcmd__install-conflicts_commands] )) ||
+_geectl__subcmd__check__subcmd__help__subcmd__install-conflicts_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl check help install-conflicts commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__check__subcmd__install-conflicts_commands] )) ||
+_geectl__subcmd__check__subcmd__install-conflicts_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl check install-conflicts commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__checkout_commands] )) ||
 _geectl__subcmd__checkout_commands() {
     local commands; commands=()
@@ -5854,6 +5969,7 @@ _geectl__subcmd__help_commands() {
 'request:Read and act on OBS submit requests, and file new ones' \
 'branch:OBS only. Branch, copy, and link packages' \
 'build:OBS only. Build-status commands\: results, logs, histories, binaries, buildconfig' \
+'check:OBS only. Pre-submit checks over built packages\: the install-conflict file-list diff' \
 'local-build:Local builds in the podman build vertical\: build a package, run its \`_service\` services, the precommit gate, \`spec-cleaner\`, wipe a build root, prune the cache, manage the daily periodic cleanup, enter the preserved build root, and read the log of the last local build' \
 'maintenance:OBS only. Maintenance operations\: maintained-instances listing and maintenance branching' \
 'service:OBS only. Service reads and trigger\: list a package'\''s services, their run state, and trigger a server-side run' \
@@ -6122,6 +6238,18 @@ _geectl__subcmd__help__subcmd__changelog__subcmd__identity_commands() {
 _geectl__subcmd__help__subcmd__changelog__subcmd__validate_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help changelog validate commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__check_commands] )) ||
+_geectl__subcmd__help__subcmd__check_commands() {
+    local commands; commands=(
+'install-conflicts:Compare the built file lists of two packages in a project, the way Factory installcheck does\: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/\`-32bit\` suppression are not covered; comparing a package with itself is rejected' \
+    )
+    _describe -t commands 'geectl help check commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__check__subcmd__install-conflicts_commands] )) ||
+_geectl__subcmd__help__subcmd__check__subcmd__install-conflicts_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help check install-conflicts commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__checkout_commands] )) ||
 _geectl__subcmd__help__subcmd__checkout_commands() {

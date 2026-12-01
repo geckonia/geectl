@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-check-install-conflicts 1  "geectl-check-install-conflicts 0.3.1" 
+.SH NAME
+geectl\-check\-install\-conflicts \- Compare the built file lists of two packages in a project, the way Factory installcheck does: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/`\-32bit` suppression are not covered; comparing a package with itself is rejected
+.SH SYNOPSIS
+\fBgeectl check install\-conflicts\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fIOTHER_PACKAGE\fR> <\fIREPOSITORY\fR> <\fIARCH\fR> 
+.SH DESCRIPTION
+Compare the built file lists of two packages in a project, the way Factory installcheck does: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/`\-32bit` suppression are not covered; comparing a package with itself is rejected
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project both packages are in
+.TP
+<\fIPACKAGE\fR>
+The package to check
+.TP
+<\fIOTHER_PACKAGE\fR>
+The other package to compare against
+.TP
+<\fIREPOSITORY\fR>
+The repository the packages were built in
+.TP
+<\fIARCH\fR>
+The architecture the packages were built for
+.SH VERSION
+v0.3.1
