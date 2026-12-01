@@ -3,7 +3,7 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (public reads,
-//! no credentials). `validate` runs the V1–V14 rules; `generate`
+//! no credentials). `validate` runs the V1–V15 rules; `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
 //! complete. Neither command files anything. `commit` runs the
 //! changelog gate on the staged `.changes` entries, before anything
@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
-    /// against the V1–V14 rules. Local-only by default; with
+    /// against the V1–V15 rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
     /// rules (V2, V4, V5 newest-vs-target, V11 older entries, V13
     /// release coverage) run against the target's current files.
@@ -48,8 +48,9 @@ pub enum ChangelogCommand {
     /// reason instead of failing the validate. V14 compares the
     /// newest entry's author with the resolved submitter identity
     /// (the `changelog identity` chain); with no identity resolved
-    /// the rule is skipped with a reason. Exits non-zero naming
-    /// the failing rule.
+    /// the rule is skipped with a reason. V15 checks spec-only
+    /// changes are covered by the new entries (target only).
+    /// Exits non-zero naming the failing rule.
     Validate {
         /// The package directory (default: the current directory).
         #[arg(default_value = ".")]
