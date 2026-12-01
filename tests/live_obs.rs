@@ -396,7 +396,9 @@ fn setup_branch(client: &ObsClient<'_>) -> (String, String, String) {
 }
 
 /// A submit-request payload for the live tests: source branch to
-/// target, without cleanup (`opt_sourceupdate="update"`). The live
+/// target, without cleanup. The live sources are not branch
+/// projects for their targets, so no `<options>` element is filed
+/// and the server stores no value: the source is kept. The live
 /// sources are not `home:<user>` projects, so cleanup is refused
 /// at filing (see `SrPayload::check_cleanup_scope`); the source
 /// survives the request and the instance is destroyed after the run.
@@ -765,8 +767,9 @@ fn live_filed_request_shows_up_on_server() {
         .show_request(&id)
         .expect("read the filed request back from the server");
     // The filed request is open, from the branch, to the target, and
-    // carries the update sourceupdate: whatever the server holds must
-    // be what was filed.
+    // carries no sourceupdate: the source is not the filer's branch
+    // project for the target, so without cleanup files no `<options>`
+    // element, and whatever the server holds must be what was filed.
     assert_eq!(request.id.to_string(), id);
     assert_eq!(request.creator, "Admin");
     assert_eq!(request.state.name, RequestState::New);
@@ -780,7 +783,79 @@ fn live_filed_request_shows_up_on_server() {
     assert_eq!(src_package, package);
     assert_eq!(tgt_project, Some(target_project.as_str()));
     assert_eq!(tgt_package, Some(package.as_str()));
-    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
+    assert_eq!(sourceupdate, None);
+}
+
+/// Filing without cleanup from the filer's own branch project for
+/// the target files the explicit `update`: the server backfills
+/// `cleanup` for an omitted value from such a source, which would
+/// delete the branch on accept — the exact outcome
+/// `--without-cleanup` exists to prevent. The read-back asserts
+/// what the server stored, not only what was sent.
+#[test]
+fn live_without_cleanup_from_branch_project_files_explicit_update() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let package = live_package();
+    let origin_project = create_source_branch(&client, &package);
+    client
+        .upload_file(
+            &origin_project,
+            &package,
+            &format!("{package}.spec"),
+            "Name: geectl-live-pkg\nVersion: 1.0\n",
+            &DryRun::new(false),
+        )
+        .expect("upload the v1 spec to the live instance");
+    // Branch the package: the server creates the branch in the
+    // filer's branch project, `home:<login>:branches:<origin>`.
+    let branched = client
+        .branch_package(
+            &origin_project,
+            &package,
+            &BranchOptions::default(),
+            &DryRun::new(false),
+        )
+        .expect("branch the package on the live instance")
+        .expect("live branching returns a target");
+    let branch_project = branched.target_project;
+    // Change the branch, or the submit carries no diff: the branch
+    // links the origin unmodified, so its content is identical to
+    // the origin's, and the server refuses a submit request with
+    // no source changes.
+    client
+        .upload_file(
+            &branch_project,
+            &package,
+            &format!("{package}.spec"),
+            "Name: geectl-live-pkg\nVersion: 2.0\n",
+            &DryRun::new(false),
+        )
+        .expect("upload the v2 spec to the branch on the live instance");
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(&client, &dry);
+    let payload = live_payload(&branch_project, &package, &origin_project, "2.0");
+    let id = filing
+        .file(&payload)
+        .expect("file a submit request on the live instance")
+        .expect("live filing returns a request id")
+        .id;
+    let request = client
+        .show_request(&id)
+        .expect("read the filed request back from the server");
+    let (src_project, src_package, tgt_project, tgt_package, sourceupdate) =
+        submit_action(&request);
+    assert_eq!(src_project, branch_project);
+    assert_eq!(src_package, package);
+    assert_eq!(tgt_project, Some(origin_project.as_str()));
+    assert_eq!(tgt_package, Some(package.as_str()));
+    assert_eq!(
+        sourceupdate,
+        Some(SourceUpdate::Update),
+        "the server must store update, not the backfilled cleanup, for a without-cleanup filing from the filer's branch project"
+    );
 }
 
 #[test]
@@ -1022,8 +1097,8 @@ fn live_accept_lands_target_package_on_server() {
         .id;
     let filed = request_xml(&base, &id);
     assert!(
-        filed.contains("<sourceupdate>update</sourceupdate>"),
-        "filed request {id} must carry the update sourceupdate; body: {filed}"
+        !filed.contains("<sourceupdate>"),
+        "filed request {id} must carry no sourceupdate: the source is not the filer's branch project for the target, so without cleanup files no <options> element; body: {filed}"
     );
     client
         .accept_request(&id, "accepted by the geectl live test", false, &dry)
@@ -2132,7 +2207,7 @@ fn live_show_request_reads_back_the_filed_request() {
     let (_, src_package, _, tgt_package, sourceupdate) = submit_action(&request);
     assert_eq!(src_package, package);
     assert_eq!(tgt_package, Some(package.as_str()));
-    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
+    assert_eq!(sourceupdate, None);
     // The creation history entry is the filing itself.
     assert_eq!(request.history.len(), 1);
     assert_eq!(request.history[0].description, "Request created");
@@ -8582,7 +8657,7 @@ fn live_working_copy_submit_files_a_request() {
     let (source, _, target, _, sourceupdate) = submit_action(&request);
     assert_eq!(source, source_project);
     assert_eq!(target, Some(target_project.as_str()));
-    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
+    assert_eq!(sourceupdate, None);
 }
 
 /// The same filing through the CLI binary, `--live`: checkout,
@@ -8674,7 +8749,7 @@ fn live_pull_request_submit_cli_files_a_request() {
     let (source, _, target, _, sourceupdate) = submit_action(&request);
     assert_eq!(source, source_project);
     assert_eq!(target, Some(target_project.as_str()));
-    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
+    assert_eq!(sourceupdate, None);
     // The filed request carries the payload's description, and the
     // debug channel carries the filing decision.
     assert_eq!(request.description.as_str(), payload.description());
