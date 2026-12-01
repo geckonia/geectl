@@ -224,14 +224,23 @@ deletes the source branch when the request is accepted — and the
 source project with it, when that was its last package and it is a
 `home:<user>` subproject. Cleanup applies to home projects only: a
 payload from any other source is refused cleanup, and must opt out
-with `SrPayload::without_cleanup`, which sends `update` instead. The packaging guide requires cleanup
+with `SrPayload::without_cleanup`, which omits the `<options>`
+element: with no value given the server keeps the source, so no
+options element means the filing needs no
+source-package maintainership (#738) — an explicit
+`<sourceupdate>update</sourceupdate>` 403s for a filer who does
+not maintain the source package. The omission is scoped: when the
+source is the filer's branch project for the target
+(`home:<login>:branches:<target>`), the server backfills `cleanup`
+for an omitted value on create
+(`BsRequestAction#cleanup_sourceupdate`, run whenever
+`global_write_through` is set — the production default), which
+would delete the branch on accept; the library therefore sends the
+explicit `update` from such a source instead, which is safe there
+because the filer maintains their own branch. The packaging guide requires cleanup
 for filings from a `home:` subproject; pr-guard requires it. The accepted values are `update`, `noupdate`, `cleanup`
 (`BsRequestAction`); `BsRequestActionSubmit` deletes the source
-package on accept when the value is `cleanup`. The
-server also defaults to cleanup when no value is given and
-the source is the filer's branch project for the target, but the
-library sends the value explicitly: the server default only covers
-branch projects, and the explicit value is what pr-guard checks.
+package on accept when the value is `cleanup`.
 A forward from a devel project opts out with
 `SrPayload::without_cleanup`: accept with cleanup deletes the devel package.
 `ObsClient::delete_package` remains the manual cleanup for the

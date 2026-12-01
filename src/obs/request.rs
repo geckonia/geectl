@@ -3396,7 +3396,15 @@ impl<'a> ObsClient<'a> {
     /// request XML is rendered here from the typed payload; no caller
     /// passes XML.
     pub(crate) fn create_request(&self, payload: &SrPayload) -> Result<String, GeectlError> {
-        self.create_request_with_query(&payload.to_xml(), &[("cmd", "create")], "submit")
+        // The rendering carries the filer's login: `update` renders
+        // explicitly only from the filer's own branch project for
+        // the target, where the server would otherwise backfill
+        // `cleanup` — see [`SrPayload::to_xml_for_filer`].
+        self.create_request_with_query(
+            &payload.to_xml_for_filer(self.credentials().username()),
+            &[("cmd", "create")],
+            "submit",
+        )
     }
 
     /// File a maintenance incident request: the same filing POST as
@@ -5635,11 +5643,51 @@ mod tests {
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
-        // The posted body is the payload's own rendering: the typed
-        // path is the only path, and no XML is ever handed in.
-        assert_eq!(posted[0].1, payload.to_xml());
+        // The posted body is the payload's own rendering for the
+        // filing user: the typed path is the only path, and no XML
+        // is ever handed in.
+        assert_eq!(
+            posted[0].1,
+            payload.to_xml_for_filer(client.credentials().username())
+        );
         // The filing POST carried the credentials.
         assert!(posted[0].2);
+    }
+
+    #[test]
+    fn create_request_posts_explicit_update_from_own_branch_project() {
+        // Filing without cleanup from the filer's own branch project
+        // for the target must carry the explicit `update`: the
+        // server backfills `cleanup` for an omitted value there,
+        // which would delete the branch on accept (#738). The test
+        // credentials log in as `scarabeus_iv`, the branch owner.
+        let payload = SrPayload::new(
+            "home:scarabeus_iv:branches:devel:languages:python",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Update foo to 2.0",
+            "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let id = client.create_request(&payload).unwrap();
+        assert_eq!(id, "1400001");
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 1);
+        assert!(
+            posted[0]
+                .1
+                .contains("<options><sourceupdate>update</sourceupdate></options>"),
+            "filing from the own branch project must carry explicit update; body: {}",
+            posted[0].1
+        );
     }
 
     fn accepted_request_xml(state: &str) -> String {
@@ -5778,8 +5826,11 @@ mod tests {
         assert_eq!(posted.len(), 1);
         // The filed request carries the devel package as its source,
         // the link parent as its target, the forwarded description,
-        // and update (not cleanup): accept must not delete the devel
-        // package.
+        // and no `<options>` element: the source is a devel project,
+        // not the filer's branch project for the target, so the
+        // server stores no value and keeps the source on accept —
+        // and no options element means the filing needs no
+        // source-package maintainership (#738).
         assert!(posted[0]
             .1
             .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
@@ -5789,9 +5840,8 @@ mod tests {
         assert!(posted[0].1.contains(
             "<description>Forwarded request #1398492 from scarabeus_iv\n\nUpdate foo to 2.0</description>"
         ));
-        assert!(posted[0]
-            .1
-            .contains("<options><sourceupdate>update</sourceupdate></options>"));
+        assert!(!posted[0].1.contains("<options>"));
+        assert!(!posted[0].1.contains("sourceupdate"));
     }
 
     #[test]
@@ -6401,8 +6451,11 @@ mod tests {
         assert_eq!(posted.len(), 1);
         // The filed request carries the devel package as its source,
         // the link parent as its target, the pull request's text,
-        // and update (not cleanup): accept must not delete the devel
-        // package.
+        // and no `<options>` element: the source is a devel project,
+        // not the filer's branch project for the target, so the
+        // server stores no value and keeps the source on accept —
+        // and no options element means the filing needs no
+        // source-package maintainership (#738).
         assert!(posted[0]
             .1
             .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
@@ -6412,9 +6465,8 @@ mod tests {
         assert!(posted[0].1.contains(
             "<description>Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\nUpdate systemd to 257</description>"
         ));
-        assert!(posted[0]
-            .1
-            .contains("<options><sourceupdate>update</sourceupdate></options>"));
+        assert!(!posted[0].1.contains("<options>"));
+        assert!(!posted[0].1.contains("sourceupdate"));
     }
 
     #[test]
