@@ -21,6 +21,24 @@ pub const OBS_API_BASE: &str = "https://api.opensuse.org";
 /// The Factory project: the devel lookup starts here.
 pub const FACTORY_PROJECT: &str = "openSUSE:Factory";
 
+/// The still-supported products a package version is checked across
+/// before judging a CVE or an update: Factory, the Leap releases,
+/// the SLE Backports codestreams (including the SLE-15-SP7
+/// `:Update` maintenance project), and SLFO. The members move as products GA
+/// and EOL; a product that stops being supported leaves this list
+/// instead of gaining an exception at the call site.
+pub const SUPPORTED_PRODUCTS: &[&str] = &[
+    "openSUSE:Factory",
+    "openSUSE:Leap:16.0",
+    "openSUSE:Leap:16.1",
+    "openSUSE:Backports:SLE-16.0",
+    "openSUSE:Backports:SLE-16.1",
+    "openSUSE:Backports:SLE-15-SP7",
+    "openSUSE:Backports:SLE-15-SP7:Update",
+    "SUSE:SLFO:1.2",
+    "SUSE:SLFO:1.3",
+];
+
 /// Map a permission-denied error from a maintenance branch or a
 /// maintenance-incident filing to an error naming the `:Update`
 /// fallback route: branch the package from the `:Update` project

@@ -615,6 +615,18 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to look up:_default' \
 && ret=0
 ;;
+(versions)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':package -- The package to look up:_default' \
+&& ret=0
+;;
 (repo-add)
 _arguments "${_arguments_options[@]}" : \
 '*--arch=[An architecture the repository builds for (repeatable; at least one is required)]:ARCH:_default' \
@@ -1067,6 +1079,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (devel-project)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(versions)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4329,6 +4345,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(versions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (repo-add)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6795,6 +6815,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
+'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
@@ -7078,6 +7099,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__update-package-meta-from-spec_com
 _geectl__subcmd__help__subcmd__remote__subcmd__upload-file_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote upload-file commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__versions_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__versions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote versions commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__whois_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__whois_commands() {
@@ -7833,6 +7859,7 @@ _geectl__subcmd__remote_commands() {
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
+'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
@@ -7983,6 +8010,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
 'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
+'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
@@ -8273,6 +8301,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__upload-file_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help upload-file commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__versions_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__versions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help versions commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__whois_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__whois_commands() {
     local commands; commands=()
@@ -8447,6 +8480,11 @@ _geectl__subcmd__remote__subcmd__update-package-meta-from-spec_commands() {
 _geectl__subcmd__remote__subcmd__upload-file_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote upload-file commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__versions_commands] )) ||
+_geectl__subcmd__remote__subcmd__versions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote versions commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__whois_commands] )) ||
 _geectl__subcmd__remote__subcmd__whois_commands() {
