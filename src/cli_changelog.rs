@@ -26,11 +26,12 @@ use crate::changelog::validate::{has_version_delta, validate, PackageSnapshot, V
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
+use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{ObsClient, Person};
 use clap::Subcommand;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -67,6 +68,13 @@ pub enum ChangelogCommand {
         /// (default 1: one entry per SR).
         #[arg(long, default_value_t = 1)]
         entries: usize,
+        /// Validate the package as it stands at this git ref (the
+        /// head of a PR branch, or the state before a rebase)
+        /// instead of the working tree. The NEWS lookup needs the
+        /// tarball on disk, so it is skipped with a ref — V9 still
+        /// runs, without the news note.
+        #[arg(long)]
+        git_ref: Option<String>,
     },
     /// Generate a skeleton `.changes` entry from the diff against
     /// the target (version line, patch and dependency lists,
@@ -146,11 +154,13 @@ pub fn run_changelog(
             target_project,
             target_package,
             entries,
+            git_ref,
         } => run_validate(
             &dir,
             target_project,
             target_package,
             entries,
+            git_ref,
             debug,
             instance,
         ),
@@ -187,6 +197,148 @@ pub fn run_changelog(
         }
         ChangelogCommand::Identity { dir } => run_identity(&dir, debug, instance),
     }
+}
+
+/// Read a package snapshot from a git ref instead of the working
+/// tree: the ref's top-level files in `dir` (or in the repository
+/// root when `dir` is the root). The listing and the reads run from
+/// the repository root: the pathspec and the `ref:path` form are
+/// root-relative, so a pathspec given from a package subdirectory
+/// would match nothing. Only top-level regular files; a
+/// `.changes` file is normalized at load like `from_dir`, a `.spec`
+/// file is read lossily, every other file is present by name only.
+/// Returns the snapshot and the ref's `_service` content, when the
+/// ref carries one — the V13 upstream lookup reads it instead of
+/// the file on disk. A ref starting with `-` is refused: it would
+/// parse as a git option. The ref is resolved once to its commit
+/// SHA before anything is read, so a branch moving mid-run cannot
+/// mix two commits: an `ls-tree` taken before a push and a `show`
+/// taken after it would otherwise read different trees.
+fn load_from_git_ref(
+    dir: &Path,
+    git_ref: &str,
+) -> Result<(PackageSnapshot, Option<String>), GeectlError> {
+    if git_ref.is_empty() || git_ref.starts_with('-') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "a git ref must not be empty or start with '-'",
+        ));
+    }
+    let out = run_git(dir, "rev-parse", &["--show-toplevel"], &[])?;
+    if !out.success {
+        return Err(git_ref_error("rev-parse", &out.stderr));
+    }
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let root = std::fs::canonicalize(&root).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read repository root {root}: {err}"),
+        )
+    })?;
+    let out = run_git(&root, "rev-parse", &[&format!("{git_ref}^{{commit}}")], &[])?;
+    if !out.success {
+        return Err(git_ref_error("rev-parse", &out.stderr));
+    }
+    let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let canonical = std::fs::canonicalize(dir).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read package directory {}: {err}", dir.display()),
+        )
+    })?;
+    let rel = canonical.strip_prefix(&root).map_err(|_| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is not under the repository root {}",
+                dir.display(),
+                root.display()
+            ),
+        )
+    })?;
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let ls_args: Vec<&str> = if rel.is_empty() {
+        vec!["-r", &commit]
+    } else {
+        vec!["-r", &commit, "--", &rel]
+    };
+    let out = run_git(&root, "ls-tree", &ls_args, &[])?;
+    if !out.success {
+        return Err(git_ref_error("ls-tree", &out.stderr));
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut names: Vec<(String, String)> = Vec::new();
+    for line in listing.lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let kind = meta.split_whitespace().nth(1).unwrap_or("");
+        if kind != "blob" {
+            continue;
+        }
+        let name = if rel.is_empty() {
+            if path.contains('/') {
+                continue;
+            }
+            path.to_string()
+        } else {
+            let Some(rest) = path.strip_prefix(&format!("{rel}/")) else {
+                continue;
+            };
+            if rest.contains('/') {
+                continue;
+            }
+            rest.to_string()
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        names.push((name, path.to_string()));
+    }
+    let mut files = BTreeMap::new();
+    let mut service_text = None;
+    for (name, full) in &names {
+        if name == "_service" {
+            let out = run_git(&root, "show", &[&format!("{commit}:{full}")], &[])?;
+            if !out.success {
+                return Err(git_ref_error("show", &out.stderr));
+            }
+            service_text = Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            files.insert(name.clone(), String::new());
+            continue;
+        }
+        let content = if name.ends_with(".changes") {
+            let out = run_git(&root, "show", &[&format!("{commit}:{full}")], &[])?;
+            if !out.success {
+                return Err(git_ref_error("show", &out.stderr));
+            }
+            normalize_changes_content(&out.stdout)
+        } else if name.ends_with(".spec") {
+            let out = run_git(&root, "show", &[&format!("{commit}:{full}")], &[])?;
+            if !out.success {
+                return Err(git_ref_error("show", &out.stderr));
+            }
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        } else {
+            String::new()
+        };
+        files.insert(name.clone(), content);
+    }
+    Ok((PackageSnapshot { files }, service_text))
+}
+
+/// A failed git read for `--git-ref`, as an input error: the ref
+/// does not exist, or the directory is not in a repository.
+fn git_ref_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
+    let text = String::from_utf8_lossy(stderr);
+    let bounded: String = text.chars().take(500).collect();
+    let detail = bounded.trim();
+    let message = if detail.is_empty() {
+        format!("git {subcommand} failed")
+    } else {
+        format!("git {subcommand} failed: {detail}")
+    };
+    GeectlError::new(ErrorKind::InvalidInput, message)
 }
 
 fn resolve_target(
@@ -299,14 +451,13 @@ enum FirstUpstream {
     Source(UpstreamSource),
 }
 
-fn first_upstream(dir: &Path, local: &PackageSnapshot) -> FirstUpstream {
+fn first_upstream(local: &PackageSnapshot, service_text: Option<&str>) -> FirstUpstream {
     let spec_names = local.spec_names();
     let Some(spec_name) = spec_names.first() else {
         return FirstUpstream::NoSpec;
     };
     let spec_text = &local.files[*spec_name];
-    let service_text = std::fs::read_to_string(dir.join("_service")).ok();
-    match detect_source(spec_text, service_text.as_deref()) {
+    match detect_source(spec_text, service_text) {
         Some(source) => FirstUpstream::Source(source),
         None => FirstUpstream::NoUpstream,
     }
@@ -320,8 +471,11 @@ fn first_upstream(dir: &Path, local: &PackageSnapshot) -> FirstUpstream {
 /// fetch is not an error here — the rule reports it as a skip with
 /// the reason, so an offline validate still exits clean when the
 /// rest is clean.
-fn lookup_releases(dir: &Path, local: &PackageSnapshot) -> Option<UpstreamReleases> {
-    let source = match first_upstream(dir, local) {
+fn lookup_releases(
+    local: &PackageSnapshot,
+    service_text: Option<&str>,
+) -> Option<UpstreamReleases> {
+    let source = match first_upstream(local, service_text) {
         FirstUpstream::NoSpec => return None,
         FirstUpstream::NoUpstream => return Some(UpstreamReleases::NoUpstream),
         FirstUpstream::Source(source) => source,
@@ -380,20 +534,48 @@ fn run_validate(
     target_project: Option<String>,
     target_package: Option<String>,
     entries: usize,
+    git_ref: Option<String>,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let target = resolve_target(target_project, target_package)?;
-    let local = load_local(dir)?;
+    let (local, service_text) = match &git_ref {
+        Some(git_ref) => {
+            let (snapshot, service) = load_from_git_ref(dir, git_ref)?;
+            if snapshot.spec_names().is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("no .spec file at ref {git_ref} in {}", dir.display()),
+                ));
+            }
+            (snapshot, service)
+        }
+        None => (
+            load_local(dir)?,
+            std::fs::read_to_string(dir.join("_service")).ok(),
+        ),
+    };
     let target_snapshot = match &target {
         Some((project, package)) => fetch_target(debug, project, package, instance)?,
         None => None,
     };
     let releases = match &target_snapshot {
-        Some(target) if has_version_delta(&local, target) => lookup_releases(dir, &local),
+        Some(target) if has_version_delta(&local, target) => {
+            lookup_releases(&local, service_text.as_deref())
+        }
         _ => None,
     };
-    let (news, news_error) = lookup_news(dir, &local);
+    // The NEWS lookup needs the tarball on disk, so a ref
+    // validates without it — V9 still runs, without the news note.
+    let (news, news_error) = match &git_ref {
+        Some(_) => {
+            debug.emit(
+                "changelog: no NEWS lookup for --git-ref: the tarball is not on disk at the ref",
+            );
+            (None, None)
+        }
+        None => lookup_news(dir, &local),
+    };
     // The lookup failure is not a V9 skip: V9 runs whether or not
     // news was found. Name it on the debug channel so a corrupt or
     // undecodable tarball is visible instead of silent.
@@ -416,9 +598,14 @@ fn run_validate(
         .as_ref()
         .map(|(project, package)| format!(" target: {project}/{package}"))
         .unwrap_or_default();
+    let ref_text = git_ref
+        .as_ref()
+        .map(|git_ref| format!(" ref: {git_ref}"))
+        .unwrap_or_default();
     if report.passed() {
         let payload = json!({
             "dir": dir.display().to_string(),
+            "git_ref": git_ref.as_ref(),
             "target_project": target.as_ref().map(|(project, _)| project),
             "target_package": target.as_ref().map(|(_, package)| package),
             "findings": [],
@@ -428,7 +615,7 @@ fn run_validate(
             })).collect::<Vec<_>>(),
             "verdict": "pass",
         });
-        let mut text = format!("dir: {}{target_text}", dir.display());
+        let mut text = format!("dir: {}{ref_text}{target_text}", dir.display());
         for skip in &skipped {
             text.push_str(&format!("\nskipped {}: {}", skip.rule.id(), skip.reason));
         }
@@ -1608,7 +1795,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("foo-2.0.tar.gz"), b"not a tarball at all").unwrap();
         let (debug, lines) = Debug::captured(true, false);
-        let err = run_validate(dir.path(), None, None, 1, &debug, None)
+        let err = run_validate(dir.path(), None, None, 1, None, &debug, None)
             .expect_err("a bare update is a V9 finding");
         assert!(err.context.contains("finding(s)"), "{}", err.context);
         let lines = lines.lock().unwrap();
@@ -1692,7 +1879,7 @@ mod tests {
         )
         .unwrap();
         let local = PackageSnapshot::from_dir(dir.path()).unwrap();
-        match first_upstream(dir.path(), &local) {
+        match first_upstream(&local, None) {
             FirstUpstream::Source(source) => {
                 assert!(matches!(source.kind, UpstreamKind::GitHub));
                 assert_eq!(source.host.as_deref(), Some("someone"));
@@ -1747,8 +1934,139 @@ mod tests {
         .unwrap();
         let local = PackageSnapshot::from_dir(dir.path()).unwrap();
         assert!(matches!(
-            first_upstream(dir.path(), &local),
+            first_upstream(&local, None),
             FirstUpstream::NoUpstream
         ));
+    }
+
+    #[test]
+    fn load_from_git_ref_resolves_a_branch_once_to_its_commit() {
+        // #735: a branch name and its commit SHA load the same
+        // snapshot — the ref is resolved once before any content is
+        // read, so a branch moving mid-run cannot mix two commits.
+        // The race itself is not deterministically testable.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let sep = "-".repeat(67);
+        let committed = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Git Author"]);
+        git(&["config", "--local", "user.email", "git@example.com"]);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+        let sha_out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(sha_out.status.success(), "git rev-parse failed");
+        let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+        let (by_branch, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        let (by_sha, _) = load_from_git_ref(&pkg, &sha).unwrap();
+        assert_eq!(by_branch.files, by_sha.files);
+    }
+
+    #[test]
+    fn load_from_git_ref_reads_the_committed_tree_not_the_working_tree() {
+        // #735: the ref loader reads the package at the ref — the
+        // committed files, not the working tree — including from a
+        // package subdirectory, plus the ref's _service content.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let sep = "-".repeat(67);
+        let committed = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#1234567)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         new.patch\nBuildRequires:  pkgconfig\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        std::fs::write(pkg.join("new.patch"), "new patch content\n").unwrap();
+        std::fs::write(
+            pkg.join("_service"),
+            "<services><service name=\"obs_scm\"/></services>\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Git Author"]);
+        git(&["config", "--local", "user.email", "git@example.com"]);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+        // Break the working tree: the ref still reads the commit.
+        std::fs::write(
+            pkg.join("foo.changes"),
+            committed.replace("  * Fix a crash (boo#1234567)\n", ""),
+        )
+        .unwrap();
+        let (snapshot, service) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
+        assert!(snapshot
+            .files
+            .get("foo.spec")
+            .unwrap()
+            .contains("Version:        2.0"));
+        assert_eq!(snapshot.files.get("new.patch").unwrap(), "");
+        assert_eq!(
+            service.as_deref(),
+            Some("<services><service name=\"obs_scm\"/></services>\n")
+        );
+        // An unknown ref and a directory outside a repository fail
+        // as input errors.
+        assert_eq!(
+            load_from_git_ref(&pkg, "refs/nope/nope")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let outside = tempfile::tempdir().unwrap();
+        assert!(load_from_git_ref(outside.path(), "HEAD").is_err());
     }
 }

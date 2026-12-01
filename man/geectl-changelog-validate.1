@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-changelog-validate 1  "geectl-changelog-validate 0.3.2" 
 .SH NAME
-geectl\-changelog\-validate \- Validate the `.changes` entries in a package directory against the V1–V13 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries, V13 release coverage) run against the target\*(Aqs current files. V13 fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. Exits non\-zero naming the failing rule
+geectl\-changelog\-validate \- Validate the `.changes` entries in a package directory against the V1–V16 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries, V13 release coverage) run against the target\*(Aqs current files. V13 fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. V14 compares the newest entry\*(Aqs author with the resolved submitter identity (the `changelog identity` chain); with no identity resolved the rule is skipped with a reason. V15 checks spec\-only changes are covered by the new entries (target only); V16 checks the new entries\*(Aq claims against the diff (target only). Exits non\-zero naming the failing rule
 .SH SYNOPSIS
-\fBgeectl changelog validate\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-entries\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIDIR\fR] 
+\fBgeectl changelog validate\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-entries\fR] [\fB\-\-git\-ref\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIDIR\fR] 
 .SH DESCRIPTION
-Validate the `.changes` entries in a package directory against the V1–V13 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries, V13 release coverage) run against the target\*(Aqs current files. V13 fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. Exits non\-zero naming the failing rule
+Validate the `.changes` entries in a package directory against the V1–V16 rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (V2, V4, V5 newest\-vs\-target, V11 older entries, V13 release coverage) run against the target\*(Aqs current files. V13 fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. V14 compares the newest entry\*(Aqs author with the resolved submitter identity (the `changelog identity` chain); with no identity resolved the rule is skipped with a reason. V15 checks spec\-only changes are covered by the new entries (target only); V16 checks the new entries\*(Aq claims against the diff (target only). Exits non\-zero naming the failing rule
 .SH OPTIONS
 .TP
 \fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
@@ -17,6 +17,9 @@ The target package to compare against
 .TP
 \fB\-\-entries\fR \fI<ENTRIES>\fR [default: 1]
 Newest N entries to lint for format, and the number of new entries the submission may carry vs the target (default 1: one entry per SR)
+.TP
+\fB\-\-git\-ref\fR \fI<GIT_REF>\fR
+Validate the package as it stands at this git ref (the head of a PR branch, or the state before a rebase) instead of the working tree. The NEWS lookup needs the tarball on disk, so it is skipped with a ref — V9 still runs, without the news note
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

@@ -7,12 +7,17 @@ staged `.changes` entries, before anything is filed.
 ## Commands
 
 ```sh
-geectl changelog validate <dir> [--target-project P --target-package PKG] [--entries N]
+geectl changelog validate <dir> [--target-project P --target-package PKG] [--entries N] [--git-ref REF]
 geectl changelog generate <dir> [--target-project P --target-package PKG] [--author 'Name <email>'] [--write]
 geectl changelog identity [<dir>]
 ```
 
 `dir` defaults to `.`. The target flags pass as a pair.
+`--git-ref REF` reads the package from that git ref instead of the
+working tree (the ref's top-level files; `_service` from the ref
+too), so CI and review tooling can validate a commit rather than
+the checkout. The NEWS lookup needs the tarball on disk, so it is
+skipped with a ref — V9 still runs, without the news note.
 `--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a missing credential for the named instance falls through to git only when nothing is configured anywhere — anything set anywhere is a misconfiguration and fails closed naming the alias variables; a half-set or malformed credential and an authentication failure are errors; any other failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
 
 ## Rules (V1–V16)
@@ -176,4 +181,4 @@ an error value.
 
 ## Scope
 
-This layer validates and generates `.changes` entries; filing, OBS mutation, and commit wiring live in their own layers. V1–V8 and V10–V12 are exact; V9 is a deterministic heuristic — the NEWS section only changes its message, never whether it fires. Old entries change through the whole-file normalization: `--write` normalizes the whole file (trailing whitespace, CRLF→LF, legacy encodings to UTF-8, BOM stripped) and V11 compares older entries after that normalization, so a difference normalization alone explains counts as no finding.
+This layer validates and generates `.changes` entries; filing, OBS mutation, and commit wiring live in their own layers. V1–V8 and V10–V16 are exact; V9 is a deterministic heuristic — the NEWS section only changes its message, never whether it fires. Old entries change through the whole-file normalization: `--write` normalizes the whole file (trailing whitespace, CRLF→LF, legacy encodings to UTF-8, BOM stripped) and V11 compares older entries after that normalization, so a difference normalization alone explains counts as no finding.
