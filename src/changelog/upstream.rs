@@ -778,12 +778,14 @@ fn spec_facts(
 /// Source0, `URL:` nor a `_service` obs_scm url names GitHub,
 /// GitLab, PyPI, npm or crates.io. Source0 wins over `URL:`, which
 /// wins over `_service`; a name still carrying a macro is no
-/// identity.
+/// identity. The tag scheme is read from the winning candidate
+/// only.
 pub fn detect_source(spec_text: &str, service_text: Option<&str>) -> Option<UpstreamSource> {
     let (_name, version, url, src) = spec_facts(spec_text);
     let (scm_url, rev) = service_text.map(service_scm_url).unwrap_or((None, None));
     let mut forge = None;
-    for candidate in [&src, &url, &scm_url] {
+    let mut winner = 0;
+    for (index, candidate) in [&src, &url, &scm_url].iter().enumerate() {
         let Some(candidate) = candidate else {
             continue;
         };
@@ -796,21 +798,26 @@ pub fn detect_source(spec_text: &str, service_text: Option<&str>) -> Option<Upst
             continue;
         }
         forge = Some((kind, host, name));
+        winner = index;
         break;
     }
     let (kind, host, name) = forge?;
-    let mut prefix = src.as_deref().and_then(tag_prefix);
-    if prefix.is_none() {
-        prefix = url.as_deref().and_then(tag_prefix);
-    }
-    if prefix.is_none() {
-        if let (Some(rev), Some(version)) = (&rev, &version) {
-            let rev = rev.strip_prefix("refs/tags/").unwrap_or(rev);
-            if let Some(stripped) = rev.strip_suffix(version.as_str()) {
-                prefix = Some(stripped.to_string());
+    // The tag scheme belongs to the forge that won: Source0 naming
+    // forge A and URL naming forge B with a `v%{version}` scheme must
+    // not lend B's prefix to A's releases (over-filtered releases,
+    // false MISSING). The pinned revision's tag is a scheme only
+    // when `_service` won.
+    let prefix = match winner {
+        0 => src.as_deref().and_then(tag_prefix),
+        1 => url.as_deref().and_then(tag_prefix),
+        _ => match (&rev, &version) {
+            (Some(rev), Some(version)) => {
+                let rev = rev.strip_prefix("refs/tags/").unwrap_or(rev);
+                rev.strip_suffix(version.as_str()).map(str::to_string)
             }
-        }
-    }
+            _ => None,
+        },
+    };
     Some(UpstreamSource {
         kind,
         host,
@@ -1427,6 +1434,29 @@ mod tests {
         let spec = "Name: thing\nVersion: 1.2.3\nURL: https://github.com/%{owner}/thing\nSource0: thing-%{version}.tar.gz\n";
         assert_eq!(detect_source(spec, None), None);
         assert_eq!(detect_source("Name: thing\nVersion: 1.2.3\n", None), None);
+    }
+
+    #[test]
+    fn detect_source_reads_the_prefix_from_the_winning_candidate_only() {
+        // Source0 wins and names GitHub bare: the URL's `v` scheme
+        // must not leak onto it (over-filtered releases, false
+        // MISSING).
+        let spec = "Name: thing\nVersion: 1.2.3\nURL: https://github.com/other/thing/archive/refs/tags/v%{version}.tar.gz\nSource0: https://github.com/o/r/archive/refs/tags/1.2.3.tar.gz\n";
+        let found = detect_source(spec, None).expect("a source");
+        assert_eq!(found.kind, UpstreamKind::GitHub);
+        assert_eq!(found.name, "r");
+        assert_eq!(found.tag_prefix.as_deref(), None);
+
+        // The winner's own scheme still applies when Source0 wins.
+        let spec = "Name: thing\nVersion: 1.2.3\nURL: https://github.com/other/thing\nSource0: https://github.com/o/r/archive/refs/tags/v%{version}.tar.gz\n";
+        let found = detect_source(spec, None).expect("a source");
+        assert_eq!(found.tag_prefix.as_deref(), Some("v"));
+
+        // URL wins when Source0 names no forge: its scheme applies.
+        let spec = "Name: thing\nVersion: 1.2.3\nURL: https://github.com/other/thing/archive/refs/tags/v%{version}.tar.gz\nSource0: thing-%{version}.tar.gz\n";
+        let found = detect_source(spec, None).expect("a source");
+        assert_eq!(found.kind, UpstreamKind::GitHub);
+        assert_eq!(found.tag_prefix.as_deref(), Some("v"));
     }
 
     #[test]
