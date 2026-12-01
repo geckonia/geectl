@@ -193,7 +193,7 @@ A security fix's `.changes` entry must name every CVE it fixes. When the caller 
 A lookup that errors (transport, auth, unexpected response) returns an error. Only a successful response that carries no result reads as "none" / "false".
 
 The full lifecycle is file -> supersede -> delete branch, and the
-branch dies by default: every payload carries
+branch dies by default: every payload from a home source carries
 `opt_sourceupdate="cleanup"`, so the new branch is deleted when its
 request is accepted. `SrFiling::refile` files the new request first
 and only then supersedes the old one with it, so `superseded_by`
@@ -213,11 +213,13 @@ The file-first ordering in `refile` makes the link real: the server takes `super
 A package delete on the API revokes open requests as source and declines them as target. The library blocks the delete instead, naming the blocking requests. `force` overrides the guard, forwarded as `force=1`, which also overrides the server's weak-dependency guard (refuse when other packages use this one as their devel package) — osc's `force` semantics.
 If superseding fails after the new request is filed, `refile` returns an error naming the new id.
 
-Branch cleanup is the default: every payload carries
-`opt_sourceupdate="cleanup"`, so OBS
+Branch cleanup is the default for a home source: every payload from
+one carries `opt_sourceupdate="cleanup"`, so OBS
 deletes the source branch when the request is accepted — and the
 source project with it, when that was its last package and it is a
-`home:<user>` subproject. The packaging guide requires it
+`home:<user>` subproject. Cleanup applies to home projects only: a
+payload from any other source is refused cleanup, and must opt out
+with `SrPayload::without_cleanup`, which sends `update` instead. The packaging guide requires cleanup
 for filings from a `home:` subproject; pr-guard requires it. The accepted values are `update`, `noupdate`, `cleanup`
 (`BsRequestAction`); `BsRequestActionSubmit` deletes the source
 package on accept when the value is `cleanup`. The
@@ -226,8 +228,7 @@ the source is the filer's branch project for the target, but the
 library sends the value explicitly: the server default only covers
 branch projects, and the explicit value is what pr-guard checks.
 A forward from a devel project opts out with
-`SrPayload::without_cleanup`, which sends `update` instead: accept
-with cleanup deletes the devel package.
+`SrPayload::without_cleanup`: accept with cleanup deletes the devel package.
 `ObsClient::delete_package` remains the manual cleanup for the
 branches server-side cleanup leaves: a superseded request's branch
 and a declined request's branch.
@@ -414,7 +415,7 @@ and again on the filing path, filed through `SrFiling` with the DryRun
 guard first and a dedup check over open requests — and the same
 file-first-then-supersede refile flow where one exists.
 
-A maintenance incident (`MaintenanceIncidentPayload`, `SrFiling::file_maintenance_incident`) carries one action per source package, from one branch project to a maintenance project. Sourceupdate is absent by default — the caller opts in to branch deletion on accept with `with_cleanup` — and the filing pins `source_rev` (`addrevision=1`), so the incident freezes the exact source it was filed against. The server accepts only maintenance or maintenance-incident targets, and the release target must resolve to a maintenance-release project, either through `target_releaseproject` or through the source package's link target — resolved at filing time, to its update instance in both cases (patchinfo packages skip that check). `refile_maintenance_incident` is the same file-first flow as `refile`, exempting the old incident from the dedup.
+A maintenance incident (`MaintenanceIncidentPayload`, `SrFiling::file_maintenance_incident`) carries one action per source package, from one branch project to a maintenance project. Sourceupdate is absent by default — the caller opts in to branch deletion on accept with `with_cleanup` (home sources only) — and the filing pins `source_rev` (`addrevision=1`), so the incident freezes the exact source it was filed against. The server accepts only maintenance or maintenance-incident targets, and the release target must resolve to a maintenance-release project, either through `target_releaseproject` or through the source package's link target — resolved at filing time, to its update instance in both cases (patchinfo packages skip that check). `refile_maintenance_incident` is the same file-first flow as `refile`, exempting the old incident from the dedup.
 A change of devel (`ChangeDevelPayload`, `SrFiling::file_change_devel`) moves a package's devel project: the source names the NEW devel package, the target names the package whose devel changes, and on accept the server sets the target package's devel to the source package. All four names are required; the action's fields are the four names.
 A delete (`DeletePayload`, `SrFiling::file_delete_request`) deletes a package, a repository, or a whole project. The target is exactly one of the three, and the dedup matches the same target shape.
 The dedup search matches on source/target, state (`new` or `review`), and action type (`action/@type`, filtered server-side); the response parser re-checks the type, and narrows further client-side where the search falls short: a delete dedup matches the target shape (a whole-project delete blocks any delete in the project, a package delete only the same package, a repository delete the same repository or a whole-project filing), and an incident dedup matches the release project.

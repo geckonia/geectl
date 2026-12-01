@@ -1,3 +1,14 @@
+/// True when `project` is a home project: a user's own namespace
+/// (`home:<user>`, including branch subprojects like
+/// `home:<user>:branches:<project>`). Cleanup applies to home
+/// projects only: a submit from anywhere else must opt out, or the
+/// accept would delete a package that must keep existing (see #737).
+/// A top-level `branches:` project is not a home project — it is no
+/// user's namespace — so cleanup from one is refused too.
+pub fn is_home_project(project: &str) -> bool {
+    project.starts_with("home:")
+}
+
 /// True when `project` is a maintained product: a released
 /// product (`*:Update`, e.g. `openSUSE:Leap:15.6:Update`) or a
 /// maintenance project (`openSUSE:Maintenance`, or an incident
@@ -12,7 +23,7 @@ pub fn is_maintained_product(project: &str) -> bool {
     // A `home:` project is a user's own namespace, never a released
     // product — including a `home:` branch of an `:Update` project
     // (the server default branch target).
-    if project.starts_with("home:") {
+    if is_home_project(project) {
         return false;
     }
     project.ends_with(":Update")
@@ -54,6 +65,27 @@ mod tests {
         assert!(!valid_obs_name(".."));
         assert!(valid_obs_name("..."));
         assert!(valid_obs_name("15.6"));
+    }
+
+    #[test]
+    fn is_home_project_matches_home_namespaces_only() {
+        for project in [
+            "home:alice",
+            "home:alice:branches:foo",
+            "home:alice:branches:openSUSE:Factory",
+            "home:alice:Update",
+        ] {
+            assert!(is_home_project(project), "{project} is a home project");
+        }
+        for project in [
+            "devel:tools",
+            "openSUSE:Factory",
+            "branches:openSUSE:Factory",
+            "home",
+            "homealice",
+        ] {
+            assert!(!is_home_project(project), "{project} is not a home project");
+        }
     }
 
     #[test]

@@ -43,8 +43,9 @@
 //!   never a silent "not found" or "no open SR". Only a successful
 //!   response that carries no result reads as "none" / "false".
 //! - The full submit-request lifecycle is file -> supersede -> delete
-//!   branch, and the branch dies by default: every payload carries
-//!   `opt_sourceupdate="cleanup"`, so OBS deletes the source branch
+//!   branch, and the branch dies by default: every payload from a home
+//!   source carries `opt_sourceupdate="cleanup"`, so OBS deletes the
+//!   source branch
 //!   when the request is accepted (and the source project with it,
 //!   when that was its last package and it is not a top-level home
 //!   project). A superseded request always points at a real
@@ -75,7 +76,8 @@
 //!   server code, not copied from osc: the only values the server
 //!   accepts are `update`, `noupdate`, and `cleanup`
 //!   (`BsRequestAction::VALID_SOURCEUPDATE_OPTIONS`); the library
-//!   emits `cleanup` by default and refuses any other value. On
+//!   emits `cleanup` by default for a home source, refuses cleanup
+//!   for any other source, and refuses any other value. On
 //!   accept the server deletes the source package
 //!   (`BsRequestActionSubmit` calls `source_cleanup`), and the source
 //!   project with it when it was its last package — except a
@@ -88,8 +90,8 @@
 //!   when the source project is not local, or when the source package
 //!   is used as a devel package by other packages; and the filer must
 //!   be able to modify the source. A forward from a devel project
-//!   must NOT carry cleanup — accept would delete the devel package
-//!   — so that case uses [`SrPayload::without_cleanup`].
+//!   uses [`SrPayload::without_cleanup`]: accept with cleanup would
+//!   delete the devel package.
 //!
 //! Credentials come from geectl's auth surface (`EnvObsAuth`, OBS
 //! Basic via `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD` or

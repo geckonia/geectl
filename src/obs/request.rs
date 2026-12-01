@@ -3389,9 +3389,10 @@ impl<'a> ObsClient<'a> {
     /// fails loudly before any request.
     ///
     /// Private: [`SrFiling`] is the only caller. Filing goes through
-    /// the guarded workflow there (payload validation, dry-run, and
-    /// the open-request supersede) — a direct call would bypass all
-    /// three, so there is no direct call to bypass them with. The
+    /// the guarded workflow there (payload validation, the cleanup
+    /// scope, dry-run, and the open-request supersede) — a direct
+    /// call would bypass all four, so there is no direct call to
+    /// bypass them with. The
     /// request XML is rendered here from the typed payload; no caller
     /// passes XML.
     pub(crate) fn create_request(&self, payload: &SrPayload) -> Result<String, GeectlError> {

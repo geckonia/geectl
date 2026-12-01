@@ -7551,6 +7551,9 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
     // would throw away.
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    // A non-home source opts out of cleanup: the alias
+    // planning, not the source-update value, is what this test
+    // exercises.
     let out = geectl_isolated(&dir)
         .args([
             "--instance",
@@ -7569,6 +7572,7 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
             "Update gsl to 2.0",
             "--changes-entry",
             "- Update to version 2.0.",
+            "--without-cleanup",
         ])
         .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
         .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
@@ -9208,6 +9212,9 @@ fn request_file_aliased_filing_uses_the_flagged_token_on_the_effective_gitea_hos
         &dir,
         &format!("[instances]\nexample = \"http://{obs_addr}\"\n"),
     );
+    // A non-home source opts out of cleanup: the aliased
+    // token routing, not the source-update value, is what this
+    // test exercises.
     let out = geectl_isolated(&dir)
         .args([
             "--live",
@@ -9227,6 +9234,7 @@ fn request_file_aliased_filing_uses_the_flagged_token_on_the_effective_gitea_hos
             "Update gsl to 2.0",
             "--changes-entry",
             "- Update to version 2.0.",
+            "--without-cleanup",
         ])
         .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
         .env("GEECTL_GITEA_TOKEN", "plain-token")

@@ -854,7 +854,9 @@ const CLI_GSL_HEAD: &str = "2ec4b574be01c905f83a91b026682b839cfce0521a5b24d164c8
 const CLI_OTHER_HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
 
 /// The `request file --live` arguments for the git-backed
-/// `science/gsl` source.
+/// `science/gsl` source. The source is not a home project, so the
+/// filing opts out of cleanup: the freshness checks, not the
+/// source-update value, are what these tests exercise.
 fn gsl_file_args() -> Vec<&'static str> {
     vec![
         "--live",
@@ -872,6 +874,7 @@ fn gsl_file_args() -> Vec<&'static str> {
         "Update gsl to 2.0",
         "--changes-entry",
         "- Update to version 2.0.",
+        "--without-cleanup",
     ]
 }
 
@@ -2743,9 +2746,10 @@ fn pull_request_merge_obs_live_no_link_parent_forwards_nothing() {
 }
 
 /// The `request file` flags for an OBS-native `foo` source to
-/// openSUSE:Factory.
+/// openSUSE:Factory. A non-home source opts out of cleanup, as a
+/// real filing from one must; a home source keeps the default.
 fn factory_file_flags(source_project: &'static str) -> Vec<&'static str> {
-    vec![
+    let mut flags = vec![
         "--source-project",
         source_project,
         "--source-package",
@@ -2758,7 +2762,11 @@ fn factory_file_flags(source_project: &'static str) -> Vec<&'static str> {
         "Update foo to 2.0",
         "--changes-entry",
         "- Update to version 2.0.",
-    ]
+    ];
+    if !source_project.starts_with("home:") {
+        flags.push("--without-cleanup");
+    }
+    flags
 }
 
 /// A live `request file` to a Factory target that records no devel

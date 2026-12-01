@@ -511,8 +511,10 @@ pub struct FileArgs {
     /// must be named in `--changes-entry`.
     #[arg(long)]
     cve: Vec<String>,
-    /// Keep the source branch on accept instead of deleting it
-    /// (cleanup is the default).
+    /// Keep the source branch on accept instead of deleting it.
+    /// Cleanup is the default for a home source; a non-home source
+    /// is refused without this flag, since cleanup applies to home
+    /// projects only.
     #[arg(long)]
     without_cleanup: bool,
 }
@@ -1378,7 +1380,8 @@ fn build_search(
 
 /// File a submit request, or refile one when `supersede` names the
 /// old request: build the payload from the flags, then file it.
-/// Cleanup is the default on the payload; `--without-cleanup`
+/// Cleanup is the default on the payload for a home source; a
+/// non-home source is refused without `--without-cleanup`, which
 /// selects update instead.
 fn file_request(
     debug: &Debug,
