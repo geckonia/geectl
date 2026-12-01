@@ -13640,6 +13640,115 @@ fn changelog_validate_author_mismatch_exits_24() {
 }
 
 #[test]
+fn changelog_validate_git_ref_reads_the_committed_tree() {
+    // #735: the working tree carries a bare update, but the
+    // committed tree is clean — plain validate fails, --git-ref
+    // HEAD passes. The repo's git identity is the fixture author,
+    // so V14 matches on both paths.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        false,
+    );
+    git_in(&pkg, &["init", "--quiet"]);
+    git_in(&pkg, &["config", "--local", "user.name", "Jane Packager"]);
+    git_in(
+        &pkg,
+        &["config", "--local", "user.email", "jane@example.com"],
+    );
+    git_in(&pkg, &["add", "-A"]);
+    git_in(
+        &pkg,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ],
+    );
+    // Break the working tree's newest entry.
+    let sep = "-".repeat(67);
+    fs::write(
+        pkg.join("foo.changes"),
+        format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        ),
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(24));
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--git-ref", "HEAD"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["verdict"], "pass");
+    assert_eq!(value["git_ref"], "HEAD");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "changelog",
+            "validate",
+            "--git-ref",
+            "HEAD",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("dir: "));
+    assert!(text.contains("ref: HEAD"), "text: {text}");
+    assert!(text.contains("OK: clean"), "text: {text}");
+}
+
+#[test]
+fn changelog_validate_git_ref_errors_are_invalid_input() {
+    // #735: a ref outside a repository, and an unknown ref, fail
+    // as invalid input — never as a validation failure.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--git-ref", "HEAD"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    git_in(&pkg, &["init", "--quiet"]);
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--git-ref", "refs/nope/nope"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+}
+
+#[test]
 fn changelog_validate_missing_dir_fails_with_invalid_input() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
