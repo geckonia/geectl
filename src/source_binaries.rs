@@ -919,8 +919,11 @@ fn elf_extent(b: &[u8]) -> Option<usize> {
 }
 
 /// The unsigned LEB128 number at `b[i]` and the offset past it;
-/// (None, i) when none terminates within 10 bytes.
+/// (None, i) when none terminates within 10 bytes, or `i` is past the end.
 fn leb(b: &[u8], i: usize) -> (Option<u64>, usize) {
+    if i >= b.len() {
+        return (None, i);
+    }
     let mut n: u64 = 0;
     for (k, &byte) in b[i..(i + 10).min(b.len())].iter().enumerate() {
         n |= ((byte & 0x7F) as u64) << (7 * k);
@@ -1294,6 +1297,7 @@ fn ar_size(field: &[u8]) -> Option<i64> {
     if text.is_empty() {
         return None;
     }
+    let text = strip_underscores(text)?;
     text.parse::<i64>().ok()
 }
 
@@ -1892,25 +1896,37 @@ impl Scan {
                 return Ok(());
             };
             after_special = false;
-            let (name, size, typeflag, data_start, data_end) = header;
+            let TarHeader {
+                name,
+                size,
+                typeflag,
+                data_start,
+                data_end,
+                sparse,
+            } = header;
             let padded_end = data_start.saturating_add(tar_block(size));
             match typeflag {
-                b'L' => {
-                    // a GNU longname: its data names the next member
+                b'L' | b'K' => {
+                    // a GNU longname names the next member; a
+                    // longlink names its link, which the scan
+                    // does not use — but the next header must
+                    // follow either, as for a longname
                     let data = &bytes[data_start..data_end.min(bytes.len())];
-                    longname = Some(
-                        String::from_utf8_lossy(
-                            &data[..data.iter().position(|c| *c == 0).unwrap_or(data.len())],
-                        )
-                        .into_owned(),
-                    );
+                    if typeflag == b'L' {
+                        longname = Some(
+                            String::from_utf8_lossy(
+                                &data[..data.iter().position(|c| *c == 0).unwrap_or(data.len())],
+                            )
+                            .into_owned(),
+                        );
+                    }
                     if data_end > bytes.len() {
                         return Err("empty header".to_string());
                     }
                     after_special = true;
                     pos = padded_end;
                 }
-                b'x' | b'g' => {
+                b'x' | b'g' | b'X' => {
                     let data = &bytes[data_start..data_end.min(bytes.len())];
                     let parsed = parse_pax(data, pos == 0)?;
                     let Some(pax) = parsed else {
@@ -1928,6 +1944,59 @@ impl Scan {
                     after_special = true;
                     pos = padded_end;
                 }
+                b'S' => {
+                    // a GNU sparse member: extended headers hold
+                    // 21 more structs each, then the stored data,
+                    // which the structs place at their offsets
+                    // with holes as zeros, to the original size
+                    let Some(mut sparse) = sparse else {
+                        return Err("invalid header".to_string());
+                    };
+                    let mut data_start = data_start;
+                    while sparse.isextended {
+                        if data_start.saturating_add(512) > bytes.len() {
+                            return Err("unexpected end of data".to_string());
+                        }
+                        let ext = &bytes[data_start..data_start + 512];
+                        for i in 0..21 {
+                            let off = tar_number(ext, i * 24, i * 24 + 12);
+                            let num = tar_number(ext, i * 24 + 12, i * 24 + 24);
+                            match (off, num) {
+                                (Ok(off), Ok(num)) if off >= 0 && num >= 0 => {
+                                    if off != 0 && num != 0 {
+                                        sparse.structs.push((off as usize, num as usize));
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        sparse.isextended = ext[504] != 0;
+                        data_start += 512;
+                    }
+                    let stored_end = data_start.saturating_add(size);
+                    let stored = if data_start >= bytes.len() {
+                        &[][..]
+                    } else {
+                        &bytes[data_start..stored_end.min(bytes.len())]
+                    };
+                    let mut member_name = longname.take().unwrap_or(name);
+                    let mut origsize = sparse.origsize;
+                    if let Some(pax) = pending_pax.take().or_else(|| global_pax.clone()) {
+                        if let Some(p) = pax.path {
+                            member_name = p;
+                        }
+                        if let Some(s) = pax.size {
+                            origsize = s;
+                        }
+                    }
+                    let expanded = expand_sparse(&sparse.structs, origsize, stored);
+                    let member_path = format!("{path}{sep}{member_name}");
+                    self.item(member_path, &expanded, depth, origsize, tools);
+                    if stored_end > bytes.len() {
+                        return Err("unexpected end of data".to_string());
+                    }
+                    pos = data_start.saturating_add(tar_block(size));
+                }
                 _ => {
                     let mut name = longname.take().unwrap_or(name);
                     let mut size = size;
@@ -1941,7 +2010,7 @@ impl Scan {
                     }
                     let data_end = data_start.saturating_add(size);
                     let padded_end = data_start.saturating_add(tar_block(size));
-                    let is_reg = typeflag == b'0' || typeflag == b'\0';
+                    let is_reg = matches!(typeflag, b'0' | b'\0' | b'7');
                     let builtin = matches!(
                         typeflag,
                         b'0' | b'\0' | b'1' | b'2' | b'3' | b'4' | b'5' | b'6' | b'7'
@@ -2009,11 +2078,6 @@ impl Scan {
                 continue;
             }
             let member = format!("{path}{sep}{}", entry.name);
-            if entry.flags & 1 != 0 {
-                self.unknown
-                    .push((member, "an encrypted zip member".to_string()));
-                continue;
-            }
             match read_zip_member(bytes, &entry) {
                 Ok(data) => {
                     self.item(member, &data, depth, entry.size as usize, tools);
@@ -2023,6 +2087,10 @@ impl Scan {
                         member,
                         format!("zip method {} is not readable here", entry.method),
                     ));
+                }
+                Err(ZipMemberError::Encrypted) => {
+                    self.unknown
+                        .push((member, "an encrypted zip member".to_string()));
                 }
                 Err(ZipMemberError::Bad(e)) => {
                     self.unknown
@@ -2109,6 +2177,25 @@ fn tar_block(size: usize) -> usize {
     size.saturating_add(511) / 512 * 512
 }
 
+/// The expanded content of a GNU sparse member: the stored
+/// bytes placed at the structs' offsets, holes read as zeros,
+/// to the original size. A struct past the end, or stored bytes
+/// past what is there, contribute nothing.
+fn expand_sparse(structs: &[(usize, usize)], origsize: usize, stored: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; origsize];
+    let mut realpos = 0usize;
+    for &(offset, numbytes) in structs {
+        let take = numbytes
+            .min(origsize.saturating_sub(offset))
+            .min(stored.len().saturating_sub(realpos));
+        if take > 0 {
+            out[offset..offset + take].copy_from_slice(&stored[realpos..realpos + take]);
+        }
+        realpos = realpos.saturating_add(numbytes);
+    }
+    out
+}
+
 /// Parse the pax records in `data` (a pax header member's
 /// data): `%d %s=%s\n` records, the length counting the length
 /// field itself and the newline. A malformed record is an
@@ -2171,19 +2258,74 @@ fn parse_pax(data: &[u8], strict: bool) -> Result<Option<Pax>, String> {
     Ok(Some(pax))
 }
 
-/// One tar header at `pos`: (name, size, typeflag, data start,
-/// data end), or None for a clean end of the archive. A bad
+/// A parsed tar header: its name, size, type, data span, and
+/// for a GNU sparse member the structs, extension flag and
+/// original size its header holds.
+struct TarHeader {
+    name: String,
+    size: usize,
+    typeflag: u8,
+    data_start: usize,
+    data_end: usize,
+    sparse: Option<SparseHeader>,
+}
+
+/// What a GNU sparse member's header holds: the sparse structs
+/// (offset, bytes) from the header itself, whether extended
+/// headers follow, and the file's original size.
+struct SparseHeader {
+    structs: Vec<(usize, usize)>,
+    isextended: bool,
+    origsize: usize,
+}
+
+/// Parse the sparse structs of a GNU sparse header: up to four
+/// (offset, bytes) pairs at 386..482, the extension flag at
+/// 482, and the original size at 483..495. A struct whose
+/// fields do not parse ends the list; a bad original size is
+/// an invalid header.
+fn sparse_header(hdr: &[u8]) -> Result<SparseHeader, ()> {
+    let mut structs = Vec::new();
+    let mut pos = 386usize;
+    for _ in 0..4 {
+        let Ok(off) = tar_number(hdr, pos, pos + 12) else {
+            break;
+        };
+        let Ok(num) = tar_number(hdr, pos + 12, pos + 24) else {
+            break;
+        };
+        if off < 0 || num < 0 {
+            break;
+        }
+        structs.push((off as usize, num as usize));
+        pos += 24;
+    }
+    let isextended = hdr[482] != 0;
+    let origsize = tar_number(hdr, 483, 495)?;
+    if origsize < 0 {
+        return Err(());
+    }
+    Ok(SparseHeader {
+        structs,
+        isextended,
+        origsize: origsize as usize,
+    })
+}
+
+/// One tar header at `pos`, or None for a clean end of the archive. A bad
 /// checksum or a number field that does not parse is an error
 /// when `strict` (the first header, or the one after a
 /// longname/pax header) and a clean end otherwise — tarfile
 /// stops at a bad header mid-archive. After a longname/pax
 /// header there must be a next header: its absence is an empty
 /// header. `dircheck` is false for the member after a
-/// A parsed tar header: (name, size, type, data start, data end).
-type TarHeader = Option<(String, usize, u8, usize, usize)>;
-
 /// longname/pax header, whose trailing-slash name stays a file.
-fn tar_header(bytes: &[u8], pos: usize, strict: bool, dircheck: bool) -> Result<TarHeader, String> {
+fn tar_header(
+    bytes: &[u8],
+    pos: usize,
+    strict: bool,
+    dircheck: bool,
+) -> Result<Option<TarHeader>, String> {
     if pos >= bytes.len() {
         if strict {
             return Err(if pos == 0 {
@@ -2204,7 +2346,7 @@ fn tar_header(bytes: &[u8], pos: usize, strict: bool, dircheck: bool) -> Result<
     if hdr.iter().all(|c| *c == 0) {
         return Ok(None);
     }
-    let bad = |msg: &str| -> Result<TarHeader, String> {
+    let bad = |msg: &str| -> Result<Option<TarHeader>, String> {
         if strict {
             Err(msg.to_string())
         } else {
@@ -2252,20 +2394,66 @@ fn tar_header(bytes: &[u8], pos: usize, strict: bool, dircheck: bool) -> Result<
     let size = size as usize;
     let name = String::from_utf8_lossy(nts(&hdr[..100])).into_owned();
     let prefix = String::from_utf8_lossy(nts(&hdr[345..500])).into_owned();
-    let typeflag = hdr[156];
+    let mut typeflag = hdr[156];
     let gnu_type = matches!(typeflag, b'L' | b'K' | b'S');
     let mut name = if !prefix.is_empty() && !gnu_type {
         format!("{prefix}/{name}")
     } else {
         name
     };
-    // an old v7 tar names a directory as a regular file with a trailing slash
-    if dircheck && (typeflag == b'0' || typeflag == b'\0') && name.ends_with('/') {
+    // an old v7 tar names a directory as a regular file with a
+    // trailing slash: only AREGTYPE converts, and a '0' member
+    // keeps its name
+    if dircheck && typeflag == b'\0' && name.ends_with('/') {
+        typeflag = b'5';
+    }
+    if typeflag == b'5' {
         name = name.trim_end_matches('/').to_string();
     }
+    // a GNU sparse member's header holds its structs
+    let sparse = if typeflag == b'S' {
+        match sparse_header(hdr) {
+            Ok(s) => Some(s),
+            Err(_) => return bad("invalid header"),
+        }
+    } else {
+        None
+    };
     let data_start = pos + 512;
     let data_end = data_start.saturating_add(size);
-    Ok(Some((name, size, typeflag, data_start, data_end)))
+    Ok(Some(TarHeader {
+        name,
+        size,
+        typeflag,
+        data_start,
+        data_end,
+        sparse,
+    }))
+}
+
+/// The underscores Python's int() allows in a number literal:
+/// single underscores between digits only. The digits without
+/// them, or None when one is misplaced.
+fn strip_underscores(text: &str) -> Option<String> {
+    if !text.contains('_') {
+        return Some(text.to_string());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            if i == 0
+                || i + 1 >= chars.len()
+                || !chars[i - 1].is_ascii_alphanumeric()
+                || !chars[i + 1].is_ascii_alphanumeric()
+            {
+                return None;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
 /// A tar number field: base-256 when the first byte is 0x80
@@ -2290,11 +2478,13 @@ fn tar_number(hdr: &[u8], start: usize, end: usize) -> Result<i64, ()> {
         return Ok(n);
     }
     let text = std::str::from_utf8(field).map_err(|_| ())?;
-    let text = text.trim_matches(|c| c == '\0' || c == ' ');
+    // tarfile's nti: the bytes before the first NUL, whitespace-trimmed
+    let text = text.split('\0').next().unwrap_or("").trim();
     if text.is_empty() {
         return Ok(0);
     }
-    i64::from_str_radix(text, 8).map_err(|_| ())
+    let text = strip_underscores(text).ok_or(())?;
+    i64::from_str_radix(&text, 8).map_err(|_| ())
 }
 
 /// The bytes of `field` up to the first NUL.
@@ -2312,7 +2502,8 @@ fn cpio_hex(field: &[u8]) -> Result<usize, String> {
     if text.is_empty() {
         return Err("not a newc cpio header".to_string());
     }
-    usize::from_str_radix(text, 16).map_err(|_| "not a newc cpio header".to_string())
+    let text = strip_underscores(text).ok_or_else(|| "not a newc cpio header".to_string())?;
+    usize::from_str_radix(&text, 16).map_err(|_| "not a newc cpio header".to_string())
 }
 
 /// A cpio entry: (name, body, declared size).
@@ -2408,13 +2599,140 @@ struct ZipEntry {
     comp_size: u64,
     size: u64,
     offset: u64,
+    /// Where the next member's local header stands (or the
+    /// central directory for the last): a member whose data
+    /// runs past it overlaps the next entry.
+    end_offset: u64,
 }
 
 /// What reading one zip member failed with: an unsupported
-/// method, or a read failure.
+/// method, an encrypted member, or a read failure.
 enum ZipMemberError {
     UnsupportedMethod,
+    Encrypted,
     Bad(String),
+}
+
+/// The zip64 end record for the archive whose end record
+/// stands at `eocd`: (central directory size, central
+/// directory offset, the file position of the record after
+/// the central directory). None when no zip64 locator stands
+/// before the end record — the end record's own values stand,
+/// as zipfile's _EndRecData64 does when the locator is absent.
+fn read_zip64_end(bytes: &[u8], eocd: usize) -> Result<Option<(u64, u64, u64)>, String> {
+    let Some(locator) = eocd.checked_sub(20) else {
+        return Ok(None);
+    };
+    if bytes.get(locator..locator + 4) != Some(b"PK\x06\x07".as_slice()) {
+        return Ok(None);
+    }
+    let diskno = u32le(bytes, locator + 4).ok_or("File is not a zip file")?;
+    let reloff = u64le(bytes, locator + 8).ok_or("File is not a zip file")?;
+    let disks = u32le(bytes, locator + 16).ok_or("File is not a zip file")?;
+    if diskno != 0 || disks > 1 {
+        return Err("zipfiles that span multiple disks are not supported".to_string());
+    }
+    // the position the zip64 end record would stand at without
+    // prepended data
+    let Some(offset) = eocd.checked_sub(76) else {
+        return Err("Corrupt zip64 end of central directory locator".to_string());
+    };
+    if reloff > offset as u64 {
+        return Err("Corrupt zip64 end of central directory locator".to_string());
+    }
+    // the record itself: at its locator offset, or at the
+    // position the end record implies when data is prepended
+    let mut record_pos = reloff as usize;
+    let mut extrasz = offset as u64 - reloff;
+    let at_reloff = bytes
+        .get(record_pos..record_pos + 4)
+        .is_some_and(|r| r == b"PK\x06\x06");
+    if !at_reloff && reloff != offset as u64 {
+        record_pos = offset;
+        extrasz = 0;
+    }
+    let record = bytes
+        .get(record_pos..record_pos + 56)
+        .ok_or("Zip64 end of central directory record not found")?;
+    if record.get(..4) != Some(b"PK\x06\x06".as_slice()) {
+        return Err("Zip64 end of central directory record not found".to_string());
+    }
+    let dirsize = u64le(record, 40).ok_or("Corrupt zip64 end of central directory record")?;
+    let diroffset = u64le(record, 48).ok_or("Corrupt zip64 end of central directory record")?;
+    let record_size = u64le(record, 4).ok_or("Corrupt zip64 end of central directory record")?;
+    if diroffset.saturating_add(dirsize) != reloff || record_size.saturating_add(12) != 56 + extrasz
+    {
+        return Err("Corrupt zip64 end of central directory record".to_string());
+    }
+    Ok(Some((dirsize, diroffset, record_pos as u64)))
+}
+
+/// The extra fields of a central directory entry: check each
+/// field's length against what is left, and read the zip64
+/// values the 0xFFFFFFFF sentinels stand for, in order.
+/// (compressed size, size, local header offset).
+fn cd_extra(
+    extra: &[u8],
+    comp_size: u64,
+    size: u64,
+    offset: u64,
+) -> Result<(u64, u64, u64), String> {
+    let mut comp_size = comp_size;
+    let mut size = size;
+    let mut offset = offset;
+    let mut p = 0usize;
+    while p + 4 <= extra.len() {
+        let tag = u16le(extra, p).unwrap_or(0);
+        let len = u16le(extra, p + 2).unwrap_or(0) as usize;
+        if len + 4 > extra.len() - p {
+            return Err(format!("Corrupt extra field {tag:04x} (size={len})"));
+        }
+        if tag == 0x0001 {
+            let field_end = p + 4 + len;
+            let mut q = p + 4;
+            if size == 0xFFFFFFFF {
+                if q + 8 > field_end {
+                    return Err("Corrupt zip64 extra field. File size not found.".to_string());
+                }
+                size = u64le(extra, q).unwrap_or(0);
+                q += 8;
+            }
+            if comp_size == 0xFFFFFFFF {
+                if q + 8 > field_end {
+                    return Err("Corrupt zip64 extra field. Compress size not found.".to_string());
+                }
+                comp_size = u64le(extra, q).unwrap_or(0);
+                q += 8;
+            }
+            if offset == 0xFFFFFFFF {
+                if q + 8 > field_end {
+                    return Err("Corrupt zip64 extra field. Header offset not found.".to_string());
+                }
+                offset = u64le(extra, q).unwrap_or(0);
+            }
+        }
+        p += 4 + len;
+    }
+    Ok((comp_size, size, offset))
+}
+
+/// A byte slice as Python's repr of it: b'...' with the
+/// escapes a zip error message shows for a local file name.
+fn bytes_repr(bytes: &[u8]) -> String {
+    let mut out = String::from("b'");
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'\'' => out.push_str("\\'"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Read the zip archive `bytes`: its central directory, in
@@ -2437,45 +2755,38 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     if eocd + 22 > bytes.len() {
         return Err("File is not a zip file".to_string());
     }
-    let mut total = u16le(bytes, eocd + 10).ok_or("File is not a zip file")? as u64;
-    let cd_size = u32le(bytes, eocd + 12).ok_or("File is not a zip file")? as u64;
+    let total = u16le(bytes, eocd + 10).ok_or("File is not a zip file")? as u64;
+    let mut cd_size = u32le(bytes, eocd + 12).ok_or("File is not a zip file")? as u64;
     let mut cd_offset = u32le(bytes, eocd + 16).ok_or("File is not a zip file")? as u64;
+    // the record after the central directory: the end record
+    // itself, or the zip64 end record when one stands
+    let mut cd_end = eocd as u64;
     if total == 0xFFFF || cd_size == 0xFFFFFFFF || cd_offset == 0xFFFFFFFF {
-        // zip64: the locator sits 20 bytes before the end record
-        let Some(locator) = eocd.checked_sub(20) else {
-            return Err("File is not a zip file".to_string());
-        };
-        if bytes.get(locator..locator + 4) != Some(b"PK\x06\x07".as_slice()) {
-            return Err("File is not a zip file".to_string());
+        if let Some((size, offset, end)) = read_zip64_end(bytes, eocd)? {
+            cd_size = size;
+            cd_offset = offset;
+            cd_end = end;
         }
-        let eocd64 = u64le(bytes, locator + 8).ok_or("File is not a zip file")? as usize;
-        let record = bytes
-            .get(eocd64..eocd64 + 56)
-            .ok_or("Zip64 end of central directory record not found")?;
-        if record.get(..4) != Some(b"PK\x06\x06".as_slice()) {
-            return Err("Zip64 end of central directory record not found".to_string());
-        }
-        let dirsize = u64le(record, 40).ok_or("Corrupt zip64 end of central directory record")?;
-        let diroffset = u64le(record, 48).ok_or("Corrupt zip64 end of central directory record")?;
-        let record_size =
-            u64le(record, 4).ok_or("Corrupt zip64 end of central directory record")?;
-        if diroffset.saturating_add(dirsize) != eocd64 as u64
-            || record_size.saturating_add(12)
-                != (eocd as u64)
-                    .saturating_sub(20)
-                    .saturating_sub(eocd64 as u64)
-        {
-            return Err("Corrupt zip64 end of central directory record".to_string());
-        }
-        total = u64le(record, 32).ok_or("Corrupt zip64 end of central directory record")?;
-        cd_offset = diroffset;
     }
+    // the prepended-data adjustment: a zip concatenated to
+    // another file reads its central directory and members
+    // that much further in
+    let concat = cd_end as i64 - cd_size as i64 - cd_offset as i64;
+    let cd_start = cd_offset as i64 + concat;
+    if cd_start < 0 {
+        return Err("Bad offset for central directory".to_string());
+    }
+    let cd_start = cd_start as usize;
+    let cd = bytes
+        .get(cd_start..cd_start.saturating_add(cd_size as usize))
+        .unwrap_or(&[]);
+    // the central directory, by bytes consumed, as zipfile
+    // reads it — not by the end record's entry count
     let mut entries = Vec::new();
-    let mut pos = cd_offset as usize;
-    for _ in 0..total {
-        let hdr = bytes
-            .get(pos..pos + 46)
-            .ok_or("Bad magic number for central directory")?;
+    let mut pos = 0usize;
+    let mut consumed = 0u64;
+    while consumed < cd_size {
+        let hdr = cd.get(pos..pos + 46).ok_or("Truncated central directory")?;
         if hdr.get(..4) != Some(b"PK\x01\x02".as_slice()) {
             return Err("Bad magic number for central directory".to_string());
         }
@@ -2489,43 +2800,25 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         let flags = u16le(hdr, 8).ok_or("Bad magic number for central directory")?;
         let method = u16le(hdr, 10).ok_or("Bad magic number for central directory")?;
         let crc = u32le(hdr, 16).ok_or("Bad magic number for central directory")?;
-        let mut comp_size = u32le(hdr, 20).ok_or("Bad magic number for central directory")? as u64;
-        let mut size = u32le(hdr, 24).ok_or("Bad magic number for central directory")? as u64;
+        let comp_size = u32le(hdr, 20).ok_or("Bad magic number for central directory")? as u64;
+        let size = u32le(hdr, 24).ok_or("Bad magic number for central directory")? as u64;
         let name_len = u16le(hdr, 28).ok_or("Bad magic number for central directory")? as usize;
         let extra_len = u16le(hdr, 30).ok_or("Bad magic number for central directory")? as usize;
         let comment_len = u16le(hdr, 32).ok_or("Bad magic number for central directory")? as usize;
-        let mut offset = u32le(hdr, 42).ok_or("Bad magic number for central directory")? as u64;
+        let offset = u32le(hdr, 42).ok_or("Bad magic number for central directory")? as u64;
         let name_start = pos + 46;
-        let name_end = name_start.saturating_add(name_len);
+        let name_end = name_start.saturating_add(name_len).min(cd.len());
         let extra_start = name_end;
-        let extra_end = extra_start.saturating_add(extra_len);
+        let extra_end = extra_start.saturating_add(extra_len).min(cd.len());
         let name =
-            String::from_utf8_lossy(bytes.get(name_start..name_end).unwrap_or(&[])).into_owned();
-        // a zip64 extra field carries the values 0xFFFFFFFF stands for, in order
-        if comp_size == 0xFFFFFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF {
-            let extra = bytes.get(extra_start..extra_end).unwrap_or(&[]);
-            let mut p = 0usize;
-            while p + 4 <= extra.len() {
-                let tag = u16le(extra, p).unwrap_or(0);
-                let len = u16le(extra, p + 2).unwrap_or(0) as usize;
-                if tag == 0x0001 {
-                    let mut q = p + 4;
-                    if size == 0xFFFFFFFF {
-                        size = u64le(extra, q).unwrap_or(0);
-                        q += 8;
-                    }
-                    if comp_size == 0xFFFFFFFF {
-                        comp_size = u64le(extra, q).unwrap_or(0);
-                        q += 8;
-                    }
-                    if offset == 0xFFFFFFFF {
-                        offset = u64le(extra, q).unwrap_or(0);
-                    }
-                    break;
-                }
-                p += 4 + len;
-            }
-        }
+            String::from_utf8_lossy(cd.get(name_start..name_end).unwrap_or(&[])).into_owned();
+        let (comp_size, size, offset) = cd_extra(
+            cd.get(extra_start..extra_end).unwrap_or(&[]),
+            comp_size,
+            size,
+            offset,
+        )?;
+        let offset = (offset as i64).saturating_add(concat).max(0) as u64;
         entries.push(ZipEntry {
             name,
             method,
@@ -2534,19 +2827,38 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
             comp_size,
             size,
             offset,
+            end_offset: 0,
         });
-        pos = extra_end.saturating_add(comment_len);
+        consumed += (46 + name_len + extra_len + comment_len) as u64;
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    // each member's end is the next member's local header, or
+    // the central directory for the last, by header offset
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(entries[i].offset));
+    let mut end = cd_start as u64;
+    for &i in &order {
+        entries[i].end_offset = end;
+        end = entries[i].offset;
     }
     Ok(entries)
 }
 
 /// Read one zip member's bytes: stored verbatim, or inflated
-/// and checked against the central directory's size and CRC.
+/// and checked against the central directory's CRC. The
+/// checks run in zipfile's open order: the local header, the
+/// patched-data and strong-encryption flags, the local name
+/// against the directory's, the overlap with the next entry,
+/// then the encryption flag. The decompressed output is cut
+/// to the declared size, as zipfile truncates to what is left
+/// to read.
 fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberError> {
     let offset = entry.offset as usize;
-    let local = bytes
-        .get(offset..offset + 30)
-        .ok_or_else(|| ZipMemberError::Bad("Bad magic number for file header".to_string()))?;
+    let local = bytes.get(offset..).unwrap_or(&[]);
+    if local.len() < 30 {
+        return Err(ZipMemberError::Bad("Truncated file header".to_string()));
+    }
+    let local = &local[..30];
     if local.get(..4) != Some(b"PK\x03\x04".as_slice()) {
         return Err(ZipMemberError::Bad(
             "Bad magic number for file header".to_string(),
@@ -2558,7 +2870,33 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
     let extra_len = u16le(local, 28)
         .ok_or_else(|| ZipMemberError::Bad("Bad magic number for file header".to_string()))?
         as usize;
-    let data_start = offset + 30 + name_len + extra_len;
+    let name_start = offset + 30;
+    let name_end = name_start.saturating_add(name_len);
+    let local_name = bytes.get(name_start..name_end).unwrap_or(&[]);
+    let data_start = name_end.saturating_add(extra_len);
+    // a compressed patched-data or strongly encrypted member
+    // is not readable, as zipfile's open refuses it
+    if entry.flags & 0x20 != 0 || entry.flags & 0x40 != 0 {
+        return Err(ZipMemberError::UnsupportedMethod);
+    }
+    // the local header's name must be the directory's
+    if String::from_utf8_lossy(local_name) != entry.name {
+        return Err(ZipMemberError::Bad(format!(
+            "File name in directory '{}' and header {} differ.",
+            entry.name,
+            bytes_repr(local_name)
+        )));
+    }
+    // the member's data must not run into the next entry
+    if data_start as u64 + entry.comp_size > entry.end_offset {
+        return Err(ZipMemberError::Bad(format!(
+            "Overlapped entries: '{}' (possible zip bomb)",
+            entry.name
+        )));
+    }
+    if entry.flags & 1 != 0 {
+        return Err(ZipMemberError::Encrypted);
+    }
     let data_end = data_start.saturating_add(entry.comp_size as usize);
     let data = if data_start >= bytes.len() {
         &[][..]
@@ -2580,12 +2918,10 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
         },
         _ => return Err(ZipMemberError::UnsupportedMethod),
     };
-    if decoded.len() as u64 != entry.size {
-        return Err(ZipMemberError::Bad(format!(
-            "Bad CRC-32 for file '{}'",
-            entry.name
-        )));
-    }
+    // zipfile cuts the output to the declared size and checks
+    // the CRC of what it read, not the length
+    let mut decoded = decoded;
+    decoded.truncate(entry.size as usize);
     if crc32(&decoded) != entry.crc {
         return Err(ZipMemberError::Bad(format!(
             "Bad CRC-32 for file '{}'",
@@ -2599,25 +2935,26 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
 /// `[...]` a class (with ranges, `!` negation, a `]` first
 /// being a member); the whole string must match. The script
 /// has no regex crate to lean on, so this is a memoised
-/// recursive matcher over the pattern and name.
+/// recursive matcher over the pattern and name, one character
+/// at a time — `?` matches one Unicode character, not one byte.
 pub fn fnmatch(pattern: &str, name: &str) -> bool {
-    fn inner(p: &[u8], s: &[u8], memo: &mut HashMap<(usize, usize), bool>) -> bool {
+    fn inner(p: &[char], s: &[char], memo: &mut HashMap<(usize, usize), bool>) -> bool {
         if let Some(&v) = memo.get(&(p.len(), s.len())) {
             return v;
         }
         let result = if p.is_empty() {
             s.is_empty()
-        } else if p[0] == b'*' {
+        } else if p[0] == '*' {
             let mut p2 = p;
-            while p2.first() == Some(&b'*') {
+            while p2.first() == Some(&'*') {
                 p2 = &p2[1..];
             }
             (0..=s.len()).any(|i| inner(p2, &s[i..], memo))
         } else if s.is_empty() {
             false
-        } else if p[0] == b'?' {
+        } else if p[0] == '?' {
             inner(&p[1..], &s[1..], memo)
-        } else if p[0] == b'[' {
+        } else if p[0] == '[' {
             match class_match(p, s[0]) {
                 Some((matched, consumed)) => matched && inner(&p[consumed..], &s[1..], memo),
                 // an unterminated class is a literal '['
@@ -2629,32 +2966,34 @@ pub fn fnmatch(pattern: &str, name: &str) -> bool {
         memo.insert((p.len(), s.len()), result);
         result
     }
-    inner(pattern.as_bytes(), name.as_bytes(), &mut HashMap::new())
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    inner(&p, &s, &mut HashMap::new())
 }
 
 /// Whether `c` matches the `[...]` class `p` starts, and how
-/// many bytes the class takes; None when the class never
+/// many characters the class takes; None when the class never
 /// closes. A `]` first is a member, a `-` between two
 /// characters a range, a leading or trailing `-` a member.
-fn class_match(p: &[u8], c: u8) -> Option<(bool, usize)> {
+fn class_match(p: &[char], c: char) -> Option<(bool, usize)> {
     let mut i = 1;
-    let negated = if i < p.len() && p[i] == b'!' {
+    let negated = if i < p.len() && p[i] == '!' {
         i += 1;
         true
     } else {
         false
     };
-    let mut items: Vec<(u8, u8)> = Vec::new();
+    let mut items: Vec<(char, char)> = Vec::new();
     let mut first = true;
     while i < p.len() {
-        if p[i] == b']' && !first {
+        if p[i] == ']' && !first {
             let matched = items.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
             return Some((matched != negated, i + 1));
         }
         first = false;
         let lo = p[i];
         i += 1;
-        if i < p.len() && p[i] == b'-' && i + 1 < p.len() && p[i + 1] != b']' {
+        if i < p.len() && p[i] == '-' && i + 1 < p.len() && p[i + 1] != ']' {
             items.push((lo, p[i + 1]));
             i += 2;
         } else {
@@ -2722,410 +3061,390 @@ fn is_test_path(s: &str) -> bool {
 // run it", "not needed afterwards", "not used by anything the
 // RPM installs") is no denial. The script states these as four
 // regexes over the raw text; with no regex crate they are
-// matched over two tokenisations of the why: [\w'-]+ tokens
-// (a hyphenated word is one) for the build phrases, and \w+
-// words for the single-word cases. A gap the regex writes as
-// \s+ must be whitespace only — "build, never runs" is no
-// denial, the comma is not whitespace.
+// matched here as a small backtracking matcher over character
+// positions, in the regexes' own order. A hyphenated word is
+// one `[\w'-]+` word, a build word may start at any word
+// boundary (so "build-time" counts for pattern B and "pre-build"
+// does not when the build must follow a preposition), and a gap
+// the regex writes as `\s+` must be whitespace only.
+//
+// The patterns (case-insensitive), from the script:
+//   A: \b BUILD \s+ (?:\w+\s+)? NEG \s+ (?:\w+\s+)? VERB
+//   B: \b (?:not|never) \s+ (?:\w+\s+){0,2}? VERB \s+
+//      (?:by|in|during|at|for|when|while) \s+ BUILD \b
+//   C: \bonly\s+(?:(?:the|its)\s+)?(?:[\w'-]+\s+){1,4}?build(?:s|ing)?\s+VERB
+//   D: \bunused\b
+// where BUILD is (?:(?:this|the|our|its)\s+)?(?:[\w'-]+\s+){0,4}?build(?:s|ing)?,
+// NEG is (?:never|not|doesn't|didn't|won't|has\s+no), and VERB is
+// (?:invok|use|using|run|ran|execut|call|load|need|requir|depend)\w*.
+// A match is rescued when NOT_DENIAL matches at its end:
+// [^.;]{0,40}?\b(?:afterwards|after\s+the\s+build|outside\s+the\s+build|
+// at\s+run[\s-]?time|once\s+installed|by\s+the\s+(?:installed|shipped)\b).
 
-/// One token of the why: its byte span and its lowercased text.
-#[derive(Debug, Clone)]
-struct Tok {
-    start: usize,
-    end: usize,
-    text: String,
-}
-
+/// Whether `c` is a regex `\w` character: a letter, a digit, or `_`.
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Maximal [\w'-]+ runs holding at least one word character.
-fn tokens_of(text: &str) -> Vec<Tok> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut has_word = false;
-    for (i, c) in text.char_indices() {
-        if is_word_char(c) || c == '\'' || c == '-' {
-            if start.is_none() {
-                start = Some(i);
-            }
-            if is_word_char(c) {
-                has_word = true;
-            }
-        } else if let Some(s) = start.take() {
-            if has_word {
-                out.push(Tok {
-                    start: s,
-                    end: i,
-                    text: text[s..i].to_lowercase(),
-                });
-            }
-            has_word = false;
+/// Whether `c` is a `[\w'-]` character.
+fn is_wordish_char(c: char) -> bool {
+    is_word_char(c) || c == '\'' || c == '-'
+}
+
+/// Whether `pos` is a regex `\b` word boundary in `text`.
+fn is_boundary(text: &str, pos: usize) -> bool {
+    let before = text[..pos].chars().last().is_some_and(is_word_char);
+    let after = text[pos..].chars().next().is_some_and(is_word_char);
+    before != after
+}
+
+/// The end of matching the ASCII word `word` case-insensitively at `pos`.
+fn lit_at(text: &str, mut pos: usize, word: &str) -> Option<usize> {
+    for expected in word.chars() {
+        let c = text[pos..].chars().next()?;
+        if c.to_ascii_lowercase() != expected {
+            return None;
+        }
+        pos += c.len_utf8();
+    }
+    Some(pos)
+}
+
+/// The end of a `\s+` run at `pos`, or None when there is none.
+fn ws_at(text: &str, pos: usize) -> Option<usize> {
+    let mut at = pos;
+    while let Some(c) = text[at..].chars().next() {
+        if !c.is_whitespace() {
+            break;
+        }
+        at += c.len_utf8();
+    }
+    if at == pos {
+        None
+    } else {
+        Some(at)
+    }
+}
+
+/// The end of a maximal `[\w'-]+` run at `pos`, or None when there is none.
+fn wordish_at(text: &str, pos: usize) -> Option<usize> {
+    let mut at = pos;
+    while let Some(c) = text[at..].chars().next() {
+        if !is_wordish_char(c) {
+            break;
+        }
+        at += c.len_utf8();
+    }
+    if at == pos {
+        None
+    } else {
+        Some(at)
+    }
+}
+
+/// The end of a maximal `\w+` run at `pos`, or None when there is none.
+fn word_at(text: &str, pos: usize) -> Option<usize> {
+    let mut at = pos;
+    while let Some(c) = text[at..].chars().next() {
+        if !is_word_char(c) {
+            break;
+        }
+        at += c.len_utf8();
+    }
+    if at == pos {
+        None
+    } else {
+        Some(at)
+    }
+}
+
+/// One `[\w'-]+\s+` word element at `pos`: the position after it.
+fn word_element(text: &str, pos: usize) -> Option<usize> {
+    let end = wordish_at(text, pos)?;
+    ws_at(text, end)
+}
+
+/// One `\w+\s+` word element at `pos`: the position after it.
+fn pure_word_element(text: &str, pos: usize) -> Option<usize> {
+    let end = word_at(text, pos)?;
+    ws_at(text, end)
+}
+
+/// The ends of a `_BUILD` phrase starting at `pos`, in the
+/// regex's preference order: the determiner present first, then
+/// absent; for each, the lazy word count 0..=4; for each, the
+/// build-word suffix "s", "ing", then none.
+fn build_ends(text: &str, pos: usize) -> Vec<usize> {
+    let mut starts = vec![pos];
+    for det in ["this", "the", "our", "its"] {
+        if let Some(after) = lit_at(text, pos, det).and_then(|e| ws_at(text, e)) {
+            starts.insert(0, after);
+            break;
         }
     }
-    if let Some(s) = start {
-        if has_word {
-            out.push(Tok {
-                start: s,
-                end: text.len(),
-                text: text[s..].to_lowercase(),
-            });
-        }
-    }
-    out
-}
-
-/// Maximal \w+ runs.
-fn words_of(text: &str) -> Vec<Tok> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, c) in text.char_indices() {
-        if is_word_char(c) {
-            if start.is_none() {
-                start = Some(i);
+    let mut ends = Vec::new();
+    for start in starts {
+        let mut at = start;
+        for _count in 0..=4 {
+            if let Some(after_build) = lit_at(text, at, "build") {
+                for suffix in ["s", "ing", ""] {
+                    if let Some(end) = lit_at(text, after_build, suffix) {
+                        if !ends.contains(&end) {
+                            ends.push(end);
+                        }
+                    }
+                }
             }
-        } else if let Some(s) = start.take() {
-            out.push(Tok {
-                start: s,
-                end: i,
-                text: text[s..i].to_lowercase(),
-            });
+            match word_element(text, at) {
+                Some(next) => at = next,
+                None => break,
+            }
         }
     }
-    if let Some(s) = start {
-        out.push(Tok {
-            start: s,
-            end: text.len(),
-            text: text[s..].to_lowercase(),
-        });
-    }
-    out
+    ends
 }
 
-/// Whether the raw text between two token ends is whitespace
-/// only, and non-empty: the regex's \s+.
-fn gap_is_ws(text: &str, a_end: usize, b_start: usize) -> bool {
-    b_start > a_end && text[a_end..b_start].chars().all(|c| c.is_whitespace())
-}
-
-/// Whether the token is a plain \w+ word (no hyphen or
-/// apostrophe in it).
-fn is_pure_word(tok: &Tok) -> bool {
-    tok.text.chars().all(is_word_char)
-}
-
-const BUILD_WORDS: [&str; 3] = ["build", "builds", "building"];
 const VERB_STEMS: [&str; 11] = [
     "invok", "use", "using", "run", "ran", "execut", "call", "load", "need", "requir", "depend",
 ];
 
-/// Where the build word starts in `tok`: the token itself, or
-/// its last hyphenated part ("pre-build" matches at "build",
-/// "build-time" does not — the word there is followed by a
-/// hyphen, not whitespace).
-fn build_word_start(tok: &Tok) -> Option<usize> {
-    if BUILD_WORDS.contains(&tok.text.as_str()) {
-        return Some(tok.start);
-    }
-    let pos = tok.text.rfind('-')?;
-    if BUILD_WORDS.contains(&&tok.text[pos + 1..]) {
-        Some(tok.start + pos + 1)
+/// The end of a `_VERB` at `pos`: a verb stem, then the rest of the word.
+fn verb_end(text: &str, pos: usize) -> Option<usize> {
+    if VERB_STEMS.iter().any(|s| lit_at(text, pos, s).is_some()) {
+        word_at(text, pos)
     } else {
         None
     }
 }
 
-/// The (match start, build word end, build token index) of a
-/// `_BUILD` phrase starting at token `i`: an optional
-/// determiner, up to four words, and a build word; None when
-/// none starts there.
-fn build_at(text: &str, tokens: &[Tok], mut i: usize) -> Option<(usize, usize, usize)> {
-    if i >= tokens.len() || !is_word_char(tokens[i].text.chars().next()?) {
+/// The end of a `_NEG` at `pos`: never, not, doesn't, didn't, won't, or "has no".
+fn neg_end(text: &str, pos: usize) -> Option<usize> {
+    for neg in ["never", "not", "doesn't", "didn't", "won't"] {
+        if let Some(end) = lit_at(text, pos, neg) {
+            return Some(end);
+        }
+    }
+    let after_has = lit_at(text, pos, "has")?;
+    let after_ws = ws_at(text, after_has)?;
+    lit_at(text, after_ws, "no")
+}
+
+/// Pattern A at `start`: the build never/not invokes it.
+fn match_a(text: &str, start: usize) -> Option<(usize, usize)> {
+    if !is_boundary(text, start) {
         return None;
     }
-    let start = tokens[i].start;
-    let mut had_determiner = false;
-    if ["this", "the", "our", "its"].contains(&tokens[i].text.as_str()) {
-        if i + 1 < tokens.len() && gap_is_ws(text, tokens[i].end, tokens[i + 1].start) {
-            i += 1;
-            had_determiner = true;
-        } else {
-            return None;
-        }
-    }
-    for intervening in 0..=4 {
-        let build_idx = i + intervening;
-        if build_idx >= tokens.len() {
-            return None;
-        }
-        let mut ok = true;
-        for j in i..build_idx {
-            if !gap_is_ws(text, tokens[j].end, tokens[j + 1].start) {
-                ok = false;
-                break;
-            }
-        }
-        if !ok {
-            return None;
-        }
-        let Some(word_start) = build_word_start(&tokens[build_idx]) else {
+    for build_end in build_ends(text, start) {
+        let Some(after_ws) = ws_at(text, build_end) else {
             continue;
         };
-        let match_start = if intervening == 0 && !had_determiner {
-            word_start
-        } else {
-            start
-        };
-        return Some((match_start, tokens[build_idx].end, build_idx));
-    }
-    None
-}
-
-/// The index past a negation starting at token `i`, and its
-/// byte end: never, not, doesn't, didn't, won't, or "has no".
-fn neg_at(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
-    if i >= tokens.len() {
-        return None;
-    }
-    if ["never", "not", "doesn't", "didn't", "won't"].contains(&tokens[i].text.as_str()) {
-        return Some((i + 1, tokens[i].end));
-    }
-    if tokens[i].text == "has"
-        && i + 1 < tokens.len()
-        && tokens[i + 1].text == "no"
-        && gap_is_ws(text, tokens[i].end, tokens[i + 1].start)
-    {
-        return Some((i + 2, tokens[i + 1].end));
-    }
-    None
-}
-
-/// Whether the token at `i` is a verb: a word starting with a
-/// verb stem.
-fn is_verb(tokens: &[Tok], i: usize) -> bool {
-    i < tokens.len() && VERB_STEMS.iter().any(|s| tokens[i].text.starts_with(s))
-}
-
-/// The (start, end) of a denial matching pattern A at token
-/// `i`: the build never/not invokes it.
-fn match_a(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
-    let (start, build_end, build_idx) = build_at(text, tokens, i)?;
-    if build_idx + 1 >= tokens.len() || !gap_is_ws(text, build_end, tokens[build_idx + 1].start) {
-        return None;
-    }
-    // an optional \w+ word, then the negation, then an optional
-    // \w+ word, then the verb; each optional word is tried
-    // consuming first, as the regex's greedy (?:\w+\s+)? is
-    for skip1 in [true, false] {
-        let mut idx = build_idx + 1;
-        if skip1 {
-            if is_pure_word(&tokens[idx])
-                && idx + 1 < tokens.len()
-                && gap_is_ws(text, tokens[idx].end, tokens[idx + 1].start)
-            {
-                idx += 1;
+        // the optional \w+ word, tried consuming first
+        for consume in [true, false] {
+            let at_neg = if consume {
+                match pure_word_element(text, after_ws) {
+                    Some(p) => p,
+                    None => continue,
+                }
             } else {
+                after_ws
+            };
+            let Some(after_neg) = neg_end(text, at_neg) else {
                 continue;
-            }
-        }
-        let Some((neg_idx, _)) = neg_at(text, tokens, idx) else {
-            continue;
-        };
-        if neg_idx >= tokens.len()
-            || !gap_is_ws(text, tokens[neg_idx - 1].end, tokens[neg_idx].start)
-        {
-            continue;
-        }
-        for skip2 in [true, false] {
-            let mut vidx = neg_idx;
-            if skip2 {
-                if is_pure_word(&tokens[vidx])
-                    && vidx + 1 < tokens.len()
-                    && gap_is_ws(text, tokens[vidx].end, tokens[vidx + 1].start)
-                {
-                    vidx += 1;
+            };
+            let Some(after_ws2) = ws_at(text, after_neg) else {
+                continue;
+            };
+            for consume2 in [true, false] {
+                let at_verb = if consume2 {
+                    match pure_word_element(text, after_ws2) {
+                        Some(p) => p,
+                        None => continue,
+                    }
                 } else {
-                    continue;
+                    after_ws2
+                };
+                if let Some(end) = verb_end(text, at_verb) {
+                    return Some((start, end));
                 }
             }
-            if is_verb(tokens, vidx) {
-                return Some((start, tokens[vidx].end));
-            }
         }
     }
     None
 }
 
-/// The (start, end) of a denial matching pattern B at token
-/// `i`: not/never invoked by/in/during the build.
-fn match_b(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
-    if i >= tokens.len() || !["not", "never"].contains(&tokens[i].text.as_str()) {
+/// Pattern B at `start`: not/never invoked by/in/during the build.
+fn match_b(text: &str, start: usize) -> Option<(usize, usize)> {
+    if !is_boundary(text, start) {
         return None;
     }
-    let start = tokens[i].start;
-    if i + 1 >= tokens.len() || !gap_is_ws(text, tokens[i].end, tokens[i + 1].start) {
-        return None;
-    }
-    for intervening in 0..=2 {
-        let vidx = i + 1 + intervening;
-        if vidx >= tokens.len() {
-            return None;
-        }
-        // the intervening words are \w+ and whitespace-separated
+    let after_not = lit_at(text, start, "not").or_else(|| lit_at(text, start, "never"))?;
+    let after_ws = ws_at(text, after_not)?;
+    for count in 0..=2 {
+        let mut at = after_ws;
         let mut ok = true;
-        for j in (i + 1)..vidx {
-            if !is_pure_word(&tokens[j]) || !gap_is_ws(text, tokens[j].end, tokens[j + 1].start) {
-                ok = false;
-                break;
+        for _ in 0..count {
+            match pure_word_element(text, at) {
+                Some(next) => at = next,
+                None => {
+                    ok = false;
+                    break;
+                }
             }
         }
         if !ok {
             continue;
         }
-        if !is_verb(tokens, vidx) {
+        let Some(verb) = verb_end(text, at) else {
             continue;
-        }
-        if vidx + 1 >= tokens.len() || !gap_is_ws(text, tokens[vidx].end, tokens[vidx + 1].start) {
+        };
+        let Some(after_ws2) = ws_at(text, verb) else {
             continue;
-        }
-        let prep = vidx + 1;
-        if !["by", "in", "during", "at", "for", "when", "while"]
-            .contains(&tokens[prep].text.as_str())
-        {
+        };
+        let prep_end = ["by", "in", "during", "at", "for", "when", "while"]
+            .iter()
+            .find_map(|p| lit_at(text, after_ws2, p))?;
+        let Some(after_ws3) = ws_at(text, prep_end) else {
             continue;
-        }
-        if prep + 1 >= tokens.len() || !gap_is_ws(text, tokens[prep].end, tokens[prep + 1].start) {
-            continue;
-        }
-        if let Some((_, end, _)) = build_at(text, tokens, prep + 1) {
-            return Some((start, end));
-        }
-    }
-    None
-}
-
-/// The (start, end) of a denial matching pattern C at token
-/// `i`: only the Android build invokes it.
-fn match_c(text: &str, tokens: &[Tok], i: usize) -> Option<(usize, usize)> {
-    if i >= tokens.len() || tokens[i].text != "only" {
-        return None;
-    }
-    let start = tokens[i].start;
-    if i + 1 >= tokens.len() || !gap_is_ws(text, tokens[i].end, tokens[i + 1].start) {
-        return None;
-    }
-    let mut j = i + 1;
-    if ["the", "its"].contains(&tokens[j].text.as_str())
-        && j + 1 < tokens.len()
-        && gap_is_ws(text, tokens[j].end, tokens[j + 1].start)
-    {
-        j += 1;
-    }
-    for intervening in 1..=4 {
-        let build_idx = j + intervening;
-        if build_idx >= tokens.len() {
-            return None;
-        }
-        let mut ok = true;
-        for k in j..build_idx {
-            if !gap_is_ws(text, tokens[k].end, tokens[k + 1].start) {
-                ok = false;
-                break;
+        };
+        for build_end in build_ends(text, after_ws3) {
+            if is_boundary(text, build_end) {
+                return Some((start, build_end));
             }
         }
-        if !ok {
-            return None;
+    }
+    None
+}
+
+/// Pattern C at `start`: only the build invokes it.
+fn match_c(text: &str, start: usize) -> Option<(usize, usize)> {
+    if !is_boundary(text, start) {
+        return None;
+    }
+    let after_only = lit_at(text, start, "only")?;
+    let after_ws = ws_at(text, after_only)?;
+    // the determiner, present first, then absent
+    let mut starts = vec![after_ws];
+    for det in ["the", "its"] {
+        if let Some(after) = lit_at(text, after_ws, det).and_then(|e| ws_at(text, e)) {
+            starts.insert(0, after);
+            break;
         }
-        if build_word_start(&tokens[build_idx]).is_none() {
-            continue;
-        }
-        if build_idx + 1 >= tokens.len()
-            || !gap_is_ws(text, tokens[build_idx].end, tokens[build_idx + 1].start)
-        {
-            continue;
-        }
-        if is_verb(tokens, build_idx + 1) {
-            return Some((start, tokens[build_idx + 1].end));
+    }
+    for word_start in starts {
+        let mut at = word_start;
+        for _count in 1..=4 {
+            let Some(next) = word_element(text, at) else {
+                break;
+            };
+            at = next;
+            if let Some(after_build) = lit_at(text, at, "build") {
+                for suffix in ["s", "ing", ""] {
+                    if let Some(build_end) = lit_at(text, after_build, suffix) {
+                        if let Some(after_ws2) = ws_at(text, build_end) {
+                            if let Some(end) = verb_end(text, after_ws2) {
+                                return Some((start, end));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     None
 }
 
-/// Whether a rescue phrase matches at `pos` in `text`: the
-/// words in order, whitespace between them, and a word
-/// boundary after the last one when `trailing` holds.
+/// Pattern D at `start`: a bare "unused".
+fn match_d(text: &str, start: usize) -> Option<(usize, usize)> {
+    if !is_boundary(text, start) {
+        return None;
+    }
+    let end = lit_at(text, start, "unused")?;
+    if is_boundary(text, end) {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Whether a rescue phrase matches at `pos`: the words in order,
+/// whitespace between them, and a word boundary after the last one
+/// when `trailing` holds.
 fn phrase_at(text: &str, pos: usize, words: &[&str], trailing: bool) -> bool {
-    let lower = text.to_lowercase();
     let mut at = pos;
     for (n, word) in words.iter().enumerate() {
         if n > 0 {
-            // whitespace between the words
-            let mut i = at;
-            while i < lower.len() && lower.as_bytes()[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i == at {
+            let Some(end) = ws_at(text, at) else {
                 return false;
-            }
-            at = i;
+            };
+            at = end;
         }
-        if !lower[at..].starts_with(word) {
+        let Some(end) = lit_at(text, at, word) else {
             return false;
-        }
-        at += word.len();
+        };
+        at = end;
     }
     if trailing {
-        at >= lower.len() || !is_word_char(lower[at..].chars().next().unwrap_or(' '))
+        is_boundary(text, at)
     } else {
         true
     }
 }
 
-/// Whether the denial ending at `end` is rescued: a phrase
-/// about what follows the build or what ships, starting within
-/// 40 characters and no sentence boundary before it.
-fn rescued(text: &str, end: usize) -> bool {
-    let limit = (end + 40).min(text.len());
-    let mut p = end;
-    while p <= limit {
-        if text[end..p].contains(['.', ';']) {
-            return false;
+/// Whether "at run time" (run time, runtime, run-time) matches at `pos`.
+fn run_time_at(text: &str, pos: usize) -> bool {
+    let Some(after_at) = lit_at(text, pos, "at") else {
+        return false;
+    };
+    let Some(after_ws) = ws_at(text, after_at) else {
+        return false;
+    };
+    let Some(after_run) = lit_at(text, after_ws, "run") else {
+        return false;
+    };
+    // one whitespace or hyphen between run and time, or none
+    let mut at = after_run;
+    if let Some(c) = text[at..].chars().next() {
+        if c.is_whitespace() || c == '-' {
+            at += c.len_utf8();
         }
-        let boundary = p == 0 || !is_word_char(text[..p].chars().last().unwrap_or(' '));
-        if boundary {
-            if phrase_at(text, p, &["afterwards"], false)
+    }
+    lit_at(text, at, "time").is_some()
+}
+
+/// Whether the denial ending at `end` is rescued: a phrase about
+/// what follows the build or what ships, starting within 40
+/// characters and no sentence boundary before it.
+fn rescued(text: &str, end: usize) -> bool {
+    // the [^.;]{0,40}? run: at most 40 chars, stopped by '.' or ';'
+    let mut max = 0usize;
+    let mut at = end;
+    while max < 40 {
+        match text[at..].chars().next() {
+            Some(c) if c != '.' && c != ';' => {
+                at += c.len_utf8();
+                max += 1;
+            }
+            _ => break,
+        }
+    }
+    let mut p = end;
+    for _ in 0..=max {
+        let boundary = p == 0 || !text[..p].chars().last().is_some_and(is_word_char);
+        if boundary
+            && (phrase_at(text, p, &["afterwards"], false)
                 || phrase_at(text, p, &["after", "the", "build"], false)
                 || phrase_at(text, p, &["outside", "the", "build"], false)
+                || run_time_at(text, p)
                 || phrase_at(text, p, &["once", "installed"], false)
                 || phrase_at(text, p, &["by", "the", "installed"], true)
-                || phrase_at(text, p, &["by", "the", "shipped"], true)
-            {
-                return true;
-            }
-            // at run time, at runtime, at run-time
-            let lower = text.to_lowercase();
-            if lower[p..].starts_with("at")
-                && lower[p + 2..].starts_with(|c: char| c.is_whitespace())
-                && {
-                    let mut at = p + 2;
-                    while at < lower.len() && lower.as_bytes()[at].is_ascii_whitespace() {
-                        at += 1;
-                    }
-                    lower[at..].starts_with("run") && {
-                        let after = at + 3;
-                        (after < lower.len()
-                            && (lower.as_bytes()[after] == b' ' || lower.as_bytes()[after] == b'-')
-                            && lower[after + 1..].starts_with("time"))
-                            || lower[after..].starts_with("time")
-                    }
-                }
-            {
-                return true;
-            }
+                || phrase_at(text, p, &["by", "the", "shipped"], true))
+        {
+            return true;
         }
-        // advance one character (a byte would split a multibyte char)
-        p += text[p..].chars().next().map_or(1, |c| c.len_utf8());
+        match text[p..].chars().next() {
+            Some(c) => p += c.len_utf8(),
+            None => break,
+        }
     }
     false
 }
@@ -3133,39 +3452,26 @@ fn rescued(text: &str, end: usize) -> bool {
 /// The first phrase of `why` that says the build does not use
 /// the file, or None.
 pub fn denial(why: &str) -> Option<String> {
-    let tokens = tokens_of(why);
-    let words = words_of(why);
-    let mut starts: Vec<usize> = tokens
-        .iter()
-        .map(|t| t.start)
-        .chain(words.iter().map(|w| w.start))
-        .collect();
-    starts.sort_unstable();
-    starts.dedup();
     let mut search_from = 0usize;
-    for &start in &starts {
-        if start < search_from {
-            continue;
-        }
-        let token_idx = tokens.iter().position(|t| t.start == start);
-        let matched = token_idx
-            .and_then(|i| {
-                match_a(why, &tokens, i)
-                    .or_else(|| match_b(why, &tokens, i))
-                    .or_else(|| match_c(why, &tokens, i))
-            })
-            .or_else(|| {
-                // pattern D: a bare "unused"
-                words
-                    .iter()
-                    .find(|w| w.start == start && w.text == "unused")
-                    .map(|w| (w.start, w.end))
-            });
-        if let Some((mstart, mend)) = matched {
-            if !rescued(why, mend) {
-                return Some(why[mstart..mend].to_string());
+    let mut pos = 0usize;
+    while pos <= why.len() {
+        if pos >= search_from {
+            let matched = match_a(why, pos)
+                .or_else(|| match_b(why, pos))
+                .or_else(|| match_c(why, pos))
+                .or_else(|| match_d(why, pos));
+            if let Some((mstart, mend)) = matched {
+                if !rescued(why, mend) {
+                    return Some(why[mstart..mend].to_string());
+                }
+                search_from = mend;
+                pos = mend;
+                continue;
             }
-            search_from = mend;
+        }
+        match why[pos..].chars().next() {
+            Some(c) => pos += c.len_utf8(),
+            None => break,
         }
     }
     None
@@ -3735,7 +4041,11 @@ pub fn check_directory(
         .collect();
     let mut spec_texts = Vec::new();
     for name in &spec_names {
-        let content = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        // a spec with a stray non-UTF-8 byte keeps its lines,
+        // the way the script reads with errors="replace"
+        let content = std::fs::read(dir.join(name))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         spec_texts.push((name.clone(), content));
     }
     let (exceptions, bad) = parse_exceptions(&spec_texts);
@@ -4303,8 +4613,18 @@ mod tests {
     }
 
     fn tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        tar_typed(
+            &entries
+                .iter()
+                .map(|(n, d)| (*n, *d, b'0'))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A tar of (name, data, typeflag) members.
+    fn tar_typed(entries: &[(&str, &[u8], u8)]) -> Vec<u8> {
         let mut v = Vec::new();
-        for (name, data) in entries {
+        for (name, data, typeflag) in entries {
             let mut hdr = vec![0u8; 512];
             hdr[..name.len()].copy_from_slice(name.as_bytes());
             hdr[100..108].copy_from_slice(b"0000644\0");
@@ -4313,7 +4633,7 @@ mod tests {
             hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
             hdr[136..148].copy_from_slice(b"00000000000\0");
             hdr[148..156].copy_from_slice(b"        ");
-            hdr[156] = b'0';
+            hdr[156] = *typeflag;
             hdr[257..263].copy_from_slice(b"ustar\0");
             hdr[263..265].copy_from_slice(b"00");
             let sum: u32 = hdr.iter().map(|c| *c as u32).sum();
@@ -4323,6 +4643,56 @@ mod tests {
             v.resize(v.len() + (512 - data.len() % 512) % 512, 0);
         }
         v.extend_from_slice(&[0; 1024]);
+        v
+    }
+
+    /// A GNU sparse tar member: one struct (0, data), not
+    /// extended, original size the data's length.
+    fn tar_sparse(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut hdr = vec![0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'S';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        // the sparse structs at 386: (0, len), then zeros
+        hdr[386..398].copy_from_slice(format!("{:011o}\0", 0).as_bytes());
+        hdr[398..410].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        hdr[482] = 0; // not extended
+        hdr[483..495].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        let sum: u32 = hdr.iter().map(|c| *c as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+        let mut v = hdr;
+        v.extend_from_slice(data);
+        v.resize(v.len() + (512 - data.len() % 512) % 512, 0);
+        v.extend_from_slice(&[0; 1024]);
+        v
+    }
+
+    /// A pax header member (typeflag `t`, usually 'x' or 'X')
+    /// holding `%d %s=%s\n` records, followed by one member.
+    fn tar_pax(t: u8, records: &[(&str, &str)], name: &str, data: &[u8]) -> Vec<u8> {
+        let mut pax = Vec::new();
+        for (k, val) in records {
+            let body = format!("{k}={val}\n");
+            let mut len = body.len() + 2;
+            // the length field counts itself; grow it if it widens
+            loop {
+                let n = format!("{len} {body}");
+                if n.len() == len {
+                    pax.extend_from_slice(n.as_bytes());
+                    break;
+                }
+                len = n.len();
+            }
+        }
+        let mut v = tar_typed(&[("pax", &pax, t)]);
+        // drop the trailing end blocks, append the member, re-end
+        v.truncate(v.len() - 1024);
+        v.extend_from_slice(&tar_typed(&[(name, data, b'0')]));
         v
     }
 
@@ -4384,6 +4754,137 @@ mod tests {
         v.extend_from_slice(&(entries.len() as u16).to_le_bytes());
         v.extend_from_slice(&cd_size.to_le_bytes());
         v.extend_from_slice(&cd_offset.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v
+    }
+
+    /// A stored zip whose single member carries `extra` in its
+    /// central directory entry (for a corrupt extra field).
+    fn zip_cd_extra(name: &str, data: &[u8], extra: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        let crc = crc32(data);
+        let offset = 0u32;
+        v.extend_from_slice(b"PK\x03\x04");
+        v.extend_from_slice(&20u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&crc.to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(name.as_bytes());
+        v.extend_from_slice(data);
+        let cd_offset = v.len() as u32;
+        let mut central = Vec::new();
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+        central.extend_from_slice(extra);
+        let cd_size = central.len() as u32;
+        v.extend_from_slice(&central);
+        v.extend_from_slice(b"PK\x05\x06");
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&cd_size.to_le_bytes());
+        v.extend_from_slice(&cd_offset.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v
+    }
+
+    /// A zip64 zip of stored members; `disk` is the locator's
+    /// disk number (0 is well-formed, 1 spans disks).
+    fn zip64_bytes(entries: &[(&str, &[u8])], disk: u32) -> Vec<u8> {
+        let mut v = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = v.len() as u64;
+            let crc = crc32(data);
+            v.extend_from_slice(b"PK\x03\x04");
+            v.extend_from_slice(&45u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&crc.to_le_bytes());
+            v.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+            v.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            v.extend_from_slice(&20u16.to_le_bytes());
+            v.extend_from_slice(name.as_bytes());
+            // zip64 extra: uncompressed and compressed size
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&16u16.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            v.extend_from_slice(data);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&45u16.to_le_bytes());
+            central.extend_from_slice(&45u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+            central.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(offset as u32).to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+            central.extend_from_slice(&1u16.to_le_bytes());
+            central.extend_from_slice(&16u16.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        }
+        let cd_offset = v.len() as u64;
+        let cd_size = central.len() as u64;
+        v.extend_from_slice(&central);
+        let eocd64_pos = v.len() as u64;
+        v.extend_from_slice(b"PK\x06\x06");
+        v.extend_from_slice(&44u64.to_le_bytes());
+        v.extend_from_slice(&45u16.to_le_bytes());
+        v.extend_from_slice(&45u16.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        v.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        v.extend_from_slice(&cd_size.to_le_bytes());
+        v.extend_from_slice(&cd_offset.to_le_bytes());
+        v.extend_from_slice(b"PK\x06\x07");
+        v.extend_from_slice(&disk.to_le_bytes());
+        v.extend_from_slice(&eocd64_pos.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(b"PK\x05\x06");
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        v.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
+        v.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
         v.extend_from_slice(&0u16.to_le_bytes());
         v
     }
@@ -4580,6 +5081,284 @@ mod tests {
             &lines,
             "UNKNOWN v.tar.gz:bogus.zip: cannot read the zip archive: zip file version 9.9"
         ));
+    }
+
+    /// A tar header's checksum, recomputed after patching a field.
+    fn fix_tar_checksum(hdr: &mut [u8]) {
+        hdr[148..156].copy_from_slice(b"        ");
+        let sum: u32 = hdr.iter().map(|c| *c as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+    }
+
+    /// The offset of the central directory entry in a one-member zip.
+    fn cd_at(zip: &[u8]) -> usize {
+        zip.windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("a central directory entry")
+    }
+
+    #[test]
+    fn tar_conttype_and_sparse_are_regular() {
+        let work = Work::new();
+        let d = work.pkg("tar7");
+        let elf = elf_with_text(b"hello");
+        work.write(
+            &d,
+            "v.tar",
+            &tar_typed(&[("a.o", &elf, b'7'), ("b.o", &elf, b'0')]),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT v.tar:a.o: ELF"));
+        assert!(has(&lines, "HIT v.tar:b.o: ELF"));
+        let d = work.pkg("tarsparse");
+        work.write(&d, "v.tar", &tar_sparse("s.bin", &elf));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT v.tar:s.bin: ELF"));
+    }
+
+    #[test]
+    fn tar_longlink_eof_is_unknown() {
+        let work = Work::new();
+        let d = work.pkg("tark");
+        // a 'K' member and then the archive ends: the next header is missing
+        let mut v = tar_typed(&[("link", b"target.o", b'K')]);
+        v.truncate(v.len() - 1024);
+        work.write(&d, "v.tar", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN v.tar: cannot read the tar archive: empty header"
+        ));
+    }
+
+    #[test]
+    fn tar_underscore_size_is_read() {
+        let work = Work::new();
+        let d = work.pkg("tarunder");
+        let elf = elf_with_text(b"hello");
+        let mut v = tar_bytes(&[("a.o", &elf[..8])]);
+        // the size field, "000000001_0" (8), and a fresh checksum
+        v[124..136].copy_from_slice(b"000000001_0\0");
+        fix_tar_checksum(&mut v[..512]);
+        work.write(&d, "v.tar", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT v.tar:a.o: ELF"));
+    }
+
+    #[test]
+    fn tar_zero_trailing_slash_keeps_its_name() {
+        let work = Work::new();
+        let d = work.pkg("tarslash");
+        let elf = elf_with_text(b"hello");
+        work.write(&d, "v.tar", &tar_bytes(&[("foo/", &elf)]));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT v.tar:foo/: ELF"));
+    }
+
+    #[test]
+    fn tar_solaris_x_is_a_pax_header() {
+        let work = Work::new();
+        let d = work.pkg("tarx");
+        let elf = elf_with_text(b"hello");
+        work.write(
+            &d,
+            "v.tar",
+            &tar_pax(b'X', &[("path", "hidden.o")], "real.o", &elf),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT v.tar:hidden.o: ELF"));
+    }
+
+    #[test]
+    fn ar_underscore_size_keeps_the_platform() {
+        let work = Work::new();
+        let d = work.pkg("arunder");
+        let member = coff(0x8664, &[b".text"], 0);
+        let mut member = member;
+        member.resize(100, 0);
+        let mut v = ar(&[("lib.o", &member)], false);
+        // the size field, "10_0" (100), space-padded
+        v[8 + 48..8 + 58].copy_from_slice(b"10_0      ");
+        work.write(&d, "lib.a", &v);
+        work.except(
+            &d,
+            "# Source-Binary-Exception: lib.a -- other-platform: Windows objects the Linux build never uses",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(&lines, "EXCEPTION lib.a (other-platform:"));
+    }
+
+    #[test]
+    fn zip_concatenated_reads_the_second() {
+        let work = Work::new();
+        let d = work.pkg("zipconcat");
+        let mut v = zip_bytes(&[("a.txt", b"hello")]);
+        v.extend_from_slice(&zip_bytes(&[("b.exe", &pe(3, false))]));
+        work.write(&d, "c.zip", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT c.zip:b.exe: PE"));
+    }
+
+    #[test]
+    fn zip_extra_field_overrun_is_unknown() {
+        let work = Work::new();
+        let d = work.pkg("zipextra");
+        // tag 0x0002, declared length 100, only 2 bytes present
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&2u16.to_le_bytes());
+        extra.extend_from_slice(&100u16.to_le_bytes());
+        extra.extend_from_slice(&[0, 0]);
+        work.write(&d, "z.zip", &zip_cd_extra("a.exe", &pe(3, false), &extra));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip: cannot read the zip archive: Corrupt extra field 0002 (size=100)"
+        ));
+    }
+
+    #[test]
+    fn zip_flag_bit5_is_unknown() {
+        let work = Work::new();
+        let d = work.pkg("zipbit5");
+        let mut v = zip_bytes(&[("a.o", &elf_with_text(b"hello"))]);
+        let cd = cd_at(&v);
+        let flags = u16::from_le_bytes([v[cd + 8], v[cd + 9]]) | 0x20;
+        v[cd + 8..cd + 10].copy_from_slice(&flags.to_le_bytes());
+        work.write(&d, "z.zip", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip:a.o: zip method 0 is not readable here"
+        ));
+    }
+
+    #[test]
+    fn zip_local_name_differs_is_unknown() {
+        let work = Work::new();
+        let d = work.pkg("zipname");
+        let mut v = zip_bytes(&[("a.exe", &pe(3, false))]);
+        v[30] = b'b'; // the local header names it b.exe
+        work.write(&d, "z.zip", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip:a.exe: cannot read this zip member: File name in directory 'a.exe' and header b'b.exe' differ."
+        ));
+    }
+
+    #[test]
+    fn zip_overlapped_entries_is_unknown() {
+        let work = Work::new();
+        let d = work.pkg("zipoverlap");
+        let mut v = zip_bytes(&[("a.txt", b"hello")]);
+        let cd = cd_at(&v);
+        // the data runs 16 bytes into the central directory
+        let comp_size = (cd - 35 + 16) as u32;
+        v[cd + 20..cd + 24].copy_from_slice(&comp_size.to_le_bytes());
+        work.write(&d, "z.zip", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip:a.txt: cannot read this zip member: Overlapped entries: 'a.txt' (possible zip bomb)"
+        ));
+    }
+
+    #[test]
+    fn zip_short_content_matching_crc_is_a_hit() {
+        let work = Work::new();
+        let d = work.pkg("zipsize");
+        let elf = elf_with_text(b"hello");
+        let data = elf[..100].to_vec();
+        let mut v = zip_bytes(&[("a.o", &data)]);
+        let cd = cd_at(&v);
+        // the directory claims 1000 bytes; the CRC is of the 100 there are
+        v[cd + 24..cd + 28].copy_from_slice(&1000u32.to_le_bytes());
+        work.write(&d, "z.zip", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT z.zip:a.o: ELF"));
+    }
+
+    #[test]
+    fn zip64_sentinel_without_locator_reads() {
+        let work = Work::new();
+        let d = work.pkg("zip64sent");
+        let mut v = zip_bytes(&[("a.exe", &pe(3, false))]);
+        let eocd = v.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        v[eocd + 10..eocd + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        work.write(&d, "z.zip", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT z.zip:a.exe: PE"));
+    }
+
+    #[test]
+    fn zip64_multidisk_is_unknown() {
+        let work = Work::new();
+        let d = work.pkg("zip64disk");
+        work.write(&d, "z.zip", &zip64_bytes(&[("a.exe", &pe(3, false))], 1));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip: cannot read the zip archive: zipfiles that span multiple disks are not supported"
+        ));
+        let d = work.pkg("zip64ok");
+        work.write(&d, "z.zip", &zip64_bytes(&[("a.exe", &pe(3, false))], 0));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT z.zip:a.exe: PE"));
+    }
+
+    #[test]
+    fn wasm_overshoot_name_is_a_hit() {
+        // an import section whose module-name length runs past
+        // the section: no panic, the file is a wasm hit
+        let mut v = b"\0asm\x01\0\0\0".to_vec();
+        v.extend_from_slice(&[2, 5, 1, 0xC8, 0x01, b'e', b'n']);
+        let scan = scan_bytes("x.wasm", &v, &ExternalTools::none());
+        assert_eq!(scan.hits.len(), 1);
+        assert_eq!(scan.hits[0].kind, "wasm");
+        assert!(scan.unknown.is_empty());
+    }
+
+    #[test]
+    fn gzip_fextra_fname_is_unknown() {
+        // FEXTRA with a huge length, then FNAME: no panic, the
+        // member is unread
+        let mut v = vec![0x1f, 0x8b, 8, 0x0c, 0, 0, 0, 0, 0, 0xff];
+        v.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        v.extend_from_slice(&[0; 6]);
+        assert_eq!(v.len(), 18);
+        let scan = scan_bytes("x.gz", &v, &ExternalTools::none());
+        assert!(scan.hits.is_empty());
+        assert_eq!(scan.unknown.len(), 1);
+    }
+
+    #[test]
+    fn nonutf8_spec_keeps_its_exceptions() {
+        let work = Work::new();
+        let d = work.pkg("nonutf8");
+        work.write(&d, "esbuild", &elf_with_text(b"hello"));
+        // a Latin-1 byte in a comment line, then a valid exception
+        let mut spec = b"Name: p\n# \xe9\n".to_vec();
+        spec.extend_from_slice(b"# Source-Binary-Exception: esbuild -- bootstrap: the go compiler is written in go and needs a previous go build to compile itself\n");
+        fs::write(d.join("p.spec"), spec).unwrap();
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(has(&lines, "EXCEPTION esbuild (bootstrap:"));
     }
 
     #[test]
@@ -5748,6 +6527,7 @@ mod tests {
         assert!(!fnmatch("a[0-9].txt", "ax.txt"));
         assert!(fnmatch("a[!0-9].txt", "ax.txt"));
         assert!(fnmatch("a?.txt", "ab.txt"));
+        assert!(fnmatch("?", "é"));
         assert!(fnmatch("a[]b].txt", "a].txt"));
         assert!(fnmatch("a[.txt", "a[.txt"));
     }
@@ -5763,5 +6543,36 @@ mod tests {
             "the go compiler is written in go and needs a previous go build to compile itself"
         )
         .is_none());
+        // the determiner counts as the one intervening word
+        assert_eq!(
+            denial(
+                "only the build invokes it, never the installed package, \
+                 and the toolchain builds the compiler from source"
+            )
+            .as_deref(),
+            Some("only the build invokes")
+        );
+        // a build word may start a hyphenated word
+        assert_eq!(
+            denial("the upstream tool is not used by the build-time environment at all for Linux")
+                .as_deref(),
+            Some("not used by the build")
+        );
+        // ...but not end one when the build must follow the preposition
+        assert!(denial("the tool is not used by the pre-build step in any way at all").is_none());
+        // a negation may start inside a hyphenated word
+        assert_eq!(
+            denial("the tool is well-not invoked by the build on Linux at all today").as_deref(),
+            Some("not invoked by the build")
+        );
+        // a build word may follow an apostrophe
+        assert_eq!(
+            denial(
+                "'build never invokes it, the toolchain builds the compiler from source \
+                 and needs a previous build"
+            )
+            .as_deref(),
+            Some("build never invokes")
+        );
     }
 }
