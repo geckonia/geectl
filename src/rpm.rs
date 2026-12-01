@@ -79,6 +79,10 @@ fn invalid(message: String) -> GeectlError {
     GeectlError::new(ErrorKind::InvalidInput, message)
 }
 
+fn internal(message: String) -> GeectlError {
+    GeectlError::new(ErrorKind::InternalError, message)
+}
+
 /// One file shipped by an RPM, from the header's file list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpmFile {
@@ -530,8 +534,12 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             path.display()
         )));
     }
+    // An open failure is the local disk, not the input: a missing
+    // or unreadable file is an internal error, so a caller that
+    // rewraps parse defects as server errors passes it through
+    // instead of reporting a local failure as "retry later" (#744).
     let mut file =
-        File::open(path).map_err(|e| invalid(format!("cannot read {}: {e}", path.display())))?;
+        File::open(path).map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
     let mut lead = [0u8; 96];
     file.read_exact(&mut lead)
         .map_err(|_| invalid(format!("{}: truncated RPM lead", path.display())))?;
@@ -958,6 +966,19 @@ pub fn find_install_conflicts(a: &[RpmFile], b: &[RpmFile]) -> Vec<InstallConfli
                 if is_uefi_cert(&path) {
                     continue;
                 }
+                // The groups arrive sorted by (path, key), so
+                // same-key entries are adjacent: dedup each side by
+                // key before the cross product, or a path shipped
+                // twice on both sides clones one conflict per pair
+                // and the rendered-line dedup throws all but one
+                // away. A same-key entry is indistinguishable from
+                // the one it replaces — the key captures mode,
+                // flags, owner, group, and link target, and
+                // is_dir/is_symlink derive from the mode — so the
+                // surviving pair renders exactly like the dropped
+                // ones.
+                a_group.dedup_by(|x, y| x.0 == y.0);
+                b_group.dedup_by(|x, y| x.0 == y.0);
                 for x in &a_group {
                     for y in &b_group {
                         if x.0 == y.0
@@ -1700,6 +1721,19 @@ mod tests {
         std::fs::write(&path, b"not an rpm at all").unwrap();
         let error = read_rpm(&path).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_rpm_open_failure_is_an_internal_error() {
+        // #744: a file that cannot be opened is the local disk, not
+        // the input — a missing file must not read as an invalid
+        // RPM, or the caller rewraps it as a server error ("retry
+        // later") for a failure no retry fixes.
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = read_rpm(&dir.join("missing.rpm")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InternalError);
+        assert!(error.to_string().contains("cannot read"), "got: {error}");
     }
 
     #[test]
