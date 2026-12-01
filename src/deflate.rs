@@ -186,12 +186,22 @@ fn fixed_distance() -> Huffman {
 fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(Huffman, Huffman), DeflateError> {
     let hlit = reader.bits(5)? as usize + 257;
     let hdist = reader.bits(5)? as usize + 1;
+    // zlib allows at most 286 literal and 30 distance codes
+    if hlit > 286 || hdist > 30 {
+        return Err(err("deflate: too many literal or distance codes"));
+    }
     let hclen = reader.bits(4)? as usize + 4;
     let mut cl_lengths = [0u8; 19];
     for &slot in CODE_LENGTH_ORDER.iter().take(hclen) {
         cl_lengths[slot] = reader.bits(3)? as u8;
     }
     let cl = Huffman::from_lengths(&cl_lengths)?;
+    // zlib rejects an incomplete code-length table outright,
+    // and an incomplete literal table too; a distance table
+    // may be a single 1-bit code and nothing else.
+    if !huffman_complete(&cl_lengths) {
+        return Err(err("deflate: an incomplete code-length code"));
+    }
     let total = hlit + hdist;
     let mut lengths = vec![0u8; total];
     let mut i = 0;
@@ -235,7 +245,44 @@ fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(Huffman, Huffman), Defl
     }
     let literal = Huffman::from_lengths(&lengths[..hlit])?;
     let distance = Huffman::from_lengths(&lengths[hlit..])?;
+    // the literal table must be complete and hold the
+    // end-of-block code, or be a single 1-bit code that is
+    // the end-of-block code; the distance table must be
+    // complete, a single 1-bit code, or empty — zlib accepts
+    // all three and refuses the rest
+    if lengths[256] == 0
+        || (!huffman_complete(&lengths[..hlit]) && !is_single_one_bit(&lengths[..hlit]))
+    {
+        return Err(err("deflate: an invalid literal code"));
+    }
+    if !huffman_complete(&lengths[hlit..])
+        && !is_single_one_bit(&lengths[hlit..])
+        && !lengths[hlit..].iter().all(|&l| l == 0)
+    {
+        return Err(err("deflate: an invalid distance code"));
+    }
     Ok((literal, distance))
+}
+
+/// Whether the code lengths form a complete Huffman code: the
+/// Kraft sum is 1, so every bit pattern decodes to a symbol.
+/// (Over-subscription is already rejected by `from_lengths`,
+/// so a non-zero remainder here means incomplete.)
+fn huffman_complete(lengths: &[u8]) -> bool {
+    let mut counts = [0i32; 16];
+    for &len in lengths {
+        counts[len as usize] += 1;
+    }
+    let mut left: i32 = 1;
+    for count in counts.iter().skip(1) {
+        left = left * 2 - *count;
+    }
+    left == 0
+}
+
+/// Whether the lengths hold exactly one code, of length 1.
+fn is_single_one_bit(lengths: &[u8]) -> bool {
+    lengths.iter().filter(|&&l| l > 0).count() == 1 && lengths.contains(&1)
 }
 
 fn inflate_block(
@@ -375,6 +422,11 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
             return Err(err("gzip: a member that is not gzip"));
         }
         let flags = data[pos + 3];
+        // the top three flag bits are reserved: GNU gzip
+        // refuses a member that sets them
+        if flags & 0xE0 != 0 {
+            return Err(err("gzip: reserved flag bits set"));
+        }
         let mut at = pos + 10;
         if flags & 0x04 != 0 {
             // FEXTRA: a length and that many bytes.
@@ -402,7 +454,16 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
             at += end + 1;
         }
         if flags & 0x02 != 0 {
-            // FHCRC: two bytes.
+            // FHCRC: the low 16 bits of the CRC32 of the
+            // header bytes before this field.
+            if at + 2 > data.len() {
+                return Err(err("gzip: a truncated header"));
+            }
+            let want = u16::from_le_bytes([data[at], data[at + 1]]);
+            let got = (crc32(&data[pos..at]) & 0xFFFF) as u16;
+            if want != got {
+                return Err(err("gzip: a bad header CRC"));
+            }
             at += 2;
         }
         if at > data.len() {
@@ -498,6 +559,297 @@ mod tests {
     fn inflate_rejects_a_reserved_block_type() {
         // bfinal=1, btype=3.
         assert!(inflate(&[0b0000_0111]).is_err());
+    }
+
+    /// A bit writer: `w` writes LSB-first, `wm` MSB-first.
+    struct Bw {
+        bits: Vec<bool>,
+    }
+
+    impl Bw {
+        fn w(&mut self, val: u32, n: usize) {
+            for i in 0..n {
+                self.bits.push((val >> i) & 1 == 1);
+            }
+        }
+
+        fn wm(&mut self, val: u32, n: usize) {
+            for i in (0..n).rev() {
+                self.bits.push((val >> i) & 1 == 1);
+            }
+        }
+
+        fn bytes(self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for chunk in self.bits.chunks(8) {
+                let mut b = 0u8;
+                for (j, bit) in chunk.iter().enumerate() {
+                    if *bit {
+                        b |= 1 << j;
+                    }
+                }
+                out.push(b);
+            }
+            out
+        }
+    }
+
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+
+    /// One item of a dynamic block's length stream: a literal
+    /// code-length symbol, or a run of zero lengths (symbol 18).
+    enum DynItem {
+        Lit(u8),
+        Rep18(usize),
+    }
+
+    /// A dynamic DEFLATE block: `cl` maps code-length symbols to
+    /// lengths, `items` fill the literal/distance length stream,
+    /// and `data` are (value, bits) Huffman-coded values.
+    fn dyn_block(
+        hlit: usize,
+        hdist: usize,
+        cl: &[(u8, u8)],
+        items: &[DynItem],
+        data: &[(u32, usize)],
+    ) -> Vec<u8> {
+        let mut bw = Bw { bits: Vec::new() };
+        bw.w(1, 1);
+        bw.w(2, 2);
+        bw.w((hlit - 257) as u32, 5);
+        bw.w((hdist - 1) as u32, 5);
+        let hclen = cl
+            .iter()
+            .map(|(sym, _)| CL_ORDER.iter().position(|s| s == &(*sym as usize)).unwrap() + 1)
+            .max()
+            .unwrap_or(4)
+            .max(4);
+        bw.w((hclen - 4) as u32, 4);
+        let mut lens = [0u8; 19];
+        for (sym, len) in cl {
+            lens[*sym as usize] = *len;
+        }
+        for slot in CL_ORDER.iter().take(hclen) {
+            bw.w(lens[*slot] as u32, 3);
+        }
+        let mut bl_count = [0u32; 16];
+        for &ln in &lens {
+            if ln > 0 {
+                bl_count[ln as usize] += 1;
+            }
+        }
+        let mut code = 0u32;
+        let mut next_code = [0u32; 16];
+        for b in 1..16 {
+            code = (code + bl_count[b - 1]) << 1;
+            next_code[b] = code;
+        }
+        let mut codes: [Option<(u32, u8)>; 19] = [None; 19];
+        for (sym, &ln) in lens.iter().enumerate() {
+            if ln > 0 {
+                codes[sym] = Some((next_code[ln as usize], ln));
+                next_code[ln as usize] += 1;
+            }
+        }
+        for item in items {
+            match item {
+                DynItem::Lit(sym) => {
+                    let (c, n) = codes[*sym as usize].unwrap();
+                    bw.wm(c, n as usize);
+                }
+                DynItem::Rep18(mut n) => {
+                    let (c, cn) = codes[18].unwrap();
+                    while n > 0 {
+                        let r = n.min(138);
+                        bw.wm(c, cn as usize);
+                        bw.w((r - 11) as u32, 7);
+                        n -= r;
+                    }
+                }
+            }
+        }
+        for (v, n) in data {
+            bw.wm(*v, *n);
+        }
+        bw.bytes()
+    }
+
+    /// A gzip member holding the raw deflate stream `body` for
+    /// the payload `raw`, with the given flags and header bytes
+    /// after the 10-byte fixed header.
+    fn gzip_with(flags: u8, extra: &[u8], body: &[u8], raw: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 0xff];
+        v.extend_from_slice(extra);
+        v.extend_from_slice(body);
+        v.extend_from_slice(&crc32(raw).to_le_bytes());
+        v.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn dynamic_tables_reject_an_incomplete_literal_code() {
+        // literal table: symbols 0 and 256, both length 2 —
+        // incomplete, so zlib refuses it
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 2), (2, 2), (18, 1)],
+            &[
+                DynItem::Lit(2),
+                DynItem::Rep18(255),
+                DynItem::Lit(2),
+                DynItem::Lit(0),
+            ],
+            &[(0, 2), (1, 2)],
+        );
+        assert!(inflate(&stream).is_err());
+    }
+
+    #[test]
+    fn dynamic_tables_reject_an_incomplete_distance_code() {
+        // literal table complete; distance table a single code
+        // of length 2 — incomplete, and not the one 1-bit code
+        // zlib allows
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 1), (1, 2), (2, 3), (18, 3)],
+            &[
+                DynItem::Lit(1),
+                DynItem::Rep18(255),
+                DynItem::Lit(1),
+                DynItem::Lit(2),
+            ],
+            &[(0, 1), (1, 1)],
+        );
+        assert!(inflate(&stream).is_err());
+    }
+
+    #[test]
+    fn dynamic_tables_reject_an_incomplete_code_length_code() {
+        // code-length table Kraft sum 3/4: incomplete
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 2), (2, 2), (18, 2)],
+            &[
+                DynItem::Lit(2),
+                DynItem::Rep18(255),
+                DynItem::Lit(2),
+                DynItem::Lit(0),
+            ],
+            &[(0, 2), (1, 2)],
+        );
+        assert!(inflate(&stream).is_err());
+    }
+
+    #[test]
+    fn dynamic_tables_reject_too_many_codes() {
+        let cl = &[(0, 2), (2, 2), (18, 1)];
+        let items = [
+            DynItem::Lit(2),
+            DynItem::Rep18(255),
+            DynItem::Lit(2),
+            DynItem::Rep18(30),
+            DynItem::Lit(0),
+        ];
+        assert!(inflate(&dyn_block(287, 1, cl, &items, &[(0, 2), (1, 2)])).is_err());
+        assert!(inflate(&dyn_block(257, 31, cl, &items, &[(0, 2), (1, 2)])).is_err());
+    }
+
+    #[test]
+    fn dynamic_tables_reject_a_literal_code_without_end_of_block() {
+        // the literal table holds only symbol 0: there is no
+        // end-of-block code, so zlib refuses the stream
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 1), (1, 2), (2, 3), (18, 3)],
+            &[DynItem::Lit(1), DynItem::Rep18(256), DynItem::Lit(0)],
+            &[(0, 1)],
+        );
+        assert!(inflate(&stream).is_err());
+    }
+
+    #[test]
+    fn dynamic_tables_accept_a_literal_code_that_is_only_end_of_block() {
+        // the literal table holds only the end-of-block code,
+        // of length 1: zlib accepts that one incomplete table
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 2), (1, 2), (2, 2), (18, 2)],
+            &[
+                DynItem::Lit(0),
+                DynItem::Rep18(255),
+                DynItem::Lit(1),
+                DynItem::Lit(0),
+            ],
+            &[(0, 1)],
+        );
+        let (out, _) = inflate(&stream).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn dynamic_tables_accept_an_empty_distance_code() {
+        // no distance codes at all: zlib accepts the table
+        // and decodes the match-free stream
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 1), (1, 2), (2, 3), (18, 3)],
+            &[
+                DynItem::Lit(1),
+                DynItem::Rep18(255),
+                DynItem::Lit(1),
+                DynItem::Lit(0),
+            ],
+            &[(0, 1), (1, 1)],
+        );
+        let (out, _) = inflate(&stream).unwrap();
+        assert_eq!(out, b"\x00");
+    }
+
+    #[test]
+    fn dynamic_tables_accept_a_single_one_bit_distance_code() {
+        // the one incomplete table zlib allows: a distance
+        // table of a single 1-bit code
+        let stream = dyn_block(
+            257,
+            1,
+            &[(0, 1), (1, 2), (2, 3), (18, 3)],
+            &[
+                DynItem::Lit(1),
+                DynItem::Rep18(255),
+                DynItem::Lit(1),
+                DynItem::Lit(1),
+            ],
+            &[(0, 1), (1, 1)],
+        );
+        let (out, _) = inflate(&stream).unwrap();
+        assert_eq!(out, b"\x00");
+    }
+
+    #[test]
+    fn gunzip_rejects_reserved_flag_bits() {
+        assert!(gunzip(&gzip_with(0x20, &[], FIXED, RAW)).is_err());
+        assert!(gunzip(&gzip_with(0x40, &[], FIXED, RAW)).is_err());
+        assert!(gunzip(&gzip_with(0x80, &[], FIXED, RAW)).is_err());
+    }
+
+    #[test]
+    fn gunzip_verifies_the_header_crc() {
+        // a wrong FHCRC is refused
+        assert!(gunzip(&gzip_with(0x02, &0x1234u16.to_le_bytes(), FIXED, RAW)).is_err());
+        // the right one — the low 16 bits of the CRC32 of the
+        // 10 header bytes — reads
+        let hdr = [0x1f, 0x8b, 8, 0x02, 0, 0, 0, 0, 0, 0xff];
+        let crc16 = (crc32(&hdr) & 0xFFFF) as u16;
+        let out = gunzip(&gzip_with(0x02, &crc16.to_le_bytes(), FIXED, RAW)).unwrap();
+        assert_eq!(out, RAW);
     }
 
     #[test]
