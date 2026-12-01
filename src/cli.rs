@@ -252,6 +252,12 @@ pub enum Command {
         /// flag has no effect there.
         #[arg(long)]
         no_server_services: bool,
+        /// Skip the package-meta sync after the commit lands
+        /// (Summary to title, Url to URL, %description to
+        /// description). On by default: pass this to leave a
+        /// hand-curated meta alone.
+        #[arg(long)]
+        no_meta_sync: bool,
     },
     /// Pull a linked package to the link target's latest revision.
     Pull,
@@ -326,6 +332,18 @@ pub fn cli_command() -> clap::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_accepts_no_meta_sync() {
+        let cli = Cli::parse_from(["geectl", "commit", "--message", "x", "--no-meta-sync"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit {
+                no_meta_sync: true,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn commit_accepts_the_old_no_service_spelling() {

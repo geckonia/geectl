@@ -517,6 +517,44 @@ pub struct StatusEntry {
     pub code: StatusCode,
 }
 
+/// The outcome of the package-meta sync a commit runs after
+/// landing: the spec's `Summary`/`Url`/`%description` written into
+/// the package `_meta` (`updatepacmetafromspec`), so the meta stays
+/// in sync without a separate call. The sync never fails the commit
+/// — the commit already landed — so a failure is reported here
+/// instead of erroring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaSync {
+    /// The meta was synced from the landed spec (or already
+    /// matched it: the sync writes nothing when nothing changed).
+    Synced,
+    /// The sync did not run: `--no-meta-sync`, the package
+    /// carries no single spec file to sync from, or the commit
+    /// landed on a pull-request checkout, which has no OBS side
+    /// to sync from. The reason names which.
+    Skipped(String),
+    /// The sync failed after the commit landed: the commit stands,
+    /// and the reason names the failure — run `remote
+    /// update-package-meta-from-spec` by hand to retry it.
+    Failed(String),
+}
+
+impl MetaSync {
+    /// The payload form: the outcome, plus the reason when the
+    /// sync was skipped or failed.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            MetaSync::Synced => serde_json::json!({"outcome": "synced"}),
+            MetaSync::Skipped(reason) => {
+                serde_json::json!({"outcome": "skipped", "reason": reason})
+            }
+            MetaSync::Failed(reason) => {
+                serde_json::json!({"outcome": "failed", "reason": reason})
+            }
+        }
+    }
+}
+
 /// The result of a `commit`: the new revision for an OBS-native
 /// commit, the pushed head for a git-backed one, the files sent,
 /// and the open requests the commit landed under.
@@ -530,6 +568,11 @@ pub struct CommitReport {
     pub open_requests: Vec<String>,
     /// The files the commit sent (deletions included).
     pub files: Vec<String>,
+    /// The outcome of the package-meta sync the commit ran after
+    /// landing: the spec's Summary/Url/%description written into
+    /// the package `_meta`. Never fails the commit — the commit
+    /// already landed — so a failure is reported here instead.
+    pub meta_sync: MetaSync,
 }
 
 /// The result of an `update`: whether the base moved, the old and
@@ -5076,7 +5119,11 @@ impl ServiceSkips {
 
 /// Commit the working copy: the index state against the base, with
 /// the service gate (unless `skips.local`) and the changelog gate on
-/// the `.changes` entries the commit sends. An OBS-native commit
+/// the `.changes` entries the commit sends. After the commit lands,
+/// the package meta is synced from the spec (unless `sync_meta` is
+/// false), so the meta stays in sync without a separate call — the
+/// sync never fails the commit, its outcome lands in the report.
+/// An OBS-native commit
 /// sends the file list through the `commitfilelist` protocol and
 /// refreshes the base to the new revision; a git-backed commit
 /// pushes the local commits and polls the OBS side until the sync
@@ -5090,6 +5137,7 @@ pub fn commit(
     config: &Config,
     message: &str,
     skips: ServiceSkips,
+    sync_meta: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
 ) -> Result<Option<CommitReport>, GeectlError> {
@@ -5111,12 +5159,41 @@ pub fn commit(
         "commit working copy {}/{}: {message}",
         wc.project, wc.package
     )) {
-        record_commit_plan(wc, client, dry_run)?;
+        record_commit_plan(wc, client, sync_meta, dry_run)?;
         return Ok(None);
     }
     match wc.backend {
-        Backend::Obs => commit_obs(wc, client, config, message, skips, dry_run).map(Some),
-        Backend::Git => commit_git(wc, client, config, message, skips, gitea_auth).map(Some),
+        Backend::Obs => {
+            commit_obs(wc, client, config, message, skips, sync_meta, dry_run).map(Some)
+        }
+        Backend::Git => commit_git(
+            wc, client, config, message, skips, sync_meta, gitea_auth, dry_run,
+        )
+        .map(Some),
+    }
+}
+
+/// Sync the package meta from the spec after a commit landed, when
+/// `sync_meta` holds: the leaf reads the spec from the server, so
+/// it must run after the commit, not before — a pre-commit sync
+/// would read the stale pre-commit spec and miss the edit being
+/// committed. Best-effort: the commit already landed, so a failure
+/// never fails the commit. A package with no single spec file is
+/// skipped, not failed: there is nothing to sync from (the leaf
+/// reports that as invalid input).
+fn sync_meta_after_commit(
+    client: &ObsClient,
+    wc: &WorkingCopy,
+    sync_meta: bool,
+    dry_run: &DryRun,
+) -> MetaSync {
+    if !sync_meta {
+        return MetaSync::Skipped("disabled with --no-meta-sync".to_string());
+    }
+    match client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run) {
+        Ok(()) => MetaSync::Synced,
+        Err(e) if e.kind() == ErrorKind::InvalidInput => MetaSync::Skipped(e.to_string()),
+        Err(e) => MetaSync::Failed(e.to_string()),
     }
 }
 
@@ -5183,6 +5260,7 @@ fn refuse_git_link(wc: &WorkingCopy) -> Result<(), GeectlError> {
 fn record_commit_plan(
     wc: &WorkingCopy,
     client: &ObsClient,
+    sync_meta: bool,
     dry_run: &DryRun,
 ) -> Result<(), GeectlError> {
     match wc.backend {
@@ -5272,7 +5350,17 @@ fn record_commit_plan(
             }
             Ok(())
         }
+    }?;
+    // The meta sync runs after the commit lands, so the plan names
+    // it as its own step when enabled: the leaf records the
+    // would-do update and sends nothing in dry-run. A
+    // pull-request checkout skips the live sync — there is no OBS
+    // side holding the committed spec — so the plan names no step
+    // for it either, instead of promising a step that will not run.
+    if sync_meta && !is_pull_request_checkout(wc) {
+        client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run)?;
     }
+    Ok(())
 }
 
 /// Attach the sha256 of `content` to the file-list entry for `name`:
@@ -5297,6 +5385,7 @@ fn commit_obs(
     config: &Config,
     message: &str,
     skips: ServiceSkips,
+    sync_meta: bool,
     dry_run: &DryRun,
 ) -> Result<CommitReport, GeectlError> {
     // The client must be the checkout's own instance before any
@@ -5551,6 +5640,10 @@ fn commit_obs(
     let open_requests = client
         .open_requests_for_package(&wc.project, &wc.package)
         .unwrap_or_default();
+    // The meta sync runs after the commit landed and the services
+    // settled: the leaf reads the spec from the server, so only
+    // now does it see the committed spec.
+    let meta_sync = sync_meta_after_commit(client, wc, sync_meta, dry_run);
     Ok(CommitReport {
         landed: Base::Obs {
             rev: new_rev.to_string(),
@@ -5558,6 +5651,7 @@ fn commit_obs(
         },
         open_requests,
         files: committed_files,
+        meta_sync,
     })
 }
 
@@ -5673,6 +5767,14 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
     }
 }
 
+/// True when the checkout is a pull-request checkout: it has no
+/// OBS side to sync, so the scmsync poll — and the meta sync that
+/// depends on it — are skipped, never run against the
+/// main-synced spec.
+fn is_pull_request_checkout(wc: &WorkingCopy) -> bool {
+    wc.pr_ref.as_deref().is_some_and(|pr| !pr.is_empty())
+}
+
 /// Poll the OBS side for a pushed head, unless the checkout is a
 /// pull-request checkout: a pull-request head has no OBS side to
 /// sync, and polling it would wait on a sync that never arrives.
@@ -5686,7 +5788,7 @@ fn poll_pushed_head_sync(
     wc: &WorkingCopy,
     head: &str,
 ) -> Result<bool, GeectlError> {
-    if wc.pr_ref.as_deref().is_none_or(|pr| pr.is_empty()) {
+    if !is_pull_request_checkout(wc) {
         poll_scmsync_head(client, wc, head)?;
         Ok(true)
     } else {
@@ -6000,13 +6102,16 @@ fn record_push_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlErro
 /// and before the push.
 ///
 /// A failed check blocks the push.
+#[allow(clippy::too_many_arguments)]
 fn commit_git(
     wc: &mut WorkingCopy,
     client: &ObsClient,
     config: &Config,
     message: &str,
     skips: ServiceSkips,
+    sync_meta: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
+    dry_run: &DryRun,
 ) -> Result<CommitReport, GeectlError> {
     // The client must be the checkout's own instance before any
     // other check reads the server.
@@ -6216,7 +6321,7 @@ fn commit_git(
     };
     // The push landed: poll the OBS sync unless this is a
     // pull-request checkout, then record the head as the base.
-    finalize_pushed_head(client, wc, &head)?;
+    let synced = finalize_pushed_head(client, wc, &head)?;
     let old_base = base_head.clone();
     let changed = git(
         &wc.root,
@@ -6238,10 +6343,23 @@ fn commit_git(
     let open_requests = client
         .open_requests_for_package(&wc.project, &wc.package)
         .unwrap_or_default();
+    // The meta sync runs after the push landed and the OBS side
+    // synced it: the leaf reads the spec from the server, so only
+    // now does it see the committed spec. A pull-request checkout
+    // never polled — there is no OBS side to sync — so the leaf
+    // would read the main-synced spec, not the committed one,
+    // and write stale values over the meta: the sync is skipped
+    // instead.
+    let meta_sync = if !synced && sync_meta {
+        MetaSync::Skipped("pull-request checkout: no OBS side to sync".to_string())
+    } else {
+        sync_meta_after_commit(client, wc, sync_meta, dry_run)
+    };
     Ok(CommitReport {
         landed: Base::Git { head },
         open_requests,
         files: split_nul(&changed),
+        meta_sync,
     })
 }
 
@@ -10489,6 +10607,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -10514,6 +10633,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -10542,6 +10662,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &dry,
         )
@@ -11169,6 +11290,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11227,6 +11349,281 @@ mod tests {
     }
 
     #[test]
+    fn commit_obs_syncs_package_meta_from_the_landed_spec() {
+        // The validate pass commits outright, and the server-side
+        // spec carries a Summary/Url/%description the empty fake
+        // meta lacks: the commit syncs the meta after landing and
+        // reports it.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let spec = "Summary: A foo package\nUrl: https://example.com/foo\n%description\nFoo does foo things.\n";
+        let http = checkout_http()
+            .with_post(
+                validate_url,
+                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &listing_rev1(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                spec,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.meta_sync, MetaSync::Synced);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/foo/_meta"
+        );
+        assert!(puts[0].1.contains("<title>A foo package</title>"));
+        assert!(puts[0].1.contains("<url>https://example.com/foo</url>"));
+        assert!(puts[0]
+            .1
+            .contains("<description>Foo does foo things.</description>"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_meta_sync_failure_does_not_fail_the_commit() {
+        // No sync stubs: the directory listing has no canned
+        // response, so the sync fails — but the commit already
+        // landed, so the commit still succeeds and reports the
+        // failure instead of erroring.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let http = checkout_http().with_post(
+            validate_url,
+            &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        assert!(matches!(report.meta_sync, MetaSync::Failed(_)));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_no_meta_sync_skips_the_sync() {
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let http = checkout_http().with_post(
+            validate_url,
+            &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            false,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            report.meta_sync,
+            MetaSync::Skipped("disabled with --no-meta-sync".to_string())
+        );
+        // No sync read went out: the authenticated listing is the
+        // sync's first read (the checkout itself reads the public
+        // one).
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo"),
+            "no meta-sync read without the sync"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_dry_run_plan_names_the_meta_sync() {
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            None,
+            &dry,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line
+                    == "[dry-run] would: update package meta of home:alice/foo from spec")
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_dry_run_plan_omits_the_meta_sync_when_disabled() {
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            false,
+            None,
+            &dry,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(!dry
+            .plan()
+            .iter()
+            .any(|line| line.contains("update package meta of home:alice/foo from spec")));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_pr_dry_run_plan_omits_the_meta_sync() {
+        // A pull-request checkout skips the live sync — there is
+        // no OBS side holding the committed spec — so the plan
+        // names no sync step for it either, even with the sync
+        // enabled.
+        let dir = TempDirGuard::new("pr-checkout-plan");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
+        let (client, gitea) = pr_clients(&http, &origin.base);
+        let auth = GiteaAuth {
+            token: Some("SECRET"),
+            url: origin.base.as_str(),
+            ssh_key: None,
+        };
+        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
+            .unwrap();
+        let mut wc = open(&wc.root).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            Some(&auth),
+            &dry,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(!dry
+            .plan()
+            .iter()
+            .any(|line| line.contains("update package meta of alice/foo from spec")));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_meta_sync_skips_a_package_without_a_spec() {
+        // The listing carries no spec file: the sync is skipped,
+        // not failed — there is nothing to sync from — and the
+        // commit still succeeds with nothing written to the meta.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let http = checkout_http()
+            .with_post(
+                validate_url,
+                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"foo\"><entry name=\"foo.changes\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(report.meta_sync, MetaSync::Skipped(_)));
+        assert!(http.put_calls().is_empty());
+        let _ = dir;
+    }
+
+    #[test]
     fn commit_refreshes_the_mtimes_record() {
         // The validate pass commits outright: the sent list is
         // complete, so no file is staged and no final pass runs.
@@ -11247,6 +11644,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11517,6 +11915,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11557,6 +11956,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11613,6 +12013,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11677,6 +12078,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11778,6 +12180,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11855,6 +12258,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11936,6 +12340,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -11994,6 +12399,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12013,6 +12419,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12741,6 +13148,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12791,6 +13199,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12843,6 +13252,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12904,6 +13314,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12931,6 +13342,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -12988,6 +13400,7 @@ mod tests {
                 local: false,
                 server: true,
             },
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13033,6 +13446,7 @@ mod tests {
                 local: true,
                 server: false,
             },
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13071,6 +13485,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13116,6 +13531,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13155,6 +13571,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13190,6 +13607,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13238,6 +13656,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13263,6 +13682,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13312,6 +13732,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -13343,6 +13764,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -15505,12 +15927,29 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
         .unwrap()
         .unwrap();
         assert_eq!(report.landed.as_git(), Some(head.as_str()));
+        // The sync is skipped, not run: the leaf would read the
+        // main-synced spec, not the committed one, and a stale
+        // write over the meta is worse than no write. No `_meta`
+        // PUT — and no sync read of the package listing — went out.
+        assert_eq!(
+            report.meta_sync,
+            MetaSync::Skipped("pull-request checkout: no OBS side to sync".to_string())
+        );
+        assert!(http.put_calls().is_empty());
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/alice/foo"),
+            "no meta-sync read on a pull-request checkout"
+        );
         // The commit moves the base but keeps the pull-request
         // record: the checkout still names its pull request.
         let reopened = open(&wc.root).unwrap();
@@ -15627,6 +16066,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -15909,6 +16349,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -15983,6 +16424,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(true),
         )
@@ -16030,6 +16472,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16121,6 +16564,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16135,6 +16579,74 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(origin_head, head);
+    }
+
+    #[test]
+    fn commit_git_syncs_package_meta_from_the_landed_spec() {
+        // The poll finds the pushed head on the first read, so the
+        // server holds the committed spec when the sync runs: the
+        // commit syncs the meta after landing and reports it — the
+        // git path, not just the OBS-native one.
+        let dir = TempDirGuard::new("git-commit-meta-sync");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        // The OBS side already synced the pushed head: the poll
+        // finds it on the first read.
+        let spec = "Summary: A foo package\nUrl: https://example.com/foo\n%description\nFoo does foo things.\n";
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &listing_rev1(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                spec,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.meta_sync, MetaSync::Synced);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/foo/_meta"
+        );
+        assert!(puts[0].1.contains("<title>A foo package</title>"));
+        assert!(puts[0].1.contains("<url>https://example.com/foo</url>"));
+        assert!(puts[0]
+            .1
+            .contains("<description>Foo does foo things.</description>"));
+        let _ = dir;
     }
 
     #[test]
@@ -16190,6 +16702,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16259,6 +16772,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16307,6 +16821,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16392,6 +16907,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16471,6 +16987,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -16524,6 +17041,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16559,6 +17077,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16608,6 +17127,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16669,6 +17189,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16725,6 +17246,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -16767,6 +17289,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             Some(&auth),
             &dry_run,
         )
@@ -17916,6 +18439,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -18265,6 +18789,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &dry_run,
         )
@@ -18310,6 +18835,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &dry_run,
         )
@@ -18345,6 +18871,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             None,
             &dry_run,
         )
@@ -18765,6 +19292,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::none(),
+            true,
             None,
             &DryRun::new(false),
         )
@@ -19246,6 +19774,7 @@ mod tests {
                 &Config::default(),
                 message,
                 ServiceSkips::none(),
+                true,
                 None,
                 &DryRun::new(false),
             )
@@ -19299,6 +19828,7 @@ mod tests {
                 &Config::default(),
                 "test",
                 ServiceSkips::none(),
+                true,
                 None,
                 &DryRun::new(dry),
             )
@@ -19494,6 +20024,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19536,6 +20067,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19582,6 +20114,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19644,6 +20177,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19701,6 +20235,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19769,6 +20304,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19846,6 +20382,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19906,6 +20443,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -19970,6 +20508,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -20023,6 +20562,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -20099,6 +20639,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -20169,6 +20710,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )
@@ -20228,6 +20770,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            true,
             Some(&auth),
             &DryRun::new(false),
         )

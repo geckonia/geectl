@@ -8403,6 +8403,7 @@ fn live_working_copy_checkout_edit_commit_update() {
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
+        true,
         None,
         &DryRun::new(false),
     )
@@ -8550,6 +8551,7 @@ fn live_working_copy_submit_files_a_request() {
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
+        true,
         None,
         &DryRun::new(false),
     )
@@ -8624,6 +8626,7 @@ fn live_pull_request_submit_cli_files_a_request() {
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
+        true,
         None,
         &DryRun::new(false),
     )
