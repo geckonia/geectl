@@ -120,19 +120,23 @@ pub enum BuildCommand {
         /// The package to judge.
         package: String,
         /// Judge only this repository, unscoped (no link-origin
-        /// comparison). Cannot combine with `--repos` or `--all`.
-        #[arg(long, conflicts_with_all = ["repos", "all"])]
+        /// comparison). Cannot combine with `--repos`, `--arches`,
+        /// or `--all`: one repository judges that repository on every
+        /// architecture, and a widening regex would silently not apply to it.
+        #[arg(long, conflicts_with_all = ["repos", "arches", "all"])]
         repo: Option<String>,
         /// Judge only this architecture, unscoped (no link-origin
-        /// comparison). Cannot combine with `--arches` or `--all`.
-        #[arg(long, conflicts_with_all = ["arches", "all"])]
+        /// comparison). Cannot combine with `--arches`, `--repos`,
+        /// or `--all`: one architecture judges that architecture in
+        /// every repository, and a widening regex would silently not apply to it.
+        #[arg(long, conflicts_with_all = ["arches", "repos", "all"])]
         arch: Option<String>,
         /// Widen the judged repositories with this regex. Cannot
-        /// combine with `--repo` or `--all`.
+        /// combine with `--repo`, `--arch`, or `--all`.
         #[arg(long, conflicts_with_all = ["repo", "all"])]
         repos: Option<String>,
         /// Widen the judged architectures with this regex. Cannot
-        /// combine with `--arch` or `--all`.
+        /// combine with `--arch`, `--repo`, or `--all`.
         #[arg(long, conflicts_with_all = ["arch", "all"])]
         arches: Option<String>,
         /// Judge every repository/architecture cell, unscoped (no
@@ -141,8 +145,11 @@ pub enum BuildCommand {
         all: bool,
         /// The submit target: when it is openSUSE:Factory or a
         /// Factory staging target, Leap 16 repositories drop out of
-        /// the judged scope.
-        #[arg(long)]
+        /// the judged scope. Cannot combine with `--repo`,
+        /// `--arch`, or `--all`: those judge one repository on every
+        /// architecture, one architecture in every repository, or every
+        /// cell, where the Leap drop-out never applies.
+        #[arg(long, conflicts_with_all = ["repo", "arch", "all"])]
         target: Option<String>,
         /// Deadline in seconds: the wait fails with a timeout past
         /// it while the verdict is PENDING. Zero judges once and
@@ -6411,5 +6418,56 @@ mod tests {
     fn clap_missing_project_fails() {
         let matches = build_command().try_get_matches_from(["build", "results"]);
         assert!(matches.is_err());
+    }
+
+    #[test]
+    fn verdict_repo_and_arches_conflict() {
+        // `--repo` judges one cell; `--arches` would widen it and
+        // silently not apply — and the same for `--arch`/`--repos`.
+        let err = build_command()
+            .try_get_matches_from([
+                "build",
+                "verdict",
+                "testproject",
+                "testpkg",
+                "--repo",
+                "openSUSE_Factory",
+                "--arches",
+                "x86_64",
+            ])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let err = build_command()
+            .try_get_matches_from([
+                "build",
+                "verdict",
+                "testproject",
+                "testpkg",
+                "--arch",
+                "x86_64",
+                "--repos",
+                "openSUSE_Factory",
+            ])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        // `--target` only drops Leap from the default scope; the
+        // single-cell and every-cell scopes never consult it.
+        for extra in [
+            vec!["--repo", "openSUSE_Factory"],
+            vec!["--arch", "x86_64"],
+            vec!["--all"],
+        ] {
+            let mut args = vec![
+                "build",
+                "verdict",
+                "testproject",
+                "testpkg",
+                "--target",
+                "openSUSE:Factory",
+            ];
+            args.extend(extra);
+            let err = build_command().try_get_matches_from(args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 }

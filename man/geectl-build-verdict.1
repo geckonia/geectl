@@ -10,22 +10,22 @@ Judge one package\*(Aqs build verdict over the judged scope: the plain build and
 .SH OPTIONS
 .TP
 \fB\-\-repo\fR \fI<REPO>\fR
-Judge only this repository, unscoped (no link\-origin comparison). Cannot combine with `\-\-repos`, `\-\-arches`, or `\-\-all`: one repository judges one cell, and a widening regex would silently not apply to it
+Judge only this repository, unscoped (no link\-origin comparison). Cannot combine with `\-\-repos`, `\-\-arches`, or `\-\-all`: one repository judges that repository on every architecture, and a widening regex would silently not apply to it
 .TP
 \fB\-\-arch\fR \fI<ARCH>\fR
-Judge only this architecture, unscoped (no link\-origin comparison). Cannot combine with `\-\-arches`, `\-\-repos`, or `\-\-all`: one architecture judges one cell, and a widening regex would silently not apply to it
+Judge only this architecture, unscoped (no link\-origin comparison). Cannot combine with `\-\-arches`, `\-\-repos`, or `\-\-all`: one architecture judges that architecture in every repository, and a widening regex would silently not apply to it
 .TP
 \fB\-\-repos\fR \fI<REPOS>\fR
-Widen the judged repositories with this regex. Cannot combine with `\-\-repo` or `\-\-all`
+Widen the judged repositories with this regex. Cannot combine with `\-\-repo`, `\-\-arch`, or `\-\-all`
 .TP
 \fB\-\-arches\fR \fI<ARCHES>\fR
-Widen the judged architectures with this regex. Cannot combine with `\-\-arch` or `\-\-all`
+Widen the judged architectures with this regex. Cannot combine with `\-\-arch`, `\-\-repo`, or `\-\-all`
 .TP
 \fB\-\-all\fR
 Judge every repository/architecture cell, unscoped (no link\-origin comparison)
 .TP
 \fB\-\-target\fR \fI<TARGET>\fR
-The submit target: when it is openSUSE:Factory or a Factory staging target, Leap 16 repositories drop out of the judged scope. Cannot combine with `\-\-repo`, `\-\-arch`, or `\-\-all`: those judge one cell or every cell, where the Leap drop\-out never applies
+The submit target: when it is openSUSE:Factory or a Factory staging target, Leap 16 repositories drop out of the judged scope. Cannot combine with `\-\-repo`, `\-\-arch`, or `\-\-all`: those judge one repository on every architecture, one architecture in every repository, or every cell, where the Leap drop\-out never applies
 .TP
 \fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR [default: 80]
 Deadline in seconds: the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING

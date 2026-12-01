@@ -3203,10 +3203,27 @@ impl<'a> ObsClient<'a> {
                     match feed.recv_timeout(backstop) {
                         Ok(VerdictWake::Event) => {
                             // Coalesce for the gap, then recheck.
+                            // Drain the wakes that queued during
+                            // the gap: they describe the same
+                            // settled state, and re-sleeping the
+                            // gap for each would stall the wait. A
+                            // queued `Lost` is not drained away:
+                            // it ends the feed like a fresh one.
                             std::thread::sleep(std::cmp::min(
                                 std::time::Duration::from_secs(EVENT_BUS_GAP_SECS),
                                 deadline.saturating_sub(start.elapsed()),
                             ));
+                            loop {
+                                match feed.try_recv() {
+                                    Ok(VerdictWake::Event) => continue,
+                                    Ok(VerdictWake::Lost)
+                                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                        lost = true;
+                                        break;
+                                    }
+                                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                }
+                            }
                         }
                         Ok(VerdictWake::Lost)
                         | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -3277,16 +3294,35 @@ impl<'a> ObsClient<'a> {
                 format!("no build results for {who}{}", no_rows_where(scope)),
             ));
         }
-        // The link origin, when the scope compares against it: only
-        // when a judged cell is dirty or not green and not skipped —
-        // a clean green matrix needs no origin.
+        // The link origin, when the scope compares against it: for
+        // any judged cell that is not skipped. A green cell the
+        // origin disables is not judged, so a clean green matrix
+        // needs the origin too — without it, a green build the
+        // origin does not build would report GREEN.
         let scoped = scope.scoped();
-        let origin_fetched = scoped
-            && cells.iter().any(|cell| {
-                cell.dirty || (!is_green_code(&cell.code) && !is_skip_code(&cell.code))
-            });
+        let origin_fetched = scoped && cells.iter().any(|cell| !is_skip_code(&cell.code));
         let origin = if origin_fetched {
-            self.link_target(project, package)?
+            match self.link_target(project, package) {
+                Ok(origin) => origin,
+                Err(err) => {
+                    // A source service still running holds the
+                    // verdict at PENDING, like the sources read
+                    // below: the directory read fails the same way
+                    // while the service runs. Any other failure is
+                    // a real error.
+                    if matches!(
+                        VerdictSourcesError::from_read(&err),
+                        VerdictSourcesError::ServiceRunning
+                    ) {
+                        return Ok(VerdictOutcome::pending_message(
+                            &who,
+                            "the source service is still running",
+                            not_judged,
+                        ));
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -3416,16 +3452,17 @@ impl<'a> ObsClient<'a> {
         // The last finished job per waited repository, for the
         // QUEUED-STUCK check: only when no judged build is green
         // from the current sources and every pending cell is
-        // `scheduled`. (An older-sourced `failed` or `ok` cell can
+        // `scheduled` or `scheduling`. (An older-sourced `failed`
+        // or `ok` cell can
         // still turn the verdict PENDING instead; the reads are
         // wasted then, not wrong.)
-        let mut last_job_ends: HashMap<(String, String), u64> = HashMap::new();
+        let mut last_job_ends: HashMap<(String, String), Option<u64>> = HashMap::new();
         let no_current_green = ok.iter().all(|(_, currency)| !currency.current);
         let all_scheduled = !classification.pending.is_empty()
             && classification
                 .pending
                 .iter()
-                .all(|pending| pending.state == "scheduled");
+                .all(|pending| is_queued_state(&pending.state));
         if no_current_green && all_scheduled {
             let mut waits: Vec<(String, String)> = classification
                 .pending
@@ -3436,10 +3473,9 @@ impl<'a> ObsClient<'a> {
             waits.dedup();
             for (repository, arch) in waits {
                 let jobs = self.job_history(project, &repository, &arch, None, Some(1), None)?;
-                last_job_ends.insert(
-                    (repository, arch),
-                    jobs.first().and_then(|job| job.endtime).unwrap_or(0),
-                );
+                // No recorded job, or no end time on it: the last
+                // finished job is unknown, never "long ago".
+                last_job_ends.insert((repository, arch), jobs.first().and_then(|job| job.endtime));
             }
         }
         finish_verdict(VerdictFinish {
@@ -3487,10 +3523,10 @@ impl<'a> ObsClient<'a> {
             )));
         };
         // Linked-ness is resolved here when the gated origin
-        // fetch did not run: an all-green matrix never fetches the
-        // origin, but a linked package's jobs build the expanded
-        // sources, so a plain comparison would read every green
-        // cell as older. When the gated fetch ran, its answer
+        // fetch did not run (an unscoped verdict, or a matrix of
+        // only skipped cells): a linked package's jobs build the
+        // expanded sources, so a plain comparison would read every
+        // green cell as older. When the gated fetch ran, its answer
         // stands — the directory is not read twice.
         let origin = if origin_fetched {
             origin.clone()
@@ -3533,17 +3569,19 @@ impl<'a> ObsClient<'a> {
         origin_package: &str,
         link_commit: Option<u64>,
     ) -> Result<Option<u64>, VerdictSourcesError> {
-        // A failed or unparsable `_link` is unpinned: the link
+        // A failed or unparsable `_link` is an error, never
+        // unpinned: a transport blip must not silently move the
+        // bound forward and judge a stale job current. Only a
+        // parsed link without a `rev` is unpinned: the link
         // follows its target, so the bound is the newest of the
         // link and the target commit times. A zero time is no time
         // at all, and the bound is None only when neither side has
         // one.
-        let pinned = self
+        let link = self
             .cat(project, package, "_link", None)
-            .ok()
-            .and_then(|link| XmlDoc::parse(&link).ok())
-            .and_then(|doc| doc.root_attr("rev"))
-            .is_some_and(|rev| !rev.is_empty());
+            .map_err(|err| VerdictSourcesError::from_read(&err))?;
+        let doc = XmlDoc::parse(&link).map_err(VerdictSourcesError::Failed)?;
+        let pinned = doc.root_attr("rev").is_some_and(|rev| !rev.is_empty());
         if pinned {
             return Ok(link_commit.filter(|time| *time != 0));
         }
@@ -4676,8 +4714,9 @@ pub enum BuildVerdict {
     Failed,
     /// Still building, or nothing green yet from the current sources.
     Pending,
-    /// Nothing green, only `scheduled` cells left, 30+ minutes since
-    /// the last commit and since each repository's last finished job.
+    /// Nothing green, only `scheduled`/`scheduling` cells left,
+    /// 30+ minutes since the last commit and since each
+    /// repository's last finished job.
     QueuedStuck,
     /// Nothing green, only `blocked` cells left, blocked in the link
     /// origin too.
@@ -5025,8 +5064,8 @@ impl VerdictOutcome {
         }
     }
 
-    /// A QUEUED-STUCK verdict: only `scheduled` cells left, 30+
-    /// minutes with no commit or finished job there.
+    /// A QUEUED-STUCK verdict: only `scheduled`/`scheduling`
+    /// cells left, 30+ minutes with no commit or finished job there.
     pub fn queued_stuck(
         who: &str,
         pending: Vec<(String, String, String)>,
@@ -5094,13 +5133,30 @@ fn is_red_code(code: &str) -> bool {
 }
 
 /// A build code that is still in flight. The package codes use
-/// `scheduled`; the repository-level `scheduling` in
-/// [`WAITING_BUILD_CODES`] is not a package code.
+/// `scheduled`; a cell can also report `scheduling` while the
+/// scheduler has not assigned it yet, so it waits here too
+/// instead of judging red as an unknown code — the same waiting
+/// set [`WAITING_BUILD_CODES`] polls on.
 fn is_pending_code(code: &str) -> bool {
     matches!(
         code,
-        "scheduled" | "building" | "blocked" | "finished" | "signing" | "dispatching"
+        "scheduled"
+            | "scheduling"
+            | "building"
+            | "blocked"
+            | "finished"
+            | "signing"
+            | "dispatching"
     )
+}
+
+/// A pending state that counts as "still queued" for the
+/// QUEUED-STUCK check: `scheduled`, or `scheduling` while the
+/// scheduler has not assigned the cell yet. A cell in either
+/// state for 30+ minutes with no finished job anywhere is
+/// stuck, not merely waiting.
+fn is_queued_state(state: &str) -> bool {
+    matches!(state, "scheduled" | "scheduling")
 }
 
 /// A build code that counts as pre-existing when the link origin
@@ -5162,13 +5218,16 @@ fn verdict_cells(
     let mut cells = Vec::new();
     let mut not_judged = Vec::new();
     let mut dirty_repo = false;
+    // One prefix for the multibuild match, not one allocation per
+    // status row.
+    let flavor_prefix = format!("{package}:");
     for result in &results.results {
         let inside = scope.judged(project, &result.repository, &result.arch);
         if result.dirty && inside {
             dirty_repo = true;
         }
         for status in &result.statuses {
-            if status.package != package && !status.package.starts_with(&format!("{package}:")) {
+            if status.package != package && !status.package.starts_with(&flavor_prefix) {
                 continue;
             }
             let flavor = status.package[package.len()..].to_string();
@@ -5199,9 +5258,12 @@ fn origin_result_codes(
     package: &str,
 ) -> HashMap<(String, String, String), String> {
     let mut codes = HashMap::new();
+    // One prefix for the multibuild match, not one allocation per
+    // status row.
+    let flavor_prefix = format!("{package}:");
     for result in &results.results {
         for status in &result.statuses {
-            if status.package != package && !status.package.starts_with(&format!("{package}:")) {
+            if status.package != package && !status.package.starts_with(&flavor_prefix) {
                 continue;
             }
             let flavor = status.package[package.len()..].to_string();
@@ -5385,18 +5447,20 @@ impl VerdictSourcesError {
 }
 
 /// Whether the last job for a cell built the current sources.
-/// None when that cannot be told: no start time on the job, or a
-/// linked package with no bound. A plain package's job with no
-/// srcmd5 always counts as current: there is no link to expand,
-/// so the job can only have built the submitted sources.
+/// None when that cannot be told: no start time on the job, a
+/// linked package with no bound, or a plain package's job with
+/// no recorded srcmd5 — an unknown source never reads as
+/// current, or a stale job would judge GREEN.
 fn job_built_current(job: &JobHistoryEntry, sources: &VerdictSources) -> Option<bool> {
     match sources {
-        VerdictSources::Plain { srcmd5 } => Some(
-            job.srcmd5
-                .as_deref()
-                .filter(|job_srcmd5| !job_srcmd5.is_empty())
-                .is_none_or(|job_srcmd5| job_srcmd5 == srcmd5.as_str()),
-        ),
+        VerdictSources::Plain { srcmd5 } => job
+            .srcmd5
+            .as_deref()
+            .filter(|job_srcmd5| !job_srcmd5.is_empty())
+            // No srcmd5 on the job: the sources it built are
+            // unknown, so currency is undecidable — never current
+            // by default, like the linked branch.
+            .map(|job_srcmd5| job_srcmd5 == srcmd5.as_str()),
         VerdictSources::Linked { bound } => {
             let bound = (*bound)?;
             if bound == 0 {
@@ -5414,9 +5478,8 @@ fn job_built_current(job: &JobHistoryEntry, sources: &VerdictSources) -> Option<
 /// A judged cell's last job, as the verdict needs it: whether it
 /// built the current sources, and the srcmd5 it built (for the
 /// older-source reason in the verdict line). A job with no srcmd5
-/// recorded counts as current for a plain package, as does a job
-/// whose srcmd5 is empty: there is no link to expand, so the job
-/// can only have built the submitted sources.
+/// recorded — or an empty one — has unknown currency: it never
+/// counts as current (see [`job_built_current`]).
 struct JobCurrency {
     current: bool,
     srcmd5: Option<String>,
@@ -5464,7 +5527,10 @@ struct VerdictFinish {
     origin: Option<String>,
     who: String,
     last_commit: Option<u64>,
-    last_job_ends: HashMap<(String, String), u64>,
+    /// The last finished job's end time per waited
+    /// repository/architecture: None when no finished job is
+    /// recorded there, so the wait cannot be stuck yet.
+    last_job_ends: HashMap<(String, String), Option<u64>>,
     now: u64,
 }
 
@@ -5507,15 +5573,10 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             }
         }
     }
-    if !red.is_empty() {
-        return Ok(VerdictOutcome::failed(
-            &input.who,
-            red,
-            pending_pairs(&pending),
-            pre_existing,
-            input.not_judged,
-        ));
-    }
+    // Expand the `ok` cells before the red return: a FAILED
+    // verdict still lists the ok-but-older pending, so the
+    // payload names every cell that has not built the current
+    // sources.
     let mut green = Vec::new();
     for (cell, currency) in input.ok {
         if currency.current {
@@ -5531,6 +5592,15 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             });
         }
     }
+    if !red.is_empty() {
+        return Ok(VerdictOutcome::failed(
+            &input.who,
+            red,
+            pending_pairs(&pending),
+            pre_existing,
+            input.not_judged,
+        ));
+    }
     if !green.is_empty() {
         return Ok(VerdictOutcome::green(
             &input.who,
@@ -5541,9 +5611,10 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
         ));
     }
     // Nothing green from the current sources: QUEUED-STUCK when
-    // only `scheduled` cells are left, 30+ minutes since the last
-    // commit and since each waited repository's last finished job.
-    if !pending.is_empty() && pending.iter().all(|cell| cell.state == "scheduled") {
+    // only `scheduled` or `scheduling` cells are left, 30+ minutes
+    // since the last commit and since each waited repository's
+    // last finished job.
+    if !pending.is_empty() && pending.iter().all(|cell| is_queued_state(&cell.state)) {
         let Some(last_commit) = input.last_commit else {
             return Err(GeectlError::new(
                 ErrorKind::NotFound,
@@ -5556,19 +5627,22 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             .collect();
         waits.sort();
         waits.dedup();
+        // A waited repository with no recorded finished job has
+        // an unknown end time: the wait is not stuck, it is still
+        // waiting for the scheduler — a missing key never reads
+        // as idle since the epoch.
         let stuck = input.now.saturating_sub(last_commit) >= VERDICT_STUCK_SECS
             && waits.iter().all(|key| {
-                input
-                    .now
-                    .saturating_sub(*input.last_job_ends.get(key).unwrap_or(&0))
-                    >= VERDICT_STUCK_SECS
+                matches!(input.last_job_ends.get(key), Some(Some(end))
+                    if input.now.saturating_sub(*end) >= VERDICT_STUCK_SECS)
             });
         if stuck {
             // The stuck duration counts from the latest of the
             // last commit and the last finished job in each waited
-            // repository.
+            // repository. Every waited repository has a recorded
+            // end here: `stuck` above required each one present.
             let since = waits.iter().fold(last_commit, |since, key| {
-                since.max(*input.last_job_ends.get(key).unwrap_or(&0))
+                since.max(input.last_job_ends.get(key).copied().flatten().unwrap_or(0))
             });
             let minutes = input.now.saturating_sub(since) / 60;
             return Ok(VerdictOutcome::queued_stuck(
@@ -5670,8 +5744,9 @@ const EVENT_BUS_GAP_SECS: u64 = 2;
 const EVENT_BUS_OPEN_SECS: u64 = 15;
 /// Tolerate this many lost streams before polling instead.
 const EVENT_BUS_DROPS: u32 = 3;
-/// A verdict is QUEUED-STUCK once only `scheduled` cells are left
-/// 30 minutes after the last commit and the last finished job.
+/// A verdict is QUEUED-STUCK once only `scheduled` or `scheduling`
+/// cells are left 30 minutes after the last commit and the last
+/// finished job.
 const VERDICT_STUCK_SECS: u64 = 1800;
 
 /// What the event-bus feed sends the verdict wait: a matching
@@ -5714,9 +5789,14 @@ impl VerdictFeed {
         let scope = scope.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_stop = stop.clone();
-        std::thread::spawn(move || {
-            feed_reader(stream, project, package, scope, sender, reader_stop)
-        });
+        // A thread that cannot start is a lost feed, not a panic:
+        // the wait falls back to polling.
+        if std::thread::Builder::new()
+            .spawn(move || feed_reader(stream, project, package, scope, sender, reader_stop))
+            .is_err()
+        {
+            return None;
+        }
         Some(VerdictFeed { receiver, stop })
     }
 
@@ -5725,6 +5805,12 @@ impl VerdictFeed {
         timeout: std::time::Duration,
     ) -> Result<VerdictWake, std::sync::mpsc::RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)
+    }
+
+    /// A queued wake without waiting: the coalescing drain after
+    /// the gap sleep.
+    fn try_recv(&self) -> Result<VerdictWake, std::sync::mpsc::TryRecvError> {
+        self.receiver.try_recv()
     }
 }
 
@@ -5837,7 +5923,8 @@ fn event_matches(event: &FeedEvent, project: &str, package: &str, scope: &Verdic
         let Some(event_package) = &event.package else {
             return false;
         };
-        if event_package != package && !event_package.starts_with(&format!("{package}:")) {
+        let flavor_prefix = format!("{package}:");
+        if event_package != package && !event_package.starts_with(&flavor_prefix) {
             return false;
         }
     }
@@ -6919,7 +7006,7 @@ mod tests {
         failed: Vec<(VerdictCell, Option<JobCurrency>)>,
         ok: Vec<(VerdictCell, JobCurrency)>,
         last_commit: Option<u64>,
-        last_job_ends: HashMap<(String, String), u64>,
+        last_job_ends: HashMap<(String, String), Option<u64>>,
         now: u64,
     ) -> Result<VerdictOutcome, GeectlError> {
         finish_verdict(VerdictFinish {
@@ -7199,6 +7286,24 @@ mod tests {
     }
 
     #[test]
+    fn classify_verdict_scheduling_is_pending() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "scheduling",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        assert!(classification.red.is_empty());
+        assert_eq!(classification.pending.len(), 1);
+        assert_eq!(classification.pending[0].state, "scheduling");
+    }
+
+    #[test]
     fn finish_verdict_green_from_current_sources() {
         let results = verdict_matrix(&[
             (
@@ -7342,6 +7447,61 @@ mod tests {
     }
 
     #[test]
+    fn finish_verdict_failed_lists_ok_older_pending() {
+        // A FAILED verdict still names the ok-but-older cells:
+        // the payload lists every cell that has not built the
+        // current sources, not only the reds.
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "failed",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| {
+                (
+                    cell,
+                    currency_with(false, "0123456789abcdef0123456789abcdef"),
+                )
+            })
+            .collect();
+        let outcome = finish_simple(classification, failed, ok).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert_eq!(
+            outcome.pending,
+            vec![(
+                "built from older sources".to_string(),
+                "openSUSE_Leap_16.0/x86_64".to_string(),
+                "succeeded on 0123456789ab".to_string()
+            )]
+        );
+    }
+
+    #[test]
     fn finish_verdict_failed_without_a_job_is_red() {
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
@@ -7418,7 +7578,7 @@ mod tests {
         let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
         let last_job_ends = HashMap::from([(
             ("openSUSE_Factory".to_string(), "x86_64".to_string()),
-            1_700_001_740,
+            Some(1_700_001_740),
         )]);
         // The commit (1_700_001_080) predates the last finished job
         // (1_700_001_740): the 31 minutes count from the job end,
@@ -7453,7 +7613,7 @@ mod tests {
         let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
         let last_job_ends = HashMap::from([(
             ("openSUSE_Factory".to_string(), "x86_64".to_string()),
-            1_700_001_740,
+            Some(1_700_001_740),
         )]);
         let outcome = finish_with_times(
             classification,
@@ -7465,6 +7625,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Pending);
+    }
+
+    #[test]
+    fn finish_verdict_missing_job_end_is_pending_not_stuck() {
+        // No recorded finished job in the waited repository: the
+        // end time is unknown, so the wait is not stuck — a
+        // missing key never reads as idle since the epoch.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "scheduled",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let outcome = finish_with_times(
+            classification,
+            vec![],
+            vec![],
+            Some(1_700_000_000),
+            HashMap::new(),
+            1_700_003_600,
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+    }
+
+    #[test]
+    fn finish_verdict_queued_stuck_with_scheduling_cells() {
+        // A `scheduling` cell counts as still queued for the
+        // stuck check, like `scheduled`: 30+ minutes with no
+        // finished job anywhere is stuck, not merely waiting.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "scheduling",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let last_job_ends = HashMap::from([(
+            ("openSUSE_Factory".to_string(), "x86_64".to_string()),
+            Some(1_700_001_740),
+        )]);
+        let outcome = finish_with_times(
+            classification,
+            vec![],
+            vec![],
+            Some(1_700_001_080),
+            last_job_ends,
+            1_700_003_600,
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::QueuedStuck);
     }
 
     #[test]
@@ -7529,14 +7749,13 @@ mod tests {
             ),
             Some(false)
         );
-        assert_eq!(
-            job_built_current(&verdict_job(None, None), &sources),
-            Some(true)
-        );
-        // An empty srcmd5 reads as no srcmd5: current.
+        // No srcmd5 on the job: the sources it built are unknown,
+        // so currency is undecidable, never current by default.
+        assert_eq!(job_built_current(&verdict_job(None, None), &sources), None);
+        // An empty srcmd5 reads as no srcmd5: undecidable too.
         assert_eq!(
             job_built_current(&verdict_job(Some(""), None), &sources),
-            Some(true)
+            None
         );
     }
 
@@ -7627,31 +7846,54 @@ mod tests {
     }
 
     #[test]
-    fn linked_sources_bound_failed_link_cat_is_unpinned() {
-        // A failed `_link` read is unpinned, not a failure: the
-        // bound is the newest of the link and the target times.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
-                ErrorKind::NetworkError,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
-                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><time>1700000100</time></revision></revisionlist>",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .linked_sources_bound(
-                    "testproject",
-                    "testpkg",
-                    "openSUSE:Factory",
-                    "testpkg",
-                    Some(1_700_000_000)
-                )
-                .unwrap(),
-            Some(1_700_000_100)
+    fn linked_sources_bound_failed_link_cat_is_an_error() {
+        // A failed `_link` read is an error, not unpinned: a
+        // transport blip must not silently move the bound forward
+        // and judge a stale job current.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+            ErrorKind::NetworkError,
         );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .linked_sources_bound(
+                "testproject",
+                "testpkg",
+                "openSUSE:Factory",
+                "testpkg",
+                Some(1_700_000_000),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VerdictSourcesError::Failed(ref inner)
+                if inner.kind() == ErrorKind::NetworkError
+        ));
+    }
+
+    #[test]
+    fn linked_sources_bound_unparsable_link_is_an_error() {
+        // An unparsable `_link` is an error too: only a parsed
+        // link without a `rev` is unpinned.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+            "<link project=\"openSUSE:Factory\" package=\"testpkg\"",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .linked_sources_bound(
+                "testproject",
+                "testpkg",
+                "openSUSE:Factory",
+                "testpkg",
+                Some(1_700_000_000),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VerdictSourcesError::Failed(ref inner)
+                if inner.kind() == ErrorKind::ServerError
+        ));
     }
 
     #[test]
@@ -8021,9 +8263,9 @@ mod tests {
     #[test]
     fn build_verdict_linked_green_from_current_sources() {
         // An all-green linked package is GREEN, not PENDING on
-        // older sources: the gated origin fetch never runs for an
-        // all-green matrix, so linked-ness is resolved when the
-        // sources are read, and the job's start beats the bound.
+        // older sources: the origin fetch runs for the green
+        // matrix, so linked-ness is known before the sources are
+        // read, and the job's start beats the bound.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
@@ -8032,6 +8274,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/public/source/testproject/testpkg",
                 "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
             )
             .with_get(
                 "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
@@ -8055,7 +8301,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.line.contains("sources (linked)"));
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
     }
 
     #[test]
@@ -8142,6 +8388,33 @@ mod tests {
                 "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
                 ErrorKind::ServerError,
                 "service in progress",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("the source service is still running"));
+    }
+
+    #[test]
+    fn build_verdict_service_running_on_directory_read_is_pending() {
+        // The origin fetch reads the directory before the sources:
+        // a "service in progress" failure there holds the verdict
+        // at PENDING too, instead of masking it as an error.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get_error_text(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                ErrorKind::ServerError,
+                "service in progress",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let outcome = client
@@ -8176,6 +8449,65 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(err.context.contains("no build job recorded"));
+    }
+
+    #[test]
+    fn build_verdict_green_disabled_in_origin_is_out_of_scope() {
+        // A green cell the link origin disables is not judged:
+        // the origin is fetched for a green matrix too, so the
+        // cell lands in `not_judged` instead of reporting GREEN.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"disabled\"/></result></resultlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err
+            .context
+            .contains("no repo/arch of testproject/testpkg in scope builds it"));
+    }
+
+    #[test]
+    fn build_verdict_ok_cell_without_srcmd5_is_a_lookup() {
+        // A green job with no recorded srcmd5 has unknown
+        // currency: it never reads as current by default.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.context.contains(
+            "cannot tell whether the last build job for openSUSE_Factory/x86_64 built the current sources"
+        ));
     }
 
     #[test]
@@ -8259,6 +8591,36 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"scheduled\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?limit=1",
+                "<jobhistlist><jobhist package=\"otherpkg\" code=\"succeeded\" endtime=\"1700000000\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::QueuedStuck);
+        assert!(outcome.line.contains("QUEUED-STUCK"));
+    }
+
+    #[test]
+    fn build_verdict_queued_stuck_with_scheduling_cells() {
+        // A `scheduling` cell counts as still queued end to end:
+        // the gate populates the last-job ends for it and the
+        // verdict is stuck, not PENDING to the deadline.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"scheduling\"/></result></resultlist>",
             )
             .with_get(
                 "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
