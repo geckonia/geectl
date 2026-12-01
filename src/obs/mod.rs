@@ -165,6 +165,7 @@ pub use self::build::VerdictScope;
 pub use self::build_summary::summarize_build_log;
 pub use self::build_summary::BuildLogSummary;
 pub use self::build_summary::BuildLogVerdict;
+pub use self::build_summary::UserGroupCheck;
 pub use self::client::ObsClient;
 pub(crate) use self::common::action_tag_type;
 pub(crate) use self::common::element_text;
