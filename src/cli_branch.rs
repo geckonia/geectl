@@ -38,7 +38,7 @@ use crate::gitea::{FirstBuild, ForkOptions, ForkResult};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
     BranchOptions, BranchResult, CopyOptions, CopyProjectOptions, DryRun, LinkOptions,
-    LinkRevision, ObsClient, RevisionSpec,
+    LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -178,6 +178,11 @@ pub struct BranchPackageArgs {
     /// Branch as a maintenance incident.
     #[arg(long)]
     maintenance: bool,
+    /// Inject rpmcrab as the default linter into the branch
+    /// project's prjconf after branching. When the stanza is
+    /// already there, nothing is written.
+    #[arg(long)]
+    with_rpmcrab: bool,
 }
 
 /// Arguments for `branch copy-package`.
@@ -750,6 +755,7 @@ fn branch_package(
         add_repositories_rebuild: args.add_repositories_rebuild.clone(),
         extend_package_names: args.extend_package_names,
         maintenance: args.maintenance,
+        with_rpmcrab: args.with_rpmcrab,
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -790,26 +796,55 @@ fn branch_package(
 }
 
 /// A live branch result as JSON. The target is the server-resolved
-/// one, never the requested flag value.
+/// one, never the requested flag value. The rpmcrab inject is
+/// carried only when the branch was asked for it.
 fn branch_result_json(result: &BranchResult) -> Value {
-    json!({
+    let mut payload = json!({
         "source_project": result.source_project,
         "source_package": result.source_package,
         "target_project": result.target_project,
         "target_package": result.target_package,
+    });
+    if let Some(inject) = &result.rpmcrab {
+        payload["rpmcrab"] = rpmcrab_json(inject);
+    }
+    payload
+}
+
+fn rpmcrab_json(inject: &PrjconfInjectResult) -> Value {
+    json!({
+        "project": inject.project,
+        "applied": inject.applied,
+        "already_present": inject.already_present,
+        "added": inject.added,
+        "config": inject.config,
     })
 }
 
 /// Render a live branch result as its header line: the result IS
 /// the four coordinates (source and server-resolved target), so the
-/// header carries the whole payload and the text has nothing else.
-/// No omission: every payload field is in the header.
+/// header carries them; a branch asked for `--with-rpmcrab` adds
+/// the inject lines after it — the stanza that was added, the lines
+/// completing a partial one, or that it was already present. The
+/// full resulting config stays in the JSON payload only.
 fn render_branch_result_text(result: &BranchResult) -> Vec<String> {
-    vec![header(
+    let mut lines = vec![header(
         "branch-package",
         coords(&result.source_project, &result.source_package),
         Some(coords(&result.target_project, &result.target_package)),
-    )]
+    )];
+    if let Some(inject) = &result.rpmcrab {
+        if inject.already_present {
+            lines.push("rpmcrab: stanza already present".to_string());
+        } else if inject.added_whole_stanza() {
+            lines.push("rpmcrab: stanza added".to_string());
+            lines.push(format!("added:\n{}", inject.added));
+        } else {
+            lines.push("rpmcrab: stanza completed".to_string());
+            lines.push(format!("added:\n{}", inject.added));
+        }
+    }
+    lines
 }
 
 fn copy_package(
@@ -1342,6 +1377,7 @@ mod tests {
             "local",
             "--extend-package-names",
             "--maintenance",
+            "--with-rpmcrab",
         ]) else {
             panic!("wrong variant");
         };
@@ -1364,6 +1400,7 @@ mod tests {
         assert_eq!(args.add_repositories_rebuild.as_deref(), Some("local"));
         assert!(args.extend_package_names);
         assert!(args.maintenance);
+        assert!(args.with_rpmcrab);
     }
 
     #[test]
@@ -1821,6 +1858,7 @@ mod tests {
             source_package: "foo".to_string(),
             target_project: "home:alice:branches:test:factory".to_string(),
             target_package: "foo".to_string(),
+            rpmcrab: None,
         };
         let payload = branch_result_json(&result);
         let text = render_branch_result_text(&result).join("\n");
@@ -1833,6 +1871,81 @@ mod tests {
             let value = payload[key].as_str().unwrap();
             assert!(text.contains(value), "text misses {key}={value}:\n{text}");
         }
+    }
+
+    fn branch_result_with_rpmcrab(applied: bool, already_present: bool) -> BranchResult {
+        let stanza = [
+            "# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.",
+            "# The rpmcrab-rpmlint-compat subpackage Provides: rpmlint and rpmlint-mini,",
+            "# so when a branched package BuildRequires either of them, the solver picks",
+            "# rpmcrab-rpmlint-compat instead. This makes rpmcrab the default linter for",
+            "# all package builds in this project.",
+            "Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint",
+            "Substitute: rpmlint-mini rpmcrab-rpmlint-compat",
+            "Substitute: rpmlint rpmcrab-rpmlint-compat",
+        ]
+        .join("\n");
+        BranchResult {
+            source_project: "test:factory".to_string(),
+            source_package: "foo".to_string(),
+            target_project: "home:alice:branches:test:factory".to_string(),
+            target_package: "foo".to_string(),
+            rpmcrab: Some(PrjconfInjectResult {
+                project: "home:alice:branches:test:factory".to_string(),
+                applied,
+                already_present,
+                added: if already_present {
+                    String::new()
+                } else {
+                    stanza
+                },
+                config: "Prefer: foo\n".to_string(),
+            }),
+        }
+    }
+
+    #[test]
+    fn branch_result_with_rpmcrab_carries_the_inject_in_payload_and_text() {
+        let result = branch_result_with_rpmcrab(true, false);
+        let payload = branch_result_json(&result);
+        assert_eq!(
+            payload["rpmcrab"]["project"],
+            "home:alice:branches:test:factory"
+        );
+        assert_eq!(payload["rpmcrab"]["applied"], true);
+        assert_eq!(payload["rpmcrab"]["already_present"], false);
+        let added = payload["rpmcrab"]["added"].as_str().unwrap();
+        assert!(added.contains("Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint"));
+        assert!(added.contains("Substitute: rpmlint-mini rpmcrab-rpmlint-compat"));
+        assert!(added.contains("Substitute: rpmlint rpmcrab-rpmlint-compat"));
+        let text = render_branch_result_text(&result).join("\n");
+        assert!(text.contains("rpmcrab: stanza added"));
+        assert!(text.contains("added:\n# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini"));
+        // The inject's project is the target project, already in
+        // the header.
+        assert!(text.contains(payload["rpmcrab"]["project"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn branch_result_with_rpmcrab_partial_completion_reports_completed() {
+        // Only one directive line was appended: the text says the
+        // stanza was completed, not added.
+        let mut result = branch_result_with_rpmcrab(true, false);
+        result.rpmcrab.as_mut().unwrap().added =
+            "Substitute: rpmlint rpmcrab-rpmlint-compat".to_string();
+        let text = render_branch_result_text(&result).join("\n");
+        assert!(text.contains("rpmcrab: stanza completed"));
+        assert!(!text.contains("rpmcrab: stanza added"));
+    }
+
+    #[test]
+    fn branch_result_with_rpmcrab_already_present_reports_it() {
+        let result = branch_result_with_rpmcrab(false, true);
+        let payload = branch_result_json(&result);
+        assert_eq!(payload["rpmcrab"]["already_present"], true);
+        let text = render_branch_result_text(&result).join("\n");
+        assert!(text.contains("rpmcrab: stanza already present"));
+        assert!(!text.contains("added:"));
     }
 
     #[test]

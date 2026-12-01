@@ -1,4 +1,5 @@
 use super::find_element_tag;
+use super::prjconf::PrjconfInjectResult;
 use super::tag_attr;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
@@ -810,7 +811,9 @@ pub struct PackageDiff {
 /// behaviour rather than the wire spelling: `no_devel_project` is the
 /// server's `ignoredevel`, `new_package` is `missingok` when the source
 /// does not exist yet and `newinstance` when it already does (the source
-/// is read first, see [`ObsClient::branch_package`]).
+/// is read first, see [`ObsClient::branch_package`]). `with_rpmcrab`
+/// is the exception: it is client-side only and has no server
+/// parameter.
 #[derive(Debug, Clone, Default)]
 pub struct BranchOptions {
     /// The branch project. None means the server default — usually
@@ -857,6 +860,11 @@ pub struct BranchOptions {
     pub extend_package_names: bool,
     /// Branch as a maintenance incident. The server's `maintenance`.
     pub maintenance: bool,
+    /// Inject the rpmcrab stanza into the branch project's prjconf
+    /// after branching, so rpmcrab is the default linter for every
+    /// package build in it. Client-side only: no server parameter.
+    /// When the stanza is already there, nothing is written.
+    pub with_rpmcrab: bool,
 }
 
 /// Where a branch landed: the source package and the branch package
@@ -872,6 +880,10 @@ pub struct BranchResult {
     pub target_project: String,
     /// The branch package name.
     pub target_package: String,
+    /// The rpmcrab inject into the branch project's prjconf, when
+    /// the branch was asked for it (`BranchOptions::with_rpmcrab`).
+    /// None otherwise.
+    pub rpmcrab: Option<PrjconfInjectResult>,
 }
 
 /// The result of [`ObsClient::copy_package_to_instance`]: the target
