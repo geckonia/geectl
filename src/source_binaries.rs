@@ -924,11 +924,15 @@ fn leb(b: &[u8], i: usize) -> (Option<u64>, usize) {
     if i >= b.len() {
         return (None, i);
     }
-    let mut n: u64 = 0;
+    // a u64 LEB128 is at most 10 bytes, and the 10th byte may
+    // only hold one bit: accumulate wider and refuse a value
+    // that does not fit, as Python's unbounded integer does
+    // when its size check then rejects it
+    let mut n: u128 = 0;
     for (k, &byte) in b[i..(i + 10).min(b.len())].iter().enumerate() {
-        n |= ((byte & 0x7F) as u64) << (7 * k);
+        n |= ((byte & 0x7F) as u128) << (7 * k);
         if byte < 0x80 {
-            return (Some(n), i + k + 1);
+            return (u64::try_from(n).ok(), i + k + 1);
         }
     }
     (None, i)
@@ -2017,18 +2021,20 @@ impl Scan {
                     );
                     if is_reg {
                         // a member whose data runs past the archive
-                        // is judged on what is there, then the
-                        // archive is unread
-                        let have = if data_start >= bytes.len() {
-                            &[][..]
-                        } else {
-                            &bytes[data_start..data_end.min(bytes.len())]
-                        };
-                        let member_path = format!("{path}{sep}{name}");
-                        self.item(member_path, have, depth, size, tools);
+                        // is unread, and judged by no one: tarfile
+                        // raises while fetching it, so no hit is
+                        // recorded for the bytes that are there
                         if data_end > bytes.len() {
                             return Err("unexpected end of data".to_string());
                         }
+                        let member_path = format!("{path}{sep}{name}");
+                        self.item(
+                            member_path,
+                            &bytes[data_start..data_end],
+                            depth,
+                            size,
+                            tools,
+                        );
                     } else if !builtin {
                         // an unknown type: its data blocks are skipped
                         if data_end > bytes.len() {
@@ -2237,6 +2243,10 @@ fn parse_pax(data: &[u8], strict: bool) -> Result<Option<Pax>, String> {
         }
         let kv = &data[end + 1..record_end];
         if let Some(eq) = kv.iter().position(|c| *c == b'=') {
+            // an empty keyword is not a record at all
+            if eq == 0 {
+                return bad(strict);
+            }
             let (keyword, value) = (&kv[..eq], &kv[eq + 1..]);
             if keyword == b"path" {
                 pax.path = Some(String::from_utf8_lossy(value).into_owned());
@@ -2592,7 +2602,13 @@ impl<'a> CpioIter<'a> {
 /// One zip central-directory entry.
 #[derive(Debug, Clone)]
 struct ZipEntry {
+    /// The member's name as the scan reports it: the Unicode
+    /// Path extra field (0x7075) replaces it when it applies.
     name: String,
+    /// The name as the central directory holds it: the local
+    /// header comparison and the overlap error use this one,
+    /// as zipfile's `orig_filename` does.
+    orig_name: String,
     method: u16,
     flags: u16,
     crc: u32,
@@ -2676,10 +2692,12 @@ fn cd_extra(
     comp_size: u64,
     size: u64,
     offset: u64,
-) -> Result<(u64, u64, u64), String> {
+    filename_crc: u32,
+) -> Result<(u64, u64, u64, Option<String>), String> {
     let mut comp_size = comp_size;
     let mut size = size;
     let mut offset = offset;
+    let mut unicode_name: Option<String> = None;
     let mut p = 0usize;
     while p + 4 <= extra.len() {
         let tag = u16le(extra, p).unwrap_or(0);
@@ -2710,10 +2728,37 @@ fn cd_extra(
                 }
                 offset = u64le(extra, q).unwrap_or(0);
             }
+        } else if tag == 0x7075 {
+            // Unicode Path Extra Field: version 1 and the
+            // directory name's CRC replace the member's name
+            let field = &extra[p + 4..p + 4 + len];
+            if field.len() < 5 {
+                return Err("Corrupt unicode path extra field (0x7075)".to_string());
+            }
+            let version = field[0];
+            let name_crc = u32::from_le_bytes([field[1], field[2], field[3], field[4]]);
+            if version == 1 && name_crc == filename_crc {
+                match std::str::from_utf8(&field[5..]) {
+                    Ok(decoded) => {
+                        if !decoded.is_empty() {
+                            // zipfile terminates the name at the
+                            // first NUL byte and keeps the rest
+                            unicode_name =
+                                Some(decoded.split('\0').next().unwrap_or("").to_string());
+                        }
+                    }
+                    Err(_) => {
+                        return Err(
+                            "Corrupt unicode path extra field (0x7075): invalid utf-8 bytes"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
         p += 4 + len;
     }
-    Ok((comp_size, size, offset))
+    Ok((comp_size, size, offset, unicode_name))
 }
 
 /// A byte slice as Python's repr of it: b'...' with the
@@ -2810,17 +2855,19 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         let name_end = name_start.saturating_add(name_len).min(cd.len());
         let extra_start = name_end;
         let extra_end = extra_start.saturating_add(extra_len).min(cd.len());
-        let name =
-            String::from_utf8_lossy(cd.get(name_start..name_end).unwrap_or(&[])).into_owned();
-        let (comp_size, size, offset) = cd_extra(
+        let name_bytes = cd.get(name_start..name_end).unwrap_or(&[]);
+        let orig_name = String::from_utf8_lossy(name_bytes).into_owned();
+        let (comp_size, size, offset, unicode_name) = cd_extra(
             cd.get(extra_start..extra_end).unwrap_or(&[]),
             comp_size,
             size,
             offset,
+            crc32(name_bytes),
         )?;
         let offset = (offset as i64).saturating_add(concat).max(0) as u64;
         entries.push(ZipEntry {
-            name,
+            name: unicode_name.unwrap_or_else(|| orig_name.clone()),
+            orig_name,
             method,
             flags,
             crc,
@@ -2879,11 +2926,12 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
     if entry.flags & 0x20 != 0 || entry.flags & 0x40 != 0 {
         return Err(ZipMemberError::UnsupportedMethod);
     }
-    // the local header's name must be the directory's
-    if String::from_utf8_lossy(local_name) != entry.name {
+    // the local header's name must be the directory's, as
+    // zipfile compares it against `orig_filename`
+    if String::from_utf8_lossy(local_name) != entry.orig_name {
         return Err(ZipMemberError::Bad(format!(
             "File name in directory '{}' and header {} differ.",
-            entry.name,
+            entry.orig_name,
             bytes_repr(local_name)
         )));
     }
@@ -2891,7 +2939,7 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, ZipMemberE
     if data_start as u64 + entry.comp_size > entry.end_offset {
         return Err(ZipMemberError::Bad(format!(
             "Overlapped entries: '{}' (possible zip bomb)",
-            entry.name
+            entry.orig_name
         )));
     }
     if entry.flags & 1 != 0 {
@@ -6574,5 +6622,176 @@ mod tests {
             .as_deref(),
             Some("build never invokes")
         );
+    }
+
+    /// A tar header for a member of `size` bytes, with no data
+    /// after it.
+    fn tar_header_only(name: &str, size: usize) -> Vec<u8> {
+        let mut hdr = vec![0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(format!("{:011o}\0", size).as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|c| *c as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+        hdr
+    }
+
+    /// A wasm file whose second section's size is a 10-byte
+    /// LEB128 ending in `last`: 0x02 is 2**64 (too big),
+    /// 0x01 is 2**63 (fits).
+    fn wasm_leb10(last: u8) -> Vec<u8> {
+        let mut v = b"\0asm\x01\0\0\0".to_vec();
+        let custom = b"\x07linking";
+        v.push(0);
+        v.push(custom.len() as u8);
+        v.extend_from_slice(custom);
+        v.push(0x0c);
+        v.extend_from_slice(&[0x80; 9]);
+        v.push(last);
+        let imp = b"\x01\x03env\x0f__linear_memory\x02\x00\x01";
+        v.push(2);
+        v.push(imp.len() as u8);
+        v.extend_from_slice(imp);
+        v
+    }
+
+    #[test]
+    fn pax_empty_keyword_is_an_invalid_header() {
+        let work = Work::new();
+        let d = work.pkg("paxkw");
+        let elf = elf_with_text(b"hello");
+        // a framing-valid record with an empty keyword, first
+        work.write(&d, "v.tar", &tar_pax(b'x', &[("", "v")], "elf.o", &elf));
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN v.tar: cannot read the tar archive: invalid header"
+        ));
+        // mid-archive the same record ends the archive cleanly,
+        // so the member after it is never scanned
+        let d = work.pkg("paxkwmid");
+        let mut v = tar_bytes(&[("readme.txt", b"hello\n")]);
+        v.truncate(v.len() - 1024);
+        v.extend_from_slice(&tar_pax(b'x', &[("", "v")], "elf.o", &elf));
+        work.write(&d, "v.tar", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Ok);
+        assert!(!has(&lines, "elf.o"));
+    }
+
+    #[test]
+    fn zip_unicode_path_extra_is_validated() {
+        let work = Work::new();
+        let d = work.pkg("zip7075short");
+        // a 0x7075 field with only 3 bytes of data
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra.extend_from_slice(&3u16.to_le_bytes());
+        extra.extend_from_slice(&[1, 2, 3]);
+        work.write(
+            &d,
+            "z.zip",
+            &zip_cd_extra("a.o", &elf_with_text(b"hello"), &extra),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip: cannot read the zip archive: Corrupt unicode path extra field (0x7075)"
+        ));
+        let d = work.pkg("zip7075utf8");
+        // version 1, the CRC of the directory name, invalid UTF-8
+        let mut data = Vec::new();
+        data.push(1);
+        data.extend_from_slice(&crc32(b"a.o").to_le_bytes());
+        data.extend_from_slice(&[0xff, 0xfe]);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        extra.extend_from_slice(&data);
+        work.write(
+            &d,
+            "z.zip",
+            &zip_cd_extra("a.o", &elf_with_text(b"hello"), &extra),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(has(
+            &lines,
+            "UNKNOWN z.zip: cannot read the zip archive: Corrupt unicode path extra field (0x7075): invalid utf-8 bytes"
+        ));
+        // a valid one renames the member to the Unicode name
+        let d = work.pkg("zip7075ok");
+        let mut data = Vec::new();
+        data.push(1);
+        data.extend_from_slice(&crc32(b"a.o").to_le_bytes());
+        data.extend_from_slice(b"b.o");
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        extra.extend_from_slice(&data);
+        work.write(
+            &d,
+            "z.zip",
+            &zip_cd_extra("a.o", &elf_with_text(b"hello"), &extra),
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT z.zip:b.o: ELF"));
+    }
+
+    #[test]
+    fn wasm_leb128_overflow_is_not_a_platform() {
+        let work = Work::new();
+        // the section size is 2**64: no platform, so the
+        // other-platform exception does not hold
+        let d = work.pkg("wasmleb");
+        work.write(&d, "x.wasm", &wasm_leb10(0x02));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: x.wasm -- other-platform: wasm objects the Linux build never uses",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT x.wasm: wasm"));
+        // 2**63 fits in a u64 but still cannot fit in the file:
+        // no platform either, and no panic on either path
+        let d = work.pkg("wasmlebok");
+        work.write(&d, "x.wasm", &wasm_leb10(0x01));
+        work.except(
+            &d,
+            "# Source-Binary-Exception: x.wasm -- other-platform: wasm objects the Linux build never uses",
+        );
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Red);
+        assert!(has(&lines, "HIT x.wasm: wasm"));
+    }
+
+    #[test]
+    fn tar_truncated_member_is_unread_not_a_hit() {
+        let work = Work::new();
+        let d = work.pkg("tartrunc");
+        // the header declares 512 bytes of ELF; only 100 follow
+        let elf = elf_with_text(b"hello");
+        let mut data = elf[..24].to_vec();
+        data.resize(100, 0);
+        let mut v = tar_header_only("a.o", 512);
+        v.extend_from_slice(&data);
+        work.write(&d, "v.tar", &v);
+        let (outcome, lines) = check(&d, None, &ExternalTools::none(), false);
+        assert_eq!(outcome.verdict, Verdict::Unknown);
+        assert!(!has(&lines, "HIT"));
+        assert!(has(
+            &lines,
+            "UNKNOWN v.tar: cannot read the tar archive: unexpected end of data"
+        ));
     }
 }
