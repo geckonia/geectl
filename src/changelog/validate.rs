@@ -1258,12 +1258,11 @@ fn check_bare_update(
         return;
     }
     let bullets = entry.bullets();
-    let update = |text: &str| {
-        let lower = text.to_lowercase();
-        lower.starts_with("- update to") || lower.starts_with("- updated to")
-    };
-    let has_update = bullets.iter().any(|(_, text, _)| update(text));
-    if !has_update {
+    let update_lines: Vec<&(usize, String, usize)> = bullets
+        .iter()
+        .filter(|(_, text, _)| update_line(text).is_some())
+        .collect();
+    if update_lines.is_empty() {
         return;
     }
     // The version moved (target) or the entry is an update line at
@@ -1281,7 +1280,10 @@ fn check_bare_update(
     let other: Vec<&(usize, String, usize)> = bullets
         .iter()
         .filter(|(_, text, _)| {
-            !update(text) && !is_mechanical_bullet(text) && !is_url_only_line(text)
+            update_line(text).is_none()
+                && !is_mechanical_bullet(text)
+                && !is_url_only_line(text)
+                && !is_degenerate_bullet(text)
         })
         .collect();
     let states_no_change = entry.body_nonblank().iter().any(|(_, line)| {
@@ -1292,14 +1294,30 @@ fn check_bare_update(
     if other.is_empty() && !states_no_change {
         // NEWS only changes the message, never whether the rule
         // fires: with a section the author has material to distill,
-        // without one the entry still needs its own summary.
-        let message = match options.news_section {
-            Some(section) if !section.trim().is_empty() => {
-                "bare 'Update to <version>' with no summary of the upstream changes — upstream news exists for the new version; add substantive bullets, or state '* No user-visible changes'"
+        // without one the entry still needs its own summary. A
+        // version-named update line keeps the version message; a
+        // bare `Update ...` line without one gets the generic one.
+        let names_version = update_lines.iter().any(|(_, text, _)| {
+            update_line(text).is_some_and(|rest| {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                let first = first
+                    .strip_prefix('v')
+                    .or_else(|| first.strip_prefix('V'))
+                    .unwrap_or(first);
+                first.chars().next().is_some_and(|c| c.is_ascii_digit())
+            })
+        });
+        let message = if names_version {
+            match options.news_section {
+                Some(section) if !section.trim().is_empty() => {
+                    "bare 'Update to <version>' with no summary of the upstream changes — upstream news exists for the new version; add substantive bullets, or state '* No user-visible changes'"
+                }
+                _ => {
+                    "bare 'Update to <version>' with no summary of the changes — add substantive bullets, or state '* No user-visible changes'"
+                }
             }
-            _ => {
-                "bare 'Update to <version>' with no summary of the changes — add substantive bullets, or state '* No user-visible changes'"
-            }
+        } else {
+            "bare update line with no summary of the changes — add substantive bullets, or state '* No user-visible changes'"
         };
         report.findings.push(Finding {
             rule: Rule::V9,
@@ -1312,6 +1330,77 @@ fn check_bare_update(
             message: message.to_string(),
         });
     }
+}
+
+/// The update phrasing of a bullet line, if it is one: the text
+/// after the update prefix. The prefix is one of `update to`,
+/// `updated to`, `upgrade to`, `upgraded to`, `bump to`,
+/// `bumped to`, or bare `update`, after an optional bullet marker
+/// (`- `, `* `, `+ `, or a numbered `N. ` / `N) `). A bare
+/// `Update 2.0` (no "to"), `Upgrade to 2.0`, `Bump to 2.0`, and an
+/// unbulleted `Update to 2.0` line are update lines too —
+/// `bullets()` already yields an unbulleted top-level line as a
+/// bullet of its own, so the marker is optional here. The prefix
+/// must be a word: `updates the docs` is not an update line, and
+/// neither is `update the docs` — a bare `update` only names an
+/// update when the next token looks like a version. The
+/// longer prefixes run first, so `update to 2.0` reports the
+/// remainder `2.0`, not `to 2.0`.
+fn update_line(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    rest = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+        .unwrap_or(rest);
+    rest = strip_numbered_marker(rest).unwrap_or(rest);
+    let lower = rest.to_lowercase();
+    for prefix in [
+        "updated to",
+        "update to",
+        "upgraded to",
+        "upgrade to",
+        "bumped to",
+        "bump to",
+    ] {
+        if let Some(after) = lower.strip_prefix(prefix) {
+            if after.is_empty() || after.starts_with(' ') {
+                return Some(rest[prefix.len()..].trim_start());
+            }
+        }
+    }
+    // A bare `update` only names an update when the next token
+    // looks like a version (`Update 2.0`); `Update the docs` is a
+    // plain bullet, not an update line.
+    if let Some(after) = lower.strip_prefix("update") {
+        if after.is_empty() || after.starts_with(' ') {
+            let rest = rest["update".len()..].trim_start();
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if is_version_like(first) {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+/// A bullet that carries no text: a bare marker (`- ` alone) or a
+/// bare numbered marker (`1. ` alone). It is not substantive detail
+/// for V9, and it does not stop a URL-only body from reading as
+/// one — a body of URLs plus one empty bullet is still only URLs.
+fn is_degenerate_bullet(text: &str) -> bool {
+    // Only the leading whitespace goes: the trailing space of a
+    // numbered marker (`1. `) is part of the marker, and trimming
+    // it first would leave `1.` unstrippable.
+    let rest = text.trim_start();
+    let rest = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+        .or_else(|| (rest.trim() == "-" || rest.trim() == "*" || rest.trim() == "+").then_some(""))
+        .unwrap_or(rest);
+    let rest = strip_numbered_marker(rest).unwrap_or(rest);
+    rest.trim().is_empty()
 }
 
 /// V9: an entry whose body is only URLs carries no human-readable
@@ -1328,6 +1417,13 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
     if lines.iter().any(|(_, line)| is_unfilled_slot(line)) {
         return;
     }
+    // A degenerate empty bullet carries no text: it neither counts
+    // as human-readable nor as a URL, so a body of URLs plus one
+    // empty bullet is still only URLs.
+    let lines: Vec<(usize, &str)> = lines
+        .into_iter()
+        .filter(|(_, line)| !is_degenerate_bullet(line))
+        .collect();
     if lines.is_empty() || !lines.iter().all(|(_, line)| is_url_only_line(line)) {
         return;
     }
@@ -1343,7 +1439,7 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
 /// A body line that holds nothing but URLs: one or more `http://`
 /// or `https://` links with no other text on the line. An optional
 /// bullet marker — `-`, `*`, `+`, or a numbered `N. ` / `N) ` — is
-/// stripped, as is one layer of angle brackets or parentheses
+/// stripped, as is one layer each of angle brackets and parentheses
 /// around the links. Schemes are case-insensitive (RFC 3986); a
 /// bare domain without a scheme is not a URL.
 fn is_url_only_line(line: &str) -> bool {
@@ -1366,15 +1462,19 @@ fn is_url_only_line(line: &str) -> bool {
     !rest.is_empty() && rest.split_whitespace().all(is_url_token)
 }
 
-/// A numbered-list marker: leading digits plus `. ` or `) `.
+/// A numbered-list marker: leading digits plus `. ` or `) ` — or
+/// a bare `.` / `)` at the end of the line. The load normalization
+/// trims trailing whitespace, so an empty numbered bullet arrives
+/// as `1.`, not `1. `, and the marker still has to strip.
 fn strip_numbered_marker(line: &str) -> Option<&str> {
     let end = line.find(|c: char| !c.is_ascii_digit())?;
     if end == 0 {
         return None;
     }
-    line[end..]
-        .strip_prefix(". ")
-        .or_else(|| line[end..].strip_prefix(") "))
+    let rest = &line[end..];
+    rest.strip_prefix(". ")
+        .or_else(|| rest.strip_prefix(") "))
+        .or_else(|| (rest == "." || rest == ")").then_some(""))
 }
 
 /// Strip one wrapper layer (`<…>` or `(…)`) when the inside holds
@@ -1389,8 +1489,8 @@ fn strip_one_wrapper(rest: &str, open: char, close: char) -> Option<&str> {
     }
 }
 
-/// One token that is nothing but a URL, with one layer of angle
-/// brackets or parentheses stripped. The scheme is matched
+/// One token that is nothing but a URL, with one layer each of angle
+/// brackets and parentheses stripped. The scheme is matched
 /// case-insensitively (RFC 3986) and must carry an address after
 /// it — a bare `https://` is not a URL.
 fn is_url_token(token: &str) -> bool {
@@ -3543,6 +3643,113 @@ mod tests {
                 report.findings
             );
         }
+    }
+
+    #[test]
+    fn v9_flags_bare_update_in_other_phrasings() {
+        // #726: `Update 2.0` (no "to"), `Upgrade to 2.0`,
+        // `Bump to 2.0`, and an unbulleted `Update to 2.0` line are
+        // update lines too — each fires the bare-update finding on
+        // its own. A version-named line keeps the version message.
+        // A bare `Update ...` line without a version-like token
+        // (`Update the docs`) is not an update line at all.
+        for body in [
+            "- Update 2.0",
+            "- Upgrade to 2.0",
+            "- Bump to 2.0",
+            "Update to 2.0",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report.findings.iter().any(|f| f.rule == Rule::V9),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update 2.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")),
+            "findings: {:?}",
+            report.findings
+        );
+        // `Update the docs` is not an update line: a bare `update`
+        // needs a version-like first token, so it fires no V9
+        // finding on its own. `updates the docs` is not one either,
+        // and a substantive bullet alongside the update line clears V9.
+        for body in [
+            "- Update the docs",
+            "- Updates the docs",
+            "- Update to 2.0\n- Fix a crash",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                !report.findings.iter().any(|f| f.rule == Rule::V9),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn v9_url_only_body_pins_wrapped_pairs_and_ignores_empty_bullets() {
+        // #726: two wrapped URLs side by side on one line, one
+        // layer each of angle brackets and parentheses, and a body
+        // of URLs plus a degenerate empty bullet line, are still
+        // only URLs.
+        for body in [
+            "- (https://example.com/a) (https://example.com/b)",
+            "- <https://example.com/a> <https://example.com/b>",
+            "- https://example.com/a\n- ",
+            "- https://example.com/a\n1. ",
+            "- https://example.com/a\n1.",
+            "- <(https://example.com/a)>",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // A body of only a degenerate bullet is not a URL-only body.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &changes_file("- ", "- Initial package")),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]

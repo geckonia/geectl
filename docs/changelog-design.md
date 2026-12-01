@@ -56,7 +56,10 @@ skipped. Any other fetch failure is a hard error.
   or license operation counts as non-substantive. When a NEWS section
   was found, the finding names it as the material to distill; without
   one, the finding asks for a summary anyway. A leftover `TODO`
-  slot is also a V9 finding.
+  slot is also a V9 finding. The update line is any recognised
+  update phrasing (`Update to`, `Update`, `Upgrade to`, `Bump to`,
+  bulleted or not); a body of only URLs is also a finding, and a
+  degenerate empty bullet line stops neither check.
 - V10 — the license tokens in the newest entry match the spec
   `License:` (normalised: `GPLv3` → `GPL-3.0`, `-only`/`-or-later`
   stripped; a token must carry a letter and a digit, or be a known
