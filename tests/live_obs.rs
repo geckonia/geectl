@@ -324,9 +324,10 @@ fn live_package() -> String {
 
 /// Create a uniquely-named source project plus the package in it.
 /// Returns the source project name. The project is deliberately NOT
-/// a `home:<user>` project: the accept-cleanup test asserts the
-/// server deletes it once it is empty, and the server keeps
-/// top-level `home:<user>` projects (see `SourceUpdate::Cleanup`).
+/// a `home:<user>` project: the live tests exercise the non-home
+/// filing path, where cleanup is refused and the request keeps the
+/// source (see `SrPayload::without_cleanup`). The instance is
+/// destroyed after the run, so the leftover branches never pile up.
 ///
 /// The package creation goes through the library, which retries a
 /// not-found for a bounded 30 s: the server's API and backend are
@@ -395,8 +396,10 @@ fn setup_branch(client: &ObsClient<'_>) -> (String, String, String) {
 }
 
 /// A submit-request payload for the live tests: source branch to
-/// target, with the default cleanup (`opt_sourceupdate="cleanup"`),
-/// so the accept test exercises the server-side branch deletion.
+/// target, without cleanup (`opt_sourceupdate="update"`). The live
+/// sources are not `home:<user>` projects, so cleanup is refused
+/// at filing (see `SrPayload::check_cleanup_scope`); the source
+/// survives the request and the instance is destroyed after the run.
 fn live_payload(
     source_project: &str,
     package: &str,
@@ -415,6 +418,7 @@ fn live_payload(
         &[],
     )
     .expect("live SR payload")
+    .without_cleanup()
 }
 
 /// The submit action of a filed request: its source project and
@@ -580,11 +584,10 @@ fn public_path_exists(base: &str, path: &str) -> bool {
     }
 }
 
-/// Poll until the public path is gone, for up to a minute: the accept
-/// cleanup deletes the source package — and the empty source project
-/// — but the deletion runs through the backend, so the test must not
-/// assert the instant the accept returns. Panics naming what is
-/// still there when the deadline passes.
+/// Poll until the public path is gone, for up to a minute: a deletion
+/// runs through the backend, so the test must not assert the instant
+/// the delete returns. Panics naming what is still there when the
+/// deadline passes.
 fn wait_until_gone(base: &str, path: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
@@ -600,8 +603,8 @@ fn wait_until_gone(base: &str, path: &str) {
 }
 
 /// Poll until the public path exists, for up to a minute: the target
-/// package lands through the backend on accept, like the cleanup.
-/// Panics naming what is still missing when the deadline passes.
+/// package lands through the backend on accept. Panics naming what
+/// is still missing when the deadline passes.
 fn wait_until_present(base: &str, path: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
@@ -762,8 +765,8 @@ fn live_filed_request_shows_up_on_server() {
         .show_request(&id)
         .expect("read the filed request back from the server");
     // The filed request is open, from the branch, to the target, and
-    // carries the default cleanup: whatever the server holds must be
-    // what was filed.
+    // carries the update sourceupdate: whatever the server holds must
+    // be what was filed.
     assert_eq!(request.id.to_string(), id);
     assert_eq!(request.creator, "Admin");
     assert_eq!(request.state.name, RequestState::New);
@@ -777,7 +780,7 @@ fn live_filed_request_shows_up_on_server() {
     assert_eq!(src_package, package);
     assert_eq!(tgt_project, Some(target_project.as_str()));
     assert_eq!(tgt_package, Some(package.as_str()));
-    assert_eq!(sourceupdate, Some(SourceUpdate::Cleanup));
+    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
 }
 
 #[test]
@@ -956,7 +959,7 @@ fn live_file_supersedes_only_the_same_hop_open_sr() {
     // Decline both open requests. A declined request still blocks
     // the delete guard — the server's package-delete callbacks
     // touch declined requests too — so the plain delete is still
-    // refused, and the cleanup deletes force.
+    // refused, and the cleanup below deletes with force.
     client
         .decline_request(&id2, "declined by the geectl live test", &dry)
         .expect("decline the second request");
@@ -996,13 +999,14 @@ fn live_file_supersedes_only_the_same_hop_open_sr() {
     wait_until_gone(&base, &format!("{source_b}/{package}"));
 }
 
-/// Accept-time cleanup: a request filed with the default cleanup
-/// deletes its source branch when it lands. The accept goes through
+/// Accept lands the target package: a request filed without cleanup
+/// keeps its source branch, so the test deletes the branch itself
+/// once the target package has landed. The accept goes through
 /// the library, which retries transient failures for a bounded 60 s
 /// (the server's backend can still be registering the just-filed
 /// request), so the test proves the library path absorbs the race.
 #[test]
-fn live_accept_deletes_source_branch_on_server() {
+fn live_accept_lands_target_package_on_server() {
     let Some(base) = live_url() else {
         return;
     };
@@ -1018,8 +1022,8 @@ fn live_accept_deletes_source_branch_on_server() {
         .id;
     let filed = request_xml(&base, &id);
     assert!(
-        filed.contains("<sourceupdate>cleanup</sourceupdate>"),
-        "filed request {id} must carry the default cleanup; body: {filed}"
+        filed.contains("<sourceupdate>update</sourceupdate>"),
+        "filed request {id} must carry the update sourceupdate; body: {filed}"
     );
     client
         .accept_request(&id, "accepted by the geectl live test", false, &dry)
@@ -1030,15 +1034,24 @@ fn live_accept_deletes_source_branch_on_server() {
         Some("accepted"),
         "request {id} must be accepted; body: {accepted}"
     );
-    // The server deletes the source branch on accept: the package
-    // first, then the project, which was its last package. The
-    // source project is not a `home:<user>` project, so the cleanup
-    // takes it too (see `SourceUpdate::Cleanup`). Both deletions run
-    // through the backend, so both waits poll.
-    wait_until_gone(&base, &format!("{source_project}/{package}"));
-    wait_until_gone(&base, &source_project);
     // ...and the target package lands.
     wait_until_present(&base, &format!("{target_project}/{package}"));
+    // The request kept the source branch: delete it explicitly —
+    // package first, then the project, which was its last package.
+    // Both deletions run through the backend, so both waits poll.
+    client
+        .delete_package(
+            &source_project,
+            &package,
+            &DeletePackageOptions::default(),
+            &dry,
+        )
+        .expect("delete the source branch");
+    wait_until_gone(&base, &format!("{source_project}/{package}"));
+    client
+        .delete_project(&source_project, &DeleteProjectOptions::default(), &dry)
+        .expect("delete the source project");
+    wait_until_gone(&base, &source_project);
 }
 
 /// The content of a file in a package, read back from the server. The
@@ -2119,7 +2132,7 @@ fn live_show_request_reads_back_the_filed_request() {
     let (_, src_package, _, tgt_package, sourceupdate) = submit_action(&request);
     assert_eq!(src_package, package);
     assert_eq!(tgt_package, Some(package.as_str()));
-    assert_eq!(sourceupdate, Some(SourceUpdate::Cleanup));
+    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
     // The creation history entry is the filing itself.
     assert_eq!(request.history.len(), 1);
     assert_eq!(request.history[0].description, "Request created");
@@ -8566,9 +8579,10 @@ fn live_working_copy_submit_files_a_request() {
     let request = client
         .show_request(&id.to_string())
         .expect("read back the filed request");
-    let (source, _, target, _, _) = submit_action(&request);
+    let (source, _, target, _, sourceupdate) = submit_action(&request);
     assert_eq!(source, source_project);
     assert_eq!(target, Some(target_project.as_str()));
+    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
 }
 
 /// The same filing through the CLI binary, `--live`: checkout,
@@ -8632,6 +8646,7 @@ fn live_pull_request_submit_cli_files_a_request() {
             payload.description(),
             "--changes-entry",
             payload.changes_entry(),
+            "--without-cleanup",
         ])
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path())
@@ -8656,9 +8671,10 @@ fn live_pull_request_submit_cli_files_a_request() {
     let request = client
         .show_request(id)
         .expect("read back the filed request");
-    let (source, _, target, _, _) = submit_action(&request);
+    let (source, _, target, _, sourceupdate) = submit_action(&request);
     assert_eq!(source, source_project);
     assert_eq!(target, Some(target_project.as_str()));
+    assert_eq!(sourceupdate, Some(SourceUpdate::Update));
     // The filed request carries the payload's description, and the
     // debug channel carries the filing decision.
     assert_eq!(request.description.as_str(), payload.description());
