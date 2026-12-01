@@ -742,6 +742,19 @@ fn check_entry_format(
                     ),
                 });
             }
+            // Day form: the canonical header writes the day
+            // space-padded (`Jul  9`, as `generate` writes it); a
+            // zero-padded day (`Jul 09`) is a V11 finding on the
+            // newest entries only — old entries are never rewritten.
+            if header.day_zero_padded {
+                report.findings.push(Finding {
+                    rule: Rule::V11,
+                    file: changes_name.to_string(),
+                    line: entry.header_line,
+                    message: "header day is zero-padded — use the space-padded form ('Jul  9', not 'Jul 09') the generator writes"
+                        .to_string(),
+                });
+            }
         }
         // Body lines: bullets or continuations, no trailing
         // whitespace, wrapped at 67. Bullet levels are the `.changes`
@@ -3957,6 +3970,55 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::V11 && f.message.contains("ceiling")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v11_flags_a_zero_padded_day_in_the_newest_entry() {
+        // #729: the canonical header writes the day space-padded
+        // (`Jul  9`); a zero-padded day (`Jul 09`) is a V11
+        // finding on the newest entry, while a space-padded
+        // single-digit day passes. An old entry keeps its form —
+        // V11 lints the newest entries only.
+        let sep = "-".repeat(67);
+        let zero_padded = format!(
+            "{sep}\nMon Jun 01 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &zero_padded)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
+            "findings: {:?}",
+            report.findings
+        );
+        let space_padded = format!(
+            "{sep}\nMon Jun  1 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &space_padded)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
+            "findings: {:?}",
+            report.findings
+        );
+        let old_entry = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash\n\n{sep}\nThu May 07 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &old_entry)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
             "findings: {:?}",
             report.findings
         );
