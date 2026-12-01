@@ -466,7 +466,7 @@ pub fn run_pull_request(
             // its filters this way).
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, false, instance, |obs| {
                     show_with(&PullRequestClient::new(Some(obs), None), &reference)
                 }),
                 PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
@@ -490,7 +490,7 @@ pub fn run_pull_request(
                 }
             }
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, false, instance, |obs| {
                     diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
                 }),
                 PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
@@ -524,7 +524,7 @@ pub fn run_pull_request(
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comment =
                         client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
@@ -576,7 +576,7 @@ pub fn run_pull_request(
         PullRequestCommand::Comments { reference } => {
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, false, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comments = client.comments(&reference)?;
                     Ok((
@@ -598,7 +598,7 @@ pub fn run_pull_request(
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let cancelled = client.cancel_review_request(
                         &reference,
@@ -771,7 +771,7 @@ pub fn run_pull_request(
                 ("repo", &repo_values),
             ]);
             match query.backend {
-                Some(PullRequestBackend::Obs) => with_obs(debug, true, instance, |obs| {
+                Some(PullRequestBackend::Obs) => with_obs(debug, false, instance, |obs| {
                     search_with(
                         &PullRequestClient::new(Some(obs), None),
                         &query,
@@ -814,20 +814,25 @@ pub fn run_pull_request(
 /// for the URL from its instance alias — see
 /// `auth::resolve_for_call`), wiring the debug sink through. The
 /// client borrows the transport, so both live in this scope and
-/// the caller runs inside it. Credentials resolve the same in
-/// dry-run and live: a half-configured, conflicting, or malformed
-/// set fails fast here with a `ConfigError`, and absent
-/// credentials resolve to none — a dry-run plan prints without
-/// them. `live` stays on the builder only so the dry-run gate
-/// below can tell a plan from live work.
+/// the caller runs inside it. Credentials resolve through the
+/// shared absent-vs-misconfigured gate
+/// (`cli_arms::resolve_obs_for_plan`): a call that discards its
+/// credentials (`plan`) resolves none when nothing is configured
+/// for any scope at all, so a dry-run plan prints without them.
+/// A half-configured, conflicting, or malformed set fails fast
+/// here with a `ConfigError`, and a flagged instance with nothing
+/// configured fails closed. A filing passes `false`: it verifies
+/// the devel record for every target against the Factory package
+/// meta, so a dry-run plan needs credentials like a live filing
+/// does.
 fn with_obs<T>(
     debug: &Debug,
-    live: bool,
+    plan: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client_from(&http, debug, live, instance)?;
+    let client = obs_client_from(&http, debug, plan, instance)?;
     f(&client)
 }
 
@@ -835,17 +840,19 @@ fn with_obs<T>(
 /// URL and its environment credentials, resolved through the one
 /// mode-independent rule (see `auth::resolve_for_call`) and the
 /// shared absent-vs-misconfigured gate
-/// (`cli_arms::resolve_obs_for_plan`). Absent credentials resolve
-/// to none — a dry-run plan prints without them. Half-set or
-/// malformed still fails fast — only no credential configured
-/// anywhere resolves to none.
+/// (`cli_arms::resolve_obs_for_plan`). `plan` is the call site's
+/// predicate: true when the call discards its credentials and a
+/// dry-run plan prints without them, false when the call needs
+/// credentials like a live filing does. Half-set or malformed
+/// still fails fast — only no credential configured anywhere
+/// resolves to none.
 fn obs_client_from<'a>(
     http: &'a UreqClient,
     debug: &Debug,
-    live: bool,
+    plan: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
+    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(plan, instance)?;
     Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
 
@@ -984,7 +991,12 @@ fn submit(
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             let resolve_scm_head =
                 GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-            with_obs(debug, live, instance, |obs| {
+            // The filing path verifies the devel record for every
+            // target — Factory or devel — against the Factory package
+            // meta, so a dry-run plan needs credentials like a live
+            // filing does: the credential-less plan exception no longer
+            // applies to any filing.
+            with_obs(debug, false, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
                     .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
@@ -1218,7 +1230,7 @@ fn review_act_with(
     )?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let opinion = act(
                 &client,
@@ -1341,7 +1353,7 @@ fn merge_obs(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference = PullRequestRef::Obs(id);
-    with_obs(debug, live, instance, |obs| {
+    with_obs(debug, !live, instance, |obs| {
         let client = PullRequestClient::new(Some(obs), None).with_debug(debug.clone());
         let outcome = client.merge_with_forward(
             &reference,
@@ -1641,7 +1653,7 @@ fn level_act_with(
     let reference: PullRequestRef = reference.parse()?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let outcome = act(&client, &reference, &dry_run)?;
             Ok((

@@ -7394,13 +7394,21 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn submit_obs_dry_run_files_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>");
         let obs = obs_client(&http);
         let submitted = act_client(Some(&obs), None)
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(true))
             .unwrap();
         assert!(submitted.is_none());
-        assert!(http.get_calls().is_empty());
+        // The devel-target check read the Factory meta; nothing was
+        // filed: no open-request search and no POST.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                true
+            )]
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -7420,6 +7428,7 @@ please fix this</comment></comments>"#,
             "foo",
             "1.0",
         )
+        .with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>")
         .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -8635,6 +8644,10 @@ please fix this</comment></comments>"#,
         assert_eq!(payload.target_project(), "home:devel");
         assert_eq!(payload.target_package(), "foo");
         assert!(http.post_calls().is_empty());
+        // Only the checkout listing read ran: the Factory-record
+        // arm is skipped for a home target, which can never be a
+        // devel project — no Factory meta stub is registered, so
+        // a read would fail the test.
         assert_eq!(http.get_calls().len(), 1);
     }
 

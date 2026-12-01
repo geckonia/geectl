@@ -7545,14 +7545,15 @@ fn request_file_factory_target_dry_run_with_absent_instance_alias_fails_closed()
 }
 
 #[test]
-fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
-    // A filing to any other target makes no requests in dry-run, so
-    // it plans with none instead of failing on a credential it
-    // would throw away.
+fn request_file_non_factory_target_dry_run_with_absent_instance_alias_fails_closed() {
+    // A filing to a devel target verifies the recorded devel
+    // first, so it reads before it plans: with no credentials for
+    // the flagged alias the dry run fails closed naming the
+    // alias's variables.
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
     // A non-home source opts out of cleanup: the alias
-    // planning, not the source-update value, is what this test
+    // credentials, not the source-update value, are what this test
     // exercises.
     let out = geectl_isolated(&dir)
         .args([
@@ -7581,18 +7582,19 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
+    assert_eq!(out.status.code(), Some(9));
     assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
     );
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    // The plan names the filing, not just that a dry run happened.
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: file submit request for gsl to devel:languages:python"
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -10533,11 +10535,18 @@ fn stopped_rebase_checkout_with_stash(
 #[test]
 fn pull_request_submit_obs_dry_run_prints_plan() {
     let dir = TempDir::new();
-    let addr = serve_once(
-        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+    let addr = serve_routes(&[
+        (
+            "/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
         </directory>",
-    );
+        ),
+        (
+            "/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
+        ),
+    ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
@@ -10619,13 +10628,73 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
 }
 
 #[test]
-fn pull_request_submit_obs_title_and_body_file_the_description() {
+fn pull_request_submit_obs_dry_run_with_instance_and_no_credentials_fails_closed() {
+    // A filing verifies the devel record for every target against
+    // the Factory package meta, so a dry-run plan needs credentials
+    // like a live filing does: a flagged alias with nothing
+    // configured fails closed naming the alias's variables instead
+    // of planning, like `request file`.
     let dir = TempDir::new();
     let addr = serve_once(
         "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
-        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
         </directory>",
     );
+    write_instances_config(&dir, &format!("[instances]\nother = \"http://{addr}\"\n"));
+    let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args([
+            "--instance",
+            "other",
+            "pull-request",
+            "submit",
+            "--target-project",
+            "home:devel",
+            "--description",
+            "Update foo",
+            "--changes-entry",
+            "- Update to 1.1.",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env_remove("GEECTL_OBS_USERNAME_OTHER")
+        .env_remove("GEECTL_OBS_PASSWORD_OTHER")
+        .env_remove("GEECTL_OBS_APIKEY_OTHER")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_OTHER")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_OTHER")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must carry no plan on a closed failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_OTHER"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pull_request_submit_obs_title_and_body_file_the_description() {
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />
+        </directory>",
+        ),
+        (
+            "/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
+        ),
+    ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)
@@ -10670,11 +10739,18 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
 #[test]
 fn pull_request_submit_obs_text_dry_run_prints_plan() {
     let dir = TempDir::new();
-    let addr = serve_once(
-        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+    let addr = serve_routes(&[
+        (
+            "/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
         <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
         </directory>",
-    );
+        ),
+        (
+            "/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
+        ),
+    ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
         .current_dir(&checkout)

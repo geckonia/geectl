@@ -1451,7 +1451,12 @@ fn file_request(
     let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
     with_client(
         debug,
-        !live && file.target_project.as_deref() != Some(FACTORY_PROJECT),
+        // The filing path verifies the devel record for every
+        // target — Factory or devel — against the Factory package
+        // meta, so a dry-run plan needs credentials like a live
+        // filing does: the credential-less plan exception no longer
+        // applies to any filing.
+        false,
         instance,
         |client| {
             // The target resolves here, on the client: an omitted

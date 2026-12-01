@@ -114,9 +114,11 @@ credentials fails closed without them — a read, a live
 mutation, `try-change-state` (which reads the request first),
 `request accept`'s cleanup leg (which reads the request
 first), a filing (which verifies the target's recorded devel
-first — except a non-Factory dry-run without credentials,
-which plans with a note instead, and a home/branch source
-to a non-Factory target, which files without verification).
+first — except an unflagged non-Factory dry-run without credentials,
+which plans with a note instead (a flagged --instance with nothing configured fails closed), and a home/branch source
+to a non-Factory target, which files without verification —
+and, for a non-Factory target, the Factory record too, which
+must name the target as the package's devel).
 What needs credentials is a property of the
 operation, not of the mode: the public reads (see
 Credentials in `docs/architecture.md`) run credential-free,

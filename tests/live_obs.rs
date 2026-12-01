@@ -4813,9 +4813,37 @@ mod tests {
         // The filing path is wired end to end (payload → SrFiling →
         // dry-run) without a live server: dry-run files nothing and
         // returns None. The live path against the instance is the
-        // live tests above.
+        // live tests above. The devel-target check reads the Factory
+        // meta first, so a stub answers that one read, recording the
+        // target as the devel; credentials are configured for it.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok(mut stream) = listener.accept().map(|(s, _)| s) {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/xml\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
         let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
-        let client = ObsClient::with_base(&http, "http://127.0.0.1:3000").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            &format!("http://{addr}"),
+            Credentials::Basic {
+                username: "alice".to_string(),
+                password: "s3cr3t".to_string(),
+            },
+        )
+        .unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&client, &dry);
         let payload = SrPayload::new(
