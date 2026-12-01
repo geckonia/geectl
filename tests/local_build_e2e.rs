@@ -169,6 +169,125 @@ fn on_path(binary: &str) -> bool {
     })
 }
 
+/// Run `git` in `dir`, failing the test with the command's stderr
+/// when it exits non-zero.
+fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|err| panic!("cannot run git {}: {err}", args.join(" ")))
+}
+
+/// Run `git` in `dir`, failing the test unless it exits zero.
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = git_output(dir, args);
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Copy every entry of `src` into `dst`, recursing into
+/// subdirectories.
+fn copy_dir_contents(src: &Path, dst: &Path) {
+    for entry in fs::read_dir(src).expect("read fixture dir") {
+        let entry = entry.expect("read fixture entry");
+        let target = dst.join(entry.file_name());
+        let ty = entry.file_type().expect("fixture entry type");
+        if ty.is_dir() {
+            fs::create_dir_all(&target).expect("create staged subdir");
+            copy_dir_contents(&entry.path(), &target);
+        } else if ty.is_file() {
+            fs::copy(entry.path(), &target).expect("copy fixture file");
+        } else {
+            panic!("unexpected fixture entry type: {}", entry.path().display());
+        }
+    }
+}
+
+/// Stage the fixture as a git checkout: copy `tests/local_build_e2e`
+/// into a fresh temp dir and commit it there, so the staged source
+/// carries its own `.git`.
+///
+/// The engine's `copy_sources` takes the git branch whenever the
+/// source dir, its parent, or its grandparent holds `.git` — and
+/// then requires `git` on PATH in the container ("need git to check
+/// file status"). The build test used to point at the checked-in
+/// fixture dir directly, whose `.git` sits two parents up on the
+/// host — but only the source dir itself is bind-mounted into the
+/// container, so inside the container the parent and grandparent
+/// checks see the container's own empty parents and the git branch
+/// never runs: the build succeeds whether or not the container
+/// carries git, so a regression like #684 passes CI green. A staged
+/// checkout puts `.git` inside the mounted dir itself, so the git
+/// branch runs and the missing-git failure surfaces in CI.
+fn stage_fixture_as_git_checkout() -> TempDir {
+    assert!(
+        on_path("git"),
+        "git is not on PATH: staging the fixture as a checkout needs it"
+    );
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let staged = TempDir::new();
+    copy_dir_contents(&manifest_dir.join("tests/local_build_e2e"), staged.path());
+    run_git(
+        staged.path(),
+        &["-c", "init.defaultBranch=main", "init", "-q"],
+    );
+    run_git(staged.path(), &["add", "-A"]);
+    run_git(
+        staged.path(),
+        &[
+            "-c",
+            "user.name=geectl-e2e",
+            "-c",
+            "user.email=geectl-e2e@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "e2e fixture",
+        ],
+    );
+    staged
+}
+
+/// The staging itself, without podman or a live instance: the
+/// staged fixture is a real checkout whose files are tracked and
+/// whose log answers, so the e2e build's git branch has what it
+/// needs. Runs on every `cargo test`, marker or not.
+#[test]
+fn staged_fixture_is_a_git_checkout() {
+    let staged = stage_fixture_as_git_checkout();
+    assert!(
+        staged.path().join(".git").is_dir(),
+        "staged fixture carries no .git"
+    );
+    let tracked = git_output(staged.path(), &["ls-files"]);
+    assert!(
+        tracked.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&tracked.stderr)
+    );
+    let tracked = String::from_utf8_lossy(&tracked.stdout);
+    assert!(
+        tracked.lines().any(|line| line == "geectl-e2e-hello.spec"),
+        "the spec is not tracked in the staged checkout: {tracked}"
+    );
+    let log = git_output(staged.path(), &["log", "-n1", "--pretty=format:%ct", "."]);
+    assert!(
+        log.status.success(),
+        "git log failed: {}",
+        String::from_utf8_lossy(&log.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&log.stdout).trim().is_empty(),
+        "git log answers no timestamp for the staged checkout"
+    );
+}
+
 #[test]
 fn real_podman_build_of_fixture_package_succeeds() {
     if !enabled() {
@@ -203,7 +322,12 @@ fn real_podman_build_of_fixture_package_succeeds() {
         }
     );
     let cache = TempDir::new();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/local_build_e2e");
+    // The fixture is staged as a git checkout (see
+    // `stage_fixture_as_git_checkout`): the engine's copy_sources
+    // git branch only runs when `.git` is visible inside the
+    // container, and only the source dir itself is bind-mounted.
+    let staged = stage_fixture_as_git_checkout();
+    let source = staged.path().to_path_buf();
     let mut request = BuildRequest::new(source, "geectl:e2e", "standard", std::env::consts::ARCH);
     request.privileged = shape == Shape::Privileged;
     let record = LocalBuild::new(&client, cache.path().to_path_buf())
@@ -240,6 +364,17 @@ fn real_podman_build_of_fixture_package_succeeds() {
             rpm.display()
         );
     }
+    // The git branch ran: copy_sources sets the source mtime from
+    // `git log` only on that branch (the fixture carries no
+    // `_scmsync.obsinfo`, the only other source of the timestamp),
+    // so the log line proves the branch ran rather than the plain
+    // copy.
+    let log = fs::read_to_string(&record.log_path).expect("read the build log");
+    assert!(
+        log.contains("setting source mtime to"),
+        "the build log carries no source-mtime line: copy_sources did not take the git branch; log: {}",
+        record.log_path.display()
+    );
 }
 
 /// The checked-in OBS `_service` service chain runs for real:
