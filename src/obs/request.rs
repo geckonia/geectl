@@ -3292,10 +3292,12 @@ impl<'a> ObsClient<'a> {
     /// and does not block a re-file, so it is not in the state set —
     /// only genuinely open requests block a filing. Requires
     /// credentials; an unexpected response is an error, never an
-    /// empty list.
-    pub(crate) fn open_action_request_ids(
+    /// empty list. A creator filter narrows to requests created by
+    /// that user; None matches every creator.
+    pub(crate) fn open_action_request_ids_for_creator(
         &self,
         target: &ActionTarget<'_>,
+        creator: Option<&str>,
     ) -> Result<Vec<String>, GeectlError> {
         let states = "(state/@name='new' or state/@name='review')";
         let mut action_parts: Vec<String> = Vec::new();
@@ -3373,7 +3375,7 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_request_ids_for_action(&body, target.action_type, target.shape, None).ok_or_else(
+        parse_request_ids_for_action(&body, target.action_type, target.shape, creator).ok_or_else(
             || {
                 GeectlError::new(
                     ErrorKind::ServerError,
@@ -3384,6 +3386,15 @@ impl<'a> ObsClient<'a> {
                 )
             },
         )
+    }
+
+    /// The ids of the open requests (`new` or `review` state) whose
+    /// single action matches `target` exactly, from any creator.
+    pub(crate) fn open_action_request_ids(
+        &self,
+        target: &ActionTarget<'_>,
+    ) -> Result<Vec<String>, GeectlError> {
+        self.open_action_request_ids_for_creator(target, None)
     }
 
     /// File `payload` as a submit request: render it and POST it to
@@ -3972,7 +3983,7 @@ impl<'a> ObsClient<'a> {
                                     source: source.clone(),
                                     target: maintenance_project,
                                     release_project: target_project,
-                                    new_id: filed,
+                                    new_id: filed.map(|filed| filed.id),
                                 })
                             })()
                         }
@@ -4353,7 +4364,7 @@ impl<'a> ObsClient<'a> {
                             source,
                             target: maintenance_project,
                             release_project: target_project,
-                            new_id: filed,
+                            new_id: filed.map(|filed| filed.id),
                         })
                     }
                     None => {

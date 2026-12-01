@@ -1662,10 +1662,11 @@ mod tests {
     fn parse_request_ids_for_action_filters_release_project() {
         let body = "<collection matches=\"2\"><request id=\"1\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.6:Update\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
         // The server's incident identity includes the release project:
-        // only the same one blocks a filing that names one. A filing
-        // without a release project matches any stored value: the
-        // server stores the filing-time-resolved value even when the
-        // filed action named none.
+        // only the same one counts for a filing that names one. A
+        // filing without a release project matches only a stored
+        // action with no release project: request 1 carries another
+        // release project, so it is a different incident, not a
+        // duplicate to supersede.
         assert_eq!(
             parse_request_ids_for_action(
                 body,
@@ -1684,7 +1685,7 @@ mod tests {
                 None
             )
             .unwrap(),
-            vec!["1".to_string(), "2".to_string()]
+            vec!["2".to_string()]
         );
     }
 

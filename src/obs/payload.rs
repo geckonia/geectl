@@ -2194,6 +2194,18 @@ pub struct FiledRequest {
     pub freshness: FreshnessOutcome,
 }
 
+/// A filed maintenance incident request: the new id, and the open
+/// maintenance incident requests it superseded (empty when none
+/// were open). In dry-run the whole value is None — nothing was
+/// filed or superseded.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FiledMaintenanceIncident {
+    /// The new maintenance incident request id.
+    pub id: String,
+    /// The ids superseded with the new request, in supersede order.
+    pub superseded: Vec<String>,
+}
+
 /// Quote one word for a shell command: single-quote it, escaping
 /// an embedded single quote, so a value can never split into
 /// words or redirect.
@@ -2810,6 +2822,83 @@ impl<'a> SrFiling<'a> {
         ))
     }
 
+    /// Check the named request a maintenance refile supersedes names
+    /// the payload's target: it must be an open (`new` or `review`)
+    /// maintenance incident request whose incident actions all name
+    /// the payload's target project and one of its source packages.
+    /// Anything else — another target, another package, another action
+    /// type, a closed state — refuses the refile before anything is
+    /// filed, so a refile can never supersede a request aimed at
+    /// another incident with it. The source project may differ: a
+    /// refile from a re-branched source names the same target. The
+    /// release project cannot be checked here: the parsed action
+    /// carries none, so the target and source package are the check.
+    /// Live-only: the read runs after the dry-run branch, so a dry-run
+    /// plan lists the supersede without reading the old request.
+    fn validate_refile_maintenance_old_id(
+        &self,
+        payload: &MaintenanceIncidentPayload,
+        old_id: &str,
+    ) -> Result<(), GeectlError> {
+        let request = self.obs.show_request(old_id)?;
+        let open = matches!(request.state.name, RequestState::New | RequestState::Review);
+        let incident_actions = request.actions.iter().filter_map(|action| match action {
+            RequestAction::MaintenanceIncident {
+                source_package,
+                target_project,
+                ..
+            } => Some((source_package, target_project)),
+            _ => None,
+        });
+        let names_target = {
+            let mut any = false;
+            let mut all = true;
+            for (source_package, target_project) in incident_actions {
+                any = true;
+                let package_matches = source_package.as_deref().is_some_and(|package| {
+                    payload.source_packages.iter().any(|p| p == package)
+                });
+                if target_project != &payload.target_project || !package_matches {
+                    all = false;
+                }
+            }
+            any && all
+        };
+        if open && names_target {
+            return Ok(());
+        }
+        let actual = match request.actions.iter().find_map(|action| match action {
+            RequestAction::MaintenanceIncident {
+                source_project,
+                source_package,
+                target_project,
+                ..
+            } => Some((source_project, source_package, target_project)),
+            _ => None,
+        }) {
+            Some((source_project, source_package, target_project)) => {
+                match source_package {
+                    Some(source_package) => {
+                        format!("{source_project}/{source_package} to {target_project}")
+                    }
+                    None => format!("{source_project} to {target_project}"),
+                }
+            }
+            None => "no maintenance incident action".to_string(),
+        };
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot supersede maintenance incident request {old_id} with a filing from {}/{} to {}: request {old_id} is {} for {}",
+                payload.source_project,
+                payload.source_packages.join(", "),
+                payload.target_project,
+                request.state.name.as_str(),
+                actual,
+            ),
+        ))
+    }
+
     /// File `payload` and supersede the open submit requests for
     /// the payload's hop from the authenticated user, plus `extra`
     /// (the named request a refile supersedes), the named request
@@ -3018,7 +3107,7 @@ impl<'a> SrFiling<'a> {
         // file" for a filing the live check would refuse.
         self.check_new_factory_dependencies(payload)?;
         let id = self.obs.create_request(payload)?;
-        let superseded = self.supersede_all(&supersede, &id)?;
+        let superseded = self.supersede_all(&supersede, &id, "submit request")?;
         Ok(Some(FiledRequest {
             id,
             superseded,
@@ -3665,7 +3754,17 @@ impl<'a> SrFiling<'a> {
     /// new id, the id that failed, and every id still open (the
     /// failed one plus the ones not yet attempted), so the caller
     /// finishes the supersede manually.
-    fn supersede_all(&self, ids: &[String], new_id: &str) -> Result<Vec<String>, GeectlError> {
+    /// Supersede each of `ids` with `new_id`, in order; `kind` names
+    /// the request type in the failure message ("submit request",
+    /// "maintenance incident request"). A failure names the new id
+    /// and the ids still open, so the caller finishes the supersede
+    /// manually.
+    fn supersede_all(
+        &self,
+        ids: &[String],
+        new_id: &str,
+        kind: &str,
+    ) -> Result<Vec<String>, GeectlError> {
         let mut done = Vec::new();
         for (index, old_id) in ids.iter().enumerate() {
             match self.obs.supersede_request(old_id, new_id) {
@@ -3675,7 +3774,7 @@ impl<'a> SrFiling<'a> {
                     return Err(GeectlError::new(
                         err.kind(),
                         format!(
-                            "filed submit request {new_id} but could not supersede {old_id}: {}; submit requests {} are still open — supersede them manually with the new id",
+                            "filed {kind} {new_id} but could not supersede {old_id}: {}; {kind}s {} are still open — supersede them manually with the new id",
                             err.context,
                             remaining.join(", ")
                         ),
@@ -3687,15 +3786,18 @@ impl<'a> SrFiling<'a> {
     }
 
     /// File `payload` as a maintenance incident request. Returns the
-    /// new OBS request id in live mode, or None in dry-run (nothing
-    /// was filed). The payload is validated before either path is
-    /// taken. In live mode an open maintenance incident request
-    /// already targeting any of the payload's sources is refused
-    /// (dedup, one check per source package); a filing without a
-    /// release project is refused by any open incident for the same
-    /// source package and target, whatever release project it
-    /// resolved to — that over-blocks the narrow cases where the
-    /// link-derived release project differs. The filing pins
+    /// filed request in live mode, or None in dry-run (nothing was
+    /// filed). The payload is validated before either path is taken.
+    /// In live mode an open maintenance incident request already
+    /// targeting any of the payload's sources is superseded with the
+    /// new one, like osc — but only the authenticated user's own
+    /// (one check per source package); a filing without a release
+    /// project supersedes any open incident for the same source
+    /// package and target, whatever release project it resolved
+    /// to — that over-supersedes the narrow cases where the
+    /// link-derived release project differs. A foreign open incident
+    /// still refuses the filing, and with token credentials (no
+    /// username) any open incident refuses. The filing pins
     /// `source_rev` (`addrevision=1`), so the incident freezes the
     /// exact source it was filed against. The payload carries no
     /// sourceupdate by default; see
@@ -3704,7 +3806,7 @@ impl<'a> SrFiling<'a> {
     pub fn file_maintenance_incident(
         &self,
         payload: &MaintenanceIncidentPayload,
-    ) -> Result<Option<String>, GeectlError> {
+    ) -> Result<Option<FiledMaintenanceIncident>, GeectlError> {
         self.file_maintenance_incident_with_except(payload, None)
     }
 
@@ -3712,7 +3814,7 @@ impl<'a> SrFiling<'a> {
         &self,
         payload: &MaintenanceIncidentPayload,
         except: Option<u64>,
-    ) -> Result<Option<String>, GeectlError> {
+    ) -> Result<Option<FiledMaintenanceIncident>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
         payload.check_cleanup_scope()?;
@@ -3739,47 +3841,134 @@ impl<'a> SrFiling<'a> {
             self.dry_run.note(&payload.to_xml());
             self.dry_run
                 .note("--- end of would-be maintenance incident request ---");
+            self.dry_run.note(&format!(
+                "would: supersede the open maintenance incident request for {sources} to {} with the new request",
+                payload.target_project
+            ));
             return Ok(None);
         }
-        // Live: the dedup check is part of filing, one check per
-        // source package — an incident carries one action per source,
-        // and an open incident for any of them blocks the filing.
+        // Live: the named old request of a refile names this filing's
+        // target, like the submit refile guard — a mistyped --supersede
+        // refuses here, before anything is filed, never links unrelated
+        // incidents. Dry-run never reaches this: the plan lists the
+        // supersede without reading the old request.
+        if let Some(old) = except {
+            self.validate_refile_maintenance_old_id(payload, &old.to_string())?;
+        }
+        // Live: an open maintenance incident for the same identity
+        // is superseded, like osc (`check_existing_maintenance_requests`
+        // prompts to supersede; the shim files non-interactively, so
+        // it supersedes) — but only the authenticated user's own:
+        // superseding another user's request 403s and aborts the
+        // rest, so a foreign open incident still refuses the filing.
+        // With token credentials (no username) ownership cannot be
+        // checked, so any open incident refuses. One check per
+        // source package — an incident carries one action per source.
         // The match mirrors the server's incident identity
         // (`uniq_key`: target, source package, release project) — the
         // source project is not part of it, so an equivalent incident
-        // from another branch blocks too, and the server would not
-        // catch it (no cross-request duplicate check).
+        // from another branch supersedes or blocks too, and the server
+        // would not catch it (no cross-request duplicate check).
+        let mut to_supersede: Vec<String> = Vec::new();
         for package in &payload.source_packages {
-            self.check_no_open_action_request(
-                &ActionTarget {
-                    action_type: "maintenance_incident",
-                    source_project: None,
-                    source_package: Some(package),
-                    target_project: &payload.target_project,
-                    target_package: None,
-                    target_repository: None,
-                    shape: ActionShape::ReleaseProject(payload.target_releaseproject.as_deref()),
-                },
-                &format!("{} for {}", payload.target_project, package),
-                except,
-            )?;
+            let target = ActionTarget {
+                action_type: "maintenance_incident",
+                source_project: None,
+                source_package: Some(package),
+                target_project: &payload.target_project,
+                target_package: None,
+                target_repository: None,
+                shape: ActionShape::ReleaseProject(payload.target_releaseproject.as_deref()),
+            };
+            let what = format!("{} for {}", payload.target_project, package);
+            let open = self.obs.open_action_request_ids(&target)?;
+            let open: Vec<String> = open
+                .into_iter()
+                .filter(|id| match except {
+                    None => true,
+                    // An id that does not parse cannot be the exempted
+                    // one: it blocks, rather than being skipped on a
+                    // failed comparison.
+                    Some(n) => id.parse::<u64>() != Ok(n),
+                })
+                .collect();
+            if open.is_empty() {
+                self.debug.emit(&format!(
+                    "decision: no open maintenance_incident request targets {what}; filing"
+                ));
+                continue;
+            }
+            let Some(username) = self.obs.credentials.username() else {
+                self.debug.emit(&format!(
+                    "decision: open maintenance_incident request(s) {} already target {what}; refusing to file without a username to check ownership",
+                    open.join(", ")
+                ));
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "an open maintenance_incident request already targets {what} ({}); not filing a duplicate",
+                        open.join(", ")
+                    ),
+                ));
+            };
+            let own = self
+                .obs
+                .open_action_request_ids_for_creator(&target, Some(username))?;
+            let own: Vec<String> = own
+                .into_iter()
+                .filter(|id| match except {
+                    None => true,
+                    Some(n) => id.parse::<u64>() != Ok(n),
+                })
+                .collect();
+            let foreign: Vec<&String> = open.iter().filter(|id| !own.contains(id)).collect();
+            if !foreign.is_empty() {
+                let foreign = foreign
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<&str>>()
+                    .join(", ");
+                self.debug.emit(&format!(
+                    "decision: open maintenance_incident request(s) {foreign} already target {what}; refusing to file"
+                ));
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "an open maintenance_incident request already targets {what} ({foreign}); not filing a duplicate"
+                    ),
+                ));
+            }
+            self.debug.emit(&format!(
+                "decision: open maintenance_incident request(s) {} already target {what}; superseding with the new request",
+                own.join(", ")
+            ));
+            for id in own {
+                if !to_supersede.contains(&id) {
+                    to_supersede.push(id);
+                }
+            }
         }
         let xml = payload.to_xml();
         let id = self.obs.create_request_with_add_revision(&xml)?;
-        Ok(Some(id))
+        let superseded = self.supersede_all(&to_supersede, &id, "maintenance incident request")?;
+        Ok(Some(FiledMaintenanceIncident { id, superseded }))
     }
 
     /// File `payload` as a new maintenance incident request and
     /// supersede `old_id` with it: the full refile flow, same order
     /// guarantee as [`SrFiling::refile`] — file first, supersede
     /// second, so `superseded_by` always names a request that
-    /// exists. Returns the new request id in live mode, or None in
+    /// exists. The named old request must name the payload's target
+    /// (see [`SrFiling::validate_refile_maintenance_old_id`]); a
+    /// mistyped id refuses before anything is filed. Returns the filed
+    /// request in live mode, with the superseded ids — the
+    /// auto-superseded ones first, then the old id — or None in
     /// dry-run (nothing was filed or superseded).
     pub fn refile_maintenance_incident(
         &self,
         payload: &MaintenanceIncidentPayload,
         old_id: &str,
-    ) -> Result<Option<String>, GeectlError> {
+    ) -> Result<Option<FiledMaintenanceIncident>, GeectlError> {
         self.refile_with(
             |except| self.file_maintenance_incident_with_except(payload, except),
             old_id,
@@ -4031,25 +4220,26 @@ impl<'a> SrFiling<'a> {
     /// The shared refile flow: file first, then supersede the old
     /// request pointing at the new one, so `superseded_by` always
     /// names a request that exists. `file` is the filing step (with
-    /// the old request exempted from dedup); `kind` names the
-    /// request type in messages ("maintenance incident").
-    /// If superseding fails after the new request is filed, the error
-    /// names the new id: the old request is still open and the new
-    /// one unlinked, and the caller finishes the supersede manually.
-    /// A half-done refile passing silently is a failed refile that
-    /// reads as a success.
+    /// the old request exempted from the auto-supersede); `kind`
+    /// names the request type in messages ("maintenance incident").
+    /// The old id joins the filed request's superseded list last,
+    /// after any auto-superseded ids. If superseding fails after the
+    /// new request is filed, the error names the new id: the old
+    /// request is still open and the new one unlinked, and the caller
+    /// finishes the supersede manually. A half-done refile passing
+    /// silently is a failed refile that reads as a success.
     fn refile_with<F>(
         &self,
         file: F,
         old_id: &str,
         kind: &str,
-    ) -> Result<Option<String>, GeectlError>
+    ) -> Result<Option<FiledMaintenanceIncident>, GeectlError>
     where
-        F: FnOnce(Option<u64>) -> Result<Option<String>, GeectlError>,
+        F: FnOnce(Option<u64>) -> Result<Option<FiledMaintenanceIncident>, GeectlError>,
     {
         let old = validate_request_id(old_id)?;
-        let new_id = file(Some(old))?;
-        let Some(new_id) = new_id else {
+        let filed = file(Some(old))?;
+        let Some(mut filed) = filed else {
             if !self.dry_run.enabled() {
                 return Err(GeectlError::new(
                     ErrorKind::InternalError,
@@ -4061,13 +4251,16 @@ impl<'a> SrFiling<'a> {
             ));
             return Ok(None);
         };
-        match self.obs.supersede_request(old_id, &new_id) {
-            Ok(()) => Ok(Some(new_id)),
+        match self.obs.supersede_request(old_id, &filed.id) {
+            Ok(()) => {
+                filed.superseded.push(old_id.to_string());
+                Ok(Some(filed))
+            }
             Err(err) => Err(GeectlError::new(
                 err.kind(),
                 format!(
-                    "filed {kind} request {new_id} but could not supersede {old}: {}; the old request is still open — supersede it manually with the new id",
-                    err.context
+                    "filed {kind} request {} but could not supersede {old}: {}; the old request is still open — supersede it manually with the new id",
+                    filed.id, err.context
                 ),
             )),
         }
@@ -11177,6 +11370,8 @@ Release: 1
                 "[dry-run] description: Maintenance incident for foo".to_string(),
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be maintenance incident request ---".to_string(),
+                "[dry-run] would: supersede the open maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance with the new request"
+                    .to_string(),
             ]
         );
     }
@@ -11202,7 +11397,10 @@ Release: 1
         let payload = incident_payload();
         assert_eq!(
             filing.file_maintenance_incident(&payload).unwrap(),
-            Some("1400001".to_string())
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
         );
         // The dedup search ran first, then the filing POST — with
         // addrevision=1, which pins source_rev to the filed source.
@@ -11272,6 +11470,41 @@ Release: 1
     }
 
     #[test]
+    fn file_maintenance_incident_live_refuses_when_open_incident_exists_with_token_credentials() {
+        // Token credentials carry no username, so ownership of the
+        // open incident cannot be checked: any open incident refuses
+        // the filing, before any ownership lookup or filing POST.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let http = FakeHttp::new().with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1399001\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>",
+        );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "tok3n".to_string(),
+            },
+        )
+        .unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_incident(&incident_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // The open-incident search ran; the ownership lookup and
+        // the filing never did.
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_maintenance_incident_live_refuses_when_open_incident_from_other_branch_exists() {
         // The server's incident identity has no source project, so an
         // equivalent incident filed from another branch blocks too.
@@ -11324,8 +11557,51 @@ Release: 1
             filing
                 .file_maintenance_incident(&incident_payload_with_release_project())
                 .unwrap(),
-            Some("1400001".to_string())
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
         );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_does_not_supersede_an_open_incident_with_a_stored_release_project() {
+        // The open incident carries a stored release project and the
+        // filing names none: the server resolves the filing-time value
+        // from the link, so the stored value may name another release
+        // project — a different incident, not a duplicate to supersede.
+        // The filing files fresh and leaves the open incident open,
+        // even when it is the filer's own.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                &search_url,
+                "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.6:Update\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
+        );
+        assert_eq!(http.get_calls().len(), 1);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11339,6 +11615,10 @@ Release: 1
             ],
         );
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                "<request creator=\"alice\" id=\"1397357\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" who=\"scarabeus_iv\" when=\"2026-11-29T00:00:00\" /></request>",
+            )
             .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1397357\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>",
@@ -11358,12 +11638,15 @@ Release: 1
             filing
                 .refile_maintenance_incident(&incident_payload(), "1397357")
                 .unwrap(),
-            Some("1400001".to_string())
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1397357".to_string()],
+            })
         );
         // The old incident is open for the same source package,
-        // but the refile exempts it: dedup first, then the filing
-        // POST, then the supersede POST.
-        assert_eq!(http.get_calls().len(), 1);
+        // but the refile exempts it: the guard reads it first, then
+        // the dedup, then the filing POST, then the supersede POST.
+        assert_eq!(http.get_calls().len(), 2);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -11372,6 +11655,168 @@ Release: 1
         );
         assert_eq!(
             posted[1].0,
+            "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_supersedes_an_open_own_incident() {
+        // An open incident from the authenticated user is superseded
+        // with the new one, like osc — file first, then supersede.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                &search_url,
+                "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1399001".to_string()],
+            })
+        );
+        // The all-creator search ran, then the own-creator search on
+        // the same URL, then the filing POST, then the supersede POST.
+        assert_eq!(http.get_calls().len(), 2);
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    #[test]
+    fn file_maintenance_incident_supersedes_one_incident_covering_two_packages_once() {
+        // One open incident covering two source packages is
+        // superseded once, not once per package.
+        let foo_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let bar_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='bar'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        // The same incident id covers both packages — one action
+        // per source package, under one request id.
+        let foo_incident =
+            "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let bar_incident =
+            "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"bar\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get(&foo_url, foo_incident)
+            .with_get(&bar_url, bar_incident)
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = MaintenanceIncidentPayload::new(
+            "home:alice:branches:OBS_Maintained:foo",
+            &["foo", "bar"],
+            "openSUSE:Maintenance",
+            "Maintenance incident for foo and bar",
+        )
+        .expect("test incident payload");
+        assert_eq!(
+            filing.file_maintenance_incident(&payload).unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1399001".to_string()],
+            })
+        );
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+    }
+
+    #[test]
+    fn refile_maintenance_incident_supersedes_another_open_own_incident_too() {
+        // A refile supersedes the named old request AND any other
+        // open own incident for the same identity: the auto-superseded
+        // ids first, then the old id.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                "<request creator=\"alice\" id=\"1397357\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" who=\"scarabeus_iv\" when=\"2026-11-29T00:00:00\" /></request>",
+            )
+            .with_get(
+                &search_url,
+                "<collection matches=\"2\"><request id=\"1397357\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .refile_maintenance_incident(&incident_payload(), "1397357")
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1399002".to_string(), "1397357".to_string()],
+            })
+        );
+        // The filing POST, then the auto-supersede, then the refile
+        // supersede of the named old request.
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+        assert_eq!(
+            posted[2].0,
             "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
         );
     }
@@ -11395,6 +11840,115 @@ Release: 1
             == "[dry-run] would: file maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance"));
         assert!(dry.plan().iter().any(|line| line
             == "[dry-run] would: supersede maintenance incident request 1397357 with the new request"));
+    }
+
+    #[test]
+    fn refile_maintenance_incident_refuses_old_id_for_another_target() {
+        // A mistyped --supersede naming an incident for another
+        // maintenance project refuses before anything is filed: no
+        // filing POST, no dedup search, no supersede.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            "<request creator=\"alice\" id=\"1397357\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance:9999\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-29T00:00:00\" /></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .refile_maintenance_incident(&incident_payload(), "1397357")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1397357"), "error names the old id");
+        assert!(
+            err.context.contains("openSUSE:Maintenance:9999"),
+            "error names the old request's target: {}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_maintenance_incident_refuses_old_id_for_another_package() {
+        // The named old request is an open incident for another
+        // source package: superseding it would link an unrelated
+        // incident, so the refile refuses before filing.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            "<request creator=\"alice\" id=\"1397357\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"bar\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-29T00:00:00\" /></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .refile_maintenance_incident(&incident_payload(), "1397357")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1397357"), "error names the old id");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_maintenance_incident_refuses_closed_old_id() {
+        // The named old request is for the target but already
+        // accepted: superseding it would fail after filing, so the
+        // refile refuses before anything is filed.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            "<request creator=\"alice\" id=\"1397357\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"accepted\" who=\"alice\" when=\"2026-11-29T00:00:00\" /></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .refile_maintenance_incident(&incident_payload(), "1397357")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1397357"), "error names the old id");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_maintenance_incident_refuses_old_id_without_incident_action() {
+        // The named old request is open but carries no maintenance
+        // incident action — a submit request for the package — so it
+        // names no incident and the refile refuses before filing.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            "<request creator=\"alice\" id=\"1397357\"><action type=\"submit\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-29T00:00:00\" /></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .refile_maintenance_incident(&incident_payload(), "1397357")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no maintenance incident action"),
+            "error names the missing action: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_maintenance_incident_refuses_missing_old_id() {
+        // The named old request does not exist: the read fails with
+        // NotFound before anything is filed — no filing POST, no
+        // supersede.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            ErrorKind::NotFound,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .refile_maintenance_incident(&incident_payload(), "1397357")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -11932,7 +12486,10 @@ Release: 1
         let payload = incident_payload();
         assert_eq!(
             filing.file_maintenance_incident(&payload).unwrap(),
-            Some("1400001".to_string())
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
         );
         let got: Vec<String> = lines.lock().unwrap().clone();
         assert_eq!(
