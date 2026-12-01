@@ -1,0 +1,18 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-devel-packages 1  "geectl-remote-devel-packages 0.3.2" 
+.SH NAME
+geectl\-remote\-devel\-packages \- List the packages a devel project develops, as Factory\*(Aqs devel mapping records them: only the packages whose Factory meta names the project as their devel project. A project\*(Aqs own listing also holds aggregates and links and packages another project develops, so sweeping that list submits to the wrong project; this leaf lists what Factory attributes to the devel project
+.SH SYNOPSIS
+\fBgeectl remote devel\-packages\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIDEVEL_PROJECT\fR> 
+.SH DESCRIPTION
+List the packages a devel project develops, as Factory\*(Aqs devel mapping records them: only the packages whose Factory meta names the project as their devel project. A project\*(Aqs own listing also holds aggregates and links and packages another project develops, so sweeping that list submits to the wrong project; this leaf lists what Factory attributes to the devel project
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIDEVEL_PROJECT\fR>
+The devel project to list the Factory packages of
+.SH VERSION
+v0.3.2

@@ -407,6 +407,17 @@ pub enum RemoteCommand {
         #[arg(long)]
         devel_project: Option<String>,
     },
+    /// List the packages a devel project develops, as Factory's
+    /// devel mapping records them: only the packages whose Factory
+    /// meta names the project as their devel project. A project's
+    /// own listing also holds aggregates and links and packages
+    /// another project develops, so sweeping that list submits to
+    /// the wrong project; this leaf lists what Factory attributes
+    /// to the devel project.
+    DevelPackages {
+        /// The devel project to list the Factory packages of.
+        devel_project: String,
+    },
     /// Search projects by name. Substring matches on name, title, and
     /// description by default; `--exact` keeps only exact-name matches
     /// (the filter runs client-side).
@@ -1388,6 +1399,10 @@ pub fn run_remote(
                 payload,
                 with_header(&header, render_package_matches(&label, &matches)),
             ))
+        }
+        RemoteCommand::DevelPackages { devel_project } => {
+            let packages = client.devel_packages(&devel_project)?;
+            Ok(devel_packages_result(&devel_project, packages))
         }
         RemoteCommand::SearchProjects { term, exact } => {
             let matches = apply_exact(client.search_projects(&term)?, &term, exact, |match_| {
@@ -4078,6 +4093,20 @@ fn list_packages_result(project: &str, packages: Vec<String>) -> (Value, String)
     )
 }
 
+fn devel_packages_result(devel_project: &str, packages: Vec<String>) -> (Value, String) {
+    let payload = json!({
+        "devel_project": devel_project,
+        "packages": packages,
+    });
+    (
+        payload,
+        with_header(
+            &format!("devel-project: {devel_project}"),
+            render_package_names(&packages),
+        ),
+    )
+}
+
 fn render_package_names(packages: &[String]) -> String {
     if packages.is_empty() {
         return "no packages".to_string();
@@ -5537,6 +5566,10 @@ mod tests {
         assert!(matches!(
             parse(&["geectl", "remote", "list-packages", "P"]),
             RemoteCommand::ListPackages { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "devel-packages", "P"]),
+            RemoteCommand::DevelPackages { .. }
         ));
         assert!(matches!(
             parse(&["geectl", "remote", "package-log", "P", "K"]),
@@ -9740,6 +9773,18 @@ mod tests {
         let (payload, text) = list_packages_result("openSUSE:Factory", vec![]);
         assert_eq!(payload["packages"], json!([]));
         assert_eq!(text, "project: openSUSE:Factory\nno packages");
+    }
+
+    #[test]
+    fn devel_packages_result_renders_table_or_empty_line() {
+        let (payload, text) =
+            devel_packages_result("devel:languages:python", vec!["foo".to_string()]);
+        assert_eq!(payload["devel_project"], "devel:languages:python");
+        assert_eq!(payload["packages"][0], "foo");
+        assert_eq!(text, "devel-project: devel:languages:python\nNAME\nfoo");
+        let (payload, text) = devel_packages_result("devel:languages:python", vec![]);
+        assert_eq!(payload["packages"], json!([]));
+        assert_eq!(text, "devel-project: devel:languages:python\nno packages");
     }
 
     #[test]
