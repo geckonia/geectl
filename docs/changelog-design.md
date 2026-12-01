@@ -15,7 +15,7 @@ geectl changelog identity [<dir>]
 `dir` defaults to `.`. The target flags pass as a pair.
 `--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a missing credential for the named instance falls through to git only when nothing is configured anywhere — anything set anywhere is a misconfiguration and fails closed naming the alias variables; a half-set or malformed credential and an authentication failure are errors; any other failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
 
-## Rules (V1–V15)
+## Rules (V1–V16)
 
 Validation runs over a package snapshot (file name → text) plus an
 optional target snapshot. A `.changes` snapshot is the normalized
@@ -116,6 +116,14 @@ skipped. Any other fetch failure is a hard error.
   dependencies, checks, or 32-bit libraries generically. A version
   bump is the coverage for a version change; with no new entries
   V2 already reports the missing entry.
+- V16 — entry claims against the diff (target only): a new entry's
+  update line must name the spec's `Version:`, and a version bump
+  needs a `Version:` change behind it; a patch the entry says is
+  added or dropped must be added or dropped in the file list, and
+  a patch named with no verb must exist in the package directory
+  or the spec. The CVE direction is out of scope: the snapshot
+  carries patch files by name only, never content, so no
+  deterministic check can tell what a patch fixes.
 
 Rules skipped for lack of a target are listed in the report with the reason, as is V14 when no submitter identity resolves. V13's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips V13 with the reason, never fails the validate. `validate` exits 0 with verdict
 `pass`, or 24 (`validation_failed`) with one

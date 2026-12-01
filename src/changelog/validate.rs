@@ -1,8 +1,8 @@
-//! The validation rules V1–V15 over a package snapshot.
+//! The validation rules V1–V16 over a package snapshot.
 //!
 //! V1–V4 are the `factory-auto` bot (`check_source.py`,
 //! `detect_mentioned_patches`); V5–V8 the source validator service;
-//! V9–V15 the review-team rules. V9 is a heuristic, the rest are
+//! V9–V16 the review-team rules. V9 is a heuristic, the rest are
 //! exact. V13 is a port of the skill's `changes-range.py`, simplified
 //! where the script prints an undated release as `None`: here it
 //! prints `release`. Where a rule is already owned by the packaging skill, the
@@ -41,6 +41,7 @@ pub enum Rule {
     V13,
     V14,
     V15,
+    V16,
 }
 
 impl Rule {
@@ -62,6 +63,7 @@ impl Rule {
             Rule::V13 => "V13",
             Rule::V14 => "V14",
             Rule::V15 => "V15",
+            Rule::V16 => "V16",
         }
     }
 }
@@ -505,6 +507,10 @@ pub fn validate(
                     Rule::V15,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
+                (
+                    Rule::V16,
+                    "no target given — pass --target-project/--target-package to compare",
+                ),
             ] {
                 report.skipped.push(Skipped {
                     rule,
@@ -522,6 +528,7 @@ pub fn validate(
                 &mut report,
             );
             check_spec_change_coverage(local, &parsed, target_snapshot, target_parsed, &mut report);
+            check_entry_claims(local, &parsed, target_snapshot, target_parsed, &mut report);
             check_release_coverage(
                 &parsed,
                 target_snapshot,
@@ -1448,6 +1455,280 @@ fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
             || text.contains("build-dependenc")
     } else {
         text.contains("dependenc") || contains_word(text, "requires")
+    }
+}
+
+/// V16 — entry claims against the diff (target only): the new
+/// entries' claims must match what the diff does. An update line
+/// naming a version the spec does not carry, or a version bump
+/// with no `Version:` change behind it, is a finding; so is a
+/// patch the entry says is added or dropped when the file list
+/// shows otherwise, or a patch the entry names that is in neither
+/// the package directory nor the spec. The CVE direction — a CVE
+/// the entry lists that the patch does not fix — is out of scope:
+/// the snapshot carries patch files by name only, never content,
+/// so no deterministic check can tell what a patch fixes. A pair
+/// with no new entries is skipped silently: V2 already reports
+/// the missing entry.
+fn check_entry_claims(
+    local: &PackageSnapshot,
+    parsed: &Parsed,
+    target: &PackageSnapshot,
+    target_parsed: &Parsed,
+    report: &mut ValidationReport,
+) {
+    if target.files.is_empty() {
+        report.skipped.push(Skipped {
+            rule: Rule::V16,
+            reason: "target package does not exist (new package) — no diff to check claims against"
+                .to_string(),
+        });
+        return;
+    }
+    let mut any_pair = false;
+    for (name, file) in &parsed.changes {
+        let Some(target_file) = target_parsed.changes.get(name) else {
+            continue;
+        };
+        let stem = name.strip_suffix(".changes").unwrap_or(name);
+        let spec_name = format!("{stem}.spec");
+        let (Some(spec), Some(target_spec)) = (
+            parsed.specs.get(&spec_name),
+            target_parsed.specs.get(&spec_name),
+        ) else {
+            continue;
+        };
+        any_pair = true;
+        if file.entries.len() <= target_file.entries.len() {
+            continue;
+        }
+        let new_entries: Vec<&Entry> = file
+            .entries
+            .iter()
+            .take(file.entries.len() - target_file.entries.len())
+            .collect();
+        for entry in &new_entries {
+            check_version_claim(
+                name,
+                entry,
+                spec.version.as_deref(),
+                target_spec.version.as_deref(),
+                report,
+            );
+            check_patch_claims(name, entry, local, target, spec, target_spec, report);
+        }
+    }
+    if !any_pair {
+        report.skipped.push(Skipped {
+            rule: Rule::V16,
+            reason:
+                "no .changes file with a spec in both snapshots — no diff to check claims against"
+                    .to_string(),
+        });
+    }
+}
+
+/// The version an update line claims, when it names one: the first
+/// token after the update prefix, normalised for comparison.
+fn claimed_update_version(text: &str) -> Option<String> {
+    let rest = update_line(text)?;
+    let first = rest.split_whitespace().next()?;
+    let claimed = claimed_version(first);
+    if is_version_like(&claimed) {
+        Some(claimed)
+    } else {
+        None
+    }
+}
+
+/// A version token, normalised: a leading `v` stripped, trailing
+/// punctuation stripped.
+fn claimed_version(token: &str) -> String {
+    let token = token.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | ')' | ']'));
+    token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token)
+        .to_string()
+}
+
+/// Whether a token looks like a version: a digit, or `v` plus a
+/// digit.
+fn is_version_like(token: &str) -> bool {
+    let token = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    token.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// V16, version direction: the new entry's update line must name
+/// the spec's `Version:`, and a version bump needs a `Version:`
+/// change behind it. One finding per entry at most.
+fn check_version_claim(
+    changes_name: &str,
+    entry: &Entry,
+    local_version: Option<&str>,
+    target_version: Option<&str>,
+    report: &mut ValidationReport,
+) {
+    let Some(local_version) = local_version else {
+        return;
+    };
+    let Some(target_version) = target_version else {
+        return;
+    };
+    for (_, text, _) in entry.bullets() {
+        let Some(claimed) = claimed_update_version(&text) else {
+            continue;
+        };
+        // Versions compare by the script's ordering, like V13: a
+        // leading `v` — or a trailing `.0` — is not a difference.
+        if version_key(&claimed) != version_key(local_version) {
+            report.findings.push(Finding {
+                rule: Rule::V16,
+                file: changes_name.to_string(),
+                line: entry.header_line,
+                message: format!(
+                    "entry claims an update to {claimed} but the spec Version: is {local_version}"
+                ),
+            });
+        } else if version_key(local_version) == version_key(target_version) {
+            report.findings.push(Finding {
+                rule: Rule::V16,
+                file: changes_name.to_string(),
+                line: entry.header_line,
+                message: format!(
+                    "entry claims an update to {claimed} but the spec Version: tag is unchanged vs the target ({local_version})"
+                ),
+            });
+        }
+        break;
+    }
+}
+
+/// A patch filename token, stripped of surrounding punctuation
+/// and a trailing sentence-final period — or `None` when the token
+/// is not a patch file.
+fn patch_token(token: &str) -> Option<&str> {
+    let token = token
+        .trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '/')));
+    // A sentence-final period is not part of the filename: "Drop
+    // fix-crash.patch." names fix-crash.patch, and the suffix test
+    // below would otherwise fail silently.
+    let token = token.strip_suffix('.').unwrap_or(token);
+    if is_patch_file(token) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// The direction a bullet claims for a patch: the nearest add/drop
+/// verb before the patch token in the same bullet, if any.
+fn patch_claim_direction(words: &[&str], at: usize) -> Option<&'static str> {
+    for word in words[..at].iter().rev() {
+        let word = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        match word.as_str() {
+            "add" | "added" | "adds" | "adding" => return Some("added"),
+            "drop" | "dropped" | "drops" | "dropping" | "remove" | "removed" | "removes"
+            | "removing" | "delete" | "deleted" | "deletes" | "deleting" => {
+                return Some("dropped");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// V16, patch direction: a patch the entry says is added or
+/// dropped must be added or dropped in the file list, and a patch
+/// the entry names with no verb must exist in the package
+/// directory or the spec. One finding per patch per entry.
+fn check_patch_claims(
+    changes_name: &str,
+    entry: &Entry,
+    local: &PackageSnapshot,
+    target: &PackageSnapshot,
+    spec: &SpecInfo,
+    target_spec: &SpecInfo,
+    report: &mut ValidationReport,
+) {
+    let mut flagged: BTreeSet<String> = BTreeSet::new();
+    for (line_no, text, _) in entry.bullets() {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        for (at, word) in words.iter().enumerate() {
+            let Some(patch) = patch_token(word) else {
+                continue;
+            };
+            if !flagged.insert(patch.to_string()) {
+                continue;
+            }
+            let in_local = local.files.contains_key(patch);
+            let in_target = target.files.contains_key(patch);
+            match patch_claim_direction(&words, at) {
+                Some("added") if !in_local => {
+                    report.findings.push(Finding {
+                        rule: Rule::V16,
+                        file: changes_name.to_string(),
+                        line: line_no,
+                        message: format!(
+                            "entry says patch {patch} is added but the package carries no such file"
+                        ),
+                    });
+                }
+                Some("added") if in_target => {
+                    report.findings.push(Finding {
+                        rule: Rule::V16,
+                        file: changes_name.to_string(),
+                        line: line_no,
+                        message: format!(
+                            "entry says patch {patch} is added but it is already in the target"
+                        ),
+                    });
+                }
+                Some("dropped") if in_local => {
+                    report.findings.push(Finding {
+                        rule: Rule::V16,
+                        file: changes_name.to_string(),
+                        line: line_no,
+                        message: format!(
+                            "entry says patch {patch} is dropped but the package still carries it"
+                        ),
+                    });
+                }
+                Some("dropped") if !in_local && !in_target => {
+                    report.findings.push(Finding {
+                        rule: Rule::V16,
+                        file: changes_name.to_string(),
+                        line: line_no,
+                        message: format!(
+                            "entry says patch {patch} is dropped but the package never carried it"
+                        ),
+                    });
+                }
+                None => {
+                    let in_spec = spec
+                        .patches
+                        .iter()
+                        .chain(target_spec.patches.iter())
+                        .any(|value| value.rsplit('/').next().unwrap_or(value) == patch);
+                    if !in_local && !in_target && !in_spec {
+                        report.findings.push(Finding {
+                            rule: Rule::V16,
+                            file: changes_name.to_string(),
+                            line: line_no,
+                            message: format!(
+                                "entry names patch {patch}, which is in neither the package directory nor the spec"
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -3101,7 +3382,7 @@ mod tests {
         assert!(report.passed(), "findings: {:?}", report.findings);
         // Local-only mode skips the target-relative rules, plus
         // V14 (no identity passed).
-        assert_eq!(report.skipped.len(), 7);
+        assert_eq!(report.skipped.len(), 8);
     }
 
     #[test]
@@ -4926,6 +5207,239 @@ mod tests {
             report.skipped.iter().any(|s| s.rule == Rule::V15),
             "skipped: {:?}",
             report.skipped
+        );
+    }
+
+    #[test]
+    fn v16_flags_a_version_claim_with_no_version_change() {
+        // #733: an entry claiming a version bump with no Version
+        // change behind it is a finding — the bump did not happen
+        // in this diff. An entry without an update line is not a
+        // version claim at all.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &changes_file_with_newest("- Update to 2.0")),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V16 && f.message.contains("unchanged vs the target")),
+            "findings: {:?}",
+            report.findings
+        );
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V16),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v16_flags_a_version_claim_that_does_not_match_the_spec() {
+        // #733: an update line naming a version the spec does not
+        // carry is a finding; naming the spec's Version passes.
+        let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
+        let target = snapshot(&[
+            ("foo.spec", &target_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-1.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        for (body, fires) in [
+            ("- Update to 3.0", true),
+            ("- Update to 2.0", false),
+            ("- Update to latest", false),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V16),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn v16_version_claim_ignores_a_leading_v() {
+        // #733: the claimed version and the spec Version compare by
+        // the script's ordering, like V13 — a leading `v` on either
+        // side is not a difference, and a spec that only gains a
+        // `v` prefix has not changed its Version.
+        let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
+        let target = snapshot(&[
+            ("foo.spec", &target_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-1.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        for (spec_version, body) in [
+            ("v2.0", "- Update to 2.0"),
+            ("2.0", "- Update to v2.0"),
+            ("v2.0", "- Update to v2.0"),
+        ] {
+            let local_spec = SPEC.replace(
+                "Version:        2.0",
+                &format!("Version:        {spec_version}"),
+            );
+            let local = snapshot(&[
+                ("foo.spec", &local_spec),
+                ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert!(
+                !report.findings.iter().any(|f| f.rule == Rule::V16),
+                "spec {spec_version} body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // The unchanged-version arm compares the same way.
+        let target_spec = SPEC.replace("Version:        2.0", "Version:        v2.0");
+        let target = snapshot(&[
+            ("foo.spec", &target_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &changes_file_with_newest("- Update to 2.0")),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V16 && f.message.contains("unchanged vs the target")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v16_flags_patch_claims_the_diff_does_not_show() {
+        // #733: a patch the entry says is added or dropped must be
+        // added or dropped in the file list, and a patch named with
+        // no verb must exist in the package or the spec.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+            ("old.patch", "diff"),
+        ]);
+        for (body, extra, expect) in [
+            ("- Add ghost.patch", &[][..], Some("carries no such file")),
+            (
+                "- Add old.patch",
+                &[("old.patch", "diff")][..],
+                Some("already in the target"),
+            ),
+            ("- Drop fix-crash.patch", &[][..], Some("still carries it")),
+            ("- Drop fix-crash.patch.", &[][..], Some("still carries it")),
+            ("- Drop ghost.patch", &[][..], Some("never carried it")),
+            (
+                "- Fix the crash in ghost.patch",
+                &[][..],
+                Some("in neither the package directory nor the spec"),
+            ),
+            ("- Drop old.patch, add new.patch", &[][..], None),
+            ("- Fix the crash in fix-crash.patch", &[][..], None),
+        ] {
+            let newest = changes_file_with_newest(body);
+            let mut files: Vec<(&str, &str)> = vec![
+                ("foo.spec", SPEC),
+                ("foo.changes", &newest),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+                ("new.patch", "diff"),
+            ];
+            files.extend_from_slice(extra);
+            let local = snapshot(&files);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            match expect {
+                Some(part) => assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|f| f.rule == Rule::V16 && f.message.contains(part)),
+                    "body {body:?} findings: {:?}",
+                    report.findings
+                ),
+                None => assert!(
+                    !report.findings.iter().any(|f| f.rule == Rule::V16),
+                    "body {body:?} findings: {:?}",
+                    report.findings
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn v16_skips_without_a_target() {
+        // #733: without a target there is no diff to check claims
+        // against — the rule is skipped with a reason.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &changes_file_with_newest("- Update to 3.0")),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report.skipped.iter().any(|s| s.rule == Rule::V16),
+            "skipped: {:?}",
+            report.skipped
+        );
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V16),
+            "findings: {:?}",
+            report.findings
         );
     }
 
