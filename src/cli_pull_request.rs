@@ -192,12 +192,13 @@ pub struct SubmitArgs {
     /// package when unset.
     #[arg(long)]
     target_package: Option<String>,
-    /// The request description: one headline, then `- ` lines for
-    /// staging, needs, and rebuilds. OBS only; required there
-    /// unless `--title` is given (the two are spellings of the
-    /// same text — pass one, not both). Values starting with `-`
-    /// are taken literally: a description may open with a `- `
-    /// bullet.
+    /// The request description: one headline of at most 160
+    /// characters, then `- ` lines of at most 100 characters
+    /// for staging, needs, and rebuilds; 1000 characters in all.
+    /// OBS only; required there unless `--title` is given (the two
+    /// are spellings of the same text — pass one, not both). Values
+    /// starting with `-` are taken literally: a description may open
+    /// with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     description: Option<String>,
     /// The one `.changes` entry for this submission. It must name
@@ -235,15 +236,18 @@ pub struct SubmitArgs {
     base: Option<String>,
     /// The submission title. On Gitea the pull request title,
     /// required there; on OBS the headline of the request
-    /// description, in place of `--description`. Values starting
-    /// with `-` are taken literally.
+    /// description, in place of `--description`: at most 160
+    /// characters. Values starting with `-` are taken
+    /// literally.
     #[arg(long, allow_hyphen_values = true)]
     title: Option<String>,
     /// The submission body. On Gitea the pull request body; on
     /// OBS the text after the headline in the request
     /// description, in place of `--description` together with
-    /// `--title`. Values starting with `-` are taken literally:
-    /// the body may open with a `- ` bullet.
+    /// `--title`: `- ` lines of at most 100 characters, 1000
+    /// characters in all with the headline. Values starting with
+    /// `-` are taken literally: the body may open with a `- `
+    /// bullet.
     #[arg(long, allow_hyphen_values = true)]
     body: Option<String>,
     /// Open the pull request as a draft. Gitea only.

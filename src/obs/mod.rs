@@ -33,10 +33,9 @@
 //!   hop. The open-request check is also available on its own as
 //!   [`ObsClient::has_open_sr`].
 //! - The SR description follows the guide's message format: one
-//!   headline (at most 160 characters of prose), then `- ` lines for
+//!   headline (at most 160 characters), then `- ` lines for
 //!   staging, needs, and rebuilds. The library validates the
-//!   description is non-empty; the headline shape is the caller's
-//!   responsibility (see [`SrPayload`]).
+//!   description lengths (see [`SrPayload`]).
 //! - A security fix's `.changes` entry must name every CVE it fixes.
 //!   When
 //!   the caller supplies CVE ids, [`SrPayload::new`] refuses a

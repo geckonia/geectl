@@ -6,7 +6,10 @@ use super::parse_search_matches;
 use super::parse_status_ok;
 use super::parse_submit_request_ids;
 use super::parse_submit_request_ids_for_forward_hop;
-use super::payload::{change_devel_remediation, shell_quote, NoRecordedDevel};
+use super::payload::{
+    change_devel_remediation, shell_quote, validate_description_lengths,
+    validate_forwarded_description_lengths, NoRecordedDevel,
+};
 use super::remote::is_md5;
 use super::remote::parse_linkinfo;
 use super::ActionShape;
@@ -3872,7 +3875,9 @@ impl<'a> ObsClient<'a> {
     /// refused fail-closed. A hop whose target
     /// is a maintained
     /// project files a maintenance incident instead (release
-    /// project: the hop target). Non-submit actions are
+    /// project: the hop target). The forwarded description is
+    /// refused when it breaks the guide's message lengths, on the
+    /// incident arm as on the submit arm. Non-submit actions are
     /// ignored; a request with no submit actions forwards nothing.
     ///
     /// In dry-run the hops are resolved and the plan printed, but
@@ -3951,6 +3956,7 @@ impl<'a> ObsClient<'a> {
                     let outcome: Result<ForwardActionResult, GeectlError> = match maintenance {
                         Some(maintenance_project) => {
                             (|| -> Result<ForwardActionResult, GeectlError> {
+                                validate_forwarded_description_lengths(&forwarded_description)?;
                                 let incident = MaintenanceIncidentPayload::new(
                                     &source_project,
                                     &[source_package.as_str()],
@@ -4245,9 +4251,16 @@ impl<'a> ObsClient<'a> {
     /// skipped and reported; a broken link, a different recorded
     /// devel, or no recorded devel refuses the forward; a
     /// maintained hop target files a maintenance incident instead.
-    /// The description and `.changes` entry are
-    /// the caller's — the merged pull request's text — and the
-    /// filed request carries no cleanup, like the accept-coupled forward:
+    /// The description is refused when it breaks the guide's
+    /// message lengths, on the incident arm as on the submit arm.
+    /// The description is the merged pull request's text, and
+    /// `forward_line` is geectl's own forwarding line for it
+    /// (`Some` for a forward, `None` for a plain filing): the
+    /// function assembles the forwarded description from the two,
+    /// so the length exemption covers only the line geectl built,
+    /// never text embedded in the description. The `.changes`
+    /// entry is the caller's, and the filed request carries no
+    /// cleanup, like the accept-coupled forward:
     /// accept must not delete the devel package. A single hop
     /// resolves before anything is filed, so a refusal files
     /// nothing.
@@ -4259,6 +4272,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         description: &str,
+        forward_line: Option<&str>,
         changes_entry: &str,
         dry_run: &DryRun,
     ) -> Result<ForwardActionResult, GeectlError> {
@@ -4295,13 +4309,31 @@ impl<'a> ObsClient<'a> {
                 let source = format!("{source_project}/{source_package}");
                 let target = format!("{target_project}/{target_package}");
                 let filing = SrFiling::new(self, dry_run);
+                // The forwarded description is assembled here, from
+                // geectl's own line and the pull request's text, so
+                // the length exemption covers only that line — the
+                // same build-then-validate shape as
+                // [`ObsClient::forward_request`]. A plain filing
+                // carries no line and is validated as given.
+                let forwarded_description = match forward_line {
+                    Some(line) if !description.trim().is_empty() => {
+                        format!("{line}\n\n{description}")
+                    }
+                    Some(line) => line.to_string(),
+                    None => description.to_string(),
+                };
                 match maintenance {
                     Some(maintenance_project) => {
+                        if forward_line.is_some() {
+                            validate_forwarded_description_lengths(&forwarded_description)?;
+                        } else {
+                            validate_description_lengths(&forwarded_description)?;
+                        }
                         let incident = MaintenanceIncidentPayload::new(
                             &source_project,
                             &[source_package.as_str()],
                             &maintenance_project,
-                            description,
+                            &forwarded_description,
                         )?
                         .with_release_project(&target_project)?;
                         let filed = filing.file_maintenance_incident(&incident)?;
@@ -4313,16 +4345,29 @@ impl<'a> ObsClient<'a> {
                         })
                     }
                     None => {
-                        let payload = SrPayload::new_forward(
-                            &source_project,
-                            &source_package,
-                            &target_project,
-                            &target_package,
-                            description,
-                            changes_entry,
-                            &[],
-                        )?
-                        .without_cleanup();
+                        let payload = if forward_line.is_some() {
+                            SrPayload::new_forward(
+                                &source_project,
+                                &source_package,
+                                &target_project,
+                                &target_package,
+                                &forwarded_description,
+                                changes_entry,
+                                &[],
+                            )?
+                            .without_cleanup()
+                        } else {
+                            SrPayload::new(
+                                &source_project,
+                                &source_package,
+                                &target_project,
+                                &target_package,
+                                &forwarded_description,
+                                changes_entry,
+                                &[],
+                            )?
+                            .without_cleanup()
+                        };
                         let filed = filing.file_forward(&payload)?;
                         Ok(ForwardActionResult::Forwarded {
                             source,
@@ -6181,6 +6226,51 @@ mod tests {
             .contains("<source project=\"devel:languages:python\" package=\"foo\" />"));
     }
 
+    #[test]
+    fn forward_request_refuses_an_overlong_description_for_a_maintained_target() {
+        // The forwarded description is the original headline behind
+        // geectl's own forward line: a 200-character headline is over
+        // the 160-character cap, so the incident arm refuses before
+        // filing anything.
+        let headline = "x".repeat(200);
+        let request_xml = format!(
+            "<request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"accepted\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /><description>{headline}</description></request>"
+        );
+        let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance:1234']";
+        let dedup_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", match_expr)],
+        );
+        let http = FakeHttp::new()
+            .with_get(FORWARD_SHOW_URL, &request_xml)
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></directory>",
+            )
+            .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+            )
+            .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let err = client
+            .forward_request("1398492", None, &dry_run)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("headline has 200 characters"),
+            "error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
     fn two_action_request_xml() -> String {
         "<request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"bar\" /></action><state name=\"accepted\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /><description>Update foo and bar</description></request>"
             .to_string()
@@ -6397,8 +6487,9 @@ mod tests {
         assert!(http.post_calls().is_empty());
     }
 
-    const FORWARD_PACKAGE_DESCRIPTION: &str =
-        "Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\nUpdate systemd to 257";
+    const FORWARD_PACKAGE_LINE: &str =
+        "Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv";
+    const FORWARD_PACKAGE_BODY: &str = "Update systemd to 257";
     const FORWARD_PACKAGE_CHANGES_ENTRY: &str = "Update systemd to 257";
 
     #[test]
@@ -6434,7 +6525,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6484,7 +6576,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6528,7 +6621,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6568,7 +6662,8 @@ mod tests {
             .forward_package(
                 "home:alice:branches:openSUSE:Factory",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6626,7 +6721,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6654,7 +6750,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6678,7 +6775,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6720,7 +6818,8 @@ mod tests {
             .forward_package(
                 "devel:languages:python",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6739,6 +6838,193 @@ mod tests {
         assert!(posted[0]
             .1
             .contains("<action type=\"maintenance_incident\">"));
+    }
+
+    #[test]
+    fn forward_package_refuses_an_overlong_description_for_a_maintained_target() {
+        // The merged pull request's body behind geectl's forward
+        // line: a 200-character headline is over the 160-character
+        // cap, so the incident arm refuses before filing anything.
+        // The assertion pins the post-strip number: with the
+        // wrapper stripped the headline is 200 characters, so a
+        // missed strip files the incident instead of refusing it.
+        let description = "y".repeat(200);
+        let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance:1234']";
+        let dedup_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", match_expr)],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></directory>",
+            )
+            .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+            )
+            .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let err = client
+            .forward_package(
+                "devel:languages:python",
+                "foo",
+                &description,
+                Some(FORWARD_PACKAGE_LINE),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &dry_run,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("headline has 200 characters"),
+            "error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn forward_package_does_not_exempt_a_caller_embedded_forward_line() {
+        // The incident arm exempts only the line passed as
+        // `forward_line`: a description that merely embeds a
+        // forward-looking first line, passed with no line, is
+        // validated as given — the embedded line stays the
+        // headline, and the long body is body text under the total
+        // only. Had the embedded line been stripped, the
+        // 200-character body would be the headline and refused.
+        let description = format!(
+            "Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\n{}",
+            "y".repeat(200)
+        );
+        let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance:1234']";
+        let dedup_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", match_expr)],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></directory>",
+            )
+            .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+            )
+            .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let filed = client
+            .forward_package(
+                "devel:languages:python",
+                "foo",
+                &description,
+                None,
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &dry_run,
+            )
+            .unwrap();
+        assert!(matches!(filed, ForwardActionResult::Incident { .. }));
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn forward_package_files_a_forward_line_alone_when_the_body_is_empty() {
+        // A merged pull request with no body and no title forwards
+        // the line alone: the assembled description is just the
+        // line, which the forwarded validator strips, leaving no
+        // headline to cap — and the incident files.
+        let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance:1234']";
+        let dedup_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", match_expr)],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></directory>",
+            )
+            .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+            )
+            .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let filed = client
+            .forward_package(
+                "devel:languages:python",
+                "foo",
+                "",
+                Some(FORWARD_PACKAGE_LINE),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &dry_run,
+            )
+            .unwrap();
+        assert!(matches!(filed, ForwardActionResult::Incident { .. }));
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn forward_package_accepts_a_house_length_gitea_forward_for_a_maintained_target() {
+        // The Gitea forwarding line is geectl's own framing, not the
+        // headline: a forward of a 120-character body — the guide's
+        // house length — stays fileable on the incident arm, and the
+        // incident is filed.
+        let description = "y".repeat(120);
+        let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance:1234']";
+        let dedup_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", match_expr)],
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></directory>",
+            )
+            .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+            )
+            .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let filed = client
+            .forward_package(
+                "devel:languages:python",
+                "foo",
+                &description,
+                Some(FORWARD_PACKAGE_LINE),
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &dry_run,
+            )
+            .unwrap();
+        assert!(matches!(filed, ForwardActionResult::Incident { .. }));
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -6859,7 +7145,8 @@ mod tests {
             .forward_package(
                 "home:alice:branches:openSUSE:Factory",
                 "foo",
-                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_BODY,
+                Some(FORWARD_PACKAGE_LINE),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
