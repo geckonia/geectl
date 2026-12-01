@@ -26,7 +26,9 @@
 //! Log lines are third-party text (`%check` output and rpmlint
 //! messages quote whatever upstream's tests print). The parser works
 //! on the raw lines so sanitization can never flip a verdict; the
-//! text rendering quotes them verbatim, like the log itself.
+//! payload keeps them raw, and the text rendering sanitizes them
+//! with a marker per removed run, so a control character in a
+//! quoted line cannot move the reader's terminal.
 
 use serde::Serialize;
 

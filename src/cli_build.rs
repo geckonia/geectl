@@ -2631,11 +2631,6 @@ fn merged_results_payload(project: &str, outcomes: &[InstanceBuildResults]) -> V
     })
 }
 
-/// The merged results as text: one section per configured instance,
-/// in view order, each headed `instance: <alias> (<url>)` and
-/// carrying that instance's own table, summary, and state hash —
-/// or, for a failed instance, an `error:` line in place of its
-/// table, so the failure is visible, never dropped.
 /// Render a build-log summary as text: the coordinate header, the
 /// verdict, the rpmlint section, the post-build check findings, and
 /// the user()/group() note. Mirrors the sections of the skill's
@@ -2654,14 +2649,18 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
         BuildLogVerdict::NoLog => "NO LOG",
     };
     lines.push(format!("VERDICT: {verdict}"));
+    // Quoted log lines are third-party text: sanitize each one
+    // with a marker per removed run, like the job details — the
+    // payload keeps the raw lines, the text never hands the
+    // reader's terminal a raw control character (#704).
     if let Some(line) = &summary.verdict_line {
-        lines.push(line.clone());
+        lines.push(strip_terminal_controls_marked(line));
     }
     if let Some(line) = &summary.badness_abort {
-        lines.push(line.clone());
+        lines.push(strip_terminal_controls_marked(line));
     }
     if let Some(line) = &summary.rpm_errors {
-        lines.push(line.clone());
+        lines.push(strip_terminal_controls_marked(line));
     }
     for note in &summary.notes {
         lines.push(format!("note: {note}"));
@@ -2669,7 +2668,7 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
     lines.push(String::new());
     lines.push("### rpmlint".to_string());
     match &summary.rpmlint_summary {
-        Some(line) => lines.push(line.clone()),
+        Some(line) => lines.push(strip_terminal_controls_marked(line)),
         None => lines.push("(no rpmlint summary line)".to_string()),
     }
     if summary.rpmlint_errors.is_empty() && summary.rpmlint_warnings.is_empty() {
@@ -2687,7 +2686,11 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
             .collect();
         shown.sort();
         shown.truncate(40);
-        lines.extend(shown.into_iter().cloned());
+        lines.extend(
+            shown
+                .into_iter()
+                .map(|line| strip_terminal_controls_marked(line)),
+        );
         if total > 40 {
             lines.push(format!(
                 "(... {} more E:/W: lines in the payload)",
@@ -2700,7 +2703,12 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
     if summary.post_build.is_empty() {
         lines.push("(no post-build check findings)".to_string());
     } else {
-        lines.extend(summary.post_build.iter().cloned());
+        lines.extend(
+            summary
+                .post_build
+                .iter()
+                .map(|line| strip_terminal_controls_marked(line)),
+        );
     }
     lines.push(String::new());
     lines.push("### user()/group() dependencies".to_string());
@@ -2715,6 +2723,11 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
     lines.join("\n")
 }
 
+/// The merged results as text: one section per configured instance,
+/// in view order, each headed `instance: <alias> (<url>)` and
+/// carrying that instance's own table, summary, and state hash —
+/// or, for a failed instance, an `error:` line in place of its
+/// table, so the failure is visible, never dropped.
 fn render_merged_results_text(outcomes: &[InstanceBuildResults]) -> String {
     outcomes
         .iter()
@@ -6029,6 +6042,49 @@ mod tests {
             render_build_log_summary("project: p package: k repository: r arch: a", &summary);
         assert!(text.contains("VERDICT: FAILED"));
         assert!(text.contains("libfoo is not allowed as Requires."));
+    }
+
+    #[test]
+    fn render_build_log_summary_sanitizes_quoted_log_lines() {
+        // #704: quoted log lines are third-party text — a control
+        // character in one must not reach the reader's terminal raw.
+        // The text render marks each removed run; the payload keeps
+        // the raw lines. Every quoted site is poisoned here: the
+        // verdict line, the badness abort, the RPM errors line, the
+        // rpmlint summary and E: lines, and a post-build finding.
+        // Our own text — the notes and the user()/group() reason —
+        // is never quoted from the log and renders as-is.
+        let summary = BuildLogSummary {
+            verdict: BuildLogVerdict::Failed,
+            verdict_line: Some("failed \"build foo.spec\" \u{1b}[2J".to_string()),
+            badness_abort: Some("badness 10000 \u{7}".to_string()),
+            rpm_errors: Some("RPM build errors:\u{1b}".to_string()),
+            rpmlint_summary: Some("2 packages checked; 0 errors, 1 warnings. \u{202e}".to_string()),
+            rpmlint_errors: vec!["foo.x86_64: E: bad-thing \u{1b}[31m".to_string()],
+            rpmlint_warnings: vec![],
+            post_build: vec!["libfoo \u{1b}[2J is not allowed as Requires.".to_string()],
+            user_group: crate::obs::UserGroupCheck {
+                checked: false,
+                reason: Some("no built RPMs to query".to_string()),
+            },
+            notes: vec!["a truncated log window".to_string()],
+        };
+        let text =
+            render_build_log_summary("project: p package: k repository: r arch: a", &summary);
+        for raw in ['\u{1b}', '\u{7}', '\u{202e}'] {
+            assert!(
+                !text.contains(raw),
+                "a raw control character must not reach the text render: {text:?}"
+            );
+        }
+        assert!(text.contains("failed \"build foo.spec\" …[2J"));
+        assert!(text.contains("badness 10000 …"));
+        assert!(text.contains("RPM build errors:…"));
+        assert!(text.contains("2 packages checked; 0 errors, 1 warnings. …"));
+        assert!(text.contains("foo.x86_64: E: bad-thing …[31m"));
+        assert!(text.contains("libfoo …[2J is not allowed as Requires."));
+        assert!(text.contains("note: a truncated log window"));
+        assert!(text.contains("(not checked: no built RPMs to query)"));
     }
 
     #[test]
