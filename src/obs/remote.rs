@@ -4372,6 +4372,32 @@ impl<'a> ObsClient<'a> {
         })
     }
 
+    /// List the packages devel project `project` develops, as
+    /// Factory's devel mapping records them: the names of the
+    /// packages whose Factory meta names `project` as their devel
+    /// project, sorted. The search attributes packages to their
+    /// devel project across projects, so only the Factory ones are
+    /// kept — a project also carries aggregates and links of other
+    /// projects' binaries and packages whose Factory devel project
+    /// is a sibling, and a submission for one of those goes to the
+    /// wrong project. Requires credentials; an unexpected response
+    /// is an error, never an empty list.
+    ///
+    /// An agent lists a devel project's Factory packages to sweep
+    /// it for updates, for example when enumerating what needs a
+    /// version bump.
+    pub fn devel_packages(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+        let mut names: Vec<String> = self
+            .search_packages_by_devel_project(project, None)?
+            .into_iter()
+            .filter(|match_| match_.project.as_str() == FACTORY_PROJECT)
+            .map(|match_| match_.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
     /// Search packages by their scmsync URL (`GET
     /// /search/package?match=starts-with(scmsync,'...')`): the
     /// packages whose git source starts with `repo_url` — the
@@ -14429,6 +14455,36 @@ mod tests {
             .search_packages_by_devel_project("devel:languages:python", None)
             .is_err());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn devel_packages_keeps_only_the_factory_matches() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
+            PACKAGE_SEARCH_FIXTURE,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.devel_packages("devel:languages:python").unwrap(),
+            vec!["foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn devel_packages_sorts_and_dedups_names() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
+            "<collection matches=\"3\">\
+        <package name=\"zeta\" project=\"openSUSE:Factory\"/>\
+        <package name=\"alpha\" project=\"openSUSE:Factory\"/>\
+        <package name=\"alpha\" project=\"openSUSE:Factory\"/>\
+        </collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.devel_packages("devel:languages:python").unwrap(),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
     }
 
     #[test]
