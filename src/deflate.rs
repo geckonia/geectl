@@ -7,7 +7,9 @@
 //! with CRC and length checks. `xz`, `zstd` and `bzip2` are not
 //! reimplemented — the scanner shells out to the system tools
 //! for those, and reports an archive unread when the tool is
-//! missing, the same way the skill's script does.
+//! missing. The skill's script instead falls back to its own
+//! `lzma` and `bz2` modules for xz and bzip2, so on a host
+//! without those tools it scans where geectl reports unread.
 
 use std::fmt;
 
@@ -98,6 +100,19 @@ impl Huffman {
                 return Err(err("deflate: a code length over 15"));
             }
             counts[len as usize] += 1;
+        }
+        // an over-subscribed code (more codes than the lengths
+        // leave room for) is not a Huffman code at all; an
+        // incomplete one is left to decode, which errors on a
+        // bit pattern with no symbol — the fixed distance table
+        // itself is incomplete, so completeness is not checked
+        // here.
+        let mut left: i32 = 1;
+        for count in counts.iter().skip(1) {
+            left = left * 2 - *count as i32;
+            if left < 0 {
+                return Err(err("deflate: an over-subscribed Huffman code"));
+            }
         }
         counts[0] = 0;
         let mut offsets = [0u16; 16];
@@ -368,6 +383,9 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, DeflateError> {
             }
             let xlen = u16::from_le_bytes([data[at], data[at + 1]]) as usize;
             at += 2 + xlen;
+            if at > data.len() {
+                return Err(err("gzip: a truncated extra field"));
+            }
         }
         if flags & 0x08 != 0 {
             // FNAME: a NUL-terminated name.
