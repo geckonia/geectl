@@ -543,7 +543,8 @@ pub enum ServiceRunMode {
     /// only — the services the precommit gate runs, before it runs
     /// `pre_checkin.sh`. The mode alone is not the gate.
     Precommit,
-    /// `localrun`: `run` plus services with mode `serveronly`.
+    /// `localrun`: `run` plus services with mode `serveronly`
+    /// and mode `disabled`.
     LocalRun,
     /// `disabledrun`: services with mode `disabled` only.
     DisabledRun,
@@ -9518,12 +9519,15 @@ fn select_services(
 
 /// The mode filter, mirroring the reference implementation's
 /// skip chain (`Serviceinfo._execute`,
-/// `osc/obs_scm/serviceinfo.py`): `buildtime` never runs outside
-/// a `runall` run; `serveronly` runs only under `localrun`;
-/// `manual` and `disabled` run only under their own mode; under
-/// `precommit` only `trylocal` and `localonly` run (a service with
-/// no stored mode does not run there). Any other stored mode runs
-/// under `run` and `localrun`.
+/// `osc/obs_scm/serviceinfo.py`) with one deliberate divergence:
+/// `buildtime` never runs outside a `runall` run; `serveronly`
+/// runs only under `localrun`; `manual` runs only under its own
+/// mode; `disabled` runs under its own mode and under `localrun`,
+/// so a local run executes disabled services automatically
+/// instead of needing the `_service` file hand-edited first;
+/// under `precommit` only `trylocal` and `localonly` run (a
+/// service with no stored mode does not run there). Any other
+/// stored mode runs under `run` and `localrun`.
 fn service_selected(mode: &str, callmode: Option<&str>) -> bool {
     // `all` is runall's callmode: no constructed mode yields it,
     // since runall is refused. The arm keeps the mirrored filter
@@ -9543,7 +9547,7 @@ fn service_selected(mode: &str, callmode: Option<&str>) -> bool {
     if mode != "manual" && callmode == Some("manual") {
         return false;
     }
-    if mode == "disabled" && callmode != Some("disabled") {
+    if mode == "disabled" && callmode != Some("disabled") && callmode != Some("local") {
         return false;
     }
     if mode != "disabled" && callmode == Some("disabled") {
@@ -21088,7 +21092,10 @@ exit 0
             // `runall` runs everything, including `buildtime`;
             // `precommit` (trylocal) runs only `trylocal` and
             // `localonly` — a service with no stored mode does not
-            // run there.
+            // run there. `localrun` (local) also runs `disabled` —
+            // a deliberate divergence from the reference filter,
+            // so a local run executes disabled services
+            // automatically.
             let modes = [
                 "",
                 "buildtime",
@@ -21103,7 +21110,7 @@ exit 0
                 (None, [true, false, false, false, false, true, true, true]),
                 (
                     Some("local"),
-                    [true, false, true, false, false, true, true, true],
+                    [true, false, true, false, true, true, true, true],
                 ),
                 (
                     Some("manual"),
@@ -21280,7 +21287,7 @@ exit 0
             );
             assert_eq!(
                 names(select_services(&defs, ServiceRunMode::LocalRun, None).unwrap()),
-                vec!["plain", "trylocalsvc", "serversvc"]
+                vec!["plain", "disabledsvc", "trylocalsvc", "serversvc"]
             );
             // A single-service run keeps the stored mode: a
             // manual service runs under `manualrun` when named,
@@ -21300,6 +21307,17 @@ exit 0
                 err.to_string().contains("a `run` does not select it"),
                 "got: {err}"
             );
+            // A disabled service named under `localrun` runs
+            // with its stored mode; under a plain `run` it
+            // refuses instead of running under a forced mode.
+            let single =
+                select_services(&defs, ServiceRunMode::LocalRun, Some("disabledsvc")).unwrap();
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].name, "disabledsvc");
+            assert_eq!(single[0].effective_mode, "disabled");
+            let err = select_services(&defs, ServiceRunMode::Run, Some("disabledsvc")).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("does not select it"), "got: {err}");
             // A service the file does not define fails closed,
             // like the server trigger — no synthesis with empty
             // parameters.
