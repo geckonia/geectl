@@ -8614,6 +8614,10 @@ please fix this</comment></comments>"#,
             "1.0",
         )
         .with_get(
+            "https://api.opensuse.org/source/home:devel/_meta",
+            "<project name=\"home:devel\"><title>Home devel</title></project>",
+        )
+        .with_get(
             "https://api.opensuse.org/public/source/home:alice/foo",
             OBS_LISTING_REV1,
         )
@@ -8639,7 +8643,7 @@ please fix this</comment></comments>"#,
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 

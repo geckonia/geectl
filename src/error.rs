@@ -141,6 +141,11 @@ pub enum ErrorKind {
     /// project (`openSUSE:Maintenance`, or an incident project `openSUSE:Maintenance:<id>`). The context names the
     /// refused target and the operation.
     MaintainedProductWrite,
+    /// Filing into a scmsync-fed target was refused: the target
+    /// project's meta carries `<scmsync>`, so the project syncs
+    /// from git and takes no submit requests. The context names
+    /// the refused target.
+    ScmsyncFedTarget,
 }
 
 impl ErrorKind {
@@ -186,6 +191,7 @@ impl ErrorKind {
             ErrorKind::NoGit => "no_git",
             ErrorKind::TooManyRepositories => "too_many_repositories",
             ErrorKind::MaintainedProductWrite => "maintained_product_write",
+            ErrorKind::ScmsyncFedTarget => "scmsync_fed_target",
         }
     }
 
@@ -241,6 +247,7 @@ impl ErrorKind {
                 "the project has more repositories than the operation supports"
             }
             ErrorKind::MaintainedProductWrite => "writing into a maintained product is refused",
+            ErrorKind::ScmsyncFedTarget => "filing into a scmsync-fed target is refused",
         }
     }
 
@@ -346,6 +353,9 @@ impl ErrorKind {
             ErrorKind::MaintainedProductWrite => {
                 "branch the package with maintenance maintenance-branch and file it with request file-maintenance-incident instead of writing into the maintained product"
             }
+            ErrorKind::ScmsyncFedTarget => {
+                "file against the git source the target syncs from instead; a scmsync-fed project takes no submit requests"
+            }
         }
     }
 
@@ -396,6 +406,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories => 32,
             ErrorKind::UnsupportedOs => 33,
             ErrorKind::MaintainedProductWrite => 40,
+            ErrorKind::ScmsyncFedTarget => 42,
         }
     }
 
@@ -441,6 +452,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories,
             ErrorKind::UnsupportedOs,
             ErrorKind::MaintainedProductWrite,
+            ErrorKind::ScmsyncFedTarget,
         ]
     }
 }
@@ -670,7 +682,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 39);
+        assert_eq!(ErrorKind::all().len(), 40);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

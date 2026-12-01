@@ -20,6 +20,9 @@
 //! - A submit request targets the DEVEL project, or Factory from
 //!   the recorded devel project and package: a Factory target is
 //!   verified live at filing against the target package meta.
+//! - A scmsync-fed target is refused at filing: the target project
+//!   meta carries `<scmsync>`, so the project syncs from git and
+//!   takes no submit requests.
 //! - Filing supersedes the open submit requests for the payload's
 //!   hop — the same source and target — from the authenticated
 //!   user. [`SrFiling::file`] files the new request first, then
