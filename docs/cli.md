@@ -410,7 +410,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl add <FILES>...` — Stage files for commit.
 - `geectl rm <FILES>...` — Remove files from the working copy.
 - `geectl addremove` — Stage new files and worktree deletions.
-- `geectl commit --message <MESSAGE>` — Commit the staged changes; key flags: --no-service; refuses a maintained-product target, exit 40
+- `geectl commit --message <MESSAGE>` — Commit the staged changes, then sync the package meta from the spec (Summary to title, Url to URL, %description to description); key flags: --no-service, --no-meta-sync; refuses a maintained-product target, exit 40
 - `geectl pull` — Pull a linked package to the link target's latest revision.
 - `geectl resolve` — Stage the resolved files and continue a stopped rebase.
 - `geectl push` — Push the working copy's branch to its origin, lease-guarded; the leaf that completes a rebase.

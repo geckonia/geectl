@@ -145,11 +145,13 @@ fn run(
             noservice,
             no_local_services,
             no_server_services,
+            no_meta_sync,
         }) => geectl::cli_working_copy::commit(
             &message,
             noservice,
             no_local_services,
             no_server_services,
+            no_meta_sync,
             debug,
             cli.live,
             instance,

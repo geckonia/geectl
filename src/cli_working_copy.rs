@@ -28,8 +28,8 @@ use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
 use crate::pull_request::PullRequestRef;
 use crate::working_copy::{
-    self, Backend, Base, CheckoutProjectReport, CommitReport, PullReport, PushReport, StatusCode,
-    UpdateReport, WorkingCopy,
+    self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
+    StatusCode, UpdateReport, WorkingCopy,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -1099,12 +1099,17 @@ fn addremove_result(wc: &WorkingCopy, dry_run: bool, plan: Option<Vec<String>>) 
     mutation_result(payload, header, result_line, dry_run, plan)
 }
 
-/// Commit the staged changes.
+/// Commit the staged changes. After the commit lands, the package
+/// meta is synced from the spec unless `no_meta_sync` holds (see
+/// `working_copy::commit`): the sync never fails the commit, its
+/// outcome lands in the result.
+#[allow(clippy::too_many_arguments)]
 pub fn commit(
     message: &str,
     noservice: bool,
     no_local_services: bool,
     no_server_services: bool,
+    no_meta_sync: bool,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
@@ -1139,6 +1144,7 @@ pub fn commit(
         &endpoints.config,
         message,
         skips,
+        !no_meta_sync,
         auth.as_ref(),
         &dry_run,
     )?;
@@ -1151,7 +1157,8 @@ pub fn commit(
 }
 
 /// The `commit` result: the new revision or the pushed head, the
-/// files sent, and the open requests the commit landed under.
+/// files sent, the open requests the commit landed under, and the
+/// package-meta sync outcome.
 fn commit_result(
     wc: &WorkingCopy,
     report: Option<&CommitReport>,
@@ -1167,6 +1174,7 @@ fn commit_result(
                 "landed": report.landed.to_json(),
                 "open_requests": report.open_requests,
                 "files": report.files,
+                "meta_sync": report.meta_sync.to_json(),
             });
             let mut result_line = match &report.landed {
                 Base::Obs { rev, .. } => {
@@ -1182,6 +1190,17 @@ fn commit_result(
                     "; open requests: {}",
                     report.open_requests.join(", ")
                 ));
+            }
+            match &report.meta_sync {
+                MetaSync::Synced => {
+                    result_line.push_str("; package meta synced from spec");
+                }
+                MetaSync::Skipped(reason) => {
+                    result_line.push_str(&format!("; package meta sync skipped: {reason}"));
+                }
+                MetaSync::Failed(reason) => {
+                    result_line.push_str(&format!("; package meta sync failed: {reason}"));
+                }
             }
             mutation_result(payload, header, result_line, dry_run, plan)
         }
@@ -1703,6 +1722,7 @@ mod tests {
             },
             open_requests: vec!["42".to_string()],
             files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Synced,
         };
         let (payload, text) = commit_result(&wc(), Some(&report), false, None);
         assert_eq!(
@@ -1716,6 +1736,7 @@ mod tests {
             },
             open_requests: Vec::new(),
             files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Skipped("disabled with --no-meta-sync".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&pushed), false, None);
         assert_eq!(
@@ -1725,6 +1746,54 @@ mod tests {
         assert!(text.contains(
             "committed home:alice/foo (pushed head abcdef1234567890abcdef1234567890abcdef12)"
         ));
+    }
+
+    #[test]
+    fn commit_result_names_the_meta_sync_outcome() {
+        let synced = CommitReport {
+            landed: Base::Obs {
+                rev: "2".to_string(),
+                srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            },
+            open_requests: Vec::new(),
+            files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Synced,
+        };
+        let (payload, text) = commit_result(&wc(), Some(&synced), false, None);
+        assert_eq!(payload["meta_sync"], json!({"outcome": "synced"}));
+        assert!(text.contains("package meta synced from spec"));
+        let skipped = CommitReport {
+            landed: Base::Obs {
+                rev: "2".to_string(),
+                srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            },
+            open_requests: Vec::new(),
+            files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Skipped("no spec file in home:alice/foo; name one".to_string()),
+        };
+        let (payload, text) = commit_result(&wc(), Some(&skipped), false, None);
+        assert_eq!(
+            payload["meta_sync"],
+            json!({"outcome": "skipped", "reason": "no spec file in home:alice/foo; name one"})
+        );
+        assert!(
+            text.contains("package meta sync skipped: no spec file in home:alice/foo; name one")
+        );
+        let failed = CommitReport {
+            landed: Base::Obs {
+                rev: "2".to_string(),
+                srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            },
+            open_requests: Vec::new(),
+            files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Failed("no canned GET response".to_string()),
+        };
+        let (payload, text) = commit_result(&wc(), Some(&failed), false, None);
+        assert_eq!(
+            payload["meta_sync"],
+            json!({"outcome": "failed", "reason": "no canned GET response"})
+        );
+        assert!(text.contains("package meta sync failed: no canned GET response"));
     }
 
     #[test]
@@ -2014,9 +2083,29 @@ mod tests {
 
     #[test]
     fn commit_rejects_an_empty_message_before_any_resolution() {
-        let err = commit("", false, false, false, &Debug::disabled(), false, None).unwrap_err();
+        let err = commit(
+            "",
+            false,
+            false,
+            false,
+            false,
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let err = commit("   ", false, false, false, &Debug::disabled(), false, None).unwrap_err();
+        let err = commit(
+            "   ",
+            false,
+            false,
+            false,
+            false,
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
