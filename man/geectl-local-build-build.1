@@ -8,7 +8,7 @@ geectl\-local\-build\-build \- Build the package in the container: the run\-mode
 .SH DESCRIPTION
 Build the package in the container: the run\-mode service run, the precommit gate, then the engine build.
 .PP
-A failing pre\-step fails the command before the build runs.
+A failing pre\-step fails the command before the build runs. The build flow\*(Aqs gate is script\-only: it runs `pre_checkin.sh` against the run\-mode outputs and never runs manual or disabled services \- the server build runs neither, so a local build must not either. Use the standalone `precommit` leaf to prepare a tree that needs them.
 .SH OPTIONS
 .TP
 \fB\-\-project\fR \fI<PROJECT>\fR

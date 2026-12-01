@@ -64,10 +64,14 @@ pub enum LocalBuildCommand {
         /// The source directory carrying the `_service` file.
         directory: PathBuf,
         /// The run mode: run, manualrun, precommit, localrun,
-        /// disabledrun. `precommit` selects only the
-        /// trylocal/localonly services; it is not the precommit
-        /// gate and does not run `pre_checkin.sh` — use the
-        /// `precommit` leaf for the gate.
+        /// disabledrun. `precommit` selects the trylocal,
+        /// localonly, disabled, and manual services; it is not
+        /// the precommit gate and does not run `pre_checkin.sh`
+        /// (use the `precommit` leaf for the gate). `localrun`
+        /// selects the disabled services too, so a local run
+        /// completes the tree without hand-editing `_service`;
+        /// manual services never run under `localrun` - they run
+        /// only under `manualrun` and `precommit`.
         #[arg(
             long,
             default_value = "run",
@@ -125,6 +129,12 @@ pub enum LocalBuildCommand {
     /// run, the precommit gate, then the engine build.
     ///
     /// A failing pre-step fails the command before the build runs.
+    /// The build flow's gate is script-only: it runs
+    /// `pre_checkin.sh` against the run-mode outputs and never
+    /// runs manual or disabled services - the server build runs
+    /// neither, so a local build must not either. Use the
+    /// standalone `precommit` leaf to prepare a tree that needs
+    /// them.
     Build {
         /// The source directory (spec + sources).
         directory: PathBuf,
@@ -483,7 +493,17 @@ pub fn run_local_build(
             // failing pre-step fails the command before the build
             // runs. The run-mode step already covers
             // trylocal/localonly services, so the gate skips them
-            // (the run record names them): the union runs once.
+            // (the run record names them): the run-mode services
+            // run once. The build flow's gate is script-only:
+            // manual and disabled services are never run by it.
+            // The build reproduces the server build, and the
+            // server never runs either mode, so auto-running them
+            // here would make local builds diverge from server
+            // builds - the script in the build flow sees only the
+            // run-mode outputs, unlike the standalone precommit
+            // leaf, which runs the full precommit selection first.
+            // A script that needs a manual or disabled service's
+            // output runs that service by hand before building.
             // The request is built and validated first: a bad
             // coordinate (project, repo, arch, timeout) fails
             // before any service runs or script executes — the
