@@ -984,6 +984,14 @@ fn request_file_live_current_git_backed_source_files() {
             gsl_obsinfo(CLI_GSL_HEAD),
         ),
         (
+            "/source/science/gsl/gsl.spec".to_string(),
+            "Name: gsl\nVersion: 2.0\n".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/gsl/gsl.spec".to_string(),
+            "Name: gsl\nVersion: 1.0\n".to_string(),
+        ),
+        (
             "/search/request".to_string(),
             "<collection matches=\"0\"></collection>".to_string(),
         ),
@@ -1022,6 +1030,78 @@ fn request_file_live_current_git_backed_source_files() {
     );
 }
 
+/// A live `request file` refuses when the filed version is older
+/// than the target's: the source carries 1.0, the target 2.0, so
+/// no submit request is created.
+#[test]
+fn request_file_live_version_downgrade_refuses() {
+    let (gitea_addr, _) = serve_routes(vec![(
+        "/api/v1/repos/adamm/gsl/branches/factory".to_string(),
+        format!(
+            r#"{{"name": "factory", "commit": {{"id": "{CLI_GSL_HEAD}", "message": "OBS bridge sync"}}, "protected": false}}"#
+        ),
+    )]);
+    let (obs_addr, obs_seen) = serve_routes(vec![
+        (
+            "/source/science/gsl/_meta".to_string(),
+            format!(
+                "<package name=\"gsl\" project=\"science\"><scmsync>http://{gitea_addr}/adamm/gsl.git#factory</scmsync></package>"
+            ),
+        ),
+        (
+            "/source/science/gsl/_scmsync.obsinfo".to_string(),
+            gsl_obsinfo(CLI_GSL_HEAD),
+        ),
+        (
+            "/source/science/gsl/gsl.spec".to_string(),
+            "Name: gsl\nVersion: 1.0\n".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/gsl/gsl.spec".to_string(),
+            "Name: gsl\nVersion: 2.0\n".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
+            "/request?cmd=create".to_string(),
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(gsl_file_args())
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .env("GEECTL_GITEA_URL", format!("http://{gitea_addr}"))
+        .env("GEECTL_GITEA_TOKEN", "test-token")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "invalid_input");
+    assert!(
+        err["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("refusing to submit science/gsl to devel:languages:python/gsl: filed version 1.0 is older than 2.0 in the target \u{2014} a downgrade"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Nothing was filed: no create POST reached the OBS stub.
+    assert!(
+        !obs_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("cmd=create")),
+        "obs requests: {:?}",
+        obs_seen.lock().unwrap()
+    );
+}
+
 /// A live `request file` from a git-backed source files with no
 /// Gitea token configured: the freshness check resolves its client
 /// lazily, after the source meta says `<scmsync>` — and with no
@@ -1046,6 +1126,14 @@ fn request_file_live_without_gitea_token_files_with_skip_recorded() {
         (
             "/source/science/gsl/_scmsync.obsinfo".to_string(),
             gsl_obsinfo(CLI_GSL_HEAD),
+        ),
+        (
+            "/source/science/gsl/gsl.spec".to_string(),
+            "Name: gsl\nVersion: 2.0\n".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/gsl/gsl.spec".to_string(),
+            "Name: gsl\nVersion: 1.0\n".to_string(),
         ),
         (
             "/search/request".to_string(),
@@ -1831,6 +1919,10 @@ fn serve_accept_forward_live() -> (
                 (200, meta_xml.to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("/source/devel:languages:python/foo/foo.spec") {
+                (200, "Name: foo\nVersion: 2.0\n".to_string())
+            } else if target.contains("/source/openSUSE:Factory/foo/foo.spec") {
+                (200, "Name: foo\nVersion: 1.0\n".to_string())
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {
@@ -2785,6 +2877,14 @@ fn request_file_live_factory_target_without_recorded_devel_names_the_command() {
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
         ),
         (
+            "/source/devel:tools/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\n".to_string(),
+        ),
+        (
             "/search/request".to_string(),
             "<collection matches=\"0\"></collection>".to_string(),
         ),
@@ -2854,6 +2954,14 @@ fn request_file_live_factory_target_without_recorded_devel_from_home_names_a_quo
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/source/home:alice:branches:openSUSE:Factory/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 1.0\n".to_string(),
         ),
         (
             "/search/request".to_string(),

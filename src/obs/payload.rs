@@ -1,6 +1,7 @@
 use super::action_tag_type;
 use super::changelog_names_cve;
 use super::common::parse_obsinfo_commit;
+use super::remote::SpecVersion;
 use super::request_block_matches_action;
 use super::valid_attribute_name;
 use super::validate_request_id;
@@ -17,8 +18,10 @@ use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_home_project, valid_obs_name};
+use crate::rpmvercmp::rpmvercmp;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 
 /// What OBS does with the source branch when a submit request is
 /// accepted. The values are exactly the server's
@@ -2246,6 +2249,18 @@ impl<'a> SrFiling<'a> {
         for old_id in extra {
             self.validate_refile_old_id(payload, old_id)?;
         }
+        // The filed version must not be a downgrade against the
+        // target's current version. The check runs here, on the
+        // live path only — after the freshness check, so the
+        // versions compared are the current ones, after the
+        // refile-old-id validation, so a refile naming the wrong
+        // request refuses on that error first, and after the
+        // dry-run branch, so a dry-run plan still prints "would
+        // file" for a downgrade the live filing refuses. That is
+        // the live-only shape of the forward duplicate guard and
+        // the freshness check: the versions are read from the
+        // server, and a dry-run plan reads nothing.
+        self.check_version_downgrade(payload)?;
         let open = self.obs.open_own_target_request_ids_for_target(
             hop_source.0,
             hop_source.1,
@@ -2460,6 +2475,138 @@ impl<'a> SrFiling<'a> {
                 )),
                 None => Ok(FactoryDevelCheck::NoRecordedDevel),
             },
+        }
+    }
+
+    /// Refuse a version downgrade at file time: the filed Version
+    /// — the source package's spec — must not be older than the
+    /// target package's current Version, compared with RPM version
+    /// comparison semantics ([`rpmvercmp`]), not string comparison:
+    /// `1.0.1-rc.1` files over `1.0.1` (a further segment is newer
+    /// to rpm), while `1.0~rc1` refuses under `1.0` (a tilde sorts
+    /// before the release). A target package that does not exist
+    /// yet has no version to compare against, so a first submission
+    /// proceeds. An unreadable version on either side — no spec, no
+    /// `Version:`, or a macro in the version — refuses fail-closed
+    /// with the side named, rather than filing blind. The reads go
+    /// through the route the credentials allow, so a hidden package
+    /// reads when credentials are held; without them a hidden
+    /// package reads as absent, and only the target side treats
+    /// that as "no version yet" — the source side refuses.
+    ///
+    /// The check runs on the live path only, after the dry-run
+    /// branch (see `file_with_supersede`): it reads both specs
+    /// from the server, and a dry-run plan reads nothing.
+    fn check_version_downgrade(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+        let source = format!("{}/{}", payload.source_project, payload.source_package);
+        let target = format!("{}/{}", payload.target_project, payload.target_package);
+        let filed = match self
+            .obs
+            .package_spec_version(&payload.source_project, &payload.source_package)
+            .map_err(|err| Self::wrap_version_read_error(err, &source, &target))?
+        {
+            SpecVersion::Present(Some(version)) => version,
+            SpecVersion::Present(None) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {source} to {target}: cannot read the Version of the source package {source} (its spec carries no Version:)"
+                    ),
+                ));
+            }
+            SpecVersion::NoSpec => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {source} to {target}: cannot read the Version of the source package {source} (the package carries no spec file)"
+                    ),
+                ));
+            }
+            SpecVersion::Absent => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {source} to {target}: cannot read the Version of the source package {source} (the package does not exist or is not readable)"
+                    ),
+                ));
+            }
+        };
+        if filed.contains('%') {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: cannot compare versions: the filed Version {filed:?} contains a macro, so no ordering exists"
+                ),
+            ));
+        }
+        let current = match self
+            .obs
+            .package_spec_version(&payload.target_project, &payload.target_package)
+            .map_err(|err| Self::wrap_version_read_error(err, &source, &target))?
+        {
+            SpecVersion::Present(Some(version)) => version,
+            SpecVersion::Present(None) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {source} to {target}: cannot read the Version of the target package {target} (its spec carries no Version:)"
+                    ),
+                ));
+            }
+            SpecVersion::NoSpec => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {source} to {target}: cannot read the Version of the target package {target} (the package carries no spec file)"
+                    ),
+                ));
+            }
+            SpecVersion::Absent => {
+                self.debug.emit(&format!(
+                    "decision: {target} has no package yet, so there is no version to compare against; filing"
+                ));
+                return Ok(());
+            }
+        };
+        if current.contains('%') {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: cannot compare versions: the target Version {current:?} contains a macro, so no ordering exists"
+                ),
+            ));
+        }
+        match rpmvercmp(&filed, &current) {
+            Ordering::Less => Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: filed version {filed} is older than {current} in the target — a downgrade"
+                ),
+            )),
+            _ => {
+                self.debug.emit(&format!(
+                    "decision: filed version {filed} is not older than {current} in {target}; filing"
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Re-wrap a version-read refusal with the filing it blocks:
+    /// the several-specs refusal names the package, not the
+    /// submission it blocks, so unwrapped it would surface
+    /// without the "refusing to submit …" prefix every other
+    /// guard error carries. Any other failure — a transport
+    /// error, an invalid name — passes through unwrapped: a
+    /// failed read is not a refusal decision.
+    fn wrap_version_read_error(err: GeectlError, source: &str, target: &str) -> GeectlError {
+        if err.kind() == ErrorKind::InvalidInput {
+            let context = err.context.clone();
+            err.with_context(format!(
+                "refusing to submit {source} to {target}: {context}"
+            ))
+        } else {
+            err
         }
     }
 
@@ -2906,7 +3053,9 @@ mod tests {
     use crate::auth::Credentials;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, payload, FakeHttp};
+    use crate::obs::test_support::{
+        basic_credentials, payload, with_filing_spec_versions, FakeHttp,
+    };
     use crate::url::build_url;
     use std::cell::Cell;
 
@@ -3757,7 +3906,149 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The version guard read both specs first, then the
+        // open-request search ran, then the filing POST.
+        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    /// A live filing's canned responses for `payload()`, with the
+    /// version guard's spec reads for the given versions: the
+    /// hop-scoped search is empty and filing creates 1400001.
+    fn file_http_with_versions(source_version: &str, target_version: &str) -> FakeHttp {
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            source_version,
+            "devel:languages:python",
+            "foo",
+            target_version,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        )
+    }
+
+    #[test]
+    fn file_live_refuses_a_version_downgrade() {
+        // The filed version is older than the target's: the filing
+        // is refused before any search or filing POST, naming both
+        // versions.
+        let http = file_http_with_versions("1.0", "2.0");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: filed version 1.0 is older than 2.0 in the target — a downgrade"
+            ),
+            "{}",
+            err.context
+        );
+        // Only the two spec reads ran: no search, no filing POST.
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_files_an_equal_version() {
+        // The filed version equals the target's: not a downgrade,
+        // so the filing proceeds.
+        let http = file_http_with_versions("2.0", "2.0");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_files_a_higher_version() {
+        // The filed version is newer than the target's: the filing
+        // proceeds.
+        let http = file_http_with_versions("2.0", "1.0");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_files_when_the_target_package_does_not_exist_yet() {
+        // No target package yet: the target spec read 404s and the
+        // expanded listing 404s too, so there is no version to
+        // compare against and the first submission proceeds.
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                ErrorKind::NotFound,
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
@@ -3775,9 +4066,434 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The open-request search ran first, then the filing POST.
-        assert_eq!(http.get_calls().len(), 1);
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_source_version_is_missing() {
+        // The source spec carries no Version: the filing refuses
+        // fail-closed instead of filing blind, before reading the
+        // target at all.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+            "Name: foo\nRelease: 1\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the source package home:scarabeus_iv/foo (its spec carries no Version:)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_target_version_is_missing() {
+        // The target spec carries no Version: the filing refuses
+        // fail-closed instead of filing blind.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nRelease: 1\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the target package devel:languages:python/foo (its spec carries no Version:)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_when_a_version_carries_a_macro() {
+        // A macro in the filed Version cannot be ordered: the
+        // filing refuses fail-closed instead of comparing the
+        // literal text.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+            "Name: foo\nVersion: %{version}\nRelease: 1\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot compare versions: the filed Version \"%{version}\" contains a macro, so no ordering exists"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_a_tilde_pre_release_downgrade() {
+        // A tilde sorts before the release: filing `1.0~rc1` over
+        // `1.0` is a downgrade by RPM comparison, where a plain
+        // string comparison would have filed it.
+        let http = file_http_with_versions("1.0~rc1", "1.0");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("filed version 1.0~rc1 is older than 1.0 in the target — a downgrade"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_files_a_dash_rc_version_over_the_release() {
+        // A `-rc.1` without a tilde is a further segment to rpm,
+        // so `1.0.1-rc.1` files over `1.0.1` — the opposite of the
+        // changelog validator's ordering.
+        let http = file_http_with_versions("1.0.1-rc.1", "1.0.1");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_refuses_a_caret_snapshot_downgrade() {
+        // A caret sorts before any real segment: filing
+        // `2.0^git1` over `2.0.1` is a downgrade by RPM
+        // comparison, where the old caret rule would have filed
+        // it as newer.
+        let http = file_http_with_versions("2.0^git1", "2.0.1");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("filed version 2.0^git1 is older than 2.0.1 in the target — a downgrade"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_files_a_release_over_a_caret_snapshot() {
+        // The other direction: `2.0.1` over `2.0^git1` is a
+        // legitimate upgrade, not a downgrade.
+        let http = file_http_with_versions("2.0.1", "2.0^git1");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_source_package_is_absent() {
+        // The source package does not exist for this caller: the
+        // spec read 404s and the expanded listing 404s too, so
+        // the filing refuses instead of filing blind.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the source package home:scarabeus_iv/foo (the package does not exist or is not readable)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_target_version_carries_a_macro() {
+        // A macro in the target Version cannot be ordered either:
+        // the filing refuses fail-closed instead of comparing the
+        // literal text.
+        let http = file_http_with_versions("2.0", "%{version}");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot compare versions: the target Version \"%{version}\" contains a macro, so no ordering exists"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_source_package_carries_no_spec() {
+        // The source package exists but carries no spec file at
+        // all: the refusal says so, rather than asserting a spec
+        // exists without a `Version:`.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+                "<directory name=\"home:scarabeus_iv/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the source package home:scarabeus_iv/foo (the package carries no spec file)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_target_package_carries_no_spec() {
+        // The target package exists but carries no spec file at
+        // all: the refusal names the target side and says so.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of the target package devel:languages:python/foo (the package carries no spec file)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 3);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_refuses_when_the_source_carries_several_specs() {
+        // Several spec files, none named after the package: the
+        // refusal carries the filing context, like every other
+        // guard error, instead of naming only the package.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+                "<directory name=\"home:scarabeus_iv/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of home:scarabeus_iv/foo: several spec files and none is named foo.spec (bar.spec, baz.spec)"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_live_refuses_a_version_downgrade() {
+        // The downgrade guard runs on the refile path too: the
+        // old request reads first, then the guard refuses before
+        // any filing POST.
+        let http = refile_http_with_versions("1.0", "2.0");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&payload(), "1397357").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("filed version 1.0 is older than 2.0 in the target — a downgrade"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 3);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_forward_live_refuses_a_version_downgrade() {
+        // The downgrade guard runs on the forward path too: the
+        // foreign-forward guard search runs first, then the guard
+        // refuses before any filing POST.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "1.0",
+            "devel:languages:python",
+            "foo",
+            "2.0",
+        )
+        .with_get(
+            &forward_guard_search_url(),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file_forward(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("filed version 1.0 is older than 2.0 in the target — a downgrade"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 3);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_reads_the_source_version_from_the_renamed_spec() {
+        // The source spec kept another name after a rename: the
+        // direct read 404s, and the expanded listing names the one
+        // spec the package carries.
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+                "<directory name=\"home:scarabeus_iv/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/bar.spec",
+                "Name: bar\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 1.0\nRelease: 1\n",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_dry_run_still_prints_would_file_for_a_downgrade() {
+        // The version guard runs live-only: a dry-run plan reads
+        // nothing, so it still prints "would file" for a filing
+        // the live path would refuse as a downgrade.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry.plan().iter().any(|line| line
+                == "[dry-run] would: file submit request for foo to devel:languages:python"),
+            "plan: {:?}",
+            dry.plan()
+        );
     }
 
     fn factory_payload() -> SrPayload {
@@ -3807,8 +4523,16 @@ mod tests {
     fn file_live_factory_target_from_recorded_devel_files() {
         // The source is the recorded devel project and package of
         // the target: the Factory submission files.
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
@@ -3830,8 +4554,9 @@ mod tests {
             })
         );
         // The devel check read the target meta first, then the
-        // open-request search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 2);
+        // version guard read both specs, then the open-request
+        // search ran, then the filing POST.
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -3845,10 +4570,23 @@ mod tests {
     #[test]
     fn file_live_factory_target_new_package_files() {
         // No Factory record yet: the first submission from devel
-        // proceeds.
+        // proceeds — and the version guard finds no target package
+        // either, so there is no version to compare against.
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
                 ErrorKind::NotFound,
             )
             .with_get(
@@ -3967,8 +4705,16 @@ mod tests {
         // The target records no devel project at all: the submit is
         // allowed and the filed request carries the change-devel
         // coordinates.
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
             )
@@ -4092,8 +4838,16 @@ mod tests {
                 )
                 .unwrap()
         };
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv:branches:openSUSE:Factory",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
             )
@@ -4335,8 +5089,16 @@ mod tests {
                 .search_url_for_target("devel:languages:python", "bar", "openSUSE:Factory", "foo")
                 .unwrap()
         };
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "bar",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
             )
@@ -4567,20 +5329,28 @@ mod tests {
     #[test]
     fn file_live_current_git_backed_source_files() {
         // The OBS side carries the git head: the filing proceeds.
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_meta",
-                gsl_source_meta(),
-            )
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
-                &gsl_obsinfo(GSL_HEAD),
-            )
-            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "science",
+            "gsl",
+            "2.0",
+            "devel:languages:python",
+            "gsl",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            gsl_source_meta(),
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
+            &gsl_obsinfo(GSL_HEAD),
+        )
+        .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
@@ -4594,7 +5364,7 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4605,20 +5375,28 @@ mod tests {
         // the git-backed source, the freshness check runs, and
         // the filing proceeds. The obsinfo is read once: the
         // fallback's body is reused for the `commit:` check.
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_meta",
-                "<package name=\"gsl\" project=\"science\"></package>",
-            )
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
-                &gsl_obsinfo(GSL_HEAD),
-            )
-            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "science",
+            "gsl",
+            "2.0",
+            "devel:languages:python",
+            "gsl",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            "<package name=\"gsl\" project=\"science\"></package>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
+            &gsl_obsinfo(GSL_HEAD),
+        )
+        .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
@@ -4643,6 +5421,15 @@ mod tests {
                     "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
                     true
                 ),
+                (
+                    "https://api.opensuse.org/source/science/gsl/gsl.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/gsl.spec"
+                        .to_string(),
+                    true
+                ),
                 (gsl_search_url(), true),
             ]
         );
@@ -4654,20 +5441,28 @@ mod tests {
         // No `<scmsync>` on the source and no `_scmsync.obsinfo`:
         // not git-backed, so the check costs the source-meta
         // read plus the obsinfo read and the filing proceeds.
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_meta",
-                "<package name=\"gsl\" project=\"science\"></package>",
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
-                ErrorKind::NotFound,
-            )
-            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "science",
+            "gsl",
+            "2.0",
+            "devel:languages:python",
+            "gsl",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            "<package name=\"gsl\" project=\"science\"></package>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        )
+        .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
@@ -4681,25 +5476,34 @@ mod tests {
                 freshness: FreshnessOutcome::NotGitBacked,
             })
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
     fn file_live_without_scm_head_files_as_before() {
-        // No SCM head reader wired in: the check is off and the filing
-        // reads nothing extra — the canned source meta is never
+        // No SCM head reader wired in: the freshness check is off
+        // and reads nothing extra — the canned source meta is never
         // requested, so a git-backed source files exactly as before.
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_meta",
-                gsl_source_meta(),
-            )
-            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        // The version guard still reads both specs.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "science",
+            "gsl",
+            "2.0",
+            "devel:languages:python",
+            "gsl",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            gsl_source_meta(),
+        )
+        .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -4712,7 +5516,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4723,20 +5527,28 @@ mod tests {
         // laziness the CLI wiring relies on. The fallback still
         // reads the obsinfo to confirm the source is not
         // git-backed, so the read is stubbed as a 404.
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_meta",
-                "<package name=\"gsl\" project=\"science\"></package>",
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
-                ErrorKind::NotFound,
-            )
-            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "science",
+            "gsl",
+            "2.0",
+            "devel:languages:python",
+            "gsl",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            "<package name=\"gsl\" project=\"science\"></package>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        )
+        .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let resolved = Cell::new(false);
@@ -4755,7 +5567,7 @@ mod tests {
             })
         );
         assert!(!resolved.get());
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4800,16 +5612,24 @@ mod tests {
         // The resolver resolves to no head: the check is off and
         // the filing reads nothing extra — a git-backed source files
         // exactly as before.
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/science/gsl/_meta",
-                gsl_source_meta(),
-            )
-            .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "science",
+            "gsl",
+            "2.0",
+            "devel:languages:python",
+            "gsl",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl/_meta",
+            gsl_source_meta(),
+        )
+        .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let resolver = |_scmsync: &str| -> Result<Option<String>, GeectlError> { Ok(None) };
@@ -4823,7 +5643,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4956,8 +5776,16 @@ mod tests {
                 )
                 .unwrap()
         };
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "network:messaging:xmpp",
+            "dino",
+            "2.0",
+            "devel:languages:python",
+            "dino",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/source/network:messaging:xmpp/dino/_meta",
                 &format!(
                     "<package name=\"dino\" project=\"network:messaging:xmpp\"><scmsync>https://src.opensuse.org/xmpp/dino?trackingbranch=main#{pin}</scmsync></package>"
@@ -4985,9 +5813,10 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        // Source meta, obsinfo, open-request search — no branch
-        // read: the pin is the expected head.
-        assert_eq!(http.get_calls().len(), 3);
+        // Source meta, obsinfo, version-guard spec reads,
+        // open-request search — no branch read: the pin is the
+        // expected head.
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -5003,8 +5832,16 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -5028,12 +5865,13 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The open-request search ran first, then the filing POST,
-        // then the supersede POST — file before supersede, so
-        // superseded_by always names a request that exists. The
-        // search ran against the hop-scoped URL.
-        assert_eq!(http.get_calls().len(), 1);
-        assert_eq!(http.get_calls()[0].0, search_url);
+        // The version guard read both specs first, then the
+        // open-request search ran, then the filing POST, then the
+        // supersede POST — file before supersede, so superseded_by
+        // always names a request that exists. The search ran
+        // against the hop-scoped URL.
+        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls()[2].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
@@ -5058,8 +5896,16 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &search_url,
                 "<collection matches=\"3\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:other\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -5083,10 +5929,11 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The search ran against the hop-scoped URL, then the
-        // filing POST, then the one supersede POST.
-        assert_eq!(http.get_calls().len(), 1);
-        assert_eq!(http.get_calls()[0].0, search_url);
+        // The version guard read both specs first, then the search
+        // ran against the hop-scoped URL, then the filing POST,
+        // then the one supersede POST.
+        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls()[2].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
@@ -5109,8 +5956,16 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &forward_guard_search_url(), "<collection matches=\"0\"></collection>",
             )
             .with_get(
@@ -5137,12 +5992,13 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The guard search ran first, then the supersede search
-        // against the hop-scoped URL, then the filing POST, then
-        // the one supersede POST.
-        assert_eq!(http.get_calls().len(), 2);
+        // The guard search ran first, then the version guard read
+        // both specs, then the supersede search against the
+        // hop-scoped URL, then the filing POST, then the one
+        // supersede POST.
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(http.get_calls()[0].0, forward_guard_search_url());
-        assert_eq!(http.get_calls()[1].0, search_url);
+        assert_eq!(http.get_calls()[3].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
@@ -5180,8 +6036,16 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -5219,8 +6083,16 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &search_url,
                 "<collection matches=\"2\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -5257,13 +6129,23 @@ mod tests {
         // Live mode, credentials present, the open-request search is
         // empty, but the POST itself fails (no canned response =
         // transport error): filing returns Err, it does not silently
-        // report a filed id.
+        // report a filed id. The version guard's spec reads are
+        // registered so the failure is the POST's, not the guard's.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new().with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -5273,8 +6155,17 @@ mod tests {
     #[test]
     fn file_live_with_bearer_token_fails_closed_before_any_write() {
         // A token carries no username, so the hop-scoped lookup
-        // refuses before any request: no search GET, no filing POST.
-        let http = FakeHttp::new();
+        // refuses: the version guard's spec reads ran first, but
+        // no search GET and no filing POST.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        );
         let obs = ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
@@ -5286,7 +6177,20 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -5295,17 +6199,30 @@ mod tests {
     const OLD_SAME_HOP_XML: &str = r#"<request creator="scarabeus_iv" id="1397357"><action type="submit"><source project="home:scarabeus_iv" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#;
 
     fn refile_http() -> FakeHttp {
-        // The canned responses for a live refile: the old request
-        // reads as an open same-hop submit, the hop-scoped
-        // open-request search is empty, filing creates 1400001,
-        // superseding 1397357 with it succeeds.
+        refile_http_with_versions("2.0", "1.0")
+    }
+
+    /// The canned responses for a live refile with the given
+    /// filed and target versions: the old request reads as an
+    /// open same-hop submit, the hop-scoped open-request search
+    /// is empty, filing creates 1400001, superseding 1397357
+    /// with it succeeds.
+    fn refile_http_with_versions(source_version: &str, target_version: &str) -> FakeHttp {
         let probe_http = FakeHttp::new();
         let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        FakeHttp::new()
-            .with_get(
+        with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            source_version,
+            "devel:languages:python",
+            "foo",
+            target_version,
+        )
+        .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
             )
@@ -5335,11 +6252,12 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The old-request read first, then the hop-scoped
-        // open-request search, then the filing POST, then the
-        // supersede POST — file before supersede, so superseded_by
-        // always names a request that exists.
-        assert_eq!(http.get_calls().len(), 2);
+        // The old-request read first, then the version guard read
+        // both specs, then the hop-scoped open-request search, then
+        // the filing POST, then the supersede POST — file before
+        // supersede, so superseded_by always names a request that
+        // exists.
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/request/1397357?withhistory=1"
@@ -5365,8 +6283,16 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
             )
@@ -5408,8 +6334,16 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
             )
@@ -5469,8 +6403,16 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
             )
@@ -5558,8 +6500,16 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_OTHER_SOURCE_SAME_TARGET_XML,
             )
@@ -5690,8 +6640,16 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
             )
@@ -6439,12 +7397,20 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry).with_debug(debug);
@@ -6463,6 +7429,8 @@ mod tests {
             [
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
+                "decision: filed version 2.0 is not older than 1.0 in devel:languages:python/foo; filing"
+                    .to_string(),
                 "decision: no open submit request targets foo; filing".to_string()
             ]
         );
@@ -6476,8 +7444,16 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -6507,6 +7483,8 @@ mod tests {
             [
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
+                "decision: filed version 2.0 is not older than 1.0 in devel:languages:python/foo; filing"
+                    .to_string(),
                 "decision: filing for foo; superseding open submit request(s) 1398492 with the new request"
                     .to_string()
             ]
@@ -6521,12 +7499,20 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry).with_debug(debug);

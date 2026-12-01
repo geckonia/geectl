@@ -3661,7 +3661,7 @@ mod tests {
     use crate::auth::Credentials;
     use crate::http::{HttpClient, Timeout, UreqClient};
     use crate::obs::request::CleanupStep;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, with_filing_spec_versions, FakeHttp};
     use crate::obs::{BuildResult, BuildResults, PackageBuildStatus};
 
     fn endpoint(repository: &str) -> PullRequestEndpoint {
@@ -7369,8 +7369,16 @@ please fix this</comment></comments>"#,
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
-            .with_get(
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
@@ -8596,16 +8604,24 @@ please fix this</comment></comments>"#,
                 .search_url_for_target("home:alice", "foo", "home:devel", "foo")
                 .unwrap()
         };
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                OBS_LISTING_REV1,
-            )
-            .with_get(&search_url, "<collection matches=\"0\"></collection>")
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:alice",
+            "foo",
+            "2.0",
+            "home:devel",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            OBS_LISTING_REV1,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
             .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(false))
@@ -8623,7 +8639,7 @@ please fix this</comment></comments>"#,
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(http.post_calls().len(), 1);
     }
 
