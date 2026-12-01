@@ -418,12 +418,19 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
 }
 
 /// Extract the Version field from a spec file. Returns None if absent.
+///
+/// Matches rpm tag parsing on the two points that matter here:
+/// leading whitespace before the tag is skipped, and the value is
+/// a single token — rpm rejects a
+/// multi-token Version: (Tag takes single token only) and any # in
+/// the value, so the first token is the version on every spec rpm
+/// accepts, and a trailing comment never reaches the comparison.
 pub(crate) fn parse_spec_version(spec_text: &str) -> Option<String> {
     for line in spec_text.lines() {
+        let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("Version:") {
-            let version = rest.trim().to_string();
-            if !version.is_empty() {
-                return Some(version);
+            if let Some(version) = rest.split_whitespace().next() {
+                return Some(version.to_string());
             }
         }
     }
@@ -6882,6 +6889,22 @@ mod tests {
         assert_eq!(
             parse_spec_version("Version: 2.0~rc1\n"),
             Some("2.0~rc1".to_string())
+        );
+        // rpm tag parsing, verified with rpmspec on rpm 6.1.0: rpm
+        // skips leading whitespace, and rejects a multi-token
+        // Version: outright — so the parser takes the first token
+        // and a trailing comment never reaches the comparison.
+        assert_eq!(
+            parse_spec_version("Name: foo\n  Version: 1.2.3\nRelease: 1\n"),
+            Some("1.2.3".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.2.3 # trailing comment\n"),
+            Some("1.2.3".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version:\t1.2.3\n"),
+            Some("1.2.3".to_string())
         );
     }
 
