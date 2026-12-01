@@ -116,8 +116,9 @@ pub enum Command {
         #[command(subcommand)]
         command: cli_build::BuildCommand,
     },
-    /// OBS only. Pre-submit checks over built packages: the
-    /// install-conflict file-list diff.
+    /// OBS only. Pre-submit checks: the install-conflict file-list
+    /// diff over built packages, and the Source:/Patch: cross-check
+    /// against committed files.
     Check {
         #[command(subcommand)]
         command: cli_check::CheckCommand,

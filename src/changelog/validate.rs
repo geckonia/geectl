@@ -19,7 +19,7 @@
 //! be read at all) is the caller's error, not a skip — see the CLI.
 
 use crate::changelog::changes::{normalize_changes_content, parse_changes, ChangesFile, Entry};
-use crate::changelog::spec::{parse_spec, SpecInfo};
+use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -222,68 +222,6 @@ fn stem<'a>(file: &'a str, suffix: &str) -> &'a str {
 
 fn is_patch_file(name: &str) -> bool {
     name.ends_with(".patch") || name.ends_with(".diff") || name.ends_with(".dif")
-}
-
-/// A `%{macro}` in a `Source:`/`Patch:` value matches any run of
-/// characters; the rest matches literally. A small glob: `*` matches
-/// any run, `?` one character.
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    glob_here(&pat, 0, &txt, 0)
-}
-
-/// Iterative `*`/`?` glob: the recursive version backtracked over
-/// every split per `*` (exponential worst case). The star remembers
-/// where it started and the match restarts from there, consuming one
-/// more character per retry — linear in the text per star.
-fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0;
-    while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
-            while pi < pat.len() && pat[pi] == '*' {
-                pi += 1;
-            }
-            star_pi = Some(pi);
-            star_ti = ti;
-        } else if let Some(restart) = star_pi {
-            pi = restart;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-/// A `Source:`/`Patch:` value as a glob: `%{...}` macros become `*`,
-/// and only the basename is matched (values are usually bare
-/// filenames, sometimes a URL).
-fn source_value_matches(value: &str, file: &str) -> bool {
-    let base = value.rsplit('/').next().unwrap_or(value);
-    let mut pattern = String::new();
-    let mut rest = base;
-    while let Some(idx) = rest.find("%{") {
-        pattern.push_str(&rest[..idx]);
-        pattern.push('*');
-        match rest[idx + 2..].find('}') {
-            Some(end) => rest = &rest[idx + 2 + end + 1..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
-    }
-    pattern.push_str(rest);
-    glob_match(&pattern, file)
 }
 
 /// The LCS table is capped: past this many cells the diff falls back
@@ -3318,20 +3256,6 @@ mod tests {
     }
 
     #[test]
-    fn glob_matches_macros() {
-        assert!(source_value_matches(
-            "foo-%{version}.tar.gz",
-            "foo-2.0.tar.gz"
-        ));
-        assert!(glob_match("*.patch", "fix-crash.patch"));
-        assert!(!glob_match("foo-*.tar.gz", "bar-2.0.tar.gz"));
-        assert!(source_value_matches(
-            "%{name}-%{version}.tar.gz",
-            "foo-2.0.tar.gz"
-        ));
-    }
-
-    #[test]
     fn license_normalisation_maps_spellings() {
         assert_eq!(normalize_license("GPLv3").as_deref(), Some("GPL-3.0"));
         assert_eq!(
@@ -3980,26 +3904,6 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(!report.findings.iter().any(|f| f.rule == Rule::V6));
-    }
-
-    #[test]
-    fn glob_match_handles_many_stars_without_backtracking_blowup() {
-        // `*a*a*a*a*b` against a long run of `a`s: the recursive
-        // matcher tried every split per `*` (exponential). The
-        // iterative one restarts from the last star instead.
-        assert!(glob_match("*a*a*a*a*b", "aaaab"));
-        assert!(!glob_match("*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaa"));
-        assert!(glob_match("*a*a*a*a*", "aaaaaaaaaaaaaaaaaaaa"));
-        assert!(glob_match("foo-*.tar.gz", "foo-2.0.tar.gz"));
-        assert!(!glob_match("foo-*.tar.gz", "foo-2.0.tar"));
-        assert!(glob_match("foo-?.tar.gz", "foo-2.tar.gz"));
-        assert!(!glob_match("foo-?.tar.gz", "foo-20.tar.gz"));
-        // Eight stars against 25 `a`s: the recursive matcher tried
-        // every split per `*` (seconds); the iterative one restarts
-        // from the last star instead.
-        let many_a = "a".repeat(25);
-        assert!(!glob_match("*a*a*a*a*a*a*a*a*b", &many_a));
-        assert!(glob_match("*a*a*a*a*a*a*a*a*", &many_a));
     }
 
     #[test]

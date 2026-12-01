@@ -343,11 +343,17 @@ _geectl() {
             geectl__subcmd__check,install-conflicts)
                 cmd="geectl__subcmd__check__subcmd__install__subcmd__conflicts"
                 ;;
+            geectl__subcmd__check,source-files)
+                cmd="geectl__subcmd__check__subcmd__source__subcmd__files"
+                ;;
             geectl__subcmd__check__subcmd__help,help)
                 cmd="geectl__subcmd__check__subcmd__help__subcmd__help"
                 ;;
             geectl__subcmd__check__subcmd__help,install-conflicts)
                 cmd="geectl__subcmd__check__subcmd__help__subcmd__install__subcmd__conflicts"
+                ;;
+            geectl__subcmd__check__subcmd__help,source-files)
+                cmd="geectl__subcmd__check__subcmd__help__subcmd__source__subcmd__files"
                 ;;
             geectl__subcmd__config,help)
                 cmd="geectl__subcmd__config__subcmd__help"
@@ -693,6 +699,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help__subcmd__check,install-conflicts)
                 cmd="geectl__subcmd__help__subcmd__check__subcmd__install__subcmd__conflicts"
+                ;;
+            geectl__subcmd__help__subcmd__check,source-files)
+                cmd="geectl__subcmd__help__subcmd__check__subcmd__source__subcmd__files"
                 ;;
             geectl__subcmd__help__subcmd__config,import-oscrc)
                 cmd="geectl__subcmd__help__subcmd__config__subcmd__import__subcmd__oscrc"
@@ -3704,7 +3713,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__check)
-            opts="-h --format --debug --debug-body --live --instance --help install-conflicts help"
+            opts="-h --format --debug --debug-body --live --instance --help install-conflicts source-files help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3726,7 +3735,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__check__subcmd__help)
-            opts="install-conflicts help"
+            opts="install-conflicts source-files help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3767,7 +3776,43 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__check__subcmd__help__subcmd__source__subcmd__files)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__check__subcmd__install__subcmd__conflicts)
+            opts="-h --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__check__subcmd__source__subcmd__files)
             opts="-h --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5426,7 +5471,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__check)
-            opts="install-conflicts"
+            opts="install-conflicts source-files"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5440,6 +5485,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__check__subcmd__install__subcmd__conflicts)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__check__subcmd__source__subcmd__files)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
