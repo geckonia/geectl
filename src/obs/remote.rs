@@ -2400,6 +2400,37 @@ impl<'a> ObsClient<'a> {
         Ok(Some((devel_project, devel_package)))
     }
 
+    /// The default submit target for a source package: the
+    /// recorded devel project and package of `factory_package` in
+    /// openSUSE:Factory (the `remote devel-project` read). The
+    /// Factory package is the target package when the caller names
+    /// one explicitly, else the source package — a rename keeps its
+    /// Factory name, so the record must be read for the name the
+    /// target carries, never assumed to be the source name. When the
+    /// source IS the recorded devel project and package, the target
+    /// is Factory itself — a devel filing goes to Factory, never to
+    /// itself. None when Factory records no devel for the package:
+    /// the caller names the target explicitly instead.
+    pub fn default_submit_target(
+        &self,
+        source_project: &str,
+        source_package: &str,
+        factory_package: &str,
+    ) -> Result<Option<(String, String)>, GeectlError> {
+        match self.devel_project(FACTORY_PROJECT, factory_package)? {
+            Some((devel_project, devel_package))
+                if devel_project == source_project && devel_package == source_package =>
+            {
+                Ok(Some((
+                    FACTORY_PROJECT.to_string(),
+                    factory_package.to_string(),
+                )))
+            }
+            Some(pair) => Ok(Some(pair)),
+            None => Ok(None),
+        }
+    }
+
     /// Return the devel package's Version of `package`, or None when
     /// the package has no devel mapping or its spec carries no
     /// Version. A failed lookup is an error, never None — including a
@@ -6741,6 +6772,91 @@ mod tests {
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             Some(("devel:languages:python".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_submit_target_returns_the_recorded_devel_pair() {
+        // A branch source defaults to the recorded devel project
+        // and package of its package in Factory.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .default_submit_target(
+                    "home:alice:branches:devel:languages:python",
+                    "foo",
+                    "foo",
+                )
+                .unwrap(),
+            Some((
+                "devel:languages:python".to_string(),
+                "python-foo".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn default_submit_target_returns_factory_for_the_recorded_devel() {
+        // The source IS the recorded devel project and package: the
+        // target is Factory, never the source itself.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .default_submit_target("devel:languages:python", "foo", "foo")
+                .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_submit_target_is_none_without_a_recorded_devel() {
+        // No devel recorded for the package: no default, the caller
+        // names the target explicitly.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .default_submit_target("home:alice:branches:foo", "foo", "foo")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn default_submit_target_reads_the_record_for_the_factory_package() {
+        // A rename keeps its Factory name: the source package is
+        // `python-foo`, the Factory package is `foo`, so the record is
+        // read for `foo` — reading it for the source name would 404.
+        // The recorded pair still stands; the caller overrides the
+        // package with the explicit target package.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .default_submit_target(
+                    "home:alice:branches:devel:languages:python",
+                    "python-foo",
+                    "foo",
+                )
+                .unwrap(),
+            Some((
+                "devel:languages:python".to_string(),
+                "python-foo".to_string()
+            ))
         );
     }
 

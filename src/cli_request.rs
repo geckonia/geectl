@@ -72,10 +72,10 @@ use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::forward_check::{clean_text, valid_ymd_date, ymd_days_ago};
 use crate::obs::payload::change_devel_remediation;
-use crate::obs::request::validate_supersede_ids;
+use crate::obs::request::{validate_request_id, validate_supersede_ids};
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
-    DeletePayload, DeleteTarget, DryRun, FiledRequest, ForwardActionResult, ForwardCheckResult,
+    DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest, ForwardActionResult, ForwardCheckResult,
     ForwardResult, FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient,
     Request, RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch,
     RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState,
@@ -486,7 +486,7 @@ pub enum RequestCommand {
 
 /// The flags shared by `request file` and `request refile`: the
 /// submit-request payload, mirroring `SrPayload::new`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct FileArgs {
     /// The project the change comes from (the branch).
     #[arg(long)]
@@ -496,12 +496,14 @@ pub struct FileArgs {
     source_package: String,
     /// The project the request targets: the devel project, or
     /// openSUSE:Factory when the source is the recorded devel
-    /// project and package.
+    /// project and package. Omit it to resolve the recorded devel
+    /// project and package of the source in openSUSE:Factory.
     #[arg(long)]
-    target_project: String,
-    /// The package in the target project.
+    target_project: Option<String>,
+    /// The package in the target project. Omit it to default to
+    /// the source package, like osc.
     #[arg(long)]
-    target_package: String,
+    target_package: Option<String>,
     /// The request description: one headline of at most 160
     /// characters, then `- ` lines of at most 100 characters
     /// for staging, needs, and rebuilds; 1000 characters in all.
@@ -1410,17 +1412,27 @@ fn file_request(
     for value in &file.cve {
         cves.push(CveId::parse(value)?);
     }
-    let mut payload = SrPayload::new(
+    // Validate the local fields before any credential or network step:
+    // an invalid payload must fail as InvalidInput even offline or
+    // misconfigured. The target is not resolved yet, so the explicit
+    // target names stand in — the resolved target is validated again
+    // at construction below and on the filing path. The refile id is a
+    // local field too: a malformed --supersede fails here as well.
+    // The cleanup-scope refusal is not a local field: it stays on the
+    // filing path, so a Factory filing verifies the recorded devel
+    // first and a dry run with no credentials for the flagged alias
+    // fails closed naming the alias variables.
+    let _ = SrPayload::new(
         &file.source_project,
         &file.source_package,
-        &file.target_project,
-        &file.target_package,
+        file.target_project.as_deref().unwrap_or(&file.source_project),
+        file.target_package.as_deref().unwrap_or(&file.source_package),
         &file.description,
         &file.changes_entry,
         &cves,
     )?;
-    if file.without_cleanup {
-        payload = payload.without_cleanup();
+    if let Some(old_id) = supersede {
+        validate_request_id(old_id)?;
     }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     // The freshness check's expected head resolves lazily,
@@ -1434,9 +1446,35 @@ fn file_request(
     let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
     with_client(
         debug,
-        !live && file.target_project != FACTORY_PROJECT,
+        !live && file.target_project.as_deref() != Some(FACTORY_PROJECT),
         instance,
         |client| {
+            // The target resolves here, on the client: an omitted
+            // target project reads the recorded devel, and an omitted
+            // target package defaults to the source package. The
+            // resolved copy renders into the payload, the JSON, and
+            // the text alike.
+            let (target_project, target_package) = resolve_file_target(client, file)?;
+            let mut resolved = file.clone();
+            resolved.target_project = Some(target_project);
+            resolved.target_package = Some(target_package);
+            let file = &resolved;
+            let mut payload = SrPayload::new(
+                &file.source_project,
+                &file.source_package,
+                file.target_project
+                    .as_deref()
+                    .expect("target resolved above"),
+                file.target_package
+                    .as_deref()
+                    .expect("target resolved above"),
+                &file.description,
+                &file.changes_entry,
+                &cves,
+            )?;
+            if file.without_cleanup {
+                payload = payload.without_cleanup();
+            }
             let filing = SrFiling::new(client, &dry_run)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
@@ -1503,6 +1541,67 @@ fn file_request(
             Ok((filed, text))
         },
     )
+}
+
+/// Resolve the submit target for `file`: explicit flags win; an
+/// omitted target package defaults to the source package, like
+/// osc; an omitted target project resolves from the recorded devel
+/// project and package of the source in openSUSE:Factory (the
+/// `remote devel-project` read the forward flow uses) — the devel
+/// project itself, or Factory when the source IS the recorded
+/// devel. The record is read for the target package — the explicit
+/// one when given, else the source package — so a rename keeps its
+/// Factory name. No recorded devel refuses with the change-devel
+/// command: the target cannot be guessed.
+fn resolve_file_target(
+    client: &ObsClient,
+    file: &FileArgs,
+) -> Result<(String, String), GeectlError> {
+    if let Some(target_project) = &file.target_project {
+        let target_package = file
+            .target_package
+            .clone()
+            .unwrap_or_else(|| file.source_package.clone());
+        return Ok((target_project.clone(), target_package));
+    }
+    // The Factory package the devel record is read for: the explicit
+    // target package names it, else the source package — the target
+    // package defaults to the source package, like osc, but a rename
+    // keeps its Factory name, so the record must be read for the name
+    // the target carries. The refusal names that lookup key, not the
+    // source name: on a rename the two differ, and the change-devel
+    // command must target the Factory package actually looked up.
+    let factory_package = file
+        .target_package
+        .as_deref()
+        .unwrap_or(&file.source_package);
+    let Some((project, package)) = client.default_submit_target(
+        &file.source_project,
+        &file.source_package,
+        factory_package,
+    )?
+    else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "no recorded devel project for openSUSE:Factory/{factory_package} for {}/{}; pass --target-project explicitly",
+                file.source_project, file.source_package
+            ),
+        )
+        .with_remediation(change_devel_remediation(
+            &NoRecordedDevel::new(
+                &file.source_project,
+                &file.source_package,
+                FACTORY_PROJECT,
+                factory_package,
+            ),
+            "record the devel project:",
+        )));
+    };
+    // An explicit --target-package overrides the recorded devel
+    // package; otherwise the recorded pair stands.
+    let package = file.target_package.clone().unwrap_or(package);
+    Ok((project, package))
 }
 
 /// The filed JSON for `file` / `refile`: the filed (or would-file)
@@ -1606,9 +1705,18 @@ fn file_request_text(
                 .join(", ")
         )
     };
+    // The targets are resolved by `file_request` before rendering,
+    // so they are always present here.
     let coords = format!(
         "{}/{} to {}/{}",
-        file.source_project, file.source_package, file.target_project, file.target_package
+        file.source_project,
+        file.source_package,
+        file.target_project
+            .as_deref()
+            .expect("file_request resolves the target before rendering"),
+        file.target_package
+            .as_deref()
+            .expect("file_request resolves the target before rendering")
     );
     let superseded = match superseded {
         Some(ids) if !ids.is_empty() => format!(", superseded {}", ids.join(", ")),
@@ -4233,6 +4341,57 @@ mod tests {
     }
 
     #[test]
+    fn clap_parses_file_without_a_target() {
+        // A bare file names only the source: the target resolves
+        // from the recorded devel, and the target package defaults
+        // to the source package.
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file",
+            "--source-project",
+            "home:alice:branches:devel:languages:python",
+            "--source-package",
+            "foo",
+            "--description",
+            "Submit foo",
+            "--changes-entry",
+            "- Fix a bug.",
+        ])
+        .expect("bare file parses");
+        match cli.command {
+            RequestCommand::File { file } => {
+                assert_eq!(file.target_project, None);
+                assert_eq!(file.target_package, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // An explicit --target-package alone parses too: it pairs
+        // with the resolved target project.
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file",
+            "--source-project",
+            "home:alice:branches:devel:languages:python",
+            "--source-package",
+            "foo",
+            "--target-package",
+            "python-foo",
+            "--description",
+            "Submit foo",
+            "--changes-entry",
+            "- Fix a bug.",
+        ])
+        .expect("file with only a target package parses");
+        match cli.command {
+            RequestCommand::File { file } => {
+                assert_eq!(file.target_project, None);
+                assert_eq!(file.target_package.as_deref(), Some("python-foo"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn clap_parses_the_maintenance_incident_flags() {
         let cli = TestCli::try_parse_from([
             "geectl",
@@ -4663,8 +4822,8 @@ mod tests {
         FileArgs {
             source_project: "home:alice:branches:test".to_string(),
             source_package: "foo".to_string(),
-            target_project: "devel:languages:python".to_string(),
-            target_package: "foo".to_string(),
+            target_project: Some("devel:languages:python".to_string()),
+            target_package: Some("foo".to_string()),
             description: "Fix a bug".to_string(),
             changes_entry: "- Fix a bug (CVE-2026-1234)".to_string(),
             cve: vec!["CVE-2026-1234".to_string()],
@@ -4957,8 +5116,8 @@ mod tests {
                     RequestCommand::Refile { file, supersede } => {
                         assert_eq!(file.source_project, source_project);
                         assert_eq!(file.source_package, "foo");
-                        assert_eq!(file.target_project, "devel:example");
-                        assert_eq!(file.target_package, "foo");
+                        assert_eq!(file.target_project.as_deref(), Some("devel:example"));
+                        assert_eq!(file.target_package.as_deref(), Some("foo"));
                         assert_eq!(file.description, "MSG");
                         assert_eq!(file.changes_entry, "MSG");
                         assert_eq!(file.without_cleanup, without_cleanup);
@@ -5101,6 +5260,177 @@ mod tests {
                 .starts_with("record the devel project first: geectl request file-change-devel"),
             "{}",
             forward_action_json(&action, &planned)
+        );
+    }
+
+    fn file_args_for_target(source_project: &str, source_package: &str) -> FileArgs {
+        FileArgs {
+            source_project: source_project.to_string(),
+            source_package: source_package.to_string(),
+            target_project: None,
+            target_package: None,
+            description: "headline".to_string(),
+            changes_entry: "- change".to_string(),
+            cve: vec![],
+            without_cleanup: false,
+            allow_missing_factory_dep: vec![],
+        }
+    }
+
+    #[test]
+    fn resolve_file_target_explicit_project_wins() {
+        // Explicit flags win: no devel lookup happens at all, so
+        // the client carries no canned response.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let mut file = file_args_for_target("home:alice:branches:foo", "foo");
+        file.target_project = Some("devel:languages:python".to_string());
+        assert_eq!(
+            resolve_file_target(&client, &file).unwrap(),
+            ("devel:languages:python".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_explicit_package_wins() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let mut file = file_args_for_target("home:alice:branches:foo", "foo");
+        file.target_project = Some("devel:languages:python".to_string());
+        file.target_package = Some("bar".to_string());
+        assert_eq!(
+            resolve_file_target(&client, &file).unwrap(),
+            ("devel:languages:python".to_string(), "bar".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_defaults_to_the_recorded_devel_pair() {
+        // A branch source defaults to the recorded devel project
+        // and package of its package in Factory.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let file = file_args_for_target("home:alice:branches:devel:languages:python", "foo");
+        assert_eq!(
+            resolve_file_target(&client, &file).unwrap(),
+            (
+                "devel:languages:python".to_string(),
+                "python-foo".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_returns_factory_for_the_recorded_devel() {
+        // The source IS the recorded devel project and package:
+        // the target is Factory, never the source itself.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let file = file_args_for_target("devel:languages:python", "foo");
+        assert_eq!(
+            resolve_file_target(&client, &file).unwrap(),
+            ("openSUSE:Factory".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_target_package_overrides_the_recorded_package() {
+        // The record is read for the explicit target package: the
+        // fixture stubs Factory/bar, not Factory/foo, and the explicit
+        // package still overrides the recorded one.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta",
+            "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let mut file = file_args_for_target("home:alice:branches:devel:languages:python", "foo");
+        file.target_package = Some("bar".to_string());
+        assert_eq!(
+            resolve_file_target(&client, &file).unwrap(),
+            ("devel:languages:python".to_string(), "bar".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_reads_the_record_for_the_explicit_target_package() {
+        // A rename keeps its Factory name: the source package is
+        // `python-foo`, the Factory package is `foo`. The explicit
+        // target package names the Factory package, so the record is
+        // read for `foo` — reading it for the source name would 404
+        // and refuse a filing the record supports.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let mut file = file_args_for_target(
+            "home:alice:branches:devel:languages:python",
+            "python-foo",
+        );
+        file.target_package = Some("foo".to_string());
+        assert_eq!(
+            resolve_file_target(&client, &file).unwrap(),
+            ("devel:languages:python".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_refuses_without_a_recorded_devel() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        );
+        let client = ObsClient::new(&http);
+        let file = file_args_for_target("home:alice:branches:foo", "foo");
+        let err = resolve_file_target(&client, &file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "no recorded devel project for openSUSE:Factory/foo for home:alice:branches:foo/foo"
+            ),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            err.remediation().contains("file-change-devel"),
+            "remediation: {}",
+            err.remediation()
+        );
+    }
+
+    #[test]
+    fn resolve_file_target_refusal_names_the_explicit_target_package() {
+        // The refusal names the lookup key: the Factory package
+        // actually looked up, not the source name — on a rename the
+        // two differ, and the change-devel command must target the
+        // Factory package.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        );
+        let client = ObsClient::new(&http);
+        let mut file = file_args_for_target(
+            "home:alice:branches:devel:languages:python",
+            "python-foo",
+        );
+        file.target_package = Some("foo".to_string());
+        let err = resolve_file_target(&client, &file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no recorded devel project for openSUSE:Factory/foo"),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            err.remediation().contains("--target-package 'foo'"),
+            "remediation: {}",
+            err.remediation()
         );
     }
 

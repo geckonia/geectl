@@ -68,7 +68,7 @@ the per-group sections list only what is specific to that group.
 
 | osc | geectl | Why |
 |---|---|---|
-| `osc sr` / `submitrequest` (top-level command) | `geectl request file` | One noun per operation family: filing is a leaf under `geectl request`. The library op is `SrFiling::file` |
+| `osc sr` / `submitrequest` (top-level command) | `geectl request file` | One noun per operation family: filing is a leaf under `geectl request`. The library op is `SrFiling::file`. A bare `osc sr` submits to the devel parent: omit `--target-project` to resolve the recorded devel project and package of the source in openSUSE:Factory, omit `--target-package` to default to the source package; the record is read for the target package — the explicit one when given, else the source package |
 | `osc sr -s ID` / `--supersede` | `geectl request refile --supersede` | The file-first-then-supersede order is explicit in the name; a bare supersede is `geectl request supersede` |
 | `osc mr` / `maintenancerequest` (top-level command) | `geectl request file-maintenance-incident`, `geectl request refile-maintenance-incident --supersede` | Incident filing is an `SrFiling` op, so it lives with the other filings under `geectl request` |
 | `osc changedevelrequest` (`cr`, `changedevelreq`) | `geectl request file-change-devel` | Same grouping: a filing leaf under `geectl request` |
