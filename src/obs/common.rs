@@ -167,6 +167,29 @@ pub(crate) fn parse_obsinfo_scmsync(body: &str) -> Option<String> {
         _ => None,
     }
 }
+
+/// The `projectscmsync:` line of a `_scmsync.obsinfo` body (`key:
+/// value` lines): the repo the package's project syncs from, when
+/// the project syncs from one repo. `None` when the body carries
+/// no non-empty `projectscmsync`. The parse rules the `commit:`
+/// reader shares, adopted from osc's `test_scmsync_obsinfo.py` —
+/// including first-wins on a duplicated key, even when the first
+/// value is empty.
+pub(crate) fn parse_obsinfo_project_scmsync(body: &str) -> Option<String> {
+    let mut found: Option<String> = None;
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "projectscmsync" && found.is_none() {
+            found = Some(value.trim().to_string());
+        }
+    }
+    match found {
+        Some(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }
+}
 /// Validate an OBS API base URL. It must be a bare `https://` URL
 /// (scheme plus authority, no path, query, fragment, or userinfo)
 /// with a host (the production API), or a bare `http://` URL on a
@@ -1836,6 +1859,35 @@ mod tests {
                 "url: https://example.com/first\nurl: https://example.com/second\nrevision: main\n"
             ),
             Some("https://example.com/first#main".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_obsinfo_project_scmsync_reads_the_project_repo() {
+        // The live perl shape: the package repo and the project repo.
+        let body = "mtime: 1794059301\ncommit: abc\nurl: https://src.opensuse.org/perl/perl-Mojolicious\nrevision: abc\nprojectscmsync: https://src.opensuse.org/perl/_ObsPrj\n";
+        assert_eq!(
+            parse_obsinfo_project_scmsync(body),
+            Some("https://src.opensuse.org/perl/_ObsPrj".to_string())
+        );
+        assert_eq!(
+            parse_obsinfo_project_scmsync("url: https://example.com/foo\n"),
+            None
+        );
+        // A blank value reads as absent, never as an empty repo.
+        assert_eq!(parse_obsinfo_project_scmsync("projectscmsync: \n"), None);
+        // A duplicated key keeps the first value, even when it is empty.
+        assert_eq!(
+            parse_obsinfo_project_scmsync(
+                "projectscmsync: \nprojectscmsync: https://example.com/second\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_obsinfo_project_scmsync(
+                "projectscmsync: https://example.com/first\nprojectscmsync: https://example.com/second\n"
+            ),
+            Some("https://example.com/first".to_string())
         );
     }
 

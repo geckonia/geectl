@@ -79,13 +79,16 @@
 //! The JSON payload remains the complete record in every case.
 
 use crate::auth::{
-    read_secret_file_production, resolve_scm_token, snapshot_env, Credentials, EnvObsAuth,
-    FileReader, VarLookup, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
+    alias_for_url, gitea_alias_vars, read_secret_file_production, resolve_scm_token, snapshot_env,
+    Credentials, EnvGiteaAuth, EnvObsAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR,
+    GITEA_TOKEN_VAR, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
 };
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
-use crate::http::{Timeout, UreqClient};
+use crate::gitea::{parse_scmsync_url, GiteaClient, ScmsyncUrl};
+use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::obs::common::parse_obsinfo_project_scmsync;
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
     AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
@@ -484,6 +487,28 @@ pub enum RemoteCommand {
     },
     /// Show the maintainers of a package.
     Maintainers {
+        /// The project the package lives in.
+        project: String,
+        /// The package to show the maintainers of.
+        package: String,
+    },
+    /// Show the maintainers of a package from both indexes at
+    /// once: the OBS owners filtered to role `maintainer`, and the
+    /// git `_maintainership.json` entry for the package in the repo
+    /// holding the package's maintainership: the project repo when
+    /// the project syncs from one repo, else the package's own repo;
+    /// read from the repo's default branch, like `gitea maintainers`.
+    /// The two sources are disjoint, so neither alone answers who
+    /// maintains the package: a git-backed package has a bare OBS
+    /// meta, and an OBS-native
+    /// package has no git file. Each row names the indexes it came
+    /// from; an OBS row that comes from the project fallback is
+    /// flagged as project scope, not package scope. A package with
+    /// no scmsync URL has no git side; a repo without the file, or
+    /// a file without an entry for the package, contributes
+    /// nothing. Needs OBS credentials; a scmsync-backed package
+    /// also needs a Gitea token for the repo's host.
+    MaintainersUnion {
         /// The project the package lives in.
         project: String,
         /// The package to show the maintainers of.
@@ -1530,6 +1555,9 @@ pub fn run_remote(
             let maintainers = client.maintainers(&project, &package)?;
             Ok(maintainers_result(&project, &package, maintainers))
         }
+        RemoteCommand::MaintainersUnion { project, package } => maintainers_union(
+            &http, &client, debug, instance, &instances, &project, &package,
+        ),
         RemoteCommand::Whois { login } => {
             let login = resolve_whois_login(&login, client.credentials())?;
             let person = client.whois(&login)?;
@@ -2129,6 +2157,171 @@ pub fn run_remote(
             ))
         }
     }
+}
+
+/// The union lookup for one package: the OBS maintainers and the
+/// git `_maintainership.json` entry for the package, merged. The
+/// git side is read only when the package syncs from a repo, so
+/// an OBS-native package never needs a Gitea token.
+fn maintainers_union(
+    http: &dyn HttpClient,
+    client: &ObsClient,
+    debug: &Debug,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+    project: &str,
+    package: &str,
+) -> Result<(Value, String), GeectlError> {
+    let owners = client.owners(project, package)?;
+    let obs = obs_maintainers_with_scope(&owners, package);
+    let meta = client.package_meta(project, package)?;
+    // The public meta omits `<scmsync>`, so the scmsync URL comes
+    // from the meta-or-obsinfo detection, which also carries the
+    // obsinfo body the repo resolution reads the project repo from.
+    let scmsync = client.package_scmsync_with_obsinfo(meta.scmsync, project, package)?;
+    let git = git_maintainers_for_package(http, debug, instance, instances, package, scmsync)?;
+    let merged = union_maintainers(obs, git.names);
+    Ok(maintainers_union_result(
+        project,
+        package,
+        git.repo.as_deref(),
+        git.status,
+        merged,
+    ))
+}
+
+/// The git side of a union lookup: the `owner/repo` the package
+/// syncs from, when it syncs from anywhere, and what the git
+/// index holds for the package.
+struct GitMaintainers {
+    repo: Option<String>,
+    status: &'static str,
+    names: Vec<String>,
+}
+
+/// The repo holding a package's `_maintainership.json`: the
+/// obsinfo `projectscmsync` when the project syncs from one repo,
+/// else the package's own scmsync URL. The file is a
+/// project-level index — one file listing every package — so a
+/// project-synced package's maintainers live in the project repo,
+/// not in the package's own repo (which holds only its sources).
+/// `None` when the package syncs from nowhere.
+fn maintainership_repo_url(scmsync: Option<(String, Option<String>)>) -> Option<String> {
+    let (url, body) = scmsync?;
+    let project_repo = body.as_deref().and_then(parse_obsinfo_project_scmsync);
+    Some(project_repo.unwrap_or(url))
+}
+
+/// Read the git side of a union lookup: the `_maintainership.json`
+/// entry for the package in the repo holding its maintainership
+/// (see `maintainership_repo_url`). A package with no scmsync URL
+/// has no git side. A repo without the file reads as `no-file` —
+/// the read 404s the same way when the repo itself is absent —
+/// and a file without an entry for the package reads as
+/// `no-entry`: both contribute nothing, and the status says
+/// which. A malformed file stays an error.
+fn git_maintainers_for_package(
+    http: &dyn HttpClient,
+    debug: &Debug,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+    package: &str,
+    scmsync: Option<(String, Option<String>)>,
+) -> Result<GitMaintainers, GeectlError> {
+    let Some(repo_url) = maintainership_repo_url(scmsync) else {
+        return Ok(GitMaintainers {
+            repo: None,
+            status: "no-scmsync",
+            names: Vec::new(),
+        });
+    };
+    let (gitea, parsed) = gitea_client_for_scmsync(http, debug, &repo_url, instance, instances)?;
+    let repo = format!("{}/{}", parsed.owner, parsed.repo);
+    match gitea.maintainership(&parsed.owner, &parsed.repo) {
+        Ok(ship) => match ship.package_maintainers(package) {
+            Ok(names) => Ok(GitMaintainers {
+                repo: Some(repo),
+                status: "ok",
+                names,
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(GitMaintainers {
+                repo: Some(repo),
+                status: "no-entry",
+                names: Vec::new(),
+            }),
+            Err(err) => Err(err),
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(GitMaintainers {
+            repo: Some(repo),
+            status: "no-file",
+            names: Vec::new(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+/// A Gitea client for the host a scmsync URL names, with the
+/// token resolved for that host: with `--instance`, strictly the
+/// flagged alias's token; without it, the alias whose URL
+/// matches the host, else the plain token for the configured
+/// default URL (see `GiteaClient::with_base_resolved`). The
+/// parsed URL comes back with the client, so the caller reads
+/// the repo the URL names without parsing it twice.
+fn gitea_client_for_scmsync<'a>(
+    http: &'a dyn HttpClient,
+    debug: &Debug,
+    scmsync: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+) -> Result<(GiteaClient<'a>, ScmsyncUrl), GeectlError> {
+    let parsed = parse_scmsync_url(scmsync)?;
+    // The parse already refused any scheme but https (or http
+    // for a test instance), so the raw URL's scheme is one of
+    // those, with an optional `git+` prefix.
+    let scheme = scmsync
+        .strip_prefix("git+")
+        .unwrap_or(scmsync)
+        .split("://")
+        .next()
+        .filter(|scheme| *scheme == "https" || *scheme == "http")
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid scmsync URL {scmsync:?}: no https/http scheme"),
+            )
+        })?;
+    let base = format!("{scheme}://{}", parsed.authority);
+    let client = match instance {
+        Some(alias) => {
+            let credentials = EnvGiteaAuth::credentials_for_instance(alias, instances)?;
+            GiteaClient::with_base(http, &base, credentials)?
+        }
+        None => {
+            let path = config::config_path()?;
+            let file_config = config::load_config_at(&path)?;
+            let default_url = config::gitea_base_url(&file_config)?;
+            let mut names: Vec<String> = vec![
+                GITEA_TOKEN_VAR.to_string(),
+                GITEA_TOKEN_FILE_VAR.to_string(),
+            ];
+            if let Some(alias) = alias_for_url(&base, instances)? {
+                let (token_var, token_file_var) = gitea_alias_vars(alias);
+                names.push(token_var);
+                names.push(token_file_var);
+            }
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let env = snapshot_env(&refs)?;
+            GiteaClient::with_base_resolved(
+                http,
+                &base,
+                &default_url,
+                instances,
+                &|name| env.get(name).cloned(),
+                &read_secret_file_production,
+            )?
+        }
+    };
+    Ok((client.with_debug(debug.clone()), parsed))
 }
 
 /// The OBS base URL and the config file's `[instances]` table, for
@@ -4503,6 +4696,193 @@ fn render_maintainers(maintainers: &[NamedRole]) -> String {
     render_table(&["NAME", "ROLE", "EMAIL"], &rows)
 }
 
+/// The OBS scope of a maintainer row: whether the owner entry
+/// carrying the name names the package itself or the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObsMaintainerScope {
+    Package,
+    Project,
+}
+
+impl ObsMaintainerScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            ObsMaintainerScope::Package => "package",
+            ObsMaintainerScope::Project => "project",
+        }
+    }
+}
+
+/// One maintainer in the union of the OBS index and the git
+/// `_maintainership.json` index: the login (a git group carries
+/// its `@` prefix), the indexes naming it, the OBS scope when the
+/// OBS index names it, and the OBS email when the OBS index
+/// carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnionMaintainer {
+    name: String,
+    sources: Vec<&'static str>,
+    obs_scope: Option<ObsMaintainerScope>,
+    email: Option<String>,
+}
+
+/// The OBS maintainers of a package with their scope: the owners
+/// filtered to role `maintainer` (persons and groups), as
+/// `client.maintainers` reports them, but keeping whether each
+/// owner entry names the package itself. A name the package
+/// itself names is package scope; any other entry — the project
+/// fallback — is project scope.
+fn obs_maintainers_with_scope(
+    owners: &[Owner],
+    package: &str,
+) -> Vec<(String, ObsMaintainerScope, Option<String>)> {
+    let mut rows = Vec::new();
+    for owner in owners {
+        let scope = if owner.package.as_deref() == Some(package) {
+            ObsMaintainerScope::Package
+        } else {
+            ObsMaintainerScope::Project
+        };
+        for role in owner.persons.iter().chain(owner.groups.iter()) {
+            if role.role == "maintainer" {
+                rows.push((role.name.clone(), scope, role.email.clone()));
+            }
+        }
+    }
+    rows
+}
+
+/// Merge the OBS maintainers and the git package maintainers
+/// into one sorted, de-duplicated list: a name in both indexes
+/// is one row naming both sources. The OBS scope is `package`
+/// when any OBS entry carrying the name names the package
+/// itself, else `project`. The email is the OBS one — the git
+/// index carries none — and the first non-None OBS email in row
+/// order wins when a name carries two (package and project scope).
+fn union_maintainers(
+    obs: Vec<(String, ObsMaintainerScope, Option<String>)>,
+    git: Vec<String>,
+) -> Vec<UnionMaintainer> {
+    let mut rows: Vec<UnionMaintainer> = Vec::new();
+    for (name, scope, email) in obs {
+        match rows.iter_mut().find(|row| row.name == name) {
+            Some(row) => {
+                if row.obs_scope == Some(ObsMaintainerScope::Project)
+                    && scope == ObsMaintainerScope::Package
+                {
+                    row.obs_scope = Some(ObsMaintainerScope::Package);
+                }
+                if row.email.is_none() {
+                    row.email = email;
+                }
+            }
+            None => rows.push(UnionMaintainer {
+                name,
+                sources: vec!["obs"],
+                obs_scope: Some(scope),
+                email,
+            }),
+        }
+    }
+    for name in git {
+        match rows.iter_mut().find(|row| row.name == name) {
+            Some(row) => {
+                if !row.sources.contains(&"git") {
+                    row.sources.push("git");
+                }
+            }
+            None => rows.push(UnionMaintainer {
+                name,
+                sources: vec!["git"],
+                obs_scope: None,
+                email: None,
+            }),
+        }
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows
+}
+
+fn maintainers_union_result(
+    project: &str,
+    package: &str,
+    git_repo: Option<&str>,
+    git_status: &str,
+    maintainers: Vec<UnionMaintainer>,
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "git_repo": git_repo,
+        "git_status": git_status,
+        "maintainers": maintainers.iter().map(union_maintainer_json).collect::<Vec<_>>(),
+    });
+    (
+        payload,
+        with_header(
+            &format!("project: {project} package: {package}"),
+            render_union_maintainers(git_repo, git_status, package, &maintainers),
+        ),
+    )
+}
+
+fn union_maintainer_json(maintainer: &UnionMaintainer) -> Value {
+    json!({
+        "name": maintainer.name,
+        "sources": maintainer.sources,
+        "obs_scope": maintainer.obs_scope.map(ObsMaintainerScope::as_str),
+        "email": maintainer.email,
+    })
+}
+
+/// The union as text: the git line first — which repo was
+/// consulted and what it held — then the table, or `no
+/// maintainers` when neither index names anyone.
+fn render_union_maintainers(
+    git_repo: Option<&str>,
+    git_status: &str,
+    package: &str,
+    maintainers: &[UnionMaintainer],
+) -> String {
+    let git_line = match (git_repo, git_status) {
+        (Some(repo), "ok") => format!("git: {repo}"),
+        (Some(repo), "no-file") => format!("git: {repo} (no _maintainership.json)"),
+        (Some(repo), "no-entry") => format!("git: {repo} (no entry for {package})"),
+        (None, _) => "git: none".to_string(),
+        (Some(repo), _) => format!("git: {repo}"),
+    };
+    if maintainers.is_empty() {
+        return format!(
+            "{git_line}
+no maintainers"
+        );
+    }
+    let rows: Vec<Vec<String>> = maintainers
+        .iter()
+        .map(|maintainer| {
+            vec![
+                strip_terminal_controls_marked(&maintainer.name),
+                maintainer.sources.join(", "),
+                maintainer
+                    .obs_scope
+                    .map(ObsMaintainerScope::as_str)
+                    .unwrap_or("-")
+                    .to_string(),
+                maintainer
+                    .email
+                    .as_deref()
+                    .map(strip_terminal_controls_marked)
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    format!(
+        "{git_line}
+{}",
+        render_table(&["NAME", "SOURCES", "OBS_SCOPE", "EMAIL"], &rows)
+    )
+}
+
 fn link_target_result(
     project: &str,
     package: &str,
@@ -5401,6 +5781,7 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
+    use crate::obs::test_support::{FakeHttp, RestoreVar, GITEA_ENV_LOCK};
     use crate::obs::BuildFlag;
     use crate::obs::DirectoryListing;
     use clap::Parser;
@@ -5694,6 +6075,10 @@ mod tests {
         assert!(matches!(
             parse(&["geectl", "remote", "maintainers", "P", "K"]),
             RemoteCommand::Maintainers { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "maintainers-union", "P", "K"]),
+            RemoteCommand::MaintainersUnion { .. }
         ));
         match parse(&["geectl", "remote", "whois", "alice"]) {
             RemoteCommand::Whois { login } => {
@@ -9813,6 +10198,269 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\nno maintainers"
         );
+    }
+
+    #[test]
+    fn obs_maintainers_with_scope_flags_the_project_fallback() {
+        let owners = vec![
+            Owner {
+                root_project: "openSUSE:Factory".to_string(),
+                project: "devel:languages:perl".to_string(),
+                package: Some("perl-Mojolicious".to_string()),
+                persons: vec![
+                    NamedRole {
+                        name: "alice".to_string(),
+                        role: "maintainer".to_string(),
+                        email: Some("alice@example.com".to_string()),
+                        realname: None,
+                    },
+                    NamedRole {
+                        name: "bob".to_string(),
+                        role: "bugowner".to_string(),
+                        email: Some("bob@example.com".to_string()),
+                        realname: None,
+                    },
+                ],
+                groups: vec![],
+            },
+            Owner {
+                root_project: "openSUSE:Factory".to_string(),
+                project: "openSUSE:Factory".to_string(),
+                package: None,
+                persons: vec![NamedRole {
+                    name: "carol".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }],
+                groups: vec![NamedRole {
+                    name: "factory-maintainers".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }],
+            },
+        ];
+        let rows = obs_maintainers_with_scope(&owners, "perl-Mojolicious");
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "alice".to_string(),
+                    ObsMaintainerScope::Package,
+                    Some("alice@example.com".to_string())
+                ),
+                ("carol".to_string(), ObsMaintainerScope::Project, None),
+                (
+                    "factory-maintainers".to_string(),
+                    ObsMaintainerScope::Project,
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn union_maintainers_merges_both_indexes() {
+        let merged = union_maintainers(
+            vec![
+                (
+                    "bob".to_string(),
+                    ObsMaintainerScope::Package,
+                    Some("bob@example.com".to_string()),
+                ),
+                ("carol".to_string(), ObsMaintainerScope::Project, None),
+            ],
+            vec![
+                "alice".to_string(),
+                "bob".to_string(),
+                "@pkg-group".to_string(),
+            ],
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@pkg-group", "alice", "bob", "carol"]
+        );
+        let bob = &merged[2];
+        assert_eq!(bob.sources, vec!["obs", "git"]);
+        assert_eq!(bob.obs_scope, Some(ObsMaintainerScope::Package));
+        assert_eq!(bob.email.as_deref(), Some("bob@example.com"));
+        let alice = &merged[1];
+        assert_eq!(alice.sources, vec!["git"]);
+        assert_eq!(alice.obs_scope, None);
+        assert_eq!(alice.email, None);
+        let carol = &merged[3];
+        assert_eq!(carol.sources, vec!["obs"]);
+        assert_eq!(carol.obs_scope, Some(ObsMaintainerScope::Project));
+    }
+
+    #[test]
+    fn maintainership_repo_url_prefers_the_project_repo() {
+        // The live perl shape: the package repo and the project repo.
+        let body = "mtime: 1794059301\ncommit: abc\nurl: https://src.opensuse.org/perl/perl-Mojolicious\nrevision: abc\nprojectscmsync: https://src.opensuse.org/perl/_ObsPrj\n";
+        assert_eq!(
+            maintainership_repo_url(Some((
+                "https://src.opensuse.org/perl/perl-Mojolicious#abc".to_string(),
+                Some(body.to_string())
+            ))),
+            Some("https://src.opensuse.org/perl/_ObsPrj".to_string())
+        );
+        // No project repo: the package repo itself.
+        let body = "mtime: 1\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: abc\n";
+        assert_eq!(
+            maintainership_repo_url(Some((
+                "https://src.opensuse.org/xmpp/libstrophe#abc".to_string(),
+                Some(body.to_string())
+            ))),
+            Some("https://src.opensuse.org/xmpp/libstrophe#abc".to_string())
+        );
+        // A URL from the meta carries no obsinfo body, so there is
+        // no project repo to prefer.
+        assert_eq!(
+            maintainership_repo_url(Some((
+                "https://src.opensuse.org/xmpp/libstrophe#abc".to_string(),
+                None
+            ))),
+            Some("https://src.opensuse.org/xmpp/libstrophe#abc".to_string())
+        );
+        assert_eq!(maintainership_repo_url(None), None);
+    }
+
+    #[test]
+    fn union_maintainers_package_scope_wins_over_project() {
+        let merged = union_maintainers(
+            vec![
+                ("alice".to_string(), ObsMaintainerScope::Project, None),
+                (
+                    "alice".to_string(),
+                    ObsMaintainerScope::Package,
+                    Some("alice@example.com".to_string()),
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].obs_scope, Some(ObsMaintainerScope::Package));
+        assert_eq!(merged[0].email.as_deref(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn git_maintainers_for_package_maps_not_found_to_status() {
+        // The --instance path resolves the alias's own token
+        // variables; the lock and the restores keep those
+        // process-wide variables inside this test. Both set is a
+        // configuration error, so the file variable is removed
+        // alongside the token set.
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _token = RestoreVar::set("GEECTL_GITEA_TOKEN_TEST", "test-token");
+        let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_TEST");
+        let debug = Debug::new(false, false);
+        let instances = vec![("test".to_string(), "https://src.opensuse.org".to_string())];
+        let scmsync = Some((
+            "https://src.opensuse.org/pool/systemd#abc".to_string(),
+            None,
+        ));
+        let url = "https://src.opensuse.org/api/v1/repos/pool/systemd/raw/_maintainership.json";
+        // No file at all: the read 404s.
+        let http = FakeHttp::new().with_get_error(url, ErrorKind::NotFound);
+        let git = git_maintainers_for_package(
+            &http,
+            &debug,
+            Some("test"),
+            &instances,
+            "systemd",
+            scmsync.clone(),
+        )
+        .unwrap();
+        assert_eq!(git.repo.as_deref(), Some("pool/systemd"));
+        assert_eq!(git.status, "no-file");
+        assert!(git.names.is_empty());
+        // A file without an entry for the package.
+        let http = FakeHttp::new().with_get(
+            url,
+            r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": ["project_owner1"], "groups": []}, "packages": {"other": {"users": ["alice"], "groups": []}}}"#,
+        );
+        let git = git_maintainers_for_package(
+            &http,
+            &debug,
+            Some("test"),
+            &instances,
+            "systemd",
+            scmsync,
+        )
+        .unwrap();
+        assert_eq!(git.repo.as_deref(), Some("pool/systemd"));
+        assert_eq!(git.status, "no-entry");
+        assert!(git.names.is_empty());
+        // No scmsync at all: no git side.
+        let git =
+            git_maintainers_for_package(&http, &debug, Some("test"), &instances, "systemd", None)
+                .unwrap();
+        assert_eq!(git.repo, None);
+        assert_eq!(git.status, "no-scmsync");
+        assert!(git.names.is_empty());
+    }
+
+    #[test]
+    fn maintainers_union_result_carries_git_status_and_sources() {
+        let merged = union_maintainers(
+            vec![(
+                "bob".to_string(),
+                ObsMaintainerScope::Package,
+                Some("bob@example.com".to_string()),
+            )],
+            vec!["alice".to_string(), "bob".to_string()],
+        );
+        let (payload, text) = maintainers_union_result(
+            "devel:languages:perl",
+            "perl-Mojolicious",
+            Some("perl/_ObsPrj"),
+            "ok",
+            merged,
+        );
+        assert_eq!(payload["git_repo"], "perl/_ObsPrj");
+        assert_eq!(payload["git_status"], "ok");
+        assert_eq!(payload["maintainers"][0]["name"], "alice");
+        assert_eq!(payload["maintainers"][0]["sources"], json!(["git"]));
+        assert_eq!(payload["maintainers"][0]["obs_scope"], Value::Null);
+        assert_eq!(payload["maintainers"][0]["email"], Value::Null);
+        assert_eq!(payload["maintainers"][1]["name"], "bob");
+        assert_eq!(payload["maintainers"][1]["sources"], json!(["obs", "git"]));
+        assert_eq!(payload["maintainers"][1]["obs_scope"], "package");
+        assert_eq!(payload["maintainers"][1]["email"], "bob@example.com");
+        assert!(text.contains("git: perl/_ObsPrj"));
+        assert!(text.contains("alice"));
+        assert!(text.contains("bob"));
+        assert!(text.contains("obs, git"));
+        assert!(text.contains("bob@example.com"));
+        let (payload, text) =
+            maintainers_union_result("openSUSE:Factory", "vim", None, "no-scmsync", vec![]);
+        assert_eq!(payload["git_repo"], Value::Null);
+        assert_eq!(payload["git_status"], "no-scmsync");
+        assert_eq!(payload["maintainers"], json!([]));
+        assert_eq!(
+            text,
+            "project: openSUSE:Factory package: vim\ngit: none\nno maintainers"
+        );
+        let (_, text) = maintainers_union_result(
+            "openSUSE:Factory",
+            "vim",
+            Some("pool/vim"),
+            "no-entry",
+            vec![],
+        );
+        assert!(text.contains("git: pool/vim (no entry for vim)"));
+        let (_, text) = maintainers_union_result(
+            "openSUSE:Factory",
+            "vim",
+            Some("pool/vim"),
+            "no-file",
+            vec![],
+        );
+        assert!(text.contains("git: pool/vim (no _maintainership.json)"));
     }
 
     #[test]

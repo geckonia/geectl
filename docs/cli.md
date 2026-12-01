@@ -200,6 +200,7 @@ directory's `.env` only.
 - `geectl remote owners-for-binary <BINARY>` — Show the owners of a binary package; key flags: --verbose
 - `geectl remote owners-for-package <PACKAGE>` — Show the owners of a package by name alone, in the owner root projects; key flags: --verbose
 - `geectl remote maintainers <PROJECT> <PACKAGE>` — Show the maintainers of a package.
+- `geectl remote maintainers-union <PROJECT> <PACKAGE>` — Show the maintainers of a package from both indexes at once: the OBS owners filtered to role `maintainer`, and the git `_maintainership.json` entry for the package in the repo holding its maintainership (the project repo when the project syncs from one repo, else the package's own repo).
 - `geectl remote whois [LOGIN]` — Show a user's full name, email, and account state (also available as `remote whoami`): any login is accepted, or the authenticated user with no login.
 - `geectl remote group-members <GROUP>` — List the members of a group: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review.
 - `geectl remote link-target <PROJECT> <PACKAGE>` — Show the link target of a package, when it is a link.
@@ -433,6 +434,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 geectl remote list-packages openSUSE:Factory
 geectl remote list-files openSUSE:Factory vim
 geectl remote group-members reviewers
+geectl remote maintainers-union openSUSE:Factory perl
 geectl remote cat openSUSE:Factory vim vim.spec
 geectl remote download openSUSE:Factory vim vim.spec --output vim.spec
 geectl --format text remote list-packages openSUSE:Factory
