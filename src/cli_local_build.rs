@@ -98,6 +98,10 @@ pub enum LocalBuildCommand {
     ///
     /// The script step is part of the gate, not of the service
     /// mode: the mode filter alone runs services only.
+    ///
+    /// The script runs twice: a second run must change nothing,
+    /// so a generated file is never hand-edited — a diff fails
+    /// the gate.
     Precommit {
         /// The source directory carrying the `_service` file and
         /// optionally `pre_checkin.sh`.

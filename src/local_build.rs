@@ -785,9 +785,12 @@ pub struct PrecheckinOutcome {
 
 /// The record of one precommit run: the service run in `precommit`
 /// mode, then `pre_checkin.sh` when the source directory carries
-/// one. A failing service fails the whole run with
-/// [`ErrorKind::ServiceFailed`]; a failing `pre_checkin.sh` with
-/// [`ErrorKind::PrecheckinFailed`].
+/// one. The script runs twice: a second run must change nothing,
+/// so a generated file the first run produced is never hand-edited
+/// — a diff fails the run with
+/// [`ErrorKind::PrecheckinNotIdempotent`]. A failing service fails
+/// the whole run with [`ErrorKind::ServiceFailed`]; a failing
+/// `pre_checkin.sh` with [`ErrorKind::PrecheckinFailed`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PrecommitRecord {
     pub services: ServiceRunRecord,
@@ -8729,7 +8732,10 @@ impl<'a> LocalBuild<'a> {
     /// before building. Both steps
     /// share one timeout budget. A failing service fails the whole
     /// run with [`ErrorKind::ServiceFailed`]; a failing
-    /// `pre_checkin.sh` with [`ErrorKind::PrecheckinFailed`]. A dry run returns the plan
+    /// `pre_checkin.sh` with [`ErrorKind::PrecheckinFailed`]. The script runs twice:
+    /// after the first run the gate snapshots the source tree and runs the script
+    /// again — a second run that changes, adds, or removes anything fails the run
+    /// with [`ErrorKind::PrecheckinNotIdempotent`]. A dry run returns the plan
     /// and touches nothing. `project` names the OBS project the
     /// services validate against, from `--project`; `None`
     /// resolves it from the checkout.
@@ -9152,9 +9158,14 @@ impl<'a> LocalBuild<'a> {
     }
 
     /// Run `pre_checkin.sh` in the container when the source
-    /// directory carries one. A missing script is not an error:
-    /// most packages carry none. A failing script fails with
-    /// [`ErrorKind::PrecheckinFailed`]. The script runs under `bash`
+    /// directory carries one, then run it a second time: the second
+    /// run must change nothing, so a generated file the first run
+    /// produced is never hand-edited. A missing script is not an
+    /// error: most packages carry none. A failing script fails with
+    /// [`ErrorKind::PrecheckinFailed`]; a second run that changes,
+    /// adds, or removes anything fails with
+    /// [`ErrorKind::PrecheckinNotIdempotent`], naming the files.
+    /// The script runs under `bash`
     /// with the source directory as its working directory, in the
     /// bare base image: no packages are installed for it, so a
     /// script needing tools beyond the base image fails. A script
@@ -9183,11 +9194,47 @@ impl<'a> LocalBuild<'a> {
                 stderr: String::new(),
             });
         }
+        let outcome = self.run_precheckin_once(source_dir, deadline, false)?;
+        // The idempotence check: the first run's output is the
+        // baseline, so the snapshot is taken after it, not before —
+        // a file the first run generates is expected, a file the
+        // second run changes is not.
+        let before = snapshot_source_tree(source_dir)?;
+        self.run_precheckin_once(source_dir, deadline, true)?;
+        let after = snapshot_source_tree(source_dir)?;
+        let diff = source_tree_diff(&before, &after);
+        if !diff.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::PrecheckinNotIdempotent,
+                format!(
+                    "pre_checkin.sh is not idempotent: a second run changed {}",
+                    diff.join(", ")
+                ),
+            ));
+        }
+        Ok(outcome)
+    }
+
+    /// One `pre_checkin.sh` run in a fresh container: the mount,
+    /// the image resolve, and the `bash ./pre_checkin.sh` exec.
+    /// `second` names the run in the failure messages: the first
+    /// run's output stands when the budget lapses before the
+    /// second, and the idempotence check did not run.
+    fn run_precheckin_once(
+        &self,
+        source_dir: &Path,
+        deadline: std::time::Instant,
+        second: bool,
+    ) -> Result<PrecheckinOutcome, GeectlError> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.as_secs() == 0 {
             return Err(GeectlError::new(
                 ErrorKind::BuildTimeout,
-                "precommit budget exhausted before pre_checkin.sh; the services ran, the script did not",
+                if second {
+                    "precommit budget exhausted before the second pre_checkin.sh run; the first run's output stands, the idempotence check did not run"
+                } else {
+                    "precommit budget exhausted before pre_checkin.sh; the services ran, the script did not"
+                },
             ));
         }
         mount_source(&self.cache_dir, source_dir)?;
@@ -9210,7 +9257,8 @@ impl<'a> LocalBuild<'a> {
             return Err(GeectlError::new(
                 ErrorKind::PrecheckinFailed,
                 format!(
-                    "pre_checkin.sh failed with exit {exit_code}: {}",
+                    "pre_checkin.sh failed{} with exit {exit_code}: {}",
+                    if second { " on its second run" } else { "" },
                     last_lines(&stderr, 20).join("\n")
                 ),
             ));
@@ -9222,6 +9270,168 @@ impl<'a> LocalBuild<'a> {
             stderr,
         })
     }
+}
+
+/// One entry of a source-tree snapshot: the path relative to the
+/// source directory, and the sha256 of a regular file's contents —
+/// or, for a symlink, of its target with the `symlink\0` domain
+/// prefix, so a retargeted symlink is a change and a symlink's
+/// hash can never collide with a regular file holding the same
+/// bytes. A directory records the marker `dir`: a second run
+/// creating or removing an empty directory is a change too.
+struct SourceTreeEntry {
+    path: String,
+    hash: String,
+}
+
+/// Snapshot a source tree for the precommit idempotence check:
+/// every regular file, symlink, and directory under `dir`,
+/// relative names, sorted. `.git` is skipped at the top level:
+/// the record names the package's files, not its repository.
+/// A file that cannot be read is an error, never a skipped
+/// entry — a partial record would read as a complete one. A
+/// symlink's target is never followed, so a symlink to
+/// `/dev/zero` or a FIFO cannot hang the gate or exhaust memory,
+/// and a FIFO is never opened: it records the marker `special`,
+/// so creating or removing one still diffs.
+fn snapshot_source_tree(dir: &Path) -> Result<Vec<SourceTreeEntry>, GeectlError> {
+    let mut entries = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let read = fs::read_dir(&current).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("failed to read {}: {e}", current.display()),
+            )
+        })?;
+        for entry in read {
+            let entry = entry.map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("failed to read an entry of {}: {e}", current.display()),
+                )
+            })?;
+            let path = entry.path();
+            if current.as_path() == dir && entry.file_name().to_string_lossy() == ".git" {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("failed to read {}: {e}", path.display()),
+                )
+            })?;
+            if meta.is_dir() {
+                entries.push(SourceTreeEntry {
+                    path: rel,
+                    hash: "dir".to_string(),
+                });
+                stack.push(path);
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("failed to read {}: {e}", path.display()),
+                    )
+                })?;
+                let mut hasher = Sha256::new();
+                hasher.update(b"symlink\0");
+                hasher.update(target.as_os_str().as_encoded_bytes());
+                let digest = hasher.finalize();
+                entries.push(SourceTreeEntry {
+                    path: rel,
+                    hash: digest.iter().map(|b| format!("{b:02x}")).collect(),
+                });
+                continue;
+            }
+            if !meta.is_file() {
+                entries.push(SourceTreeEntry {
+                    path: rel,
+                    hash: "special".to_string(),
+                });
+                continue;
+            }
+            let file = File::open(&path).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("failed to read {}: {e}", path.display()),
+                )
+            })?;
+            let mut reader = std::io::BufReader::new(file);
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("failed to read {}: {e}", path.display()),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let digest = hasher.finalize();
+            entries.push(SourceTreeEntry {
+                path: rel,
+                hash: digest.iter().map(|b| format!("{b:02x}")).collect(),
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+/// The diff between two source-tree snapshots, as readable
+/// entries: `path` for a changed file, `path (added)` and
+/// `path (removed)` for the rest. Sorted by path. Capped at 20
+/// entries — the error names the first files and counts the rest,
+/// so a script rewriting the whole tree does not flood the error.
+fn source_tree_diff(before: &[SourceTreeEntry], after: &[SourceTreeEntry]) -> Vec<String> {
+    let mut diff = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < before.len() && j < after.len() {
+        match before[i].path.cmp(&after[j].path) {
+            std::cmp::Ordering::Less => {
+                diff.push(format!("{} (removed)", before[i].path));
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                diff.push(format!("{} (added)", after[j].path));
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if before[i].hash != after[j].hash {
+                    diff.push(before[i].path.clone());
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < before.len() {
+        diff.push(format!("{} (removed)", before[i].path));
+        i += 1;
+    }
+    while j < after.len() {
+        diff.push(format!("{} (added)", after[j].path));
+        j += 1;
+    }
+    if diff.len() > 20 {
+        let extra = diff.len() - 20;
+        diff.truncate(20);
+        diff.push(format!("and {extra} more"));
+    }
+    diff
 }
 
 /// Capabilities the service container keeps: `DAC_OVERRIDE` for
@@ -23369,6 +23579,122 @@ exit 0
                 "got: {}",
                 err.context
             );
+        }
+
+        #[test]
+        fn precommit_second_run_changing_a_file_fails() {
+            // A script that appends on every run is not
+            // idempotent: the second run changes the file the
+            // first run wrote.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\necho line >> generated.txt\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PrecheckinNotIdempotent);
+            assert!(
+                err.context.contains("generated.txt"),
+                "got: {}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn precommit_second_run_adding_a_file_fails() {
+            // A file the second run creates — and the first did
+            // not — is a diff too.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\nif [ -f marker ]; then echo hi > second.txt; fi\ntouch marker\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PrecheckinNotIdempotent);
+            assert!(
+                err.context.contains("second.txt (added)"),
+                "got: {}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn precommit_idempotent_script_passes() {
+            // A script writing the same content every run passes
+            // the gate, and the record shows the first run.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\nprintf 'fixed\\n' > generated.txt\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let record = vertical.precommit(&src, None, 3600, false).unwrap();
+            assert!(record.pre_checkin.ran);
+            assert_eq!(record.pre_checkin.exit_code, Some(0));
+            assert_eq!(
+                fs::read_to_string(src.join("generated.txt")).unwrap(),
+                "fixed\n"
+            );
+        }
+
+        #[test]
+        fn precommit_second_run_failing_script_fails() {
+            // A script that fails only on the second run fails the
+            // gate as a script failure, not an idempotence failure.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            write_script(
+                &src.join("pre_checkin.sh"),
+                "#!/bin/sh\nif [ -f marker ]; then exit 3; fi\ntouch marker\n",
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PrecheckinFailed);
+            assert!(err.context.contains("second run"), "got: {}", err.context);
+        }
+
+        #[test]
+        fn source_tree_diff_names_changed_added_and_removed() {
+            let dir = TempDir::new();
+            let src = dir.path();
+            fs::write(src.join("same.txt"), "same\n").unwrap();
+            fs::write(src.join("changed.txt"), "before\n").unwrap();
+            fs::write(src.join("removed.txt"), "gone\n").unwrap();
+            let before = snapshot_source_tree(src).unwrap();
+            fs::write(src.join("changed.txt"), "after\n").unwrap();
+            fs::remove_file(src.join("removed.txt")).unwrap();
+            fs::write(src.join("added.txt"), "new\n").unwrap();
+            let after = snapshot_source_tree(src).unwrap();
+            assert_eq!(
+                source_tree_diff(&before, &after),
+                vec![
+                    "added.txt (added)".to_string(),
+                    "changed.txt".to_string(),
+                    "removed.txt (removed)".to_string(),
+                ]
+            );
+            assert!(source_tree_diff(&before, &before).is_empty());
         }
 
         #[test]
