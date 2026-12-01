@@ -1772,37 +1772,75 @@ fn file_maintenance_incident(
     if incident.with_cleanup {
         payload = payload.with_cleanup()?;
     }
+    // The refile id is a local field: a malformed --supersede fails
+    // here, before any credential or network step.
+    if let Some(old_id) = supersede {
+        validate_request_id(old_id)?;
+    }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, !live, instance, |client| {
         let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
-        let id = match supersede {
+        let filed_incident = match supersede {
             Some(old_id) => filing.refile_maintenance_incident(&payload, old_id)?,
             None => filing.file_maintenance_incident(&payload)?,
         };
+        let id = filed_incident.as_ref().map(|filed| filed.id.clone());
         let filed = filed_payload(&id, &dry_run, |id| {
-            json!({
-                "id": id.map(request_id_json).unwrap_or(Value::Null),
-                "source_project": incident.source_project,
-                "source_packages": incident.source_package,
-                "target_project": incident.target_project,
-                "release_project": incident.release_project,
-                "description": incident.description,
-                "with_cleanup": incident.with_cleanup,
-            })
+            file_maintenance_incident_json(id, filed_incident.as_ref(), incident)
         });
-        let text = file_maintenance_incident_text(id.as_deref(), supersede, incident);
+        let text = file_maintenance_incident_text(
+            id.as_deref(),
+            supersede,
+            filed_incident
+                .as_ref()
+                .map(|filed| filed.superseded.as_slice()),
+            incident,
+        );
         Ok((filed, text))
+    })
+}
+
+/// The filed JSON for `file-maintenance-incident` /
+/// `refile-maintenance-incident`: the filed (or would-file) request
+/// id, the ids it superseded, and the filing coordinates. The
+/// superseded ids are null in dry-run — the open requests are unknown
+/// there — and an array of JSON numbers in live mode, like the submit
+/// filing's, empty when nothing was open.
+fn file_maintenance_incident_json(
+    id: Option<&str>,
+    filed_incident: Option<&FiledMaintenanceIncident>,
+    incident: &MaintenanceIncidentArgs,
+) -> Value {
+    json!({
+        "id": id.map(request_id_json).unwrap_or(Value::Null),
+        "superseded": filed_incident.as_ref().map_or(Value::Null, |filed| {
+            Value::Array(
+                filed
+                    .superseded
+                    .iter()
+                    .map(|id| request_id_json(id))
+                    .collect(),
+            )
+        }),
+        "source_project": incident.source_project,
+        "source_packages": incident.source_package,
+        "target_project": incident.target_project,
+        "release_project": incident.release_project,
+        "description": incident.description,
+        "with_cleanup": incident.with_cleanup,
     })
 }
 
 /// The filing text for `file-maintenance-incident` /
 /// `refile-maintenance-incident`: the filed (or would-file) request
 /// id, every source package, the source and target projects, the
-/// release project when given, and the superseded id when refiling.
-/// The description is long free text and stays JSON-only.
+/// release project when given, and the superseded ids — the
+/// auto-superseded ones plus the old id when refiling. The
+/// description is long free text and stays JSON-only.
 fn file_maintenance_incident_text(
     id: Option<&str>,
     supersede: Option<&str>,
+    superseded: Option<&[String]>,
     incident: &MaintenanceIncidentArgs,
 ) -> String {
     let packages = incident.source_package.join(", ");
@@ -1814,12 +1852,13 @@ fn file_maintenance_incident_text(
         "{packages} from {} to {}{release}",
         incident.source_project, incident.target_project
     );
+    let superseded = match superseded {
+        Some(ids) if !ids.is_empty() => format!(", superseded {}", ids.join(", ")),
+        _ => String::new(),
+    };
     match (id, supersede) {
-        (Some(id), Some(old_id)) => {
-            format!("filed maintenance incident request {id} for {coords}, superseded {old_id}")
-        }
-        (Some(id), None) => {
-            format!("filed maintenance incident request {id} for {coords}")
+        (Some(id), _) => {
+            format!("filed maintenance incident request {id} for {coords}{superseded}")
         }
         (None, Some(old_id)) => format!(
             "dry-run: would file maintenance incident request for {coords} and supersede {old_id}"
@@ -5580,13 +5619,48 @@ mod tests {
             with_cleanup: false,
         };
         assert_eq!(
-            file_maintenance_incident_text(Some("123"), None, &incident),
+            file_maintenance_incident_text(Some("123"), None, Some(&[]), &incident),
             "filed maintenance incident request 123 for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update"
         );
         assert_eq!(
-            file_maintenance_incident_text(None, Some("122"), &incident),
+            file_maintenance_incident_text(
+                Some("123"),
+                None,
+                Some(&["122".to_string(), "121".to_string()]),
+                &incident
+            ),
+            "filed maintenance incident request 123 for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update, superseded 122, 121"
+        );
+        assert_eq!(
+            file_maintenance_incident_text(None, Some("122"), None, &incident),
             "dry-run: would file maintenance incident request for foo, bar from home:alice:branches:test to openSUSE:Maintenance:1234, releasing into openSUSE:Leap:15.6:Update and supersede 122"
         );
+    }
+
+    #[test]
+    fn file_maintenance_incident_json_carries_numeric_superseded_ids() {
+        // The superseded ids are JSON numbers, like the submit
+        // filing's — never strings — and null in dry-run, where the
+        // open requests are unknown.
+        let incident = MaintenanceIncidentArgs {
+            source_project: "home:alice:branches:test".to_string(),
+            source_package: vec!["foo".to_string(), "bar".to_string()],
+            target_project: "openSUSE:Maintenance:1234".to_string(),
+            release_project: Some("openSUSE:Leap:15.6:Update".to_string()),
+            description: "Fix things".to_string(),
+            with_cleanup: false,
+        };
+        let filed = FiledMaintenanceIncident {
+            id: "1400001".to_string(),
+            superseded: vec!["1399001".to_string(), "1399002".to_string()],
+        };
+        let value =
+            file_maintenance_incident_json(Some("1400001"), Some(&filed), &incident);
+        assert_eq!(value["id"], json!(1400001));
+        assert_eq!(value["superseded"], json!([1399001, 1399002]));
+        let value = file_maintenance_incident_json(None, None, &incident);
+        assert_eq!(value["id"], serde_json::Value::Null);
+        assert_eq!(value["superseded"], serde_json::Value::Null);
     }
 
     /// The design doc's worked example for `request show`, pinned

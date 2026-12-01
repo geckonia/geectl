@@ -1324,14 +1324,15 @@ pub enum LinkRevision {
 pub(crate) enum ActionShape<'a> {
     /// Any action of the type counts.
     Any,
-    /// Only actions whose target release project is `release_project`;
-    /// when it is `None`, any stored release project matches — the
-    /// server stores the filing-time-resolved value even when the
-    /// filed action named none, so a filing without a release project
-    /// cannot tell stored values apart. That over-blocks the narrow
-    /// cases where the link-derived release project differs (two
-    /// branches linked at different release projects, or a patchinfo
-    /// incident against a non-patchinfo filing); resolving it
+    /// Only actions whose target release project is `release_project`,
+    /// matched exactly: when it is `None`, only a stored action with
+    /// no release project matches. A filing without a release project
+    /// cannot prove the same identity against a stored value — the
+    /// server resolves the filing-time value from the link, so an open
+    /// incident carrying another release project is a different
+    /// incident, not a duplicate to supersede. That under-matches the
+    /// narrow case where the link resolves to the stored value (the
+    /// filing then files fresh instead of superseding); resolving it
     /// client-side would need a link read the library has no
     /// operation for.
     ReleaseProject(Option<&'a str>),
@@ -1363,31 +1364,28 @@ pub(crate) enum ActionShape<'a> {
 impl<'a> ActionShape<'a> {
     /// True when an action whose inner XML is `inner` (None when the
     /// action tag is self-closing, so it has no target) counts for
-    /// this shape. `ReleaseProject(None)` counts every action of the
-    /// type: the server stores the filing-time-resolved release
-    /// project even when the filed action named none, so a filing
-    /// without a release project cannot tell stored values apart. A
-    /// target-less action blocks for every other shape: for
-    /// `DeleteTarget` it reads as carrying nothing, and for
-    /// `ReleaseProject(Some(_))` a missing target is malformed, so it
-    /// blocks fail-closed rather than slipping past the dedup. For
-    /// `SubmitHop` the direction is the other way: an action that
-    /// cannot be verified as the hop never counts, because counting
-    /// it would supersede a request that is not the same hop.
+    /// this shape. `ReleaseProject` matches the stored release project
+    /// exactly: `None` matches only a stored action with no release
+    /// project, so a filing without one never supersedes an open
+    /// incident for another release project. A target-less action
+    /// blocks for every other shape: for `DeleteTarget` it reads as
+    /// carrying nothing, and for `ReleaseProject(Some(_))` a missing
+    /// target is malformed, so it blocks fail-closed rather than
+    /// slipping past the dedup. For `SubmitHop` the direction is the
+    /// other way: an action that cannot be verified as the hop never
+    /// counts, because counting it would supersede a request that is
+    /// not the same hop.
     pub(crate) fn matches_action(&self, inner: Option<&str>) -> bool {
         match self {
             ActionShape::Any => true,
             ActionShape::ReleaseProject(expected) => {
-                // No release project expected: any stored value
-                // matches — the server stores the filing-time-resolved
-                // value even when the filed action named none.
-                if expected.is_none() {
-                    return true;
-                }
                 let target = inner.and_then(|inner| find_element_tag(inner, "target"));
                 match target {
-                    // No target element at all: malformed — block,
-                    // fail-closed, rather than slipping past the dedup.
+                    // No target element at all: the stored action
+                    // carries no release project — it matches a filing
+                    // that names none, and blocks fail-closed for one
+                    // that names one, rather than slipping past the
+                    // dedup.
                     None => true,
                     Some(tag) => tag_attr(tag, "releaseproject").as_deref() == *expected,
                 }

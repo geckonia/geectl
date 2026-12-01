@@ -5702,6 +5702,7 @@ fn live_maintenance_incident_accept_creates_incident_on_server() {
             &release_project,
         ))
         .expect("file a maintenance incident on the live instance")
+        .map(|filed| filed.id)
         .expect("live filing returns a request id");
     client
         .accept_request(&id, "accepted by the geectl live test", false, &dry)
@@ -5735,8 +5736,8 @@ fn live_maintenance_incident_accept_creates_incident_on_server() {
 }
 
 /// Filing a real maintenance incident request and reading it back
-/// from the server, then filing the same incident again: the dedup
-/// refuses the duplicate and names the open request.
+/// from the server, then filing the same incident again: the second
+/// filing supersedes the open one, like osc.
 #[test]
 fn live_maintenance_incident_filed_and_dedup_on_server() {
     let Some(base) = live_url() else {
@@ -5750,6 +5751,7 @@ fn live_maintenance_incident_filed_and_dedup_on_server() {
     let id = filing
         .file_maintenance_incident(&payload)
         .expect("file a maintenance incident on the live instance")
+        .map(|filed| filed.id)
         .expect("live filing returns a request id");
     let body = request_xml(&base, &id);
     // The filed incident is open, from the branch, to the maintenance
@@ -5789,19 +5791,37 @@ fn live_maintenance_incident_filed_and_dedup_on_server() {
         Some(release_project.as_str()),
         "filed incident {id} must release into the release project; body: {body}"
     );
-    // Filing the same incident again is refused by the dedup, and
-    // the refusal names the open request.
-    let err = filing
+    // Filing the same incident again supersedes the open one with
+    // the new request, like osc — the new request names the old one
+    // superseded, and the old one reads back superseded.
+    let filed_again = filing
         .file_maintenance_incident(&incident_payload(
             &source_project,
             &package,
             &target_project,
             &release_project,
         ))
-        .expect_err("filing a duplicate maintenance incident must be refused");
-    assert!(
-        format!("{err}").contains(&id),
-        "the refusal must name the open incident {id}; got {err}"
+        .expect("filing the same maintenance incident again supersedes")
+        .expect("live filing returns a request id");
+    assert_eq!(
+        filed_again.superseded,
+        vec![id.clone()],
+        "the second filing must supersede the first incident"
+    );
+    let id2 = filed_again.id;
+    assert_ne!(id, id2, "the second filing must return a new request id");
+    let old = client
+        .show_request(&id)
+        .expect("read the superseded incident back from the server");
+    assert_eq!(
+        old.state.name,
+        RequestState::Superseded,
+        "the first incident {id} must be superseded"
+    );
+    assert_eq!(
+        old.state.superseded_by,
+        Some(id2.parse().expect("the new request id is a number")),
+        "the first incident {id} must point at the new one"
     );
 }
 
@@ -5824,6 +5844,7 @@ fn live_maintenance_incident_refile_supersedes_on_server() {
             &release_project,
         ))
         .expect("file the first incident on the live instance")
+        .map(|filed| filed.id)
         .expect("live filing returns a request id");
     // The refile comes from a second branch, same target.
     let source_b = create_source_branch(&client, &package);
@@ -5834,6 +5855,7 @@ fn live_maintenance_incident_refile_supersedes_on_server() {
             &id1,
         )
         .expect("refile the incident on the live instance")
+        .map(|filed| filed.id)
         .expect("live refile returns a request id");
     assert_ne!(id1, id2, "refile must return a new request id");
     let old = client
@@ -5931,6 +5953,7 @@ fn live_maintenance_incident_without_release_project_resolves_via_link_on_server
     let id = filing
         .file_maintenance_incident(&payload)
         .expect("file a maintenance incident without a release project on the live instance")
+        .map(|filed| filed.id)
         .expect("live filing returns a request id");
     let body = request_xml(&base, &id);
     assert_eq!(
