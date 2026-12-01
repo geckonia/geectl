@@ -37,8 +37,6 @@
 //! fails fast here too. The trigger is a mutation like any other:
 //! dry-run is the default, `--live` performs it.
 
-use crate::auth::{Credentials, EnvObsAuth};
-use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::GeectlError;
 use crate::http::{HttpClient, Timeout, UreqClient};
@@ -169,11 +167,11 @@ pub fn run_service(
 
 /// An `ObsClient` for the effective OBS base (config file / env /
 /// default) with the environment OBS credentials for that URL,
-/// reporting on the debug channel. A call that discards its
+/// reporting on the debug channel. Credentials resolve through the
+/// shared absent-vs-misconfigured gate
+/// (`cli_arms::resolve_obs_for_plan`): a call that discards its
 /// credentials (`plan` — a dry-run trigger) with nothing configured
-/// for any scope at all resolves to `None` before the strict call
-/// runs (the pull-request/meta gate): the strict call would fail
-/// the plan on a credential it throws away. The List and State reads
+/// for any scope at all resolves to `None`. The List and State reads
 /// always resolve strictly. A flagged instance stays strict whenever
 /// anything is configured anywhere, and a live call always resolves
 /// strictly — a half-configured pair fails fast here, even for the
@@ -186,17 +184,7 @@ fn obs_client<'a>(
     plan: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let (obs_url, credentials) =
-        if plan && !EnvObsAuth::obs_has_any_credential(&file_config.instances)? {
-            (
-                config::obs_base_url(instance, &file_config)?,
-                Credentials::None,
-            )
-        } else {
-            config::obs_endpoint(instance, &file_config)?
-        };
+    let (obs_url, credentials) = crate::cli_arms::resolve_obs_for_plan(plan, instance)?;
 
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))

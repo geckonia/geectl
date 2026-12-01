@@ -10,6 +10,11 @@
 //! arm — but they all resolve (base, credentials) the same way,
 //! so a change to the resolution, or to the skipped wording,
 //! lands once, not once per command.
+//!
+//! The absent-vs-misconfigured gate (`resolve_obs_for_plan`) lives
+//! here too: every OBS client for a call that may discard its
+//! credentials resolves through it, with only the call site's
+//! discards predicate differing.
 
 use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
 use crate::config::{self, DEFAULT_GITEA_URL};
@@ -38,6 +43,51 @@ pub fn obs_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials
     let base = config::obs_base_url(instance, &file_config)?;
     let resolve = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances);
     Ok((base, file_config.instances, resolve))
+}
+
+/// The absent-vs-misconfigured credential gate, shared by every
+/// call site that builds an OBS client for a call that may discard
+/// its credentials: the configured base URL and the environment
+/// credentials for the instance — except that a call that discards
+/// its credentials resolves none when nothing is configured for any
+/// scope at all. The strict call would fail the plan on a credential
+/// it throws away, so the gate resolves none before it runs. A
+/// flagged instance stays strict whenever anything is configured
+/// anywhere — only nothing-configured-anywhere plans without one —
+/// and a half-configured, conflicting, or malformed set fails fast
+/// here with a `ConfigError`, in dry-run too.
+///
+/// `discards` is the call site's predicate: `plan` for a dry-run
+/// mutation that plans without credentials, `!live` for a dry-run
+/// plan, the per-leaf formula for a working-copy leaf. The call
+/// sites keep only their predicate; the gate lives here once.
+pub fn resolve_obs_for_plan(
+    discards: bool,
+    instance: Option<&str>,
+) -> Result<(String, Credentials), GeectlError> {
+    let (base, instances, resolve) = obs_base_and_credentials(instance)?;
+    let credentials = gate_obs_credentials(discards, &instances, resolve)?;
+    Ok((base, credentials))
+}
+
+/// Pure gate core, for tests: the absent-vs-misconfigured resolve
+/// over an already-computed strict resolution. The strict
+/// resolution is computed before the gate runs (see
+/// [`obs_base_and_credentials`]) and discarded when the gate
+/// fires — unobservable, because with nothing configured anywhere
+/// the strict call reads no secret file and yields none for an
+/// unflagged call, or the missing-alias error for a flagged one,
+/// and the gate returns none either way.
+fn gate_obs_credentials(
+    discards: bool,
+    instances: &[(String, String)],
+    resolve: Result<Credentials, GeectlError>,
+) -> Result<Credentials, GeectlError> {
+    if discards && !EnvObsAuth::obs_has_any_credential(instances)? {
+        Ok(Credentials::None)
+    } else {
+        resolve
+    }
 }
 
 /// The configured Gitea base URL, the config file's `[instances]`
@@ -100,5 +150,177 @@ impl From<PersonBackend> for Arm {
             PersonBackend::Obs => Arm::Obs,
             PersonBackend::Gitea => Arm::Gitea,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+    use crate::obs::test_support::{
+        basic_credentials, RestoreVar, TestTempDir, HOME_ENV_LOCK, OBS_ENV_LOCK,
+    };
+
+    /// Clear every OBS credential variable the gate reads: the
+    /// plain set and the `example` alias's set, so "nothing
+    /// configured anywhere" holds regardless of the ambient
+    /// environment. An ambient API key or password file would
+    /// refuse a Basic pair, so those go too.
+    fn clear_obs_env() -> Vec<RestoreVar> {
+        vec![
+            RestoreVar::remove("GEECTL_OBS_USERNAME"),
+            RestoreVar::remove("GEECTL_OBS_PASSWORD"),
+            RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY_FILE"),
+            RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE"),
+        ]
+    }
+
+    fn strict_error() -> Result<Credentials, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            "strict resolution failed".to_string(),
+        ))
+    }
+
+    #[test]
+    fn gate_discards_nothing_configured_resolves_none() {
+        // The gate's reason to exist: a discarding call with
+        // nothing configured anywhere resolves none, and the
+        // strict failure it would have thrown away never surfaces.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = clear_obs_env();
+        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
+        assert!(matches!(
+            gate_obs_credentials(true, &instances, strict_error()).unwrap(),
+            Credentials::None
+        ));
+    }
+
+    #[test]
+    fn gate_discards_something_configured_is_strict() {
+        // Anything set anywhere means the flagged alias's absence
+        // is a misconfiguration: the strict resolution runs, and
+        // its failure propagates.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = clear_obs_env();
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
+        assert!(gate_obs_credentials(true, &instances, strict_error()).is_err());
+        assert!(
+            matches!(gate_obs_credentials(true, &instances, Ok(basic_credentials())).unwrap(), Credentials::Basic { ref username, ref password } if username == "scarabeus_iv" && password == "secret")
+        );
+    }
+
+    #[test]
+    fn gate_strict_never_discards() {
+        // A call that keeps its credentials never takes the gate,
+        // even with nothing configured anywhere: the strict
+        // resolution runs as it stands.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = clear_obs_env();
+        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
+        assert!(matches!(
+            gate_obs_credentials(false, &instances, Ok(Credentials::None)).unwrap(),
+            Credentials::None
+        ));
+        assert!(gate_obs_credentials(false, &instances, strict_error()).is_err());
+    }
+
+    /// Point the config lookup at a fake home holding one
+    /// instance, `example` at `https://api.example.org`: the
+    /// helper reads only the scratch config.
+    fn guard_example_config(dir: &TestTempDir) -> (RestoreVar, RestoreVar) {
+        let home = dir.0.join("home");
+        let xdg = dir.0.join("xdg");
+        std::fs::create_dir_all(xdg.join("geectl")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            xdg.join("geectl").join("config.toml"),
+            "[instances]\nexample = \"https://api.example.org\"\n",
+        )
+        .unwrap();
+        (
+            RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            RestoreVar::set("HOME", home.to_str().unwrap()),
+        )
+    }
+
+    #[test]
+    fn resolve_obs_for_plan_discards_without_any_credential() {
+        // A discarding call for a flagged instance with nothing
+        // configured anywhere plans without it: the base is the
+        // alias's URL, the credentials none.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("discards");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let (base, credentials) = resolve_obs_for_plan(true, Some("example")).unwrap();
+        assert_eq!(base, "https://api.example.org");
+        assert!(matches!(credentials, Credentials::None));
+    }
+
+    #[test]
+    fn resolve_obs_for_plan_strict_with_flagged_instance_and_nothing_configured_fails() {
+        // The same call kept strict fails closed: the flagged
+        // alias has no credentials, and nothing-configured-anywhere
+        // only excuses a call that discards them.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("strict");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let err = resolve_obs_for_plan(false, Some("example")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
+            "error names the alias variables: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn resolve_obs_for_plan_discards_with_something_configured_stays_strict() {
+        // A plain variable set anywhere means the flagged alias's
+        // absence is a misconfiguration, even for a discarding
+        // call: the strict failure propagates.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("stays-strict");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let err = resolve_obs_for_plan(true, Some("example")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
+            "error names the alias variables: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn resolve_obs_for_plan_resolves_the_flagged_alias_credentials() {
+        // The flagged alias's own pair resolves, for a discarding
+        // call as for a strict one.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("alias-pair");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
+        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD_EXAMPLE", "secret");
+        let (base, credentials) = resolve_obs_for_plan(true, Some("example")).unwrap();
+        assert_eq!(base, "https://api.example.org");
+        assert!(
+            matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
+            "{credentials:?}"
+        );
     }
 }

@@ -19,7 +19,7 @@
 //! coordinate header, then `dry_run:`, then the result line and the
 //! plan.
 
-use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth, GiteaSshKey};
+use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey};
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -104,30 +104,25 @@ fn obs_client<'a>(
     live: bool,
     debug: &Debug,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    // With `--instance` the flagged instance's credentials
-    // resolve strictly from the alias's own variables — but only
-    // when anything is set for any scope at all: with no OBS
-    // credential configured anywhere, an absent alias resolves
-    // to none for a leaf that never uses the credentials, and
-    // for live `push` and `update`, whose OBS reads are
-    // public-route reads, instead of failing the call on a
-    // credential it would throw away. Anything set anywhere
-    // means the alias's absence is a misconfiguration, and the
-    // strict resolve fails closed naming the alias's variables.
-    // A half-configured, conflicting, or malformed set still
-    // fails fast here, in dry-run too.
-    let any_configured = EnvObsAuth::obs_has_any_credential(&endpoints.instances)?;
-    let resolved = match endpoints.instance.as_deref() {
-        Some(_) if !needs_obs_credentials(leaf, live) && !any_configured => Credentials::None,
-        Some(_) if (leaf == "push" || leaf == "update") && live && !any_configured => {
-            Credentials::None
-        }
-        _ => EnvObsAuth::credentials_for_call(
-            &endpoints.obs_base,
-            endpoints.instance.as_deref(),
-            &endpoints.instances,
-        )?,
-    };
+    // The discards predicate, per leaf: with `--instance` the
+    // flagged instance's credentials resolve strictly from the
+    // alias's own variables — but only when anything is set for
+    // any scope at all. With no OBS credential configured
+    // anywhere, an absent alias resolves to none for a leaf that
+    // never uses the credentials, and for live `push` and
+    // `update`, whose OBS reads are public-route reads, instead
+    // of failing the call on a credential it would throw away.
+    // Anything set anywhere means the alias's absence is a
+    // misconfiguration, and the strict resolve fails closed
+    // naming the alias's variables. The gate itself lives in
+    // `cli_arms::resolve_obs_for_plan`; the endpoint's base is
+    // the same URL the gate resolves, so only the credentials
+    // are taken from it. A half-configured, conflicting, or
+    // malformed set still fails fast here, in dry-run too.
+    let discards = endpoints.instance.is_some()
+        && (!needs_obs_credentials(leaf, live) || ((leaf == "push" || leaf == "update") && live));
+    let (_, resolved) =
+        crate::cli_arms::resolve_obs_for_plan(discards, endpoints.instance.as_deref())?;
     let credentials = if needs_obs_credentials(leaf, live) {
         resolved
     } else {
@@ -1441,7 +1436,9 @@ fn push_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{FakeHttp, RestoreVar, OBS_ENV_LOCK};
+    use crate::obs::test_support::{
+        FakeHttp, RestoreVar, TestTempDir, HOME_ENV_LOCK, OBS_ENV_LOCK,
+    };
     use crate::working_copy::StatusEntry;
 
     fn wc() -> WorkingCopy {
@@ -1811,6 +1808,27 @@ mod tests {
         assert!(text.contains("nothing to resolve in home:alice/foo"));
     }
 
+    /// Point the config lookup at a fake home holding one
+    /// instance, `example` at `https://api.example.org`: the
+    /// client builder resolves the flagged alias through the
+    /// shared gate, which reads the config file — so the tests
+    /// pin the alias there, not in the ambient config.
+    fn guard_example_config(dir: &TestTempDir) -> (RestoreVar, RestoreVar) {
+        let home = dir.0.join("home");
+        let xdg = dir.0.join("xdg");
+        std::fs::create_dir_all(xdg.join("geectl")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            xdg.join("geectl").join("config.toml"),
+            "[instances]\nexample = \"https://api.example.org\"\n",
+        )
+        .unwrap();
+        (
+            RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            RestoreVar::set("HOME", home.to_str().unwrap()),
+        )
+    }
+
     #[test]
     fn obs_client_with_flagged_instance_uses_the_alias_base() {
         // The flag selects the client base: a working copy recorded
@@ -1820,6 +1838,9 @@ mod tests {
         // With --instance the alias credentials resolve strictly,
         // so the test provides them; the assertion is only that the
         // flag selects the client base.
+        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_dir = TestTempDir::new("flagged-base");
+        let _config = guard_example_config(&_config_dir);
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD_EXAMPLE", "secret");
@@ -1868,6 +1889,9 @@ mod tests {
     #[test]
     fn obs_client_resolves_credentials_in_dry_run_for_checkout_and_pull() {
         // `checkout` and `pull` resolve OBS credentials even in dry-run; `diff` reads public routes only.
+        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_dir = TestTempDir::new("dry-run-creds");
+        let _config = guard_example_config(&_config_dir);
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
@@ -1915,6 +1939,9 @@ mod tests {
         // alias — the client is credential-less and the reads go
         // public, as on main, where update never resolved
         // credentials.
+        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_dir = TestTempDir::new("live-update-no-creds");
+        let _config = guard_example_config(&_config_dir);
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
