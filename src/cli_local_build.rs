@@ -151,7 +151,8 @@ pub enum LocalBuildCommand {
         /// a `_multibuild` file. One invocation builds one flavor.
         #[arg(long)]
         flavor: Option<String>,
-        /// Wipe the root before building.
+        /// Wipe the root before building. Forced on a rerun after a
+        /// failed build in the same root, unless `--no-init` is set.
         #[arg(long)]
         clean: bool,
         /// The release number, passed through to the engine.
@@ -962,6 +963,9 @@ fn render_build(record: &BuildRecord) -> String {
             lines.push(format!("root: {} (reused)", record.root_path.display()));
         } else {
             lines.push(format!("root: {}", record.root_path.display()));
+        }
+        if record.clean_forced {
+            lines.push("clean: forced (previous build in this root failed)".to_string());
         }
         lines.push(format!(
             "container: {}",
@@ -2256,6 +2260,7 @@ mod tests {
             engine_version: Some("20261016".to_string()),
             root_path: PathBuf::from("/tmp/root"),
             root_reused: true,
+            clean_forced: false,
             privileged: false,
             preserved_root_bytes: Some(1_000_000),
             sccache: Some(true),
@@ -2286,6 +2291,7 @@ mod tests {
             engine_version: Some("20261016".to_string()),
             root_path: PathBuf::from("/tmp/root"),
             root_reused: false,
+            clean_forced: false,
             privileged: false,
             preserved_root_bytes: None,
             sccache: None,

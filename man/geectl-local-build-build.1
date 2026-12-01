@@ -24,7 +24,7 @@ The architecture to build for; must equal the host arch
 The multibuild flavor; required when the source carries a `_multibuild` file. One invocation builds one flavor
 .TP
 \fB\-\-clean\fR
-Wipe the root before building
+Wipe the root before building. Forced on a rerun after a failed build in the same root, unless `\-\-no\-init` is set
 .TP
 \fB\-\-release\fR \fI<RELEASE>\fR
 The release number, passed through to the engine

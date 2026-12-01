@@ -173,7 +173,10 @@ pub struct BuildRequest {
     /// `_multibuild` file. One invocation builds one flavor.
     pub flavor: Option<String>,
     /// Wipe the root before building (a failed root is dirty and
-    /// reusing it masks the fix — the caller passes this explicitly).
+    /// reusing it masks the fix). A rerun after a failed build in
+    /// the same root forces this even when the caller does not pass
+    /// it — see `previous_build_failed` — except under `--no-init`,
+    /// which builds in the existing root by definition.
     pub clean: bool,
     /// The release number, passed through to the engine (sets
     /// `BUILD_RELEASE`, which removes the local-only
@@ -448,6 +451,14 @@ pub struct BuildRecord {
     pub root_path: PathBuf,
     /// True when the build reused an existing root.
     pub root_reused: bool,
+    /// True when `--clean` was forced by the rerun-after-failure
+    /// rule rather than passed: the previous build record in this
+    /// root read `failed`, so this run wiped the root before
+    /// building. False when `--clean` was passed explicitly, when
+    /// the previous build was green, and when there was no previous
+    /// record. On a dry run it names the wipe the plan would do.
+    #[serde(default)]
+    pub clean_forced: bool,
     /// True when the build ran in a privileged container
     /// (`--privileged`): the privileged root is the host root
     /// itself, bind-mounted, so it persists. The rootless root is
@@ -1227,6 +1238,18 @@ pub fn validate_build_request(req: &BuildRequest) -> Result<(), GeectlError> {
     Ok(())
 }
 
+/// True when the build record in `root` names a failed previous
+/// build: a rerun after it rebuilds from a clean state, because a
+/// failed root is dirty and reusing it masks the fix. A missing
+/// record, an unreadable one, or any other verdict reads as no
+/// failure — the forcing never fires on state it cannot prove.
+fn previous_build_failed(root: &Path) -> bool {
+    fs::read_to_string(root.join(BUILD_RECORD))
+        .ok()
+        .and_then(|text| serde_json::from_str::<BuildRecord>(&text).ok())
+        .is_some_and(|record| record.verdict == "failed")
+}
+
 /// The build flow: validate, fetch buildinfo + buildconfig, check
 /// trust, resolve the image, evict, prepare the deps, run the
 /// engine, read the verdict. A dry run stops after the plan is
@@ -1335,6 +1358,23 @@ impl<'a> LocalBuild<'a> {
         // in-container root is minted on each call, so the value
         // must not be recomputed.
         let engine_root = BuildContainer::engine_root(req.privileged, &root);
+        // A rerun after a failed build in the same root rebuilds
+        // from a clean state: the skill's `osc build` rule, enforced
+        // here instead of left to the caller. The dry-run plan
+        // carries the forced `--clean` too, so the plan shows what
+        // the live run would do. `--no-init` is exempt: it builds in
+        // the existing root by definition, and a wipe would delete
+        // the rpmlist/buildconfig it needs.
+        let clean_forced = !req.clean && !req.noinit && previous_build_failed(&root);
+        let mut req = req.clone();
+        if clean_forced {
+            req.clean = true;
+            self.debug.emit(&format!(
+                "local-build: previous build in {} failed; forcing --clean",
+                root.display()
+            ));
+        }
+        let req = &req;
         // The dry run stops here: the plan is data, and nothing
         // below it (no fetch, no root, no eviction) is touched.
         if req.dry_run {
@@ -1390,6 +1430,7 @@ impl<'a> LocalBuild<'a> {
                 engine_version: None,
                 root_path: root.clone(),
                 root_reused: root_existed,
+                clean_forced,
                 privileged: req.privileged,
                 preserved_root_bytes: None,
                 sccache: None,
@@ -1708,6 +1749,7 @@ impl<'a> LocalBuild<'a> {
             trusted_foreign_projects,
             outcome,
             preserved_root_bytes,
+            clean_forced,
         )?;
         Ok(record)
     }
@@ -4321,7 +4363,7 @@ impl<'a> LocalBuild<'a> {
     /// record. A non-zero engine exit is `BuildFailed` (exit code +
     /// log path + tail); a zero exit with no `finished` line or no
     /// RPMs is a record with verdict `failed`.
-    // Thirteen arguments: the build record's fields, assembled here
+    // Fifteen arguments: the build record's fields, assembled here
     // from the build's inputs — there is no earlier record to pass.
     #[allow(clippy::too_many_arguments)]
     fn finish_build(
@@ -4340,6 +4382,7 @@ impl<'a> LocalBuild<'a> {
         trusted_foreign_projects: Vec<String>,
         outcome: EngineOutcome,
         preserved_root_bytes: Option<u64>,
+        clean_forced: bool,
     ) -> Result<BuildRecord, GeectlError> {
         // Lossy on purpose: a non-UTF-8 log must still parse (a
         // strict read would empty the log and fail a good build on
@@ -4379,6 +4422,7 @@ impl<'a> LocalBuild<'a> {
             engine_version: engine_version.clone(),
             root_path: root.to_path_buf(),
             root_reused,
+            clean_forced,
             privileged: req.privileged,
             preserved_root_bytes,
             sccache: Some(sccache),
@@ -13035,6 +13079,151 @@ exit 0
             req.clean = true;
             let record = vertical.build(&req).unwrap();
             assert_eq!(record.verdict, "green");
+        }
+
+        #[test]
+        fn rerun_after_a_failed_build_forces_clean() {
+            // A rerun after a failed build in the same root wipes
+            // it first, without `--clean`: the previous record's
+            // `failed` verdict is the trigger, and the forced wipe
+            // is recorded on the new record.
+            let dir = TempDir::new();
+            let (podman, _, argv_log) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    finish_line: false,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let first = vertical.build(&req).unwrap();
+            assert_eq!(first.verdict, "failed");
+            assert!(!first.clean_forced);
+            fs::write(first.root_path.join("stale-output"), b"stale").unwrap();
+            let second = vertical.build(&req).unwrap();
+            assert_eq!(second.verdict, "failed");
+            assert!(second.clean_forced);
+            assert!(!first.root_path.join("stale-output").exists());
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                argv.lines().any(|line| line.contains("--clean")),
+                "engine argv: {argv}"
+            );
+        }
+
+        #[test]
+        fn rerun_after_a_green_build_does_not_force_clean() {
+            // A rerun after a green build reuses the root: only a
+            // `failed` verdict forces the wipe.
+            let dir = TempDir::new();
+            let (podman, _, argv_log) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let first = vertical.build(&req).unwrap();
+            assert_eq!(first.verdict, "green");
+            assert!(!first.clean_forced);
+            fs::write(first.root_path.join("stale-output"), b"stale").unwrap();
+            let second = vertical.build(&req).unwrap();
+            assert_eq!(second.verdict, "green");
+            assert!(!second.clean_forced);
+            assert!(first.root_path.join("stale-output").exists());
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                !argv.lines().any(|line| line.contains("--clean")),
+                "engine argv: {argv}"
+            );
+        }
+
+        #[test]
+        fn dry_run_after_a_failed_build_plans_a_forced_clean() {
+            // The dry-run plan shows the forced `--clean` the live
+            // rerun would do, and touches nothing: the stale file
+            // stays, and the record on disk stays the failed one.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    finish_line: false,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            let first = vertical.build(&req).unwrap();
+            assert_eq!(first.verdict, "failed");
+            fs::write(first.root_path.join("stale-output"), b"stale").unwrap();
+            let mut dry = BuildRequest::new(source, "testproject", "standard", host_arch());
+            dry.dry_run = true;
+            let record = vertical.build(&dry).unwrap();
+            assert_eq!(record.verdict, "dry-run");
+            assert!(record.clean_forced);
+            let plan = record.plan.unwrap();
+            assert!(
+                plan.argv.iter().any(|a| a == "--clean"),
+                "plan argv: {:?}",
+                plan.argv
+            );
+            assert!(first.root_path.join("stale-output").exists());
+        }
+
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn noinit_rerun_after_a_failed_build_does_not_force_clean() {
+            // `--no-init` builds in the existing root by definition:
+            // forcing `--clean` would wipe the rpmlist/buildconfig
+            // it needs, so the exemption leaves the root alone.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    finish_line: false,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            req.privileged = true;
+            let first = vertical.build(&req).unwrap();
+            assert_eq!(first.verdict, "failed");
+            assert!(!first.clean_forced);
+            let rpmlist = first.root_path.join(RPMLIST);
+            let buildconfig = first.root_path.join(BUILDCONFIG);
+            fs::write(&rpmlist, "sentinel rpmlist").unwrap();
+            fs::write(&buildconfig, "sentinel buildconfig").unwrap();
+            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            second.noinit = true;
+            second.privileged = true;
+            let record = vertical.build(&second).unwrap();
+            assert_eq!(record.verdict, "failed");
+            assert!(!record.clean_forced);
+            assert_eq!(fs::read_to_string(&rpmlist).unwrap(), "sentinel rpmlist");
+            assert_eq!(
+                fs::read_to_string(&buildconfig).unwrap(),
+                "sentinel buildconfig"
+            );
+        }
+
+        #[test]
+        fn previous_build_failed_ignores_an_unreadable_record() {
+            let dir = TempDir::new();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(BUILD_RECORD), b"{not json").unwrap();
+            assert!(!previous_build_failed(&root));
+            assert!(!previous_build_failed(&dir.path().join("missing")));
         }
 
         #[test]
