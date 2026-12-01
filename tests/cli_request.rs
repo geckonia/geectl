@@ -737,6 +737,14 @@ fn request_change_state_rejects_a_final_state() {
 
 #[test]
 fn request_file_dry_run_returns_a_null_id() {
+    // A dry-run filing verifies the devel target first, so the
+    // stub answers the Factory meta read recording the target as
+    // the devel, and credentials are configured for the read.
+    let (obs_addr, _seen) = serve_routes(vec![(
+        "/source/openSUSE:Factory/foo/_meta".to_string(),
+        "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>"
+            .to_string(),
+    )]);
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -757,6 +765,9 @@ fn request_file_dry_run_returns_a_null_id() {
             "--cve",
             "CVE-2026-12345",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
         .output()
         .unwrap();
     assert!(
@@ -782,6 +793,83 @@ fn request_file_dry_run_returns_a_null_id() {
         String::from_utf8_lossy(&out.stderr).contains("[dry-run]"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A dry-run `request file` to a devel target whose Factory package
+/// records no devel project files nothing: the dedicated field stays
+/// null and the remedy rides the plan, in both the JSON payload and
+/// the text — the command records the target, not the source, as the
+/// devel of the Factory package.
+#[test]
+fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in_the_plan() {
+    let (obs_addr, _seen) = serve_routes(vec![(
+        "/source/openSUSE:Factory/foo/_meta".to_string(),
+        "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+    )]);
+    let dir = TempDir::new();
+    let file_args = [
+        "request",
+        "file",
+        "--source-project",
+        "home:scarabeus_iv:branches:devel:languages:python",
+        "--source-package",
+        "foo",
+        "--target-project",
+        "devel:languages:python",
+        "--target-package",
+        "foo",
+        "--description",
+        "Submit foo",
+        "--changes-entry",
+        "- Fix CVE-2026-12345.",
+        "--cve",
+        "CVE-2026-12345",
+    ];
+    let out = geectl_isolated(&dir)
+        .args(file_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["no_recorded_devel_remediation"],
+        serde_json::Value::Null
+    );
+    let plan = value["plan"].as_array().expect("payload carries a plan");
+    assert!(
+        plan.iter().any(|line| line.as_str()
+            == Some("[dry-run] openSUSE:Factory/foo records no devel project for devel:languages:python/foo")),
+        "plan: {plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| line.as_str()
+            == Some("[dry-run] remediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live")),
+        "plan: {plan:?}"
+    );
+    // Text mode carries the same command as its own line.
+    let out = geectl_isolated(&dir)
+        .args(["--format", "text"])
+        .args(file_args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "dry-run: would file request for home:scarabeus_iv:branches:devel:languages:python/foo to devel:languages:python/foo (CVE-2026-12345)\nremediation: record the devel project first: geectl request file-change-devel --source-project 'devel:languages:python' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:languages:python as the devel project of openSUSE:Factory/foo' --live"
     );
 }
 

@@ -1366,11 +1366,35 @@ pub(crate) fn search_without_states() -> RequestSearch {
     RequestSearch::new().states(Vec::new())
 }
 
+/// Register the Factory package meta read the Factory-record
+/// arm sends for a filing to `target_project`/`target_package`,
+/// recording the target as the package's devel so the filing
+/// proceeds.
+pub(crate) fn with_factory_meta_recording_target(
+    http: FakeHttp,
+    target_project: &str,
+    target_package: &str,
+) -> FakeHttp {
+    http.with_get(
+        &format!(
+            "https://api.opensuse.org/source/openSUSE:Factory/{target_package}/_meta"
+        ),
+        &format!(
+            "<package name=\"{target_package}\" project=\"openSUSE:Factory\"><devel project=\"{target_project}\" package=\"{target_package}\"/></package>"
+        ),
+    )
+}
+
 /// Register the spec reads a live filing's version guard sends:
 /// the authenticated `<package>.spec` cats for the source at
 /// `source_version` and the target at `target_version`. The guard
 /// reads the source first, then the target, and files when the
-/// filed version is not older than the target's.
+/// filed version is not older than the target's. The Factory
+/// package meta is registered too, recording the target as the
+/// package's devel: every filing to a plausible devel target
+/// verifies the Factory record first, and a record naming the
+/// target lets the filing proceed. Tests that need another
+/// Factory record register their own read instead.
 pub(crate) fn with_filing_spec_versions(
     http: FakeHttp,
     source_project: &str,
@@ -1380,7 +1404,7 @@ pub(crate) fn with_filing_spec_versions(
     target_package: &str,
     target_version: &str,
 ) -> FakeHttp {
-    http.with_get(
+    with_factory_meta_recording_target(http, target_project, target_package).with_get(
         &format!(
             "https://api.opensuse.org/source/{source_project}/{source_package}/{source_package}.spec"
         ),

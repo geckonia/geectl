@@ -31,6 +31,24 @@ pub fn is_maintained_product(project: &str) -> bool {
         || project.starts_with("openSUSE:Maintenance:")
 }
 
+/// True when `project` could be the devel project of a Factory
+/// package: any project except the ones that can never be a devel
+/// — a home project, a branch project, a staging project, or a
+/// release or maintenance project. The Factory-record check only
+/// runs for plausible devel targets: for any other target the
+/// Factory record cannot name it, so refusing on the record
+/// would name a change-devel command that records a non-devel
+/// project as the devel and corrupts the devel record (see #753).
+pub fn is_plausible_devel_target(project: &str) -> bool {
+    !is_home_project(project)
+        && !project.starts_with("branches:")
+        && !project.starts_with("openSUSE:Factory:Staging:")
+        && project != "openSUSE:Factory:Staging"
+        && !project.starts_with("openSUSE:Leap:")
+        && !project.starts_with("openSUSE:Backports:")
+        && !is_maintained_product(project)
+}
+
 /// True when `name` is a valid OBS package or project name
 /// (`[A-Za-z0-9_.+-:]`, and not `.` or `..`). Anything else is
 /// rejected rather than quoted into a URL or an XPath literal, where
@@ -85,6 +103,41 @@ mod tests {
             "homealice",
         ] {
             assert!(!is_home_project(project), "{project} is not a home project");
+        }
+    }
+
+    #[test]
+    fn is_plausible_devel_target_matches_devel_projects_only() {
+        for project in [
+            "devel:languages:python",
+            "devel:tools",
+            "GNOME:Factory",
+            "multimedia:libs",
+            "openSUSE:Factory",
+        ] {
+            assert!(
+                is_plausible_devel_target(project),
+                "{project} is a plausible devel target"
+            );
+        }
+        for project in [
+            "home:alice",
+            "home:alice:branches:openSUSE:Factory",
+            "branches:openSUSE:Factory",
+            "openSUSE:Factory:Staging:A",
+            "openSUSE:Factory:Staging",
+            "openSUSE:Leap:15.6",
+            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Backports:SLE-15-SP7",
+            "openSUSE:Backports:SLE-15-SP7:Update",
+            "openSUSE:Maintenance",
+            "openSUSE:Maintenance:1234",
+            "SUSE:SLE-15-SP6:Update",
+        ] {
+            assert!(
+                !is_plausible_devel_target(project),
+                "{project} is not a plausible devel target"
+            );
         }
     }
 
