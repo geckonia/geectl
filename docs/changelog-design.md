@@ -15,7 +15,7 @@ geectl changelog identity [<dir>]
 `dir` defaults to `.`. The target flags pass as a pair.
 `--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a missing credential for the named instance falls through to git only when nothing is configured anywhere — anything set anywhere is a misconfiguration and fails closed naming the alias variables; a half-set or malformed credential and an authentication failure are errors; any other failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
 
-## Rules (V1–V14)
+## Rules (V1–V15)
 
 Validation runs over a package snapshot (file name → text) plus an
 optional target snapshot. A `.changes` snapshot is the normalized
@@ -106,6 +106,16 @@ skipped. Any other fetch failure is a hard error.
   submitter: matching emails pass whatever the name spelling;
   without an email on either side the whole author lines compare.
   With no identity resolved the rule is skipped with a reason.
+- V15 — spec-change coverage (target only): when the `Version:` tag
+  is unchanged, a spec change that alters the built package needs
+  coverage in the new entries — a `Requires:`/`BuildRequires:`
+  floor, a `%check` section, or `baselibs.conf` (by presence: the
+  snapshot carries other files by name only, so a modified
+  `baselibs.conf` is invisible). Covered when the new entries name
+  the dependency, the `%check` section, or `baselibs.conf`, or name
+  dependencies, checks, or 32-bit libraries generically. A version
+  bump is the coverage for a version change; with no new entries
+  V2 already reports the missing entry.
 
 Rules skipped for lack of a target are listed in the report with the reason, as is V14 when no submitter identity resolves. V13's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips V13 with the reason, never fails the validate. `validate` exits 0 with verdict
 `pass`, or 24 (`validation_failed`) with one

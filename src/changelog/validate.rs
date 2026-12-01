@@ -1,8 +1,8 @@
-//! The validation rules V1–V14 over a package snapshot.
+//! The validation rules V1–V15 over a package snapshot.
 //!
 //! V1–V4 are the `factory-auto` bot (`check_source.py`,
 //! `detect_mentioned_patches`); V5–V8 the source validator service;
-//! V9–V14 the review-team rules. V9 is a heuristic, the rest are
+//! V9–V15 the review-team rules. V9 is a heuristic, the rest are
 //! exact. V13 is a port of the skill's `changes-range.py`, simplified
 //! where the script prints an undated release as `None`: here it
 //! prints `release`. Where a rule is already owned by the packaging skill, the
@@ -40,6 +40,7 @@ pub enum Rule {
     V12,
     V13,
     V14,
+    V15,
 }
 
 impl Rule {
@@ -60,6 +61,7 @@ impl Rule {
             Rule::V12 => "V12",
             Rule::V13 => "V13",
             Rule::V14 => "V14",
+            Rule::V15 => "V15",
         }
     }
 }
@@ -499,6 +501,10 @@ pub fn validate(
                     Rule::V13,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
+                (
+                    Rule::V15,
+                    "no target given — pass --target-project/--target-package to compare",
+                ),
             ] {
                 report.skipped.push(Skipped {
                     rule,
@@ -515,6 +521,7 @@ pub fn validate(
                 entries,
                 &mut report,
             );
+            check_spec_change_coverage(local, &parsed, target_snapshot, target_parsed, &mut report);
             check_release_coverage(
                 &parsed,
                 target_snapshot,
@@ -1238,6 +1245,209 @@ fn check_target_rules(
                 break;
             }
         }
+    }
+}
+
+/// V15 — spec-change coverage (target only): a spec change that
+/// alters the built package needs coverage in the new entries.
+/// The version bump itself is the coverage for a version change,
+/// so the check runs only when the `Version:` tag is unchanged —
+/// the spec-only change: a `Requires:`/`BuildRequires:` floor, a
+/// `%check` section, or `baselibs.conf`. Patches are V4's, the
+/// license is V10's, the version is V13's. A change is covered when
+/// the new entries name the dependency, the `%check` section, or
+/// `baselibs.conf` — or name dependencies, checks, or 32-bit
+/// libraries generically. `baselibs.conf` is compared by presence
+/// only: the snapshot carries other files by name, never content,
+/// so a modified `baselibs.conf` with the same name is invisible
+/// here. A pair with no new entries is skipped silently: V2
+/// already reports the missing entry.
+fn check_spec_change_coverage(
+    local: &PackageSnapshot,
+    parsed: &Parsed,
+    target: &PackageSnapshot,
+    target_parsed: &Parsed,
+    report: &mut ValidationReport,
+) {
+    if target.files.is_empty() {
+        report.skipped.push(Skipped {
+            rule: Rule::V15,
+            reason: "target package does not exist (new package) — no spec diff to cover"
+                .to_string(),
+        });
+        return;
+    }
+    let mut any_pair = false;
+    // `baselibs.conf` is a package-level fact, not a per-file one:
+    // its presence check runs once over all new entries' bodies,
+    // or a package with several .changes files reports it twice.
+    let mut baselibs_texts: Vec<String> = Vec::new();
+    let mut baselibs_loc: Option<(String, usize)> = None;
+    for (name, file) in &parsed.changes {
+        let Some(target_file) = target_parsed.changes.get(name) else {
+            continue;
+        };
+        let stem = name.strip_suffix(".changes").unwrap_or(name);
+        let spec_name = format!("{stem}.spec");
+        let (Some(spec), Some(target_spec)) = (
+            parsed.specs.get(&spec_name),
+            target_parsed.specs.get(&spec_name),
+        ) else {
+            continue;
+        };
+        any_pair = true;
+        if file.entries.len() <= target_file.entries.len() {
+            continue;
+        }
+        if spec.version != target_spec.version {
+            continue;
+        }
+        let new_entries: Vec<&Entry> = file
+            .entries
+            .iter()
+            .take(file.entries.len() - target_file.entries.len())
+            .collect();
+        let text = entries_body_text(&new_entries).to_lowercase();
+        let line = new_entries.first().map(|e| e.header_line).unwrap_or(1);
+        baselibs_texts.push(text.clone());
+        if baselibs_loc.is_none() {
+            baselibs_loc = Some((name.clone(), line));
+        }
+        let mut flag = |message: String| {
+            report.findings.push(Finding {
+                rule: Rule::V15,
+                file: name.clone(),
+                line,
+                message,
+            });
+        };
+        for (label, local_values, target_values) in [
+            ("Requires", &spec.requires, &target_spec.requires),
+            (
+                "BuildRequires",
+                &spec.build_requires,
+                &target_spec.build_requires,
+            ),
+        ] {
+            let local_map = requirement_map(local_values);
+            let target_map = requirement_map(target_values);
+            let mut deps: BTreeSet<&str> = BTreeSet::new();
+            deps.extend(local_map.keys().map(String::as_str));
+            deps.extend(target_map.keys().map(String::as_str));
+            for dep in deps {
+                let local_here = local_map.get(dep);
+                let target_there = target_map.get(dep);
+                if local_here == target_there {
+                    continue;
+                }
+                if entry_covers_requirement(&text, label, dep) {
+                    continue;
+                }
+                let change = match (target_there, local_here) {
+                    (None, Some(new)) => format!(
+                        "adds {label}: {}",
+                        new.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    (Some(old), None) => format!(
+                        "drops {label}: {}",
+                        old.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    (Some(old), Some(new)) => format!(
+                        "changes {label} for {dep}: {} -> {}",
+                        old.iter().cloned().collect::<Vec<_>>().join(", "),
+                        new.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    (None, None) => continue,
+                };
+                flag(format!(
+                    "spec {change} but no new entry mentions it — a spec-only change needs entry coverage"
+                ));
+            }
+        }
+        if spec.has_check != target_spec.has_check {
+            let covered = text.contains("%check")
+                || contains_word(&text, "check")
+                || contains_word(&text, "test")
+                || contains_word(&text, "tests")
+                || text.contains("test suite");
+            if !covered {
+                let verb = if spec.has_check { "adds" } else { "drops" };
+                flag(format!(
+                    "spec {verb} a %check section but no new entry mentions it — a spec-only change needs entry coverage"
+                ));
+            }
+        }
+    }
+    if let Some((name, line)) = baselibs_loc {
+        let local_baselibs = local.files.contains_key("baselibs.conf");
+        let target_baselibs = target.files.contains_key("baselibs.conf");
+        if local_baselibs != target_baselibs {
+            let text = baselibs_texts.join("\n");
+            let covered =
+                text.contains("baselibs") || text.contains("32-bit") || text.contains("32bit");
+            if !covered {
+                let verb = if local_baselibs { "adds" } else { "drops" };
+                report.findings.push(Finding {
+                    rule: Rule::V15,
+                    file: name,
+                    line,
+                    message: format!(
+                        "spec {verb} baselibs.conf but no new entry mentions it — a spec-only change needs entry coverage"
+                    ),
+                });
+            }
+        }
+    }
+    if !any_pair {
+        report.skipped.push(Skipped {
+            rule: Rule::V15,
+            reason: "no .changes file with a spec in both snapshots — no spec diff to cover"
+                .to_string(),
+        });
+    }
+}
+
+/// The dependency a `Requires:`/`BuildRequires:` value names: the
+/// first token, or the package inside `pkgconfig(...)`.
+fn requirement_name(value: &str) -> String {
+    let first = value.split_whitespace().next().unwrap_or("");
+    if let Some(inner) = first.strip_prefix("pkgconfig(") {
+        if let Some(inner) = inner.strip_suffix(')') {
+            return inner.to_string();
+        }
+    }
+    first.to_string()
+}
+
+/// `Requires:`/`BuildRequires:` values grouped by the dependency
+/// they name (lowercased), each with the values naming it.
+fn requirement_map(values: &[String]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for value in values {
+        map.entry(requirement_name(value).to_lowercase())
+            .or_default()
+            .insert(value.clone());
+    }
+    map
+}
+
+/// Whether the new entries' text covers a requirement change: it
+/// names the dependency, or names dependencies generically
+/// (`Requires:` also accepts a `requires` word; `BuildRequires:`
+/// a `buildrequires` word or a build-dependencies phrase).
+fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
+    // A dependency name must appear as a whole word: a substring
+    // match lets `mon` be covered by `Monday` and `utc` by any
+    // word containing it.
+    if contains_word(text, dep) {
+        return true;
+    }
+    if label == "BuildRequires" {
+        contains_word(text, "buildrequires")
+            || text.contains("build dependenc")
+            || text.contains("build-dependenc")
+    } else {
+        text.contains("dependenc") || contains_word(text, "requires")
     }
 }
 
@@ -2408,6 +2618,19 @@ fn entries_text(entries: &[&Entry]) -> String {
         .join("\n")
 }
 
+/// The body lines of the new entries only — no header lines. The
+/// header names the author and the date, whose words must never
+/// satisfy coverage: a `Requires: utc` is not covered by `UTC` in
+/// the header, and a `%check` addition is not covered by an author
+/// named `Test User`.
+fn entries_body_text(entries: &[&Entry]) -> String {
+    entries
+        .iter()
+        .flat_map(|e| e.body.iter().map(|(_, line)| line.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A snapshot version: `+`/`~` plus a VCS marker and a date, as in
 /// `1.2+git20240101` or `1.2~hg20240101`.
 fn is_snapshot(version: &str) -> bool {
@@ -2848,6 +3071,16 @@ mod tests {
         )
     }
 
+    /// A `.changes` file with one newer top entry than
+    /// `changes_file`: the top entry is dated Jun 2, the two older
+    /// entries are the ones `changes_file` writes.
+    fn changes_file_with_newest(newest_body: &str) -> String {
+        let sep = "-".repeat(67);
+        format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{newest_body}\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        )
+    }
+
     const SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         fix-crash.patch\n%changelog\n";
 
     #[test]
@@ -2868,7 +3101,7 @@ mod tests {
         assert!(report.passed(), "findings: {:?}", report.findings);
         // Local-only mode skips the target-relative rules, plus
         // V14 (no identity passed).
-        assert_eq!(report.skipped.len(), 6);
+        assert_eq!(report.skipped.len(), 7);
     }
 
     #[test]
@@ -4278,6 +4511,422 @@ mod tests {
                 report.findings
             );
         }
+    }
+
+    #[test]
+    fn v15_flags_an_uncovered_requires_floor() {
+        // #732: a same-version spec change that alters the built
+        // package needs coverage in the new entry. A Requires floor
+        // the entry never mentions flags; naming the dependency, or
+        // dependencies generically, covers it.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       libfoo >= 2.0\n",
+        );
+        for (body, fires) in [
+            ("- Fix the crash on startup", true),
+            (
+                "- Fix the crash on startup\n  * Raise the libfoo requirement",
+                false,
+            ),
+            (
+                "- Fix the crash on startup\n  * Update the dependencies",
+                false,
+            ),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", &local_spec),
+                ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V15),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn v15_flags_an_uncovered_check_section_and_baselibs() {
+        // #732: a %check addition and a baselibs.conf addition are
+        // spec-only changes too. Mentioning the tests or baselibs
+        // covers them.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace("%changelog\n", "%check\nmake test\n\n%changelog\n");
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V15 && f.message.contains("%check")),
+            "findings: {:?}",
+            report.findings
+        );
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup\n  * Run the test suite"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            "findings: {:?}",
+            report.findings
+        );
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+            ("baselibs.conf", ""),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V15 && f.message.contains("baselibs.conf")),
+            "findings: {:?}",
+            report.findings
+        );
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest(
+                    "- Fix the crash on startup\n  * Add baselibs.conf for 32-bit",
+                ),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+            ("baselibs.conf", ""),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v15_header_words_do_not_cover_requirements() {
+        // #732: the coverage text is the new entries' bodies only —
+        // the header's author and date words must never satisfy
+        // coverage: `Requires: utc` is not covered by `UTC` in the
+        // header, `Requires: mon` is not covered by a Monday
+        // weekday, and a `%check` addition is not covered by an
+        // author named `Test User`.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        // `utc`: the header carries `UTC`, the body never names it.
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       utc\n",
+        );
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V15 && f.message.contains("utc")),
+            "findings: {:?}",
+            report.findings
+        );
+        // `mon` + `%check`: a Monday entry authored by Test User.
+        let sep = "-".repeat(67);
+        let dated = format!(
+            "{sep}\nMon Jun  1 16:31:48 UTC 2026 - Test User <test@example.com>\n\n- Fix the crash on startup\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       mon\n",
+        );
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            ("foo.changes", &dated),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V15 && f.message.contains("mon")),
+            "findings: {:?}",
+            report.findings
+        );
+        let local_spec = SPEC.replace("%changelog\n", "%check\nmake test\n\n%changelog\n");
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            ("foo.changes", &dated),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V15 && f.message.contains("%check")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v15_a_word_containing_the_dependency_does_not_cover_it() {
+        // #732: coverage needs the dependency as a whole word — a
+        // body word merely containing it (`library` for `lib`)
+        // does not cover the requirement.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       lib\n",
+        );
+        for (body, fires) in [
+            ("- Fix the library crash", true),
+            ("- Fix the lib crash", false),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", &local_spec),
+                ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V15),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn v15_build_dependencies_phrase_covers_buildrequires() {
+        // #732: a `build-dependencies` phrase (hyphenated) covers a
+        // BuildRequires change like the spaced phrase does.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nBuildRequires:  gcc\n",
+        );
+        for (body, fires) in [
+            ("- Fix the crash on startup", true),
+            (
+                "- Fix the crash on startup\n  * Update the build-dependencies",
+                false,
+            ),
+            (
+                "- Fix the crash on startup\n  * Update the build dependencies",
+                false,
+            ),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", &local_spec),
+                ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report.findings.iter().any(|f| f.rule == Rule::V15),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn v15_baselibs_change_reports_once_across_changes_files() {
+        // #732: `baselibs.conf` is a package-level fact — a package
+        // with two .changes files reports its addition once, not
+        // once per file.
+        let bar_spec = SPEC.replace("Name:           foo", "Name:           bar");
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            ("bar.spec", &bar_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            (
+                "bar.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("bar.spec", &bar_spec),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            (
+                "bar.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+            ("baselibs.conf", ""),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.rule == Rule::V15 && f.message.contains("baselibs.conf"))
+                .count(),
+            1,
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn v15_skips_a_version_bump_a_missing_entry_and_no_target() {
+        // #732: a version bump is the coverage for a version change;
+        // with no new entries V2 already reports the missing entry;
+        // without a target the rule is skipped with a reason.
+        let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
+        let target = snapshot(&[
+            ("foo.spec", &target_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-1.0.tar.gz", "binary"),
+            ("old.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       libfoo >= 2.0\n",
+        );
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            "findings: {:?}",
+            report.findings
+        );
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V2),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            "findings: {:?}",
+            report.findings
+        );
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report.skipped.iter().any(|s| s.rule == Rule::V15),
+            "skipped: {:?}",
+            report.skipped
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub struct SpecInfo {
     pub version: Option<String>,
     pub license: Option<String>,
     pub has_changelog: bool,
+    /// Whether the spec carries a `%check` section.
+    pub has_check: bool,
     /// Full subpackage names (the main package name included only
     /// when a bare `%package` names it; see [`parse_spec`]).
     pub subpackages: Vec<String>,
@@ -62,6 +64,10 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             || trimmed.starts_with("%changelog\t")
         {
             info.has_changelog = true;
+        }
+        if trimmed == "%check" || trimmed.starts_with("%check ") || trimmed.starts_with("%check\t")
+        {
+            info.has_check = true;
         }
         if trimmed == "%package"
             || trimmed.starts_with("%package ")
