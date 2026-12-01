@@ -496,9 +496,11 @@ pub struct FileArgs {
     /// The package in the target project.
     #[arg(long)]
     target_package: String,
-    /// The request description: one headline, then `- ` lines for
-    /// staging, needs, and rebuilds. Values starting with `-` are
-    /// taken literally: a description may open with a `- ` bullet.
+    /// The request description: one headline of at most 160
+    /// characters, then `- ` lines of at most 100 characters
+    /// for staging, needs, and rebuilds; 1000 characters in all.
+    /// Values starting with `-` are taken literally: a description
+    /// may open with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     description: String,
     /// The one `.changes` entry for this submission. It must name

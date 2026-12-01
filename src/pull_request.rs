@@ -1964,6 +1964,7 @@ impl<'a> PullRequestClient<'a> {
                 &project,
                 &package,
                 &inputs.description,
+                Some(&inputs.forward_line),
                 &inputs.changes_entry,
                 &dry_run,
             )?;
@@ -2000,6 +2001,7 @@ impl<'a> PullRequestClient<'a> {
                 &project,
                 &package,
                 &inputs.description,
+                Some(&inputs.forward_line),
                 &inputs.changes_entry,
                 &dry_run,
             ),
@@ -2136,11 +2138,13 @@ impl<'a> PullRequestClient<'a> {
             .clone_url
             .strip_suffix(".git")
             .unwrap_or(&repo.clone_url);
-        // The forward description and `.changes` entry carry the
-        // pull request's text: the body when it has one, else the
-        // title, else the forward line alone. An explicit `-m`
-        // override replaces the `.changes` entry only: the
-        // description still carries the pull request's text.
+        // The forward description carries the pull request's text:
+        // the body when it has one, else the title, else nothing —
+        // the forward line travels separately, so the forward
+        // assembles the filed description from geectl's own line
+        // and the pull request's text. An explicit `-m` override
+        // replaces the `.changes` entry only: the description still
+        // carries the pull request's text.
         let forward_line = format!(
             "Forwarded Gitea pull request {base_owner}/{base_repo_name}#{number} from {}",
             pr.user.login
@@ -2148,17 +2152,17 @@ impl<'a> PullRequestClient<'a> {
         let body = pr.body.as_deref().unwrap_or("").trim();
         let title = pr.title.trim();
         let description = if !body.is_empty() {
-            format!("{forward_line}\n\n{body}")
+            body.to_string()
         } else if !title.is_empty() {
-            format!("{forward_line}\n\n{title}")
+            title.to_string()
         } else {
-            forward_line.clone()
+            String::new()
         };
         let changes_entry = match forward_message {
             Some(entry) => entry.to_string(),
             None if !body.is_empty() => body.to_string(),
             None if !title.is_empty() => title.to_string(),
-            None => forward_line,
+            None => forward_line.clone(),
         };
         Ok(GiteaForwardInputs {
             base_owner,
@@ -2166,6 +2170,7 @@ impl<'a> PullRequestClient<'a> {
             base_branch,
             default_branch: repo.default_branch,
             repo_url: repo_url.to_string(),
+            forward_line,
             description,
             changes_entry,
         })
@@ -2740,6 +2745,7 @@ struct GiteaForwardInputs {
     base_branch: String,
     default_branch: String,
     repo_url: String,
+    forward_line: String,
     description: String,
     changes_entry: String,
 }

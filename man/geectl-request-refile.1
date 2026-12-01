@@ -22,7 +22,7 @@ The project the request targets: the devel project, or openSUSE:Factory when the
 The package in the target project
 .TP
 \fB\-\-description\fR \fI<DESCRIPTION>\fR
-The request description: one headline, then `\- ` lines for staging, needs, and rebuilds. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+The request description: one headline of at most 160 characters, then `\- ` lines of at most 100 characters for staging, needs, and rebuilds; 1000 characters in all. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
 .TP
 \fB\-\-changes\-entry\fR \fI<CHANGES_ENTRY>\fR
 The one `.changes` entry for this submission. It must name every CVE passed with `\-\-cve`. Values starting with `\-` are taken literally: a `.changes` entry starts with `\- `

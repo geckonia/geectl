@@ -84,8 +84,11 @@ impl SourceUpdate {
 /// (`references/request-text.md` "SR and PR messages"): one headline
 /// of at most 160 characters of prose (`Update <pkg> to <ver>: <what
 /// changes>`), then `- ` lines for staging, needs, and rebuilds. The
-/// library validates the description is non-empty; the headline
-/// shape is the caller's responsibility.
+/// library validates the description lengths
+/// ([`SrPayload::validate_semantics`]): at most 160 characters of
+/// prose, `- ` lines of at most 100 characters, 1000 characters in
+/// all. A forwarded description does not count geectl's own
+/// forwarding line — see [`SrPayload::new_forward`].
 ///
 /// Branch cleanup is the default for a home source: the payload
 /// carries `opt_sourceupdate="cleanup"`, so OBS deletes the source
@@ -133,13 +136,157 @@ pub struct SrPayload {
     /// pile up as leftovers. See [`SrPayload::without_cleanup`] for
     /// the opt-out.
     source_update: SourceUpdate,
+    /// Whether this payload carries a forwarded description: geectl
+    /// built the leading forwarding line, so that line — and one
+    /// blank line after it — is framing, not the headline, and is
+    /// not counted towards the length caps (see
+    /// [`SrPayload::new_forward`]). A direct filing carries the
+    /// caller's text, so no line is exempt there.
+    forwarded: bool,
+}
+
+/// The SR message length caps (`references/request-text.md` "SR and
+/// PR messages", as the harness guard enforces them): the headline
+/// — the first line — at most 160 characters, `- ` lines of at
+/// most 100 characters, 1000 characters in all. A line counts
+/// trimmed, so leading spaces cannot smuggle a list line past its
+/// cap; lengths count characters, not bytes.
+const MAX_REQUEST_HEADLINE_CHARS: usize = 160;
+/// The longest a `- ` list line of an SR description may be, in
+/// characters.
+const MAX_REQUEST_LIST_LINE_CHARS: usize = 100;
+/// The longest an SR description may be in all, in characters.
+const MAX_REQUEST_TEXT_CHARS: usize = 1000;
+
+/// Refuse an SR description whose lengths break the guide's message
+/// caps: a headline over 160 characters, a `- ` line over 100
+/// characters, or over 1000 characters in all. The text counts as
+/// given: a caller-supplied line that merely looks like a
+/// forwarding line is not exempt, so it cannot smuggle text past
+/// the caps. For a forwarded description, whose leading line geectl
+/// itself built, use [`validate_forwarded_description_lengths`].
+pub(crate) fn validate_description_lengths(description: &str) -> Result<(), GeectlError> {
+    let lines: Vec<&str> = description.trim().lines().map(str::trim).collect();
+    check_description_lengths(&lines)
+}
+
+/// Refuse a forwarded SR description whose lengths break the guide's
+/// message caps, not counting geectl's own forwarding line: a
+/// forwarded description opens with the line geectl itself builds
+/// (`Forwarded request #<id> from <creator>` or `Forwarded Gitea
+/// pull request <owner>/<repo>#<number> from <creator>`, then the
+/// original description), and that line — and the blank lines after
+/// it — are framing, not the request's headline. Only the line geectl
+/// built is exempt: the strip happens here, at the forward call
+/// sites, never on caller-supplied text.
+pub(crate) fn validate_forwarded_description_lengths(description: &str) -> Result<(), GeectlError> {
+    let mut lines: Vec<&str> = description.trim().lines().map(str::trim).collect();
+    if lines.first().is_some_and(|first| is_forward_prefix(first)) {
+        lines.remove(0);
+        while lines.first().is_some_and(|line| line.is_empty()) {
+            lines.remove(0);
+        }
+    }
+    check_description_lengths(&lines)
+}
+
+/// The length checks [`validate_description_lengths`] runs over the
+/// lines of a description: the headline — the first line — at most
+/// 160 characters, `- ` lines of at most 100 characters, 1000
+/// characters in all. Lines arrive trimmed, so a `- ` line is
+/// recognised wherever it sits and its length counts without
+/// padding; lengths count characters, not bytes. A description
+/// that opens with a `- ` line has no headline, so the headline
+/// cap does not apply to it.
+fn check_description_lengths(lines: &[&str]) -> Result<(), GeectlError> {
+    if let Some(headline) = lines.first() {
+        if !headline.starts_with("- ") {
+            let headline_len = headline.chars().count();
+            if headline_len > MAX_REQUEST_HEADLINE_CHARS {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "SR description headline has {headline_len} characters, over the 160-character headline limit"
+                    ),
+                ));
+            }
+        }
+    }
+    let longest_list = lines
+        .iter()
+        .filter(|line| line.starts_with("- "))
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    if longest_list > MAX_REQUEST_LIST_LINE_CHARS {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "SR description has a {longest_list}-character \"- \" line, over the 100-character limit"
+            ),
+        ));
+    }
+    let total_len = lines.join("\n").trim().chars().count();
+    if total_len > MAX_REQUEST_TEXT_CHARS {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("SR description is {total_len} characters, over the 1000-character limit"),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a line is a forwarding line geectl itself builds, in
+/// either spelling: `Forwarded request #<id> from <creator>` (OBS)
+/// or `Forwarded Gitea pull request <owner>/<repo>#<number> from
+/// <creator>` (Gitea). Each spelling needs its literal prefix, a
+/// numeric id or number, ` from `, and a non-empty creator; the
+/// Gitea owner and repo names carry no whitespace, `/`, or `#`
+/// beyond the one separator each. One helper covers both spellings,
+/// so a spelling cannot be recognised in one place and missed in
+/// another.
+fn is_forward_prefix(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("Forwarded request #") {
+        let Some((id, creator)) = rest.split_once(" from ") else {
+            return false;
+        };
+        return !id.is_empty()
+            && id.chars().all(|c| c.is_ascii_digit())
+            && !creator.trim().is_empty();
+    }
+    let Some(rest) = line.strip_prefix("Forwarded Gitea pull request ") else {
+        return false;
+    };
+    let Some((repo, creator)) = rest.split_once(" from ") else {
+        return false;
+    };
+    let Some((owner, name_and_number)) = repo.split_once('/') else {
+        return false;
+    };
+    let Some((name, number)) = name_and_number.split_once('#') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !owner
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '#')
+        && !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '#')
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit())
+        && !creator.trim().is_empty()
 }
 
 impl SrPayload {
     /// Build and validate a payload. Every name must be a valid OBS
     /// project/package name, the description and `.changes` entry must
     /// be non-empty, and the `.changes` entry must name every CVE in
-    /// `cves`. A Factory target is allowed here; the filing path
+    /// `cves`. The description keeps the guide's message lengths: the
+    /// headline at most 160 characters, `- ` lines of at most 100
+    /// characters, 1000 characters in all. A Factory target is
+    /// allowed here; the filing path
     /// verifies live that the source is the recorded devel project
     /// and package of the target. The payload carries
     /// `opt_sourceupdate="cleanup"` by default for a home source, so
@@ -166,6 +313,7 @@ impl SrPayload {
             changes_entry: changes_entry.to_string(),
             cves: cves.to_vec(),
             source_update: SourceUpdate::default(),
+            forwarded: false,
         };
         payload.validate_semantics()?;
         // The payload must render to well-formed XML, or it is not a
@@ -185,8 +333,12 @@ impl SrPayload {
     /// bypass: the regular constructor permits the same target.
     /// [`SrFiling::file`] re-runs the same semantic checks on the
     /// filing path, so a forward payload is validated there too.
-    /// The description is the forwarded description
-    /// (`Forwarded request #<id> from <creator>` plus the original);
+    /// The description is the forwarded description (geectl's own
+    /// forwarding line — `Forwarded request #<id> from <creator>`
+    /// for an OBS forward, `Forwarded Gitea pull request
+    /// <owner>/<repo>#<number> from <creator>` for a Gitea one —
+    /// plus the original); that line is framing, not the headline,
+    /// so it is not counted towards the length caps.
     /// the `.changes` entry is the original description unless the
     /// caller passes an override. The caller opts out of cleanup
     /// with [`SrPayload::without_cleanup`] — a forward must not
@@ -210,6 +362,7 @@ impl SrPayload {
             changes_entry: changes_entry.to_string(),
             cves: cves.to_vec(),
             source_update: SourceUpdate::default(),
+            forwarded: true,
         };
         payload.validate_semantics()?;
         // The payload must render to well-formed XML, or it is not a
@@ -221,7 +374,10 @@ impl SrPayload {
     /// The semantic checks [`SrPayload::new`] runs: every name must
     /// be a valid OBS project/package name, the description and
     /// `.changes` entry must be non-empty, and the `.changes` entry
-    /// must name every CVE in `cves`. A Factory target passes here:
+    /// must name every CVE in `cves`. The description keeps the
+    /// guide's message lengths: the headline at most 160 characters,
+    /// `- ` lines of at most 100 characters, 1000 characters in all.
+    /// A Factory target passes here:
     /// the rule is that Factory takes submissions only from the
     /// recorded devel project and package, or when the target
     /// records no devel project at all, and that needs a live
@@ -257,6 +413,11 @@ impl SrPayload {
                 ErrorKind::InvalidInput,
                 "SR description must not be empty",
             ));
+        }
+        if self.forwarded {
+            validate_forwarded_description_lengths(&self.description)?;
+        } else {
+            validate_description_lengths(&self.description)?;
         }
         if self.changes_entry.trim().is_empty() {
             return Err(GeectlError::new(
@@ -3946,6 +4107,420 @@ mod tests {
     fn validate_semantics_accepts_a_valid_payload() {
         assert!(payload().validate_semantics().is_ok());
         assert!(payload_with_cve().validate_semantics().is_ok());
+    }
+
+    #[test]
+    fn description_lengths_refuse_overlong_prose() {
+        // The cap is on the headline (the first line): 161
+        // characters is one over the cap, 160 passes.
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &"x".repeat(161),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 161 characters"),
+            "{}",
+            err.context
+        );
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &"x".repeat(160),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn description_lengths_refuse_an_overlong_list_line() {
+        // A `- ` line counts with its prefix: 101 characters is
+        // one over the cap, 100 passes.
+        let over = format!("- {}", "x".repeat(99));
+        assert_eq!(over.chars().count(), 101);
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &format!("Update foo to 2.0\n{over}"),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("101-character \"- \" line"),
+            "{}",
+            err.context
+        );
+        let at_cap = format!("- {}", "x".repeat(98));
+        assert_eq!(at_cap.chars().count(), 100);
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &format!("Update foo to 2.0\n{at_cap}"),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn description_lengths_indented_list_line_counts_towards_the_list_cap() {
+        // A `- ` line with a leading space is still a list line:
+        // an interior overlong bullet cannot dodge the 100-character
+        // cap with one leading space, and a padded line at the cap
+        // still passes.
+        let over = format!(" - {}", "x".repeat(99));
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &format!("Update foo to 2.0\n{over}"),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("101-character \"- \" line"),
+            "{}",
+            err.context
+        );
+        let at_cap = format!(" - {}", "x".repeat(98));
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &format!("Update foo to 2.0\n{at_cap}"),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn description_lengths_refuse_an_overlong_total() {
+        // Ten 100-character list lines under a short headline: the
+        // prose and every list line are within their caps, only the
+        // 1000-character total is over — and exactly 1000 passes.
+        let line = format!("- {}", "x".repeat(98));
+        let lines = [line.as_str(); 10].join("\n");
+        let text = format!("Update foo to 2.0\n{lines}");
+        assert!(text.chars().count() > 1000);
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &text,
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1000-character"), "{}", err.context);
+        let mut lines = [line.as_str(); 9].join("\n");
+        lines.push('\n');
+        lines.push_str(&format!("- {}", "x".repeat(71)));
+        let text = format!("Update foo to 2.0\n{lines}");
+        assert_eq!(text.chars().count(), 1000);
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &text,
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn description_lengths_forward_wrapper_is_not_counted() {
+        // The forwarding line is geectl's own framing, not the
+        // headline: a forward of a 120-character headline — the
+        // guide's house length — stays fileable, while a forward
+        // of a 161-character headline is refused on the headline.
+        let headline = "x".repeat(120);
+        assert!(SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded request #42 from alice\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .is_ok());
+        let headline = "x".repeat(161);
+        let err = SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded request #42 from alice\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 161 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn description_lengths_forward_body_opening_on_blanks_measures_the_headline() {
+        // A forwarded body can open with blank lines: the strip
+        // after geectl's framing line must drop all of them, so
+        // the headline is the first non-empty line — the 160 cap
+        // is measured on the real headline, not passed on an
+        // empty first line. Three blanks here: the old single
+        // strip left lines[0] empty and the 161-character
+        // headline sailed through.
+        let headline = "x".repeat(120);
+        assert!(SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded request #42 from alice\n\n\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .is_ok());
+        let headline = "x".repeat(161);
+        let err = SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded request #42 from alice\n\n\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 161 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn description_lengths_gitea_forward_wrapper_is_not_counted() {
+        // The Gitea forwarding line is geectl's own framing, like
+        // the OBS one: a forward of a 120-character headline — the
+        // guide's house length — stays fileable, while a forward of
+        // a 161-character headline is refused on the headline.
+        let headline = "x".repeat(120);
+        assert!(SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .is_ok());
+        let headline = "x".repeat(161);
+        let err = SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 161 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn description_lengths_malformed_gitea_owner_is_not_a_forward_line() {
+        // The Gitea owner carries no `#`: a line with one in the
+        // owner is not geectl's framing, so it is not stripped — it
+        // stays the headline, and the long second line is body text
+        // under the total only. Had the line been recognised, the
+        // 161-character second line would be the headline and
+        // refused.
+        let headline = "x".repeat(161);
+        assert!(SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!("Forwarded Gitea pull request a#b/c#1 from mallory\n\n{headline}"),
+            "Update foo to 2.0",
+            &[],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn description_lengths_spoofed_forward_line_counts_in_full() {
+        // A direct filing carries the caller's text: a first line
+        // that merely looks like a forwarding line is not geectl's,
+        // so it is the headline and is capped like one — prefixing
+        // a fake line cannot smuggle a headline past the cap. The
+        // fake OBS line here is 166 characters and the fake Gitea
+        // line 169: had either been stripped, the 140-character
+        // second line would be the headline and pass.
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &format!(
+                "Forwarded request #1 from {}\n\n{}",
+                "x".repeat(140),
+                "y".repeat(140)
+            ),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 166 characters"),
+            "{}",
+            err.context
+        );
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &format!(
+                "Forwarded Gitea pull request pool/systemd#7 from {}\n\n{}",
+                "x".repeat(120),
+                "y".repeat(140)
+            ),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 169 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn description_lengths_forward_of_forward_inner_wrapper_counts_as_prose() {
+        // The strip removes geectl's own built line once: a
+        // double forward's inner wrapper line is caller text, so
+        // it counts as prose — it is the headline, capped at 160.
+        // A short inner line passes with the real headline as
+        // body text; an overlong inner line is refused as the
+        // headline. This pins the contract so it cannot silently
+        // flip to stripping both lines.
+        let headline = "x".repeat(120);
+        assert!(SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!(
+                "Forwarded request #42 from alice\n\nForwarded request #41 from bob\n\n{headline}"
+            ),
+            "Update foo to 2.0",
+            &[],
+        )
+        .is_ok());
+        let err = SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &format!(
+                "Forwarded request #42 from alice\n\nForwarded request #41 from {}\n\n{}",
+                "x".repeat(140),
+                "y".repeat(120)
+            ),
+            "Update foo to 2.0",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 167 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn description_lengths_count_characters_not_bytes() {
+        // Lengths count characters: 160 multibyte characters pass,
+        // 161 do not.
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &"ü".repeat(160),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &"ü".repeat(161),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn description_lengths_headline_plus_sentence_stays_fileable() {
+        // The cap is on the one headline, not on all prose
+        // together: a house-style headline plus one short sentence
+        // stays fileable, even though the two lines together are
+        // over 160 characters.
+        let text = format!("{}\n\n{}", "x".repeat(120), "y".repeat(50));
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &text,
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
     }
 
     #[test]
