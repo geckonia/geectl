@@ -76,7 +76,8 @@ the variables to set — unless nothing is configured for any scope at
 all and the call would discard its credentials, in which case it
 proceeds with none (see below). That is the absent case: a
 half-configured pair for the alias is a configuration error at
-resolution, while resolution for a URL returns none for absent
+resolution when no token is set for the alias, while resolution
+for a URL returns none for absent
 credentials — only an operation that needs them fails closed. The
 Gitea host is unaffected, but the account
 every Gitea call uses is selected the same way: with the flag, the
@@ -90,12 +91,15 @@ The same rule applies to Gitea: `GEECTL_GITEA_TOKEN_<ALIAS>` (or
 `GEECTL_GITEA_TOKEN_FILE`) applies to the configured Gitea URL only.
 
 Credentials resolve once per call, from one environment snapshot.
-A half-configured pair (username only, or password only), a
-conflicting set (both a token and a Basic pair for one
-instance), or a malformed value fails fast with a
+A half-configured pair (username only, or password only) with no
+token set for the same instance, or a malformed value — a malformed
+Basic value only when no token is set — fails fast with a
 configuration error before any work, in dry-run too — a dry
 run previews a live run, so it fails on the credentials the
-live run would fail on. Absent is not misconfigured: a call
+live run would fail on. A token takes precedence over a Basic
+pair for the same instance: both set resolve to the token, and
+a 401 on the token fails closed instead of falling back to the
+password. Absent is not misconfigured: a call
 that would discard its credentials — a dry-run plan for a
 mutation that only plans, or a public read (one that runs
 credential-free per docs/architecture.md) — skips the strict

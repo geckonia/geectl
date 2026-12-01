@@ -140,10 +140,15 @@ resolved by providers implementing the `AuthProvider` trait
 (`src/auth.rs`): `EnvGiteaAuth` (the plain single-URL path) and
 `GiteaSshKey` (the SSH private key from `GEECTL_GITEA_SSH_KEY`).
 Unconfigured resolves to `Credentials::None`; a half-configured
-pair, both credential types set for one instance, both secret
-sources set, or a malformed value is a `ConfigError` naming the
-source. The SSH key must be a PEM private key in a
-file mode 0600 or stricter (unix).
+pair with no token set for the same instance, both secret sources
+set, or a malformed value is a `ConfigError`
+naming the source. For a Basic pair, both cases apply only when no
+token is set, since a set token short-circuits Basic validation.
+A token takes precedence over a Basic pair for
+the same instance: both set resolve to the token. A 401 on a token
+request fails closed — the client never falls back to the password —
+and a token is never printed or logged. The SSH key must be a PEM
+private key in a file mode 0600 or stricter (unix).
 
 The HTTP client (`src/http.rs`) applies the credentials per request:
 Basic as an `Authorization: Basic` header, Bearer as

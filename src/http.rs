@@ -4004,18 +4004,52 @@ mod tests {
 
     #[test]
     fn post_json_maps_401_to_auth_failed() {
-        let server = LoopbackServer::serve_status("bad token", 401);
+        // A 401 on a token POST fails closed after exactly one
+        // attempt: no retry, and no fallback to another credential.
+        // The token value reaches neither the error nor a debug line.
+        let server = CountingServer::serve_status("bad token", 401);
+        let (debug, lines) = Debug::captured(true, false);
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::Bearer {
-                token: "bad-token".to_string(),
+                token: "fixture-token".to_string(),
             }))),
         )
-        .unwrap();
+        .unwrap()
+        .with_debug(debug);
         let err = client
             .post_json(&server.url(), "{}")
             .expect_err("a 401 POST must fail");
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(server.hits(), 1, "a token 401 makes exactly one attempt");
+        assert!(!format!("{err}").contains("fixture-token"));
+        let lines = take_debug_lines(&lines);
+        assert!(!lines.iter().any(|l| l.contains("fixture-token")));
+    }
+
+    #[test]
+    fn get_bearer_401_fails_closed_after_one_attempt() {
+        // The no-fallback-on-401 rule, end to end: a GET with a
+        // Bearer token that the server rejects with 401 fails with
+        // AuthFailed after exactly one request — the client never
+        // retries it, and never falls back to another credential.
+        // The token value reaches neither the error nor a debug line.
+        let server = CountingServer::serve_status("bad token", 401);
+        let (debug, lines) = Debug::captured(true, false);
+        let client = UreqClient::with_auth(
+            Timeout::default(),
+            Some(Box::new(FixedAuth(Credentials::Bearer {
+                token: "fixture-token".to_string(),
+            }))),
+        )
+        .unwrap()
+        .with_debug(debug);
+        let err = client.get(&server.url()).expect_err("a 401 GET must fail");
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(server.hits(), 1, "a token 401 makes exactly one attempt");
+        assert!(!format!("{err}").contains("fixture-token"));
+        let lines = take_debug_lines(&lines);
+        assert!(!lines.iter().any(|l| l.contains("fixture-token")));
     }
 
     #[test]
@@ -5841,6 +5875,34 @@ mod tests {
         );
         // The fixture credential never reaches a debug line.
         assert!(!lines.iter().any(|l| l.contains("s3cr3t")));
+    }
+
+    #[test]
+    fn debug_endpoint_reports_bearer_reads_without_the_token() {
+        // The Bearer leg of the never-logged rule: a
+        // token-authenticated read reports "authenticated" on the
+        // debug channel, and the token value never reaches a debug
+        // line.
+        let server = LoopbackServer::serve("hello");
+        let (debug, lines) = Debug::captured(true, false);
+        let client = UreqClient::with_auth(
+            Timeout::default(),
+            Some(Box::new(FixedAuth(Credentials::Bearer {
+                token: "fixture-token".to_string(),
+            }))),
+        )
+        .unwrap()
+        .with_debug(debug);
+        let url = format!("http://127.0.0.1:{}/source", server.port);
+        assert_eq!(client.get(&url).unwrap(), "hello");
+        let lines = take_debug_lines(&lines);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "decision: read via /source (authenticated)"),
+            "lines: {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("fixture-token")));
     }
 
     #[test]
