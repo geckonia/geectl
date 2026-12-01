@@ -14,6 +14,27 @@
 //! The payload is never read — the audit needs header data only.
 //! No `rpm` binary is required, so the check runs on every host
 //! geectl ships on.
+//!
+//! The same module also carries the install-conflict join over the
+//! file lists `read_rpm` returns, following Factory installcheck
+//! (`findfileconflicts` in openSUSE-release-tools): a shared path
+//! conflicts unless both sides ship it as the same directory, the
+//! same symlink, or the same ghost. Two regular files with
+//! identical mode and flags still conflict — no checksums are
+//! compared, so identical content cannot be established. Ghosts
+//! are normalised the way installcheck does: a ghost directory
+//! loses the ghost flag, a ghost file's link target is ignored,
+//! and a ghost file recorded with no permission bits (mode 100000)
+//! reads as 100644. Paths containing `/etc/uefi/certs/` followed
+//! by anything containing `crt` are excluded, as installcheck
+//! excludes them.
+//!
+//! Known gaps against installcheck: directory/file overlaps (one
+//! side ships a file where the other ships a directory below it)
+//! are not reported; `/bin`, `/sbin`, `/lib`, `/lib64` are not
+//! merged into `/usr` on usrmerged systems; and pairs where one
+//! package Conflicts with or Obsoletes the other and `-32bit` pairs
+//! are not suppressed.
 
 use crate::error::{ErrorKind, GeectlError};
 use serde_json::{json, Value};
@@ -40,6 +61,12 @@ const TAG_DIRNAMES: u32 = 1118;
 const TAG_DIRINDEXES: u32 = 1116;
 const TAG_FILEMODES: u32 = 1030;
 const TAG_FILELINKTOS: u32 = 1036;
+const TAG_FILEFLAGS: u32 = 1037;
+const TAG_FILEUSERNAME: u32 = 1039;
+const TAG_FILEGROUPNAME: u32 = 1040;
+
+/// The ghost bit of the file flags (`RPMFILE_GHOST`).
+const FLAG_GHOST: u32 = 64;
 
 /// Header value types the audit reads.
 const TYPE_INT16: u32 = 3;
@@ -64,6 +91,14 @@ pub struct RpmFile {
     pub is_symlink: bool,
     /// The link target for a symlink, empty otherwise.
     pub link_target: String,
+    /// The file mode (the `FILEMODES` value, type bits included).
+    pub mode: u16,
+    /// The file flags (the `FILEFLAGS` value).
+    pub flags: u32,
+    /// The file owner (the `FILEUSERNAME` value).
+    pub owner: String,
+    /// The file group (the `FILEGROUPNAME` value).
+    pub group: String,
 }
 
 /// An RPM read from disk: the header data the audit needs.
@@ -277,6 +312,34 @@ impl HeaderBlob {
         Some(out)
     }
 
+    /// Read a string-array tag the way the file list does: a
+    /// string that is not UTF-8 reads lossily, so one odd filename
+    /// cannot fail the whole check. The type and count guards are
+    /// the strict ones: a wrong type or a count past the store is
+    /// still unparsable.
+    fn string_array_lossy(&self, tag: u32) -> Option<Vec<String>> {
+        let entry = self.entry(tag)?;
+        if entry.typ != TYPE_STRING_ARRAY && entry.typ != TYPE_I18NSTRING {
+            return None;
+        }
+        // Each string needs at least its NUL byte, so a count
+        // larger than the store cannot be real: refuse the
+        // allocation instead of aborting on a corrupt header.
+        if entry.count as usize > self.store.len() {
+            return None;
+        }
+        let mut offset = entry.offset as usize;
+        let mut out = Vec::new();
+        for _ in 0..entry.count {
+            let rest = self.store.get(offset..)?;
+            let end = rest.iter().position(|byte| *byte == 0)?;
+            let value = String::from_utf8_lossy(&rest[..end]).into_owned();
+            offset += end + 1;
+            out.push(value);
+        }
+        Some(out)
+    }
+
     /// Read an INT16 array tag.
     fn i16_array(&self, tag: u32) -> Option<Vec<i16>> {
         let entry = self.entry(tag)?;
@@ -316,12 +379,24 @@ impl HeaderBlob {
     }
 }
 
+/// The largest lead-plus-headers the RPM reader will accept, in
+/// bytes: real RPM headers are kilobytes; a declared size past
+/// this is malformed, not a reason to allocate. The cap is total
+/// across the lead and both headers, the way the old file-list
+/// reader capped the header set — a per-header cap alone would
+/// let a 17-64 MiB header allocate before any check fired.
+const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
+
 /// Read one header (its 16-byte introduction, the index, the store)
-/// from the reader, which sits at the header's start.
+/// from the reader, which sits at the header's start. `used` counts
+/// the bytes already read toward the total header cap (the lead,
+/// then the signature header and its padding); it advances only
+/// once this header is fully read.
 fn read_header_blob(
     reader: &mut impl Read,
     path: &Path,
     what: &str,
+    used: &mut usize,
 ) -> Result<HeaderBlob, GeectlError> {
     let mut intro = [0u8; 16];
     reader
@@ -350,6 +425,16 @@ fn read_header_blob(
             path.display()
         )));
     }
+    // The per-header caps above bound this sum (16 + 10,000 * 16 +
+    // 64 MiB), so it cannot overflow; refuse the header set before
+    // allocating anything for it when the total is past the cap.
+    let header_len = 16 + nindex as usize * 16 + hsize as usize;
+    if *used + header_len > MAX_HEADER_BYTES {
+        return Err(invalid(format!(
+            "{}: RPM headers exceed 16 MiB",
+            path.display()
+        )));
+    }
     let mut index_bytes = vec![0u8; nindex as usize * 16];
     reader.read_exact(&mut index_bytes).map_err(|_| {
         invalid(format!(
@@ -373,6 +458,7 @@ fn read_header_blob(
             count: u32::from_be_bytes(chunk[12..16].try_into().unwrap()),
         });
     }
+    *used += header_len;
     Ok(HeaderBlob { entries, store })
 }
 
@@ -415,6 +501,23 @@ fn read_array<T>(
     }
 }
 
+/// The name of a file-list tag, for error messages.
+fn file_list_tag_name(tag: u32) -> &'static str {
+    match tag {
+        TAG_BASENAMES => "basenames",
+        TAG_DIRNAMES => "dirnames",
+        TAG_DIRINDEXES => "dirindexes",
+        TAG_FILEMODES => "file modes",
+        TAG_FILEFLAGS => "file flags",
+        TAG_FILELINKTOS => "link targets",
+        TAG_FILEUSERNAME => "usernames",
+        TAG_FILEGROUPNAME => "groupnames",
+        TAG_NAME => "name",
+        TAG_PROVIDENAME => "provides",
+        _ => "file list",
+    }
+}
+
 /// Read one RPM file: the lead plus the signature and main headers.
 /// The payload is never read.
 pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
@@ -435,7 +538,10 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     if lead[..4] != RPM_LEAD_MAGIC {
         return Err(invalid(format!("{}: not an RPM file", path.display())));
     }
-    let signature = read_header_blob(&mut file, path, "signature")?;
+    // The lead counts toward the 16 MiB total header cap, the way
+    // the old file-list reader counted it.
+    let mut used = lead.len();
+    let signature = read_header_blob(&mut file, path, "signature", &mut used)?;
     // The signature section is padded to a multiple of 8 bytes
     // before the main header.
     let signature_len = 16 + signature.entries.len() * 16 + signature.store.len();
@@ -449,7 +555,9 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
             ))
         })?;
     }
-    let main = read_header_blob(&mut file, path, "main")?;
+    // The signature padding counts toward the cap too.
+    used += padded - signature_len;
+    let main = read_header_blob(&mut file, path, "main", &mut used)?;
     for entry in &main.entries {
         if entry.count > MAX_HEADER_TAG_COUNT {
             return Err(invalid(format!(
@@ -457,6 +565,31 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
                 path.display(),
                 entry.tag,
                 entry.count
+            )));
+        }
+    }
+    // A duplicated file-list tag is malformed: the first copy
+    // would silently win, so refuse instead of guessing which
+    // one the packager meant. The same holds for the name and
+    // provides tags, whose first-copy reads below would otherwise
+    // silently take the first of a duplicated pair.
+    for tag in [
+        TAG_NAME,
+        TAG_PROVIDENAME,
+        TAG_BASENAMES,
+        TAG_DIRNAMES,
+        TAG_DIRINDEXES,
+        TAG_FILEMODES,
+        TAG_FILEFLAGS,
+        TAG_FILELINKTOS,
+        TAG_FILEUSERNAME,
+        TAG_FILEGROUPNAME,
+    ] {
+        if main.entries.iter().filter(|entry| entry.tag == tag).count() > 1 {
+            return Err(invalid(format!(
+                "{}: RPM header carries a duplicate {} tag",
+                path.display(),
+                file_list_tag_name(tag)
             )));
         }
     }
@@ -477,14 +610,14 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
         TAG_BASENAMES,
         "BASENAMES",
         path,
-        HeaderBlob::string_array,
+        HeaderBlob::string_array_lossy,
     )?;
     let dirnames = read_array(
         &main,
         TAG_DIRNAMES,
         "DIRNAMES",
         path,
-        HeaderBlob::string_array,
+        HeaderBlob::string_array_lossy,
     )?;
     let dirindexes = read_array(
         &main,
@@ -500,17 +633,73 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
         path,
         HeaderBlob::i16_array,
     )?;
+    let flags = read_array(
+        &main,
+        TAG_FILEFLAGS,
+        "FILEFLAGS",
+        path,
+        HeaderBlob::i32_array,
+    )?;
     let linktos = read_array(
         &main,
         TAG_FILELINKTOS,
         "FILELINKTOS",
         path,
-        HeaderBlob::string_array,
+        HeaderBlob::string_array_lossy,
     )?;
+    let usernames = read_array(
+        &main,
+        TAG_FILEUSERNAME,
+        "FILEUSERNAME",
+        path,
+        HeaderBlob::string_array_lossy,
+    )?;
+    let groupnames = read_array(
+        &main,
+        TAG_FILEGROUPNAME,
+        "FILEGROUPNAME",
+        path,
+        HeaderBlob::string_array_lossy,
+    )?;
+    // Any file-list tag without basenames is a partial tag set,
+    // not a package with no files: DIRNAMES is never compared to
+    // anything else, so a lone DIRNAMES would otherwise read as
+    // an empty file list and let a corrupt RPM pass the audit
+    // with nothing to check.
+    if basenames.is_empty()
+        && (!dirnames.is_empty()
+            || !dirindexes.is_empty()
+            || !modes.is_empty()
+            || !flags.is_empty()
+            || !linktos.is_empty()
+            || !usernames.is_empty()
+            || !groupnames.is_empty())
+    {
+        return Err(invalid(format!(
+            "{}: RPM file list tags present without basenames",
+            path.display()
+        )));
+    }
     if basenames.len() != dirindexes.len()
         || basenames.len() != modes.len()
+        || basenames.len() != flags.len()
         || basenames.len() != linktos.len()
     {
+        return Err(invalid(format!(
+            "{}: RPM file list tags disagree on length",
+            path.display()
+        )));
+    }
+    // The owner and group tags are optional: absent reads as empty
+    // owners, but a present tag must agree on length with the file
+    // list, the way the other tags must.
+    if main.entry(TAG_FILEUSERNAME).is_some() && usernames.len() != basenames.len() {
+        return Err(invalid(format!(
+            "{}: RPM file list tags disagree on length",
+            path.display()
+        )));
+    }
+    if main.entry(TAG_FILEGROUPNAME).is_some() && groupnames.len() != basenames.len() {
         return Err(invalid(format!(
             "{}: RPM file list tags disagree on length",
             path.display()
@@ -532,12 +721,20 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
                 path.display()
             ))
         })?;
-        files.push(RpmFile {
+        let mut file = RpmFile {
             path: format!("{dirname}{base}"),
-            is_dir: (modes[index] as u32 & 0o170000) == 0o040000,
-            is_symlink: (modes[index] as u32 & 0o170000) == 0o120000,
+            mode: modes[index] as u16,
+            flags: flags[index] as u32,
+            owner: usernames.get(index).cloned().unwrap_or_default(),
+            group: groupnames.get(index).cloned().unwrap_or_default(),
+            is_dir: false,
+            is_symlink: false,
             link_target: linktos[index].clone(),
-        });
+        };
+        normalise_ghost(&mut file);
+        file.is_dir = (file.mode as u32 & 0o170000) == 0o040000;
+        file.is_symlink = (file.mode as u32 & 0o170000) == 0o120000;
+        files.push(file);
     }
     Ok(RpmPackage {
         name,
@@ -545,6 +742,288 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
         sonames: sonames_from_provides(&provides),
         files,
     })
+}
+
+/// Normalise a ghost entry the way installcheck does: a ghost
+/// directory loses the ghost flag, so it compares as a plain
+/// directory; a ghost file's link target is ignored, and a ghost
+/// file recorded with no permission bits (mode 100000) reads as
+/// 100644 — the mode rpmbuild records for a ghost file with no
+/// `%attr`, rewritten the way installcheck's `s/^100000/100644/`
+/// rewrites it. A mode of 0 is left alone, as installcheck leaves
+/// it: only the 100000 form is rewritten.
+fn normalise_ghost(file: &mut RpmFile) {
+    if file.flags & FLAG_GHOST == 0 {
+        return;
+    }
+    file.link_target.clear();
+    if file.mode & 0o170000 == 0o040000 {
+        file.flags &= !FLAG_GHOST;
+    } else if file.mode == 0o100000 {
+        file.mode = 0o100644;
+    }
+}
+
+/// The file flags, in installcheck's `beautify_mode` letter order:
+/// doc, config, missingok, noreplace, ghost, license, readme. A set
+/// bit with no letter in that table (icon, specfile, exclude,
+/// unpatched, pubkey, policy) renders as its octal value, so no flag
+/// is ever silently dropped from the rendering.
+const FLAG_LETTERS: [(u32, char); 7] = [
+    (1 << 1, 'd'),
+    (1 << 0, 'c'),
+    (1 << 3, 'm'),
+    (1 << 4, 'n'),
+    (1 << 6, 'g'),
+    (1 << 7, 'l'),
+    (1 << 8, 'r'),
+];
+
+/// Render the file flags as installcheck's `beautify_mode` letters:
+/// `g` for a ghost, `c` for a config file, and so on; empty when no
+/// flag is set.
+pub fn render_fflags(flags: u32) -> String {
+    let mut letters = String::new();
+    let mut known: u32 = 0;
+    for (bit, letter) in FLAG_LETTERS {
+        known |= bit;
+        if flags & bit != 0 {
+            letters.push(letter);
+        }
+    }
+    let leftover = flags & !known;
+    if leftover != 0 {
+        letters.push_str(&format!("{leftover:o}"));
+    }
+    letters
+}
+
+/// Render the file mode the way Factory installcheck does: the file
+/// type character (`-` regular, `d` directory, `l` symlink, `c`
+/// character device, `b` block device, `p` fifo, `s` socket) plus
+/// the permission bits as three octal digits (`-644`, `l777`).
+pub fn render_perms(mode: u16) -> String {
+    let type_char = match mode & 0o170000 {
+        0o100000 => '-',
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '?',
+    };
+    format!("{type_char}{:03o}", mode & 0o7777)
+}
+
+/// The file type bits of a mode (`S_IFMT`).
+fn file_type(mode: u16) -> u16 {
+    mode & 0o170000
+}
+
+/// Whether a mode is a directory, a symlink, or a regular file.
+fn is_directory(mode: u16) -> bool {
+    file_type(mode) == 0o040000
+}
+
+fn is_symlink(mode: u16) -> bool {
+    file_type(mode) == 0o120000
+}
+
+fn is_regular(mode: u16) -> bool {
+    file_type(mode) == 0o100000
+}
+
+/// Whether the flags carry the ghost bit.
+fn is_ghost(flags: u32) -> bool {
+    flags & FLAG_GHOST != 0
+}
+
+/// One shared path the two packages conflict over, with each side's
+/// entry as parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallConflict {
+    /// The shared path.
+    pub path: String,
+    /// The entry the first package ships the path with.
+    pub a: RpmFile,
+    /// The entry the second package ships the path with.
+    pub b: RpmFile,
+}
+
+/// The comparison key of one file entry, in installcheck's
+/// "filemode fileflags owner:group -> link target" form: the mode
+/// and flags in octal, the owner and group, and the link target for
+/// symlinks.
+fn mode_key(file: &RpmFile) -> String {
+    let link = if is_symlink(file.mode) && !file.link_target.is_empty() {
+        format!(" -> {}", file.link_target)
+    } else {
+        String::new()
+    };
+    format!(
+        "{:o} {:o} {}:{}{}",
+        file.mode, file.flags, file.owner, file.group, link
+    )
+}
+
+/// Render one side of a shared path the way installcheck's
+/// `beautify_mode` does: the flags letters, when any, then the
+/// permissions, then the owner and group, then the link target for
+/// symlinks (`g -644 root:root`, `l777 root:root ->
+/// /etc/alternatives/rexx`).
+pub fn render_file_side(file: &RpmFile) -> String {
+    let fflags = render_fflags(file.flags);
+    let perms = render_perms(file.mode);
+    let owner = format!("{}:{}", file.owner, file.group);
+    let link = if is_symlink(file.mode) && !file.link_target.is_empty() {
+        format!(" -> {}", file.link_target)
+    } else {
+        String::new()
+    };
+    if fflags.is_empty() {
+        format!("{perms} {owner}{link}")
+    } else {
+        format!("{fflags} {perms} {owner}{link}")
+    }
+}
+
+/// Installcheck excludes UEFI certificates: `/etc/uefi/certs/`
+/// followed by anything containing `crt`, matched anywhere in
+/// the path, as upstream's unanchored regex does.
+fn is_uefi_cert(path: &str) -> bool {
+    path.split_once("/etc/uefi/certs/")
+        .is_some_and(|(_, rest)| rest.contains("crt"))
+}
+
+/// Render one conflict the way Factory installcheck does: the bare
+/// path when the two sides agree on the mode key (an identical
+/// regular file) or differ only as regular files or symlinks, and
+/// the `mode mismatch:` bracket otherwise — for sides that are
+/// directories, devices, or ghosts.
+pub fn render_conflict(conflict: &InstallConflict) -> String {
+    if mode_key(&conflict.a) == mode_key(&conflict.b) {
+        return format!("  {}", conflict.path);
+    }
+    let a = render_file_side(&conflict.a);
+    let b = render_file_side(&conflict.b);
+    let bracket = [&conflict.a, &conflict.b]
+        .iter()
+        .any(|file| !(is_regular(file.mode) || is_symlink(file.mode)) || is_ghost(file.flags));
+    if bracket {
+        format!("  {} [mode mismatch: {a}, {b}]", conflict.path)
+    } else {
+        format!("  {}", conflict.path)
+    }
+}
+
+/// Join the two sorted file lists, following installcheck's
+/// `findfileconflicts`: a shared path conflicts unless both sides
+/// ship it as the same directory, the same symlink, or the same
+/// ghost. Two regular files with identical mode and flags still
+/// conflict — no checksums are compared, so identical content
+/// cannot be established. A path only one side ships is not a
+/// conflict. Within one side, the same path twice pairs against
+/// every matching entry on the other side — the `join` semantics of
+/// the recipe this replaces. The lists arrive as `read_rpm`
+/// returned them: ghost entries are already normalised there — a
+/// ghost directory reads as a plain directory, a ghost file with
+/// no permission bits reads as 100644 — so the join compares
+/// normalised modes and flags, never raw header values.
+pub fn find_install_conflicts(a: &[RpmFile], b: &[RpmFile]) -> Vec<InstallConflict> {
+    // The comparison key is computed once per entry: the sorts and
+    // the pair loop compare keys, never re-format them.
+    let mut a: Vec<(String, &RpmFile)> = a.iter().map(|file| (mode_key(file), file)).collect();
+    let mut b: Vec<(String, &RpmFile)> = b.iter().map(|file| (mode_key(file), file)).collect();
+    a.sort_by(|x, y| (x.1.path.as_str(), x.0.as_str()).cmp(&(y.1.path.as_str(), y.0.as_str())));
+    b.sort_by(|x, y| (x.1.path.as_str(), x.0.as_str()).cmp(&(y.1.path.as_str(), y.0.as_str())));
+    let mut conflicts = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].1.path.as_str().cmp(b[j].1.path.as_str()) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                let path = a[i].1.path.clone();
+                let mut a_group: Vec<&(String, &RpmFile)> = Vec::new();
+                while i < a.len() && a[i].1.path == path {
+                    a_group.push(&a[i]);
+                    i += 1;
+                }
+                let mut b_group: Vec<&(String, &RpmFile)> = Vec::new();
+                while j < b.len() && b[j].1.path == path {
+                    b_group.push(&b[j]);
+                    j += 1;
+                }
+                if is_uefi_cert(&path) {
+                    continue;
+                }
+                for x in &a_group {
+                    for y in &b_group {
+                        if x.0 == y.0
+                            && (is_directory(x.1.mode)
+                                || is_symlink(x.1.mode)
+                                || is_ghost(x.1.flags))
+                        {
+                            continue;
+                        }
+                        conflicts.push(InstallConflict {
+                            path: path.clone(),
+                            a: (*x.1).clone(),
+                            b: (*y.1).clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // A duplicate path on one side pairs against every match on the
+    // other, but the same line is reported once: distinct pairs can
+    // render as the same bare line (two regular files, or two
+    // symlinks, print just the path), so sort by the rendered line
+    // first, then dedup on it — a conflict line is exactly its
+    // rendering.
+    let mut rendered: Vec<(String, InstallConflict)> = conflicts
+        .into_iter()
+        .map(|conflict| (render_conflict(&conflict), conflict))
+        .collect();
+    rendered
+        .sort_by(|x, y| (x.1.path.as_str(), x.0.as_str()).cmp(&(y.1.path.as_str(), y.0.as_str())));
+    rendered.dedup_by(|x, y| x.0 == y.0);
+    rendered.into_iter().map(|(_, conflict)| conflict).collect()
+}
+
+/// Count the paths both file lists ship, whether or not they agree
+/// on mode and flags. UEFI certificates are not counted: the join
+/// excludes them, so they are not part of the compared surface.
+pub fn count_shared_paths(a: &[RpmFile], b: &[RpmFile]) -> usize {
+    let mut a: Vec<&str> = a
+        .iter()
+        .map(|file| file.path.as_str())
+        .filter(|path| !is_uefi_cert(path))
+        .collect();
+    let mut b: Vec<&str> = b
+        .iter()
+        .map(|file| file.path.as_str())
+        .filter(|path| !is_uefi_cert(path))
+        .collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a.dedup();
+    b.dedup();
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    shared
 }
 
 /// The basename of an installed path: after the last `/`.
@@ -907,7 +1386,11 @@ pub fn newest_build_root(cache_dir: &Path) -> Option<PathBuf> {
 /// Test-only: the CLI tests reuse it for end-to-end fixtures.
 #[cfg(test)]
 pub(crate) fn build_rpm(name: &str, provides: &[&str], files: &[(&str, u16, &str)]) -> Vec<u8> {
-    build_rpm_impl(name, provides, files, false, true)
+    let full: Vec<(&str, u16, u32, &str, &str, &str)> = files
+        .iter()
+        .map(|(path, mode, target)| (*path, *mode, 0, *target, "root", "root"))
+        .collect();
+    build_rpm_impl(name, provides, &full, false, true)
 }
 
 /// Build a minimal RPM with a non-empty signature header, so the
@@ -919,7 +1402,31 @@ pub(crate) fn build_rpm_signed(
     provides: &[&str],
     files: &[(&str, u16, &str)],
 ) -> Vec<u8> {
-    build_rpm_impl(name, provides, files, true, true)
+    let full: Vec<(&str, u16, u32, &str, &str, &str)> = files
+        .iter()
+        .map(|(path, mode, target)| (*path, *mode, 0, *target, "root", "root"))
+        .collect();
+    build_rpm_impl(name, provides, &full, true, true)
+}
+
+/// Build a minimal RPM file in memory carrying file flags: a lead,
+/// an empty signature header, and a main header carrying the tags
+/// the audit reads plus the flags. Every file is owned by
+/// root:root; the tuple is path, mode, flags, link target.
+///
+/// Test-only: the install-conflict CLI tests reuse it for
+/// end-to-end fixtures.
+#[cfg(test)]
+pub(crate) fn build_rpm_with_flags(
+    name: &str,
+    provides: &[&str],
+    files: &[(&str, u16, u32, &str)],
+) -> Vec<u8> {
+    let full: Vec<(&str, u16, u32, &str, &str, &str)> = files
+        .iter()
+        .map(|(path, mode, flag, target)| (*path, *mode, *flag, *target, "root", "root"))
+        .collect();
+    build_rpm_impl(name, provides, &full, false, true)
 }
 
 /// Build a minimal RPM with no file-list tags at all: only the
@@ -934,7 +1441,7 @@ pub(crate) fn build_rpm_without_file_tags(name: &str, provides: &[&str]) -> Vec<
 fn build_rpm_impl(
     name: &str,
     provides: &[&str],
-    files: &[(&str, u16, &str)],
+    files: &[(&str, u16, u32, &str, &str, &str)],
     signed: bool,
     file_tags: bool,
 ) -> Vec<u8> {
@@ -942,8 +1449,11 @@ fn build_rpm_impl(
     let mut basenames: Vec<String> = Vec::new();
     let mut dirindexes: Vec<i32> = Vec::new();
     let mut modes: Vec<i16> = Vec::new();
+    let mut flags: Vec<i32> = Vec::new();
     let mut linktos: Vec<String> = Vec::new();
-    for (path, mode, target) in files {
+    let mut usernames: Vec<String> = Vec::new();
+    let mut groupnames: Vec<String> = Vec::new();
+    for (path, mode, flag, target, owner, group) in files {
         let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
         let dir = format!("{dir}/");
         let index = match dirnames.iter().position(|known| known == &dir) {
@@ -956,7 +1466,10 @@ fn build_rpm_impl(
         basenames.push((*base).to_string());
         dirindexes.push(index as i32);
         modes.push(*mode as i16);
+        flags.push(*flag as i32);
         linktos.push((*target).to_string());
+        usernames.push((*owner).to_string());
+        groupnames.push((*group).to_string());
     }
     let mut store: Vec<u8> = Vec::new();
     let mut entries: Vec<HeaderEntry> = Vec::new();
@@ -1033,7 +1546,10 @@ fn build_rpm_impl(
         put_string_array(&mut store, &mut entries, TAG_DIRNAMES, &dirnames);
         put_i32_array(&mut store, &mut entries, TAG_DIRINDEXES, &dirindexes);
         put_i16_array(&mut store, &mut entries, TAG_FILEMODES, &modes);
+        put_i32_array(&mut store, &mut entries, TAG_FILEFLAGS, &flags);
         put_string_array(&mut store, &mut entries, TAG_FILELINKTOS, &linktos);
+        put_string_array(&mut store, &mut entries, TAG_FILEUSERNAME, &usernames);
+        put_string_array(&mut store, &mut entries, TAG_FILEGROUPNAME, &groupnames);
     }
     let mut out: Vec<u8> = Vec::new();
     let mut lead = [0u8; 96];
@@ -1107,12 +1623,13 @@ mod tests {
 
     /// Layout of the fixture RPMs from `build_rpm`: a 96-byte lead,
     /// an empty signature header (16-byte intro, no entries, no
-    /// store), then the main header — 16-byte intro, seven 16-byte
+    /// store), then the main header — 16-byte intro, ten 16-byte
     /// entries, then the store. Entry order: NAME, PROVIDENAME,
-    /// BASENAMES, DIRNAMES, DIRINDEXES, FILEMODES, FILELINKTOS.
+    /// BASENAMES, DIRNAMES, DIRINDEXES, FILEMODES, FILEFLAGS,
+    /// FILELINKTOS, FILEUSERNAME, FILEGROUPNAME.
     const MAIN_INTRO: usize = 96 + 16;
     const MAIN_INDEX: usize = MAIN_INTRO + 16;
-    const MAIN_STORE: usize = MAIN_INDEX + 7 * 16;
+    const MAIN_STORE: usize = MAIN_INDEX + 10 * 16;
 
     fn patch_u32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
@@ -1155,8 +1672,13 @@ mod tests {
         assert_eq!(package.files.len(), 2);
         assert_eq!(package.files[0].path, "/usr/lib64/libmupdf.so.28.1");
         assert!(!package.files[0].is_symlink);
+        assert_eq!(package.files[0].mode, REGULAR);
+        assert_eq!(package.files[0].flags, 0);
+        assert_eq!(package.files[0].owner, "root");
+        assert_eq!(package.files[0].group, "root");
         assert_eq!(package.files[1].path, "/usr/lib64/libmupdf.so.28");
         assert!(package.files[1].is_symlink);
+        assert_eq!(package.files[1].mode, SYMLINK);
         assert_eq!(package.files[1].link_target, "libmupdf.so.28.1");
     }
 
@@ -1237,6 +1759,79 @@ mod tests {
     }
 
     #[test]
+    fn read_rpm_refuses_a_main_header_size_past_the_total_cap() {
+        // 17 MiB passes the per-header cap (64 MiB) but breaks
+        // the 16 MiB total across the lead and both headers.
+        let mut bytes = build_rpm("libfoo1", &["libfoo.so.1"], &[]);
+        patch_u32(&mut bytes, MAIN_INTRO + 12, 17 * 1024 * 1024);
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("exceed 16 MiB"), "got: {error}");
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_signature_header_size_past_the_total_cap() {
+        // The cap is total, not main-only: a 17 MiB signature
+        // header is refused before anything is allocated for it.
+        // The signature intro sits at offset 96, after the lead.
+        let mut bytes = build_rpm("libfoo1", &["libfoo.so.1"], &[]);
+        patch_u32(&mut bytes, 96 + 12, 17 * 1024 * 1024);
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("exceed 16 MiB"), "got: {error}");
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_header_with_the_wrong_version_byte() {
+        // The version byte is the last byte of the header magic:
+        // anything but 1 is not an RPM header.
+        let mut bytes = build_rpm("libfoo1", &["libfoo.so.1"], &[]);
+        bytes[MAIN_INTRO + 3] = 2;
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("bad RPM main header magic"));
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_truncated_main_header_store() {
+        // Cut the last byte of the main store: the 8 trailing
+        // payload bytes do not count, so the cut must land in
+        // the store itself.
+        let mut bytes = build_rpm(
+            "libfoo1",
+            &["libfoo.so.1"],
+            &[("/usr/lib64/libfoo.so.1", REGULAR, "")],
+        );
+        let hsize = read_u32(&bytes, MAIN_INTRO + 12) as usize;
+        bytes.truncate(MAIN_STORE + hsize - 1);
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error
+            .to_string()
+            .contains("truncated RPM main header store"));
+    }
+
+    #[test]
+    fn read_rpm_refuses_an_unterminated_file_list_string() {
+        // The last byte of the main store is the NUL ending the
+        // final group name: overwrite it, and the string array
+        // has no terminator to stop at.
+        let mut bytes = build_rpm(
+            "libfoo1",
+            &["libfoo.so.1"],
+            &[("/usr/lib64/libfoo.so.1", REGULAR, "")],
+        );
+        let hsize = read_u32(&bytes, MAIN_INTRO + 12) as usize;
+        bytes[MAIN_STORE + hsize - 1] = b'x';
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("present but unparsable"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
     fn read_rpm_survives_a_provides_count_larger_than_the_store() {
         // A PROVIDENAME count larger than the store cannot be real;
         // the read degrades to no provides instead of aborting.
@@ -1282,9 +1877,9 @@ mod tests {
 
     #[test]
     fn read_rpm_refuses_all_file_list_tags_unparsable_at_once() {
-        // One corrupt tag already errors on a length disagreement;
-        // the real fail-open needs every file-list tag unparsable at
-        // once, so all five read as empty and agree at zero.
+        // A present-but-unparsable tag errors at the first read,
+        // so corrupting all eight still fails at BASENAMES; the test
+        // pins that a fully corrupt file list fails outright.
         let mut bytes = build_rpm(
             "libfoo1",
             &["libfoo.so.1"],
@@ -1295,6 +1890,9 @@ mod tests {
         patch_entry_type(&mut bytes, TAG_DIRINDEXES, TYPE_STRING);
         patch_entry_type(&mut bytes, TAG_FILEMODES, TYPE_STRING);
         patch_entry_type(&mut bytes, TAG_FILELINKTOS, TYPE_INT32);
+        patch_entry_type(&mut bytes, TAG_FILEFLAGS, TYPE_STRING);
+        patch_entry_type(&mut bytes, TAG_FILEUSERNAME, TYPE_INT32);
+        patch_entry_type(&mut bytes, TAG_FILEGROUPNAME, TYPE_INT32);
         let error = read_bytes(&bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -1809,5 +2407,645 @@ mod tests {
         std::fs::create_dir_all(rpms.parent().unwrap()).unwrap();
         std::fs::write(&rpms, b"not a dir").unwrap();
         assert_eq!(rpmdir_of_or_root(&root), root);
+    }
+
+    /// A parsed file entry owned by root:root with no link target,
+    /// as a parsed regular file or directory reads.
+    fn entry(path: &str, mode: u16, flags: u32) -> RpmFile {
+        entry_full(path, mode, flags, "root", "root", "")
+    }
+
+    fn entry_full(
+        path: &str,
+        mode: u16,
+        flags: u32,
+        owner: &str,
+        group: &str,
+        link: &str,
+    ) -> RpmFile {
+        RpmFile {
+            path: path.to_string(),
+            mode,
+            flags,
+            owner: owner.to_string(),
+            group: group.to_string(),
+            is_dir: (mode as u32 & 0o170000) == 0o040000,
+            is_symlink: (mode as u32 & 0o170000) == 0o120000,
+            link_target: link.to_string(),
+        }
+    }
+
+    /// Build one RPM header from index entries, so a malformed
+    /// header can be assembled exactly.
+    fn build_header(entries: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&RPM_HEADER_MAGIC);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        let store_len: usize = entries.iter().map(|(_, _, data)| data.len()).sum();
+        out.extend_from_slice(&(store_len as u32).to_be_bytes());
+        let mut offset = 0u32;
+        for (tag, data_type, data) in entries {
+            out.extend_from_slice(&tag.to_be_bytes());
+            out.extend_from_slice(&data_type.to_be_bytes());
+            out.extend_from_slice(&offset.to_be_bytes());
+            let count = match *data_type {
+                TYPE_INT16 => (data.len() / 2) as u32,
+                TYPE_INT32 => (data.len() / 4) as u32,
+                TYPE_STRING_ARRAY => data.iter().filter(|byte| **byte == 0).count() as u32,
+                _ => 0,
+            };
+            out.extend_from_slice(&count.to_be_bytes());
+            offset += data.len() as u32;
+        }
+        for (_, _, data) in entries {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    /// Build a minimal RPM from a ready main header: the 96-byte
+    /// lead and an empty signature header, then the header given.
+    fn build_rpm_with_main(main: &[u8]) -> Vec<u8> {
+        let mut lead = vec![0u8; 96];
+        lead[..4].copy_from_slice(&RPM_LEAD_MAGIC);
+        let mut out = lead;
+        out.extend_from_slice(&build_header(&[]));
+        out.extend_from_slice(main);
+        out
+    }
+
+    /// The name tag every raw-header fixture carries: `read_rpm`
+    /// requires a package name before it reaches the file list.
+    fn name_tag() -> (u32, u32, Vec<u8>) {
+        (TAG_NAME, TYPE_STRING, b"test\0".to_vec())
+    }
+
+    #[test]
+    fn read_rpm_reads_the_file_list_tags() {
+        let package = read_bytes(&build_rpm_with_flags(
+            "test",
+            &[],
+            &[
+                ("/usr/bin/rexx", 0o100755, 0, ""),
+                ("/etc/alternatives/rexx", 0o100644, 64, ""),
+                ("/usr/lib64/libmupdf.so.28", 0o120777, 0, "libmupdf.so.28.1"),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            package.files,
+            vec![
+                entry("/usr/bin/rexx", 0o100755, 0),
+                entry("/etc/alternatives/rexx", 0o100644, 64),
+                entry_full(
+                    "/usr/lib64/libmupdf.so.28",
+                    0o120777,
+                    0,
+                    "root",
+                    "root",
+                    "libmupdf.so.28.1"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_rpm_reads_headers_only() {
+        // Trailing payload bytes are never read.
+        let mut rpm = build_rpm_with_flags("x", &[], &[("/usr/bin/x", 0o100644, 0, "")]);
+        rpm.extend_from_slice(b"trailing payload bytes, never read");
+        let package = read_bytes(&rpm).unwrap();
+        assert_eq!(package.files, vec![entry("/usr/bin/x", 0o100644, 0)]);
+    }
+
+    #[test]
+    fn read_rpm_reads_non_utf8_file_names_lossily() {
+        let main = build_header(&[
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"\xff\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
+        assert_eq!(
+            package.files,
+            vec![entry_full("/usr/bin/\u{fffd}", 0o100644, 0, "", "", "")]
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_duplicate_file_list_tag() {
+        let main = build_header(&[
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"y\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("duplicate basenames tag"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_duplicate_name_tag() {
+        let main = build_header(&[
+            name_tag(),
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("duplicate name tag"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_duplicate_provides_tag() {
+        let main = build_header(&[
+            name_tag(),
+            (
+                TAG_PROVIDENAME,
+                TYPE_STRING_ARRAY,
+                b"libfoo.so.1\0".to_vec(),
+            ),
+            (
+                TAG_PROVIDENAME,
+                TYPE_STRING_ARRAY,
+                b"libfoo.so.1\0".to_vec(),
+            ),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("duplicate provides tag"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_duplicate_optional_file_list_tag() {
+        let main = build_header(&[
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("duplicate link targets tag"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_file_list_tags_without_names() {
+        // One single-tag header per file-list tag: a tag without
+        // basenames is a partial tag set, not a package with no
+        // files. DIRNAMES is the sharp case: no length check
+        // compares it to anything, so only this check catches it.
+        for tag in [
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+            (TAG_FILEUSERNAME, TYPE_STRING_ARRAY, b"root\0".to_vec()),
+            (TAG_FILEGROUPNAME, TYPE_STRING_ARRAY, b"root\0".to_vec()),
+        ] {
+            let main = build_header(&[name_tag(), (tag.0, tag.1, tag.2)]);
+            let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(
+                error.to_string().contains("present without basenames"),
+                "got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_partial_file_list_tag_set() {
+        // Names without the rest of the tag set: the modes, flags,
+        // and link targets are missing while names are present.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("disagree on length"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_file_flags_that_disagree_on_length() {
+        // Every tag agrees but the flags: two files, one flag.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0y\0".to_vec()),
+            (
+                TAG_DIRINDEXES,
+                TYPE_INT32,
+                [0u32, 0u32]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                [0o100644u16, 0o100644u16]
+                    .iter()
+                    .flat_map(|v| v.to_be_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("disagree on length"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn perms_render_like_installcheck() {
+        assert_eq!(render_perms(0o100644), "-644");
+        assert_eq!(render_perms(0o120777), "l777");
+        assert_eq!(render_perms(0o040755), "d755");
+        assert_eq!(render_perms(0o020644), "c644");
+        assert_eq!(render_perms(0o104755), "-4755");
+    }
+
+    #[test]
+    fn fflags_render_installcheck_letters() {
+        assert_eq!(render_fflags(0), "");
+        assert_eq!(render_fflags(64), "g");
+        assert_eq!(render_fflags(1 | 16 | 64), "cng");
+        assert_eq!(render_fflags(2 | 1), "dc");
+        assert_eq!(render_fflags(4), "4");
+        assert_eq!(render_fflags(1 << 12), "10000");
+    }
+
+    #[test]
+    fn join_reports_mode_and_flag_differences() {
+        let a = vec![
+            entry("/etc/alternatives/rexx", 0o100644, 64),
+            entry("/usr/bin/rexx", 0o120777, 0),
+            entry("/usr/bin/only-a", 0o100755, 0),
+        ];
+        let b = vec![
+            entry("/etc/alternatives/rexx", 0o100755, 64),
+            entry("/usr/bin/rexx", 0o120777, 64),
+            entry("/usr/bin/only-b", 0o100755, 0),
+        ];
+        assert_eq!(
+            find_install_conflicts(&a, &b),
+            vec![
+                InstallConflict {
+                    path: "/etc/alternatives/rexx".to_string(),
+                    a: entry("/etc/alternatives/rexx", 0o100644, 64),
+                    b: entry("/etc/alternatives/rexx", 0o100755, 64),
+                },
+                InstallConflict {
+                    path: "/usr/bin/rexx".to_string(),
+                    a: entry("/usr/bin/rexx", 0o120777, 0),
+                    b: entry("/usr/bin/rexx", 0o120777, 64),
+                },
+            ]
+        );
+        assert_eq!(count_shared_paths(&a, &b), 2);
+    }
+
+    #[test]
+    fn identical_regular_files_conflict() {
+        // Installcheck has no checksums: two regular files with
+        // identical mode and flags still conflict.
+        let a = vec![entry("/usr/bin/x", 0o100755, 0)];
+        let b = vec![entry("/usr/bin/x", 0o100755, 0)];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(render_conflict(&conflicts[0]), "  /usr/bin/x");
+        assert_eq!(count_shared_paths(&a, &b), 1);
+    }
+
+    #[test]
+    fn identical_directories_symlinks_and_ghosts_are_not_conflicts() {
+        let a = vec![
+            entry("/usr/share/doc", 0o040755, 0),
+            entry_full(
+                "/usr/bin/rexx",
+                0o120777,
+                0,
+                "root",
+                "root",
+                "/etc/alternatives/rexx",
+            ),
+            entry("/etc/alternatives/rexx", 0o100644, 64),
+        ];
+        let b = a.clone();
+        assert!(find_install_conflicts(&a, &b).is_empty());
+        assert_eq!(count_shared_paths(&a, &b), 3);
+    }
+
+    #[test]
+    fn symlink_target_and_owner_differences_conflict() {
+        let a = vec![
+            entry_full(
+                "/usr/bin/rexx",
+                0o120777,
+                0,
+                "root",
+                "root",
+                "/etc/alternatives/rexx",
+            ),
+            entry_full("/usr/bin/x", 0o100755, 0, "root", "root", ""),
+        ];
+        let b = vec![
+            entry_full("/usr/bin/rexx", 0o120777, 0, "root", "root", "/other/rexx"),
+            entry_full("/usr/bin/x", 0o100755, 0, "bin", "bin", ""),
+        ];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 2);
+        // Differing regular files and symlinks print bare.
+        assert_eq!(render_conflict(&conflicts[0]), "  /usr/bin/rexx");
+        assert_eq!(render_conflict(&conflicts[1]), "  /usr/bin/x");
+    }
+
+    #[test]
+    fn duplicate_paths_pair_against_every_match() {
+        // Directories render their modes, so the two pairs are two
+        // distinct lines: a duplicate pairs against every match.
+        let a = vec![
+            entry("/usr/share/doc", 0o040700, 0),
+            entry("/usr/share/doc", 0o040600, 0),
+        ];
+        let b = vec![entry("/usr/share/doc", 0o040755, 0)];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(
+            render_conflict(&conflicts[0]),
+            "  /usr/share/doc [mode mismatch: d600 root:root, d755 root:root]"
+        );
+        assert_eq!(
+            render_conflict(&conflicts[1]),
+            "  /usr/share/doc [mode mismatch: d700 root:root, d755 root:root]"
+        );
+    }
+
+    #[test]
+    fn ghost_directory_loses_its_flag_on_parse() {
+        let a = read_bytes(&build_rpm_with_flags(
+            "a",
+            &[],
+            &[("/etc/foo", 0o040755, 64, "")],
+        ))
+        .unwrap()
+        .files;
+        let b = read_bytes(&build_rpm_with_flags(
+            "b",
+            &[],
+            &[("/etc/foo", 0o040755, 0, "")],
+        ))
+        .unwrap()
+        .files;
+        assert!(find_install_conflicts(&a, &b).is_empty());
+    }
+
+    #[test]
+    fn ghost_file_with_no_permissions_reads_as_plain_mode() {
+        let a = read_bytes(&build_rpm_with_flags(
+            "a",
+            &[],
+            &[("/usr/bin/x", 0o100000, 64, "")],
+        ))
+        .unwrap()
+        .files;
+        let b = read_bytes(&build_rpm_with_flags(
+            "b",
+            &[],
+            &[("/usr/bin/x", 0o100644, 64, "")],
+        ))
+        .unwrap()
+        .files;
+        assert!(find_install_conflicts(&a, &b).is_empty());
+    }
+
+    #[test]
+    fn ghost_file_with_mode_zero_is_not_normalised() {
+        // Only the 100000 form is rewritten, as installcheck's
+        // `s/^100000/100644/` rewrites it: a ghost recorded with
+        // mode 0 keeps mode 0, so it still conflicts with a 100644
+        // ghost.
+        let a = read_bytes(&build_rpm_with_flags(
+            "a",
+            &[],
+            &[("/usr/bin/x", 0, 64, "")],
+        ))
+        .unwrap()
+        .files;
+        let b = read_bytes(&build_rpm_with_flags(
+            "b",
+            &[],
+            &[("/usr/bin/x", 0o100644, 64, "")],
+        ))
+        .unwrap()
+        .files;
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            render_conflict(&conflicts[0]),
+            "  /usr/bin/x [mode mismatch: g ?000 root:root, g -644 root:root]"
+        );
+    }
+
+    #[test]
+    fn ghost_against_plain_file_conflicts() {
+        let a = vec![entry("/usr/bin/x", 0o100644, 64)];
+        let b = vec![entry("/usr/bin/x", 0o100644, 0)];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            render_conflict(&conflicts[0]),
+            "  /usr/bin/x [mode mismatch: g -644 root:root, -644 root:root]"
+        );
+    }
+
+    #[test]
+    fn uefi_certificates_are_excluded() {
+        let a = vec![
+            entry("/etc/uefi/certs/foo.crt", 0o100644, 0),
+            entry("/etc/uefi/certs/foo.crt.bak", 0o100644, 0),
+            entry("/etc/uefi/certs/crt-list", 0o100644, 0),
+        ];
+        let b = vec![
+            entry("/etc/uefi/certs/foo.crt", 0o100755, 0),
+            entry("/etc/uefi/certs/foo.crt.bak", 0o100755, 0),
+            entry("/etc/uefi/certs/crt-list", 0o100755, 0),
+        ];
+        assert!(find_install_conflicts(&a, &b).is_empty());
+        // But a sibling under the same prefix without `crt` still
+        // conflicts: the exclusion is the `crt` match, not the
+        // prefix alone.
+        let a = vec![entry("/etc/uefi/certs/foo", 0o100644, 0)];
+        let b = vec![entry("/etc/uefi/certs/foo", 0o100755, 0)];
+        assert_eq!(find_install_conflicts(&a, &b).len(), 1);
+    }
+
+    #[test]
+    fn uefi_certificates_are_not_counted_as_shared() {
+        let a = vec![
+            entry("/etc/uefi/certs/foo.crt", 0o100644, 0),
+            entry("/usr/bin/x", 0o100755, 0),
+        ];
+        let b = vec![
+            entry("/etc/uefi/certs/foo.crt", 0o100755, 0),
+            entry("/usr/bin/x", 0o100755, 0),
+        ];
+        // The cert is shared but excluded from the join, so the
+        // count covers only the compared surface.
+        assert_eq!(count_shared_paths(&a, &b), 1);
+    }
+
+    #[test]
+    fn duplicate_paths_do_not_repeat_conflict_lines() {
+        // Two RPMs on one side shipping the same file pair against
+        // one match, but the line is reported once.
+        let a = vec![
+            entry("/usr/bin/x", 0o100644, 0),
+            entry("/usr/bin/x", 0o100644, 0),
+        ];
+        let b = vec![entry("/usr/bin/x", 0o100755, 0)];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        // Against several matches the pairs render as the same bare
+        // line — regular files print just the path — so all six
+        // pairs collapse to one line, not four: the dedup is on the
+        // rendered line, not on the mode-key triple.
+        let a = vec![
+            entry("/usr/bin/x", 0o100644, 0),
+            entry("/usr/bin/x", 0o100644, 0),
+            entry("/usr/bin/x", 0o100755, 0),
+        ];
+        let b = vec![
+            entry("/usr/bin/x", 0o100644, 0),
+            entry("/usr/bin/x", 0o100755, 0),
+        ];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(render_conflict(&conflicts[0]), "  /usr/bin/x");
+        // Mirror case: the same path with different modes on the
+        // first side only renders as the same bare line too.
+        let a = vec![
+            entry("/usr/bin/x", 0o100644, 0),
+            entry("/usr/bin/x", 0o100755, 0),
+        ];
+        let b = vec![entry("/usr/bin/x", 0o100644, 0)];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 1);
+        // Distinct rendered lines for one path are kept: two
+        // directory modes against one match are two brackets.
+        let a = vec![
+            entry("/usr/share/doc", 0o040700, 0),
+            entry("/usr/share/doc", 0o040600, 0),
+        ];
+        let b = vec![entry("/usr/share/doc", 0o040755, 0)];
+        let conflicts = find_install_conflicts(&a, &b);
+        assert_eq!(conflicts.len(), 2);
+    }
+
+    #[test]
+    fn conflict_renders_like_installcheck() {
+        // Differing regular files print bare.
+        let mode_conflict = InstallConflict {
+            path: "/etc/alternatives/rexx".to_string(),
+            a: entry("/etc/alternatives/rexx", 0o100644, 0),
+            b: entry("/etc/alternatives/rexx", 0o100755, 0),
+        };
+        assert_eq!(render_conflict(&mode_conflict), "  /etc/alternatives/rexx");
+        // Differing ghosts carry the bracket.
+        let ghost_conflict = InstallConflict {
+            path: "/etc/alternatives/rexx".to_string(),
+            a: entry("/etc/alternatives/rexx", 0o100644, 64),
+            b: entry("/etc/alternatives/rexx", 0o100755, 64),
+        };
+        assert_eq!(
+            render_conflict(&ghost_conflict),
+            "  /etc/alternatives/rexx [mode mismatch: g -644 root:root, g -755 root:root]"
+        );
+        // A ghost side carries the mode-mismatch bracket.
+        let flag_conflict = InstallConflict {
+            path: "/usr/bin/rexx".to_string(),
+            a: entry("/usr/bin/rexx", 0o120777, 0),
+            b: entry("/usr/bin/rexx", 0o120777, 64),
+        };
+        assert_eq!(
+            render_conflict(&flag_conflict),
+            "  /usr/bin/rexx [mode mismatch: l777 root:root, g l777 root:root]"
+        );
+        // An identical regular file conflicts, bare.
+        let identical = InstallConflict {
+            path: "/usr/bin/x".to_string(),
+            a: entry("/usr/bin/x", 0o100644, 0),
+            b: entry("/usr/bin/x", 0o100644, 0),
+        };
+        assert_eq!(render_conflict(&identical), "  /usr/bin/x");
     }
 }
