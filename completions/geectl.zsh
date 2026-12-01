@@ -1421,8 +1421,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--source-project=[The project the change comes from (the branch)]:SOURCE_PROJECT:_default' \
 '--source-package=[The package in the source project]:SOURCE_PACKAGE:_default' \
-'--target-project=[The project the request targets\: the devel project, or openSUSE\:Factory when the source is the recorded devel project and package]:TARGET_PROJECT:_default' \
-'--target-package=[The package in the target project]:TARGET_PACKAGE:_default' \
+'--target-project=[The project the request targets\: the devel project, or openSUSE\:Factory when the source is the recorded devel project and package. Omit it to resolve the recorded devel project and package of the source in openSUSE\:Factory]:TARGET_PROJECT:_default' \
+'--target-package=[The package in the target project. Omit it to default to the source package, like osc]:TARGET_PACKAGE:_default' \
 '--description=[The request description\: one headline of at most 160 characters, then \`- \` lines of at most 100 characters for staging, needs, and rebuilds; 1000 characters in all. Values starting with \`-\` are taken literally\: a description may open with a \`- \` bullet]:DESCRIPTION:_default' \
 '--changes-entry=[The one \`.changes\` entry for this submission. It must name every CVE passed with \`--cve\`. Values starting with \`-\` are taken literally\: a \`.changes\` entry starts with \`- \`]:CHANGES_ENTRY:_default' \
 '*--cve=[A CVE this submission claims to fix. Repeatable; each one must be named in \`--changes-entry\`]:CVE:_default' \
@@ -1441,8 +1441,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--source-project=[The project the change comes from (the branch)]:SOURCE_PROJECT:_default' \
 '--source-package=[The package in the source project]:SOURCE_PACKAGE:_default' \
-'--target-project=[The project the request targets\: the devel project, or openSUSE\:Factory when the source is the recorded devel project and package]:TARGET_PROJECT:_default' \
-'--target-package=[The package in the target project]:TARGET_PACKAGE:_default' \
+'--target-project=[The project the request targets\: the devel project, or openSUSE\:Factory when the source is the recorded devel project and package. Omit it to resolve the recorded devel project and package of the source in openSUSE\:Factory]:TARGET_PROJECT:_default' \
+'--target-package=[The package in the target project. Omit it to default to the source package, like osc]:TARGET_PACKAGE:_default' \
 '--description=[The request description\: one headline of at most 160 characters, then \`- \` lines of at most 100 characters for staging, needs, and rebuilds; 1000 characters in all. Values starting with \`-\` are taken literally\: a description may open with a \`- \` bullet]:DESCRIPTION:_default' \
 '--changes-entry=[The one \`.changes\` entry for this submission. It must name every CVE passed with \`--cve\`. Values starting with \`-\` are taken literally\: a \`.changes\` entry starts with \`- \`]:CHANGES_ENTRY:_default' \
 '*--cve=[A CVE this submission claims to fix. Repeatable; each one must be named in \`--changes-entry\`]:CVE:_default' \
@@ -2709,6 +2709,8 @@ _arguments "${_arguments_options[@]}" : \
 (log)
 _arguments "${_arguments_options[@]}" : \
 '--project=[The OBS project the package belongs to]:PROJECT:_default' \
+'--repository=[The repository the root was built for. Omit together with the architecture to read the newest log instead. The flag spelling matches the build leaf]:REPOSITORY:_default' \
+'--arch=[The architecture the root was built for. Omit together with the repository to read the newest log instead]:ARCH:_default' \
 '--flavor=[The multibuild flavor; required when the source carries a \`_multibuild\` file]:FLAVOR:_default' \
 '--tail=[Print only the last N lines of the log]:TAIL:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -2719,8 +2721,6 @@ _arguments "${_arguments_options[@]}" : \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
 '-h[Print help]' \
 '--help[Print help]' \
-':repo -- The repository the root was built for:_default' \
-':arch -- The architecture the root was built for:_default' \
 ':spec -- The source directory (spec + sources); the package comes from the spec file in it, like the build:_files' \
 && ret=0
 ;;
@@ -6529,7 +6529,7 @@ _geectl__subcmd__help__subcmd__local-build_commands() {
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
 'chroot:Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with \`&&\` into one shell command. A mutation\: dry-run is the default (only the plan is printed); \`--live\` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0\: the exit code is data, in \`exit\:\` and in \`record.result.exit_code\`' \
-'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
+'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
     )
     _describe -t commands 'geectl help local-build commands' commands "$@"
 }
@@ -7290,7 +7290,7 @@ _geectl__subcmd__local-build_commands() {
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
 'chroot:Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with \`&&\` into one shell command. A mutation\: dry-run is the default (only the plan is printed); \`--live\` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0\: the exit code is data, in \`exit\:\` and in \`record.result.exit_code\`' \
-'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
+'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl local-build commands' commands "$@"
@@ -7318,7 +7318,7 @@ _geectl__subcmd__local-build__subcmd__help_commands() {
 'periodic-uninstall:Remove the daily periodic cleanup for this platform\: disable the scheduler entry, then remove its files. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the uninstall' \
 'periodic-status:Show whether the daily periodic cleanup is installed and enabled on this platform. Read-only' \
 'chroot:Enter the preserved build root of the last build for the package and run repro commands there, read from stdin, one per line, joined with \`&&\` into one shell command. A mutation\: dry-run is the default (only the plan is printed); \`--live\` runs the commands in the root. A terminal on stdin is refused instead of blocking on a read that never arrives. A failing repro still exits 0\: the exit code is data, in \`exit\:\` and in \`record.result.exit_code\`' \
-'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
+'log:Read the log of the last local build\: the \`<root>/.build.log\` the build'\''s coordinates name, or — with no coordinates — the newest log across the package'\''s build roots. A read\: no \`--live\` needed. The text is the log verbatim (design rule 4); the verdict, exit code, log path, and truncation flag ride in the JSON payload' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl local-build help commands' commands "$@"
