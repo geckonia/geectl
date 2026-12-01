@@ -455,6 +455,18 @@ pub struct ServiceState {
     pub error: Option<String>,
 }
 
+/// A package's version in one product: the product and the
+/// package's Version there, or no version when the product does not
+/// carry the package (or its spec carries no Version).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductVersion {
+    /// The product the version was read in.
+    pub product: String,
+    /// The package's Version in this product; None when the product
+    /// does not carry the package, or its spec carries no Version.
+    pub version: Option<String>,
+}
+
 /// One entry in a package's history (`<revision>` in
 /// `<revisionlist>`).
 #[derive(Debug, Clone, PartialEq, Eq)]

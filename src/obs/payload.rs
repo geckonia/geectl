@@ -6812,7 +6812,7 @@ Release: 1
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(
-                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of home:scarabeus_iv/foo: several spec files and none is named foo.spec (bar.spec, baz.spec)"
+                "refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo: cannot read the Version of home:scarabeus_iv/foo: several spec files and none is named foo.spec (\"bar.spec\", \"baz.spec\")"
             ),
             "{}",
             err.context

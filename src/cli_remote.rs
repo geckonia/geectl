@@ -2,7 +2,7 @@
 //!
 //! The inspection surface for what the distribution holds: file
 //! contents and downloads, listings, history, meta, search, ownership,
-//! and diffs — plus the group's mutations, which edit a project's repository
+//! per-product versions, and diffs — plus the group's mutations, which edit a project's repository
 //! list in its meta (`repo-add`, `repo-remove`), create, upload
 //! to, delete, restore, aggregate, release, lock, unlock, and
 //! add channels and containers to projects and packages, or
@@ -52,7 +52,8 @@
 //! echoes the login (`login:`); `count-scmsync-projects` echoes the
 //! URL prefix (`url-prefix:`). `create-token` echoes the operation
 //! (`operation:`), plus the project and package when the token is
-//! scoped (`project:` + `package:`).
+//! scoped (`project:` + `package:`). `versions` echoes the package
+//! (`package:`).
 //!
 //! The group's mutations follow the
 //! CLI-wide rule: dry-run by default, the global `--live` performs
@@ -95,10 +96,10 @@ use crate::obs::{
     AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
     CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DownloadMaster,
     DryRun, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner, PackageDiff,
-    PackageDiffStatus, PackageMatch, PackageMeta, Person, ProjectMatch, ProjectMeta,
-    ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange,
-    RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest, StagingProject,
-    StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
+    PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch,
+    ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch,
+    RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest,
+    StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use clap::Subcommand;
@@ -592,6 +593,15 @@ pub enum RemoteCommand {
         /// openSUSE:Factory).
         #[arg(long)]
         target_project: Option<String>,
+    },
+    /// Show the package's version in every still-supported product
+    /// (Factory, Leap, SLE Backports, SLFO): the version matrix a
+    /// CVE triage or an update decision reads before judging
+    /// whether a fix has landed everywhere. A product that does not
+    /// carry the package reports no version.
+    Versions {
+        /// The package to look up.
+        package: String,
     },
     /// Add a repository to a project. A mutation: dry-run is the
     /// default (only the plan is printed); `--live` performs the
@@ -1651,6 +1661,10 @@ pub fn run_remote(
             let target = target_project.as_deref().unwrap_or(FACTORY_PROJECT);
             let devel = client.devel_project(target, &package)?;
             Ok(devel_project_result(target, &package, devel))
+        }
+        RemoteCommand::Versions { package } => {
+            let versions = client.package_versions(&package)?;
+            Ok(versions_result(&package, versions))
         }
         RemoteCommand::DiffPackages {
             old_project,
@@ -4995,6 +5009,46 @@ fn devel_project_result(
     )
 }
 
+/// The `versions` result: the payload carries the package and one
+/// product/version pair per still-supported product (null when the
+/// product does not carry the package); the text carries the package
+/// header and the same pairs as a table, with `-` for no version.
+fn versions_result(package: &str, versions: Vec<ProductVersion>) -> (Value, String) {
+    // The version is server-parsed spec text: the payload keeps it
+    // raw, like the other builders, and only the table strips it at
+    // the render, leaving a marker where characters were removed.
+    let payload = json!({
+        "package": package,
+        "versions": versions
+            .iter()
+            .map(|entry| json!({
+                "product": entry.product,
+                "version": entry.version,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let rows: Vec<Vec<String>> = versions
+        .iter()
+        .map(|entry| {
+            vec![
+                entry.product.clone(),
+                entry
+                    .version
+                    .as_deref()
+                    .map(strip_terminal_controls_marked)
+                    .unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    (
+        payload,
+        with_header(
+            &format!("package: {package}"),
+            render_table(&["product", "version"], &rows),
+        ),
+    )
+}
+
 /// Keep only exact-name matches when `exact` is set; otherwise the
 /// matches as returned (substring matches on name, title, and
 /// description). The library has no exact search, so the filter runs
@@ -5847,6 +5901,7 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
+    use crate::obs::remote::parse_spec_version;
     use crate::obs::test_support::{
         basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, GITEA_ENV_LOCK,
     };
@@ -5958,6 +6013,15 @@ mod tests {
                 target_project: Some(ref target),
                 ..
             } if target == "test:factory"
+        ));
+    }
+
+    #[test]
+    fn versions_parses_package() {
+        let parsed = parse(&["geectl", "remote", "versions", "vim"]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::Versions { package } if package == "vim"
         ));
     }
 
@@ -10749,6 +10813,54 @@ mod tests {
             text,
             "project: test:factory package: vim\ndevel project: test:devel package: vim"
         );
+    }
+
+    #[test]
+    fn versions_result_carries_a_row_per_product() {
+        let (payload, text) = versions_result(
+            "vim",
+            vec![
+                ProductVersion {
+                    product: "openSUSE:Factory".to_string(),
+                    version: Some("9.1".to_string()),
+                },
+                ProductVersion {
+                    product: "openSUSE:Leap:16.0".to_string(),
+                    version: None,
+                },
+            ],
+        );
+        assert_eq!(payload["package"], "vim");
+        assert_eq!(payload["versions"][0]["product"], "openSUSE:Factory");
+        assert_eq!(payload["versions"][0]["version"], "9.1");
+        assert_eq!(payload["versions"][1]["product"], "openSUSE:Leap:16.0");
+        assert_eq!(payload["versions"][1]["version"], Value::Null);
+        assert_eq!(
+            text,
+            "package: vim\nproduct            version\nopenSUSE:Factory   9.1\nopenSUSE:Leap:16.0 -"
+        );
+    }
+
+    #[test]
+    fn versions_result_strips_bidi_marks_from_a_canned_spec_version() {
+        // A crafted `Version:` line carrying bidi/mark characters
+        // must not survive into the table: the strip at the render
+        // leaves its marker where the run was removed. The payload
+        // keeps the version raw, like the other builders.
+        let version = parse_spec_version("Name: foo\nVersion: 1.0\u{202e}2.0\nRelease: 1\n");
+        let (payload, text) = versions_result(
+            "foo",
+            vec![ProductVersion {
+                product: "openSUSE:Factory".to_string(),
+                version,
+            }],
+        );
+        assert_eq!(
+            payload["versions"][0]["version"].as_str(),
+            Some("1.0\u{202e}2.0")
+        );
+        assert!(text.contains("1.0\u{2026}2.0"));
+        assert!(!text.contains('\u{202e}'));
     }
 
     #[test]

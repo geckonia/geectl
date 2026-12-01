@@ -44,6 +44,7 @@ use super::PackageDiffStatus;
 use super::PackageMatch;
 use super::PackageMeta;
 use super::Person;
+use super::ProductVersion;
 use super::ProjectMatch;
 use super::ProjectMeta;
 use super::ReleaseOptions;
@@ -58,7 +59,7 @@ use super::ServiceCode;
 use super::ServiceState;
 use super::SourceFile;
 use super::TokenEntry;
-use super::FACTORY_PROJECT;
+use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
@@ -2544,9 +2545,143 @@ impl<'a> ObsClient<'a> {
                 ErrorKind::InvalidInput,
                 format!(
                     "cannot read the Version of {project}/{package}: several spec files and none is named {package}.spec ({})",
-                    specs.join(", ")
+                    specs.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
                 ),
             )),
+        }
+    }
+
+    /// Return the package's Version in every still-supported
+    /// product ([`SUPPORTED_PRODUCTS`]), in list order: the version
+    /// matrix a CVE triage or an update decision reads before
+    /// judging whether a fix has landed everywhere. The reads keep
+    /// the client's credentials, so a hidden package reads when
+    /// credentials are held; without them it reads as absent, like
+    /// a product that does not carry the package or a spec that
+    /// carries no Version. Any other failure fails the whole call:
+    /// a partial matrix must never read as a complete one. A spec
+    /// that kept its old name after a rename is found by listing
+    /// the package (see [`Self::renamed_spec_version`]).
+    pub fn package_versions(&self, package: &str) -> Result<Vec<ProductVersion>, GeectlError> {
+        if !valid_obs_name(package) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {package:?}"),
+            ));
+        }
+        let spec_file = format!("{package}.spec");
+        let mut versions = Vec::with_capacity(SUPPORTED_PRODUCTS.len());
+        for product in SUPPORTED_PRODUCTS {
+            let version = match self.cat_expanded(product, package, &spec_file, None) {
+                Ok(spec) => parse_spec_version(&spec),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.renamed_spec_version(product, package)?
+                }
+                Err(e) => return Err(e),
+            };
+            versions.push(ProductVersion {
+                product: product.to_string(),
+                version,
+            });
+        }
+        Ok(versions)
+    }
+
+    /// The Version of the single `.spec` a package carries under a
+    /// name other than `{package}.spec` — the spec kept its old name
+    /// after a rename — or None when the product does not carry the
+    /// package or the package carries no spec. The listing and the
+    /// read are link-expanded and keep the client's credentials, so
+    /// a renamed spec behind a link reads, and a hidden package
+    /// reads when credentials are held. Several `.spec` files name
+    /// no single version, so that fails the call instead of guessing
+    /// one; a listed spec that 404s on the read is a stale listing
+    /// and fails too. A 404 listing is a missing package — unless
+    /// the product itself is gone for this caller, which fails the
+    /// call instead of reading as an absent package.
+    fn renamed_spec_version(
+        &self,
+        product: &str,
+        package: &str,
+    ) -> Result<Option<String>, GeectlError> {
+        let listing = if self.has_auth() {
+            match self.directory_listing_expanded(product, package) {
+                Ok((listing, _)) => listing,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.ensure_product_visible(product)?;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.directory_listing_expanded_rev(product, package, None) {
+                Ok(listing) => listing,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.ensure_product_visible(product)?;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let specs: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| name.ends_with(".spec"))
+            .collect();
+        match specs.as_slice() {
+            [] => Ok(None),
+            [spec_name] => match self.cat_expanded(product, package, spec_name, None) {
+                Ok(spec) => Ok(parse_spec_version(&spec)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "stale listing in {product}/{package}: listed spec {:?} vanished before it could be read",
+                        spec_name
+                    ),
+                )),
+                Err(e) => Err(e),
+            },
+            _ => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "multiple spec files in {product}/{package}: {}; no single version to report",
+                    specs.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
+                ),
+            )),
+        }
+    }
+
+    /// A package listing 404s for a missing package and for a
+    /// missing product alike: before reporting no version, check
+    /// the product itself exists for this caller, so a deleted or
+    /// renamed `SUPPORTED_PRODUCTS` entry fails the call instead
+    /// of reading as an absent package. The public meta read
+    /// decides for a public product; a 404 there is retried
+    /// authenticated when credentials are held, so a hidden
+    /// product reads as present instead of missing.
+    fn ensure_product_visible(&self, product: &str) -> Result<(), GeectlError> {
+        match self.project_meta(product) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound && self.has_auth() => {
+                match self.project_meta_authenticated(product) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "product {product} in SUPPORTED_PRODUCTS has no project on the server: deleted or renamed"
+                        ),
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "product {product} in SUPPORTED_PRODUCTS has no listing visible to this caller: deleted, renamed, or hidden"
+                ),
+            )),
+            Err(e) => Err(e),
         }
     }
 
@@ -7061,10 +7196,376 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            err.context.contains("bar.spec, baz.spec"),
+            err.context.contains("\"bar.spec\", \"baz.spec\""),
             "{}",
             err.context
         );
+    }
+
+    #[test]
+    fn package_versions_reads_every_supported_product() {
+        // The stub list pins the canonical product list: a product
+        // added to SUPPORTED_PRODUCTS without a stub fails the call
+        // on the missing canned response.
+        let cases = [
+            ("openSUSE:Factory", "2.0"),
+            ("openSUSE:Leap:16.0", "1.9"),
+            ("openSUSE:Leap:16.1", "1.9"),
+            ("openSUSE:Backports:SLE-16.0", "1.8"),
+            ("openSUSE:Backports:SLE-16.1", "1.8"),
+            ("openSUSE:Backports:SLE-15-SP7", "1.7"),
+            ("openSUSE:Backports:SLE-15-SP7:Update", "1.7"),
+            ("SUSE:SLFO:1.2", "1.9"),
+            ("SUSE:SLFO:1.3", "1.9"),
+        ];
+        let mut http = FakeHttp::new();
+        for (product, version) in &cases {
+            http = http.with_get(
+                &format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1"),
+                &format!("Name: foo\nVersion: {version}\nRelease: 1\n"),
+            );
+        }
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client.package_versions("foo").unwrap(),
+            cases
+                .iter()
+                .map(|&(product, version)| ProductVersion {
+                    product: product.to_string(),
+                    version: Some(version.to_string()),
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn package_versions_missing_product_reports_no_version() {
+        // A product that does not carry the package reports no
+        // version, as does a spec that carries no Version; the
+        // other products still read.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let url =
+                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&url, ErrorKind::NotFound);
+                // The listing 404s too: the product does not carry
+                // the package at all, so the renamed-spec fallback
+                // reports no version.
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    ErrorKind::NotFound,
+                );
+                // The product itself exists, so the probe answers 200
+                // and the product reports no version.
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
+                    PROJECT_META_FIXTURE,
+                );
+            } else if *product == "SUSE:SLFO:1.3" {
+                http = http.with_get(&url, "Name: foo\nRelease: 1\n");
+            } else {
+                http = http.with_get(&url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::new(&http);
+        let versions = client.package_versions("foo").unwrap();
+        assert_eq!(versions.len(), SUPPORTED_PRODUCTS.len());
+        for entry in &versions {
+            match entry.product.as_str() {
+                "openSUSE:Leap:16.0" | "SUSE:SLFO:1.3" => {
+                    assert_eq!(entry.version, None)
+                }
+                _ => assert_eq!(entry.version.as_deref(), Some("1.0")),
+            }
+        }
+    }
+
+    #[test]
+    fn package_versions_transport_failure_is_an_error() {
+        // A lookup that fails any other way than a 404 fails the
+        // whole call: a partial matrix must never read as complete.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/openSUSE:Leap:16.0/foo/foo.spec?expand=1",
+                ErrorKind::NetworkError,
+            );
+        let client = ObsClient::new(&http);
+        let err = client.package_versions("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        // The Leap stub is live: the call reached it after the
+        // Factory read, and nothing else was requested.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Leap:16.0/foo/foo.spec?expand=1"
+                        .to_string(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn package_versions_rejects_an_invalid_package_name() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let err = client.package_versions("foo bar").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn package_versions_finds_a_renamed_spec() {
+        // A package whose spec kept the old name after a rename
+        // still reports its version — here behind a link, so the
+        // listing is the expanded one: the `{package}.spec` read
+        // 404s, so the leaf lists the package and reads the single
+        // `.spec` it finds instead of reporting no version for a
+        // product that carries the package.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"openSUSE:Backports:SLE-16.0\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                );
+                http = http.with_get(
+                    &format!(
+                        "https://api.opensuse.org/public/source/{product}/foo/bar.spec?expand=1"
+                    ),
+                    "Name: foo\nVersion: 1.5\nRelease: 1\n",
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::new(&http);
+        let versions = client.package_versions("foo").unwrap();
+        for entry in &versions {
+            if entry.product == "openSUSE:Leap:16.0" {
+                assert_eq!(entry.version.as_deref(), Some("1.5"));
+            } else {
+                assert_eq!(entry.version.as_deref(), Some("1.0"));
+            }
+        }
+    }
+
+    #[test]
+    fn package_versions_multiple_specs_is_an_error() {
+        // Several `.spec` files name no single version: the call
+        // fails instead of guessing one.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::new(&http);
+        let err = client.package_versions("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("\"bar.spec\", \"baz.spec\""),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn package_versions_stale_renamed_spec_is_an_error() {
+        // The listing named exactly one `.spec`, so the product
+        // carries the package — if that spec 404s on the read, the
+        // listing went stale between the two calls, and the call
+        // fails instead of reporting no version for a product that
+        // carries the package.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                );
+                http = http.with_get_error(
+                    &format!(
+                        "https://api.opensuse.org/public/source/{product}/foo/bar.spec?expand=1"
+                    ),
+                    ErrorKind::NotFound,
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::new(&http);
+        let err = client.package_versions("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn package_versions_reads_authenticated_with_credentials() {
+        // With credentials the reads keep them: the primary read and
+        // the renamed-spec fallback both go through the authenticated
+        // expanded route, so a hidden package reads too — and a
+        // renamed spec behind a link reads through the expanded
+        // fallback instead of failing the matrix on a stale listing.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
+                    "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"openSUSE:Backports:SLE-16.0\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                );
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/source/{product}/foo/bar.spec?expand=1"),
+                    "Name: foo\nVersion: 1.5\nRelease: 1\n",
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let versions = client.package_versions("foo").unwrap();
+        for entry in &versions {
+            if entry.product == "openSUSE:Leap:16.0" {
+                assert_eq!(entry.version.as_deref(), Some("1.5"));
+            } else {
+                assert_eq!(entry.version.as_deref(), Some("1.0"));
+            }
+        }
+    }
+
+    #[test]
+    fn package_versions_dead_product_is_an_error() {
+        // A SUPPORTED_PRODUCTS entry the server has no project for
+        // fails the call instead of reading as an absent package:
+        // the spec read and the listing both 404, and the product
+        // meta 404s too.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    ErrorKind::NotFound,
+                );
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
+                    ErrorKind::NotFound,
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::new(&http);
+        let err = client.package_versions("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("openSUSE:Leap:16.0"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn package_versions_dead_product_is_an_error_with_credentials() {
+        // The same dead-product failure with credentials held: the
+        // public meta 404 is retried authenticated, and a 404 there
+        // means the product is really gone.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
+                    ErrorKind::NotFound,
+                );
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
+                    ErrorKind::NotFound,
+                );
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/source/{product}/_meta"),
+                    ErrorKind::NotFound,
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.package_versions("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("openSUSE:Leap:16.0"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn package_versions_hidden_product_reports_no_version_with_credentials() {
+        // A product the public route cannot see but the authenticated
+        // read can is present for this caller: the package is absent
+        // there, so the product reports no version instead of failing.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
+                    ErrorKind::NotFound,
+                );
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
+                    ErrorKind::NotFound,
+                );
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/source/{product}/_meta"),
+                    PROJECT_META_FIXTURE,
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let versions = client.package_versions("foo").unwrap();
+        for entry in &versions {
+            if entry.product == "openSUSE:Leap:16.0" {
+                assert_eq!(entry.version, None);
+            } else {
+                assert_eq!(entry.version.as_deref(), Some("1.0"));
+            }
+        }
     }
 
     #[test]
