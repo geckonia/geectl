@@ -1,6 +1,6 @@
 <!-- Source of truth for the home:scarabeus_iv/geectl OBS package _service file: upload this file with geectl remote upload-file (live; from packaging/obs/_service) to home:scarabeus_iv geectl _service. The cargo_vendor/cargo_audit srcdir names the release tarball, never a bare directory: obs-service-cargo rejects a directory that does not exist in the package sources (Unsupported format found). scripts/bump-version.sh keeps the versioned names in sync. The pinned release tracks the manifest's release line: the bump script moves it with the manifest to the next bump target, so the tag always carries a _service naming itself. -->
 <services>
-    <service name="tar_scm" mode="disabled">
+    <service name="tar_scm" mode="manual">
         <param name="url">https://github.com/scarabeusiv/geectl</param>
         <param name="scm">git</param>
         <param name="exclude">.git</param>
@@ -8,21 +8,21 @@
         <param name="versionformat">@PARENT_TAG@</param>
         <param name="versionrewrite-pattern">v(.*)</param>
     </service>
-    <service name="set_version" mode="disabled">
+    <service name="set_version" mode="manual">
         <param name="basename">geectl</param>
     </service>
-    <service name="recompress" mode="disabled">
+    <service name="recompress" mode="manual">
         <param name="file">*.tar</param>
         <param name="compression">zst</param>
     </service>
-    <service name="cargo_vendor" mode="disabled">
+    <service name="cargo_vendor" mode="manual">
         <param name="srcdir">geectl-0.3.1.tar.zst</param>
         <param name="compression">zst</param>
         <param name="update">false</param>
         <param name="filter">true</param>
         <param name="versioned-dirs">false</param>
     </service>
-    <service name="cargo_audit" mode="disabled">
+    <service name="cargo_audit" mode="manual">
         <param name="srcdir">geectl-0.3.1.tar.zst</param>
     </service>
 </services>

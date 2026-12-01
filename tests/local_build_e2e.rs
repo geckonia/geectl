@@ -320,9 +320,13 @@ fn service_chain_of_checked_in_service_file_runs() {
         .with_debug(debug.clone());
     let cache = TempDir::new();
     let build = LocalBuild::new(&client, cache.path().to_path_buf()).with_debug(debug);
+    // The checked-in _service carries its services as manual
+    // (they run by hand, never on the server), so the chain runs
+    // under manualrun - the mode that selects stored manual
+    // services. disabledrun selects stored disabled only.
     let run = |service: &str| -> ServiceRunRecord {
         let mut request =
-            ServiceRunRequest::new(fixture.path().to_path_buf(), ServiceRunMode::DisabledRun);
+            ServiceRunRequest::new(fixture.path().to_path_buf(), ServiceRunMode::ManualRun);
         request.service = Some(service.to_string());
         build
             .service_run(&request)
@@ -372,8 +376,7 @@ fn service_chain_of_checked_in_service_file_runs() {
         service.replace(&format!("geectl-{version}.tar.zst"), "geectl"),
     )
     .expect("write the bare _service");
-    let mut request =
-        ServiceRunRequest::new(bare.path().to_path_buf(), ServiceRunMode::DisabledRun);
+    let mut request = ServiceRunRequest::new(bare.path().to_path_buf(), ServiceRunMode::ManualRun);
     request.service = Some("cargo_vendor".to_string());
     let err = build
         .service_run(&request)
