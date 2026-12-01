@@ -31,7 +31,7 @@ The one `.changes` entry for this submission. It must name every CVE passed with
 A CVE this submission claims to fix. Repeatable; each one must be named in `\-\-changes\-entry`
 .TP
 \fB\-\-without\-cleanup\fR
-Keep the source branch on accept instead of deleting it (cleanup is the default)
+Keep the source branch on accept instead of deleting it. Cleanup is the default for a home source; a non\-home source is refused without this flag, since cleanup applies to home projects only
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

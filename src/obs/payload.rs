@@ -16,7 +16,7 @@ use super::FACTORY_PROJECT;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{is_home_project, valid_obs_name};
 use crate::xml::xml_escape;
 use std::cell::RefCell;
 
@@ -29,9 +29,11 @@ use std::cell::RefCell;
 pub enum SourceUpdate {
     /// Delete the source package on accept (and the source project
     /// with it, when it was its last package and it is not a
-    /// top-level `home:<user>` project). This is the default: the
-    /// branch dies when its request lands, like a GitHub head branch
-    /// on merge, so accepted branches never pile up as leftovers.
+    /// top-level `home:<user>` project). This is the default for a
+    /// home source: the branch dies when its request lands, like a
+    /// GitHub head branch on merge, so accepted branches never pile
+    /// up as leftovers. Any other source is refused this value when
+    /// filed (see [`SrPayload::check_cleanup_scope`]).
     #[default]
     Cleanup,
     /// Keep the source package, updated to the accepted state. This
@@ -69,11 +71,12 @@ impl SourceUpdate {
 /// library validates the description is non-empty; the headline
 /// shape is the caller's responsibility.
 ///
-/// Branch cleanup is the default: the payload carries
-/// `opt_sourceupdate="cleanup"`, so OBS deletes the source branch on
-/// accept. A caller that needs the branch to survive — a forward from
-/// a devel project, where the source is a package that must keep
-/// existing — opts out with [`SrPayload::without_cleanup`].
+/// Branch cleanup is the default for a home source: the payload
+/// carries `opt_sourceupdate="cleanup"`, so OBS deletes the source
+/// branch on accept. Cleanup applies to home projects only, so a
+/// caller whose branch must survive — a forward from a devel
+/// project, where the source is a package that must keep existing —
+/// opts out with [`SrPayload::without_cleanup`].
 ///
 /// The fields are private: a payload can only be built through
 /// [`SrPayload::new`], so a struct literal cannot bypass the
@@ -103,9 +106,10 @@ pub struct SrPayload {
     /// must name each of them (see [`changelog_names_cve`]).
     cves: Vec<CveId>,
     /// What OBS does with the source branch when this request is
-    /// accepted. The default is [`SourceUpdate::Cleanup`]: the branch
-    /// dies on accept, so accepted branches never pile up as
-    /// leftovers. See [`SrPayload::without_cleanup`] for the opt-out.
+    /// accepted. The default is [`SourceUpdate::Cleanup`] for a home
+    /// source: the branch dies on accept, so accepted branches never
+    /// pile up as leftovers. See [`SrPayload::without_cleanup`] for
+    /// the opt-out.
     source_update: SourceUpdate,
 }
 
@@ -116,9 +120,10 @@ impl SrPayload {
     /// `cves`. A Factory target is allowed here; the filing path
     /// verifies live that the source is the recorded devel project
     /// and package of the target. The payload carries
-    /// `opt_sourceupdate="cleanup"` by default, so OBS deletes the
-    /// source branch on accept; use [`SrPayload::without_cleanup`]
-    /// when the branch must survive. Returns Err instead of building
+    /// `opt_sourceupdate="cleanup"` by default for a home source, so
+    /// OBS deletes the source branch on accept; a non-home source is
+    /// refused cleanup at filing and must use [`SrPayload::without_cleanup`].
+    /// Returns Err instead of building
     /// a payload that could not be filed, except a Factory target
     /// whose devel check runs at filing.
     pub fn new(
@@ -163,7 +168,8 @@ impl SrPayload {
     /// the `.changes` entry is the original description unless the
     /// caller passes an override. The caller opts out of cleanup
     /// with [`SrPayload::without_cleanup`] — a forward must not
-    /// delete the devel package on accept.
+    /// delete the devel package on accept, and filing refuses
+    /// cleanup from a non-home source.
     pub fn new_forward(
         source_project: &str,
         source_package: &str,
@@ -249,6 +255,28 @@ impl SrPayload {
         Ok(())
     }
 
+    /// Refuse a cleanup value on a non-home source: cleanup deletes
+    /// the source package on accept and applies to home projects
+    /// only (see #737). This runs on the filing path, not at
+    /// construction — a caller builds the payload with the default
+    /// and then opts out with [`SrPayload::without_cleanup`], so a
+    /// constructor-time refusal would make the opt-out unreachable
+    /// for a non-home source. The filing path runs it before
+    /// anything files, live and dry-run alike, so a plan never
+    /// prints "would file" for a filing this refuses.
+    pub fn check_cleanup_scope(&self) -> Result<(), GeectlError> {
+        if self.source_update == SourceUpdate::Cleanup && !is_home_project(&self.source_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot file a submit request with cleanup from {}: cleanup deletes the source package on accept and applies to home projects only; file with --without-cleanup to keep the source",
+                    self.source_project
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// The project the change comes from (the branch).
     pub fn source_project(&self) -> &str {
         &self.source_project
@@ -302,7 +330,8 @@ impl SrPayload {
     /// accepted branches pile up as leftovers. This selects the
     /// `update` value (what `osc sr --no-cleanup` sends), not
     /// `noupdate`: the source is still updated to the accepted state,
-    /// it is just not deleted.
+    /// it is just not deleted. A non-home source must use this:
+    /// cleanup from one is refused.
     pub fn without_cleanup(mut self) -> Self {
         self.source_update = SourceUpdate::Update;
         self
@@ -312,7 +341,7 @@ impl SrPayload {
     /// XML-escaped, so a description containing `&` or `<` cannot break
     /// out of its element. The action carries
     /// `<options><sourceupdate>…</sourceupdate></options>` with the
-    /// payload's source-update value (`cleanup` by default).
+    /// payload's source-update value (`cleanup` by default for a home source).
     ///
     /// Crate-internal: the rendering is used by [`SrFiling`] (the
     /// dry-run note) and by the unit tests. Consumers never see XML;
@@ -414,8 +443,8 @@ fn sourceupdate_value(xml: &str) -> Option<&str> {
 /// the update releases into; the server resolves it to its update
 /// instance and requires `maintenance_release` kind.
 ///
-/// No source-update by default: unlike a submit request, whose
-/// branch is a throwaway by default, the incident source is the
+/// No source-update by default: unlike a submit request from a
+/// home source, whose branch is a throwaway by default, the incident source is the
 /// maintenance working area, which the maintainer may reuse for the
 /// next incident. Opt in with [`MaintenanceIncidentPayload::with_cleanup`]
 /// when the branch must die on accept.
@@ -489,9 +518,12 @@ impl MaintenanceIncidentPayload {
 
     /// Opt in to branch cleanup: the source branch is deleted when
     /// the incident is accepted. Use this only when the branch is a
-    /// throwaway; by default the branch survives the incident.
+    /// throwaway; by default the branch survives the incident. Home
+    /// projects only: the opt-in is refused for any other source
+    /// project, by the same rule as a submit payload.
     pub fn with_cleanup(mut self) -> Result<Self, GeectlError> {
         self.source_update = Some(SourceUpdate::Cleanup);
+        self.check_cleanup_scope()?;
         self.validate_xml()?;
         Ok(self)
     }
@@ -588,6 +620,28 @@ impl MaintenanceIncidentPayload {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "maintenance incident description must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a cleanup value on a non-home source: the opt-in
+    /// deletes the source branch on accept and applies to home
+    /// projects only, by the same rule as a submit payload (see
+    /// [`SrPayload::check_cleanup_scope`]). This runs on the filing
+    /// path and at the opt-in itself, so a non-home source is
+    /// refused the moment it opts in, and a payload that reaches
+    /// filing is re-checked there too.
+    pub fn check_cleanup_scope(&self) -> Result<(), GeectlError> {
+        if self.source_update == Some(SourceUpdate::Cleanup)
+            && !is_home_project(&self.source_project)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot file a maintenance incident with cleanup from {}: cleanup deletes the source branch on accept and applies to home projects only; omit --with-cleanup to keep the source",
+                    self.source_project
+                ),
             ));
         }
         Ok(())
@@ -1835,7 +1889,7 @@ impl<'a> SrFiling<'a> {
     /// for the same package from another source, or aimed at
     /// another target, stays open: the supersede is scoped to the
     /// hop like the forward's, never the whole package. The payload
-    /// carries `opt_sourceupdate="cleanup"` by default, so OBS
+    /// carries `opt_sourceupdate="cleanup"` by default for a home source, so OBS
     /// deletes the source branch when the request is accepted; see
     /// [`SrPayload::without_cleanup`] for the opt-out.
     pub fn file(&self, payload: &SrPayload) -> Result<Option<FiledRequest>, GeectlError> {
@@ -1922,6 +1976,9 @@ impl<'a> SrFiling<'a> {
     /// unscoped supersede-all would close unrelated requests on
     /// every accept.
     pub fn file_forward(&self, payload: &SrPayload) -> Result<Option<FiledRequest>, GeectlError> {
+        // The cleanup scope runs before the open-forward guard
+        // search: a refused forward reads nothing.
+        payload.check_cleanup_scope()?;
         // A forward filed while an identical one is already open
         // is refused by the server with a 403; refuse it here
         // instead, naming the open request. The guard runs
@@ -1962,8 +2019,10 @@ impl<'a> SrFiling<'a> {
     /// resolved (or the old branch is otherwise safe to drop). A
     /// superseded request never reaches accept, so the server-side
     /// cleanup never runs for the old branch — only the NEW branch
-    /// dies on accept, by the payload's default cleanup. The full
-    /// sequence is: file -> supersede -> delete old branch.
+    /// dies on accept, by the payload's default cleanup for a home
+    /// source (a non-home source files with `update`, so its branch
+    /// survives). The full sequence is: file -> supersede -> delete
+    /// old branch.
     pub fn refile(
         &self,
         payload: &SrPayload,
@@ -2096,9 +2155,12 @@ impl<'a> SrFiling<'a> {
         // The payload is validated on the filing path, not only at
         // construction: the semantic checks run here as well as the
         // XML check, so a payload that reaches filing is a valid
-        // payload by both measures.
+        // payload by both measures. The cleanup scope runs here too,
+        // before the dry-run branch: a dry-run plan never prints
+        // "would file" for a filing this refuses.
         payload.validate_semantics()?;
         payload.validate_xml()?;
+        payload.check_cleanup_scope()?;
         // A Factory target files from the recorded devel
         // project and package when one is recorded; with no devel
         // recorded the filing proceeds and the output names the
@@ -2479,6 +2541,7 @@ impl<'a> SrFiling<'a> {
     ) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
+        payload.check_cleanup_scope()?;
         let sources = payload
             .source_packages
             .iter()
@@ -2876,6 +2939,175 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_refused_from_a_non_home_source() {
+        // SR 1401757 filed devel:tools/geectl -> Factory with the
+        // default cleanup and accept deleted the devel package:
+        // cleanup applies to home projects only, so filing the same
+        // payload is refused, naming the source and the rule — on
+        // the file path, before anything is read or filed.
+        let payload = SrPayload::new(
+            "devel:tools",
+            "geectl",
+            "openSUSE:Factory",
+            "geectl",
+            "Update geectl to 0.3.0",
+            "- Update to version 0.3.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("devel:tools"),
+            "refusal names the source project: {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("home"),
+            "refusal states the home-only rule: {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("--without-cleanup"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn cleanup_allowed_from_a_home_source() {
+        // The home case is unchanged: a branch source still
+        // carries the default cleanup.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "geectl",
+            "devel:tools",
+            "geectl",
+            "Update geectl to 0.3.0",
+            "- Update to version 0.3.0.\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(payload.source_update(), SourceUpdate::Cleanup);
+    }
+
+    #[test]
+    fn cleanup_refused_from_a_non_home_source_on_the_forward_path() {
+        // The forward filing carries the same guard: a forward
+        // from a devel project must opt out, as the forward call
+        // sites already do with `without_cleanup`.
+        let payload = SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            "Forwarded request #1 from alice",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file_forward(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("devel:languages:python"),
+            "{}",
+            err.context
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_forward_live_refuses_non_home_cleanup_before_any_read() {
+        // The scope check runs before the open-forward guard
+        // search: a live forward from a non-home source with the
+        // default cleanup is refused without reading anything.
+        let payload = SrPayload::new_forward(
+            "devel:languages:python",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            "Forwarded request #1 from alice",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file_forward(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("devel:languages:python"),
+            "{}",
+            err.context
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn cleanup_refused_from_a_non_home_source_on_the_refile_path() {
+        // The refile filing carries the same guard: the default
+        // cleanup lives on refile too, so the refusal must land
+        // there before the old request is read or superseded.
+        let payload = SrPayload::new(
+            "devel:tools",
+            "geectl",
+            "devel:tools",
+            "geectl",
+            "Update geectl to 0.3.0",
+            "- Update to version 0.3.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&payload, "42").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("devel:tools"), "{}", err.context);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn without_cleanup_allows_a_non_home_source() {
+        // The opt-out is the route for a non-home source: a
+        // devel -> Factory filing keeps the devel package. The
+        // check runs at filing, not construction, so the payload
+        // builds with the default and opts out after — the
+        // forward call sites already build this way.
+        let payload = SrPayload::new(
+            "devel:tools",
+            "geectl",
+            "openSUSE:Factory",
+            "geectl",
+            "Update geectl to 0.3.0",
+            "- Update to version 0.3.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        assert_eq!(payload.source_update(), SourceUpdate::Update);
+        assert!(payload.validate_semantics().is_ok());
+        assert!(payload.check_cleanup_scope().is_ok());
+    }
+
+    #[test]
     fn source_update_values_are_the_server_values() {
         assert_eq!(SourceUpdate::default(), SourceUpdate::Cleanup);
         assert_eq!(SourceUpdate::Cleanup.as_str(), "cleanup");
@@ -3105,6 +3337,34 @@ mod tests {
             "Maintenance incident for foo",
         )
         .expect("test incident payload")
+    }
+
+    #[test]
+    fn incident_with_cleanup_refused_from_a_non_home_source() {
+        // The incident opt-in carries the same home-only rule:
+        // a devel source is never a throwaway branch.
+        let err = MaintenanceIncidentPayload::new(
+            "devel:languages:python",
+            &["foo"],
+            "openSUSE:Maintenance",
+            "Maintenance incident for foo",
+        )
+        .expect("test incident payload")
+        .with_cleanup()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("devel:languages:python"),
+            "{}",
+            err.context
+        );
+        assert!(err.context.contains("home"), "{}", err.context);
+    }
+
+    #[test]
+    fn incident_with_cleanup_allowed_from_a_home_source() {
+        let payload = incident_payload().with_cleanup().expect("cleanup");
+        assert_eq!(payload.source_update(), Some(SourceUpdate::Cleanup));
     }
 
     #[test]
@@ -3476,6 +3736,21 @@ mod tests {
     }
 
     #[test]
+    fn file_and_refile_dry_run_accept_a_home_cleanup_payload() {
+        // Both filing methods carry the home case end to end: the
+        // guard refuses a non-home cleanup at filing, so a home
+        // cleanup payload is what reaches filing here.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(filing.refile(&payload(), "42").unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_live_returns_id_when_no_open_sr() {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -3506,6 +3781,8 @@ mod tests {
     }
 
     fn factory_payload() -> SrPayload {
+        // A devel -> Factory filing keeps the devel package: cleanup
+        // from a non-home source is refused, so the helper opts out.
         SrPayload::new(
             "devel:languages:python",
             "foo",
@@ -3516,6 +3793,7 @@ mod tests {
             &[],
         )
         .unwrap()
+        .without_cleanup()
     }
 
     fn factory_search_url() -> String {
@@ -4070,6 +4348,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
+        // A devel -> Factory filing keeps the devel package.
         let payload = SrPayload::new(
             "devel:languages:python",
             "bar",
@@ -4079,7 +4358,8 @@ mod tests {
             "- Update to version 2.0.\n",
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .without_cleanup();
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -4192,7 +4472,9 @@ mod tests {
 
     /// A payload from a git-backed source: the real pair from the
     /// Gitea fixtures — `science/gsl` carries
-    /// `adamm/gsl.git#factory`.
+    /// `adamm/gsl.git#factory`. The source is not a home project,
+    /// so the payload opts out of cleanup: the freshness checks,
+    /// not the source-update value, are what these tests exercise.
     fn git_backed_payload() -> SrPayload {
         SrPayload::new(
             "science",
@@ -4204,6 +4486,7 @@ mod tests {
             &[],
         )
         .unwrap()
+        .without_cleanup()
     }
 
     /// The open-request search URL for the git-backed payload's
@@ -4647,6 +4930,7 @@ mod tests {
         // SHA is the expected head itself — no branch read, and the
         // filing proceeds when the OBS side carries the pin.
         let pin = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        // A non-home source opts out of cleanup.
         let payload = SrPayload::new(
             "network:messaging:xmpp",
             "dino",
@@ -4656,7 +4940,8 @@ mod tests {
             "- Update to version 2.0.\n",
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .without_cleanup();
         // The open-request search URL comes from the client, like
         // the other filing tests.
         let search_url = {

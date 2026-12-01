@@ -210,8 +210,9 @@ pub struct SubmitArgs {
     /// must be named in `--changes-entry`. OBS only.
     #[arg(long)]
     cve: Vec<String>,
-    /// Keep the source branch on accept instead of deleting it
-    /// (cleanup is the default). OBS only.
+    /// Keep the source branch on accept instead of deleting it.
+    /// Cleanup is the default for a home source; a non-home source
+    /// is refused without this flag. OBS only.
     #[arg(long)]
     without_cleanup: bool,
     /// The repo to open the pull request in (`owner/repo`).

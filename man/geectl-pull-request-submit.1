@@ -25,7 +25,7 @@ The one `.changes` entry for this submission. It must name every CVE passed with
 A CVE this submission claims to fix. Repeatable; each one must be named in `\-\-changes\-entry`. OBS only
 .TP
 \fB\-\-without\-cleanup\fR
-Keep the source branch on accept instead of deleting it (cleanup is the default). OBS only
+Keep the source branch on accept instead of deleting it. Cleanup is the default for a home source; a non\-home source is refused without this flag. OBS only
 .TP
 \fB\-\-repo\fR \fI<REPO>\fR
 The repo to open the pull request in (`owner/repo`). Gitea only; the parent of the checkout\*(Aqs origin remote (the fork\*(Aqs parent, never the fork) when unset. When the checkout\*(Aqs origin is the target repo itself, the head comes from the checkout\*(Aqs `fork` remote, which must name a fork of the target
