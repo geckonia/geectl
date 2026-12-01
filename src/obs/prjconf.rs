@@ -302,6 +302,47 @@ pub struct PrjconfCleanResult {
     pub skipped: Vec<PrjconfSkipped>,
 }
 
+/// The result of injecting the rpmcrab stanza into one project's
+/// prjconf. `config` is the resulting full text: written when
+/// `applied`, would-be-written in a dry run, and the unchanged
+/// existing config when already present; `added` is the lines
+/// appended — the whole stanza, or the missing lines completing a
+/// partial one — empty when it was already present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrjconfInjectResult {
+    pub project: String,
+    pub applied: bool,
+    /// Whether the stanza's directive lines were already present,
+    /// so nothing was written.
+    pub already_present: bool,
+    pub added: String,
+    pub config: String,
+}
+
+impl PrjconfInjectResult {
+    /// Whether the inject added the whole stanza, rather than only
+    /// the lines completing a partial one. The added lines carry
+    /// all five comment lines and all three directives only for a
+    /// whole-stanza addition.
+    pub fn added_whole_stanza(&self) -> bool {
+        let comment_lines = self
+            .added
+            .lines()
+            .filter(|line| RPMCRAB_STANZA_COMMENT.contains(&line.trim()))
+            .count();
+        let directive_lines = self
+            .added
+            .lines()
+            .filter(|line| {
+                let line = line.trim();
+                line.starts_with("Prefer:") || line.starts_with("Substitute:")
+            })
+            .count();
+        comment_lines == RPMCRAB_STANZA_COMMENT.len()
+            && directive_lines == RPMCRAB_STANZA_DIRECTIVES.len()
+    }
+}
+
 /// A macro table: defined names with their raw values, plus names
 /// whose value cannot be known (defined inside a branch the evaluator
 /// could not resolve, or parameterised). Any use of an unknown name
@@ -2648,6 +2689,126 @@ struct FullValidation {
     mapping_failed: bool,
 }
 
+/// The prjconf stanza that makes rpmcrab the default linter for
+/// every package build in a project: the `rpmcrab-rpmlint-compat`
+/// subpackage provides `rpmlint` and `rpmlint-mini`, so the solver
+/// picks it whenever a branched package BuildRequires either of
+/// them. Byte-identical to the stanza in use in `home:scarabeus_iv`.
+const RPMCRAB_STANZA_COMMENT: [&str; 5] = [
+    "# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.",
+    "# The rpmcrab-rpmlint-compat subpackage Provides: rpmlint and rpmlint-mini,",
+    "# so when a branched package BuildRequires either of them, the solver picks",
+    "# rpmcrab-rpmlint-compat instead. This makes rpmcrab the default linter for",
+    "# all package builds in this project.",
+];
+
+/// The stanza's directive lines: presence is judged on these
+/// three, not on the comment, so a hand-added equivalent without
+/// the comment still counts as present and is never duplicated.
+const RPMCRAB_STANZA_DIRECTIVES: [&str; 3] = [
+    "Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint",
+    "Substitute: rpmlint-mini rpmcrab-rpmlint-compat",
+    "Substitute: rpmlint rpmcrab-rpmlint-compat",
+];
+
+/// A prjconf line with whitespace runs collapsed, for comparison.
+fn collapse_prjconf_whitespace(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A prjconf directive line, normalised for comparison: a `#`
+/// starts a comment only at the start of a token (the module's own
+/// tokenizer drops tokens from the first one starting with `#`),
+/// and whitespace runs collapse, so a hand-edited equivalent
+/// (`Prefer:  foo # why`) still counts as present and is never
+/// duplicated. A `#` glued to a token (`foo#bar`) is part of the
+/// token, not a comment.
+fn normalize_prjconf_directive(line: &str) -> String {
+    line.split_whitespace()
+        .take_while(|token| !token.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The stanza's directive lines missing from the config, in
+/// canonical order: a partially-present stanza is completed with
+/// these, never duplicated.
+fn rpmcrab_missing_directives(config: &str) -> Vec<&'static str> {
+    let lines: Vec<String> = config.lines().map(normalize_prjconf_directive).collect();
+    RPMCRAB_STANZA_DIRECTIVES
+        .iter()
+        .copied()
+        .filter(|directive| !lines.contains(&normalize_prjconf_directive(directive)))
+        .collect()
+}
+
+/// Whether the stanza's directive lines are all present in the
+/// config, one per line. The comparison ignores leading/trailing
+/// whitespace, internal whitespace runs, and trailing comments, so
+/// a hand-added equivalent still counts as present. The check is by
+/// line, not by evaluation: a line inside a `%if` branch that never
+/// runs still counts as present. The comment is not part of the
+/// check: directives without it still count as present and are
+/// never duplicated.
+fn rpmcrab_stanza_present(config: &str) -> bool {
+    rpmcrab_missing_directives(config).is_empty()
+}
+
+/// The stanza's comment lines missing from the config, in order: a
+/// partially-present comment is completed with only these, never
+/// duplicated. Comparison collapses whitespace runs, like the
+/// directive comparison, so a hand-edited comment variant counts
+/// as present.
+fn rpmcrab_missing_comment_lines(config: &str) -> Vec<&'static str> {
+    let lines: Vec<String> = config.lines().map(collapse_prjconf_whitespace).collect();
+    RPMCRAB_STANZA_COMMENT
+        .iter()
+        .copied()
+        .filter(|line| !lines.contains(&collapse_prjconf_whitespace(line)))
+        .collect()
+}
+
+/// The lines to append to complete the stanza in the config: the
+/// missing comment lines, then the missing directive lines in
+/// canonical order. Empty when the stanza is already complete;
+/// only called when at least one directive is missing, so a
+/// directives-only config is never given the comment on top.
+fn rpmcrab_stanza_completion(config: &str) -> Vec<&'static str> {
+    let mut lines = rpmcrab_missing_comment_lines(config);
+    lines.extend(rpmcrab_missing_directives(config));
+    lines
+}
+
+/// The config's line ending: the first line's ending sets the
+/// convention (CRLF when the first line ends CR-LF, LF otherwise),
+/// so the appended lines match the config instead of mixing
+/// endings.
+fn prjconf_line_ending(config: &str) -> &'static str {
+    match config.find('\n') {
+        Some(i) if i > 0 && config.as_bytes()[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// The config with `lines` appended at the end, after a blank line
+/// when the config is non-empty. An empty config becomes just the
+/// lines.
+fn append_rpmcrab_lines(config: &str, lines: &[&str]) -> String {
+    let eol = prjconf_line_ending(config);
+    let block = lines.join(eol);
+    if config.is_empty() {
+        return format!("{block}{eol}");
+    }
+    let mut out = config.to_string();
+    if !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(eol);
+    out.push_str(&block);
+    out.push_str(eol);
+    out
+}
+
 impl ObsClient<'_> {
     /// Read a project's raw prjconf (`GET /source/<project>/_config`).
     /// An absent config reads as an empty string, not a 404.
@@ -2815,6 +2976,62 @@ impl ObsClient<'_> {
             cleaned,
             findings: full.validation.findings,
             skipped: full.validation.skipped,
+        })
+    }
+
+    /// Inject rpmcrab as the default linter into a project's
+    /// prjconf: append the rpmcrab stanza (a `Prefer` for
+    /// `rpmcrab-rpmlint-compat` over `rpmlint`/`rpmlint-mini` and
+    /// `Substitute` lines mapping both to it) to the end of the
+    /// config. Dry-run by default; a live run applies the write.
+    /// Running it twice changes nothing: when the stanza's
+    /// directive lines are already present, nothing is written.
+    /// A partially-present stanza is completed with the missing
+    /// lines, never duplicated. Shares `project_config`'s
+    /// credential gate and name check. The config is re-read just
+    /// before the write and the write is refused when it changed
+    /// in between, so an edit in between is never silently
+    /// overwritten.
+    pub fn inject_rpmcrab_into_project_config(
+        &self,
+        project: &str,
+        dry_run: &DryRun,
+    ) -> Result<PrjconfInjectResult, GeectlError> {
+        let config = self.project_config(project)?;
+        if rpmcrab_stanza_present(&config) {
+            return Ok(PrjconfInjectResult {
+                project: project.to_string(),
+                applied: false,
+                already_present: true,
+                added: String::new(),
+                config,
+            });
+        }
+        let eol = prjconf_line_ending(&config);
+        let completion = rpmcrab_stanza_completion(&config);
+        let added = completion.join(eol);
+        let new_config = append_rpmcrab_lines(&config, &completion);
+        let applied = if dry_run.allow(&format!(
+            "put config for {project} with the rpmcrab stanza added"
+        )) {
+            let current = self.project_config(project)?;
+            if current != config {
+                return Err(GeectlError::new(
+                    ErrorKind::ValidationFailed,
+                    "project config changed since it was read; refusing to inject rpmcrab",
+                ));
+            }
+            self.put_project_config(project, &new_config)?;
+            true
+        } else {
+            false
+        };
+        Ok(PrjconfInjectResult {
+            project: project.to_string(),
+            applied,
+            already_present: false,
+            added,
+            config: new_config,
         })
     }
 
@@ -5210,6 +5427,368 @@ mod tests {
         assert_eq!(result.removed_lines, vec![2]);
         assert_eq!(result.cleaned, "Prefer:\tfoo\r\n");
         assert_eq!(http.put_calls()[0].1, "Prefer:\tfoo\r\n");
+    }
+
+    /// The rpmcrab stanza, byte-identical to `home:scarabeus_iv`'s
+    /// prjconf. The inject tests pin it as a literal, not via the
+    /// constants that build it, so a drift from the home stanza
+    /// fails here.
+    const RPMCRAB_STANZA: &str = "# Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.\n# The rpmcrab-rpmlint-compat subpackage Provides: rpmlint and rpmlint-mini,\n# so when a branched package BuildRequires either of them, the solver picks\n# rpmcrab-rpmlint-compat instead. This makes rpmcrab the default linter for\n# all package builds in this project.\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat";
+
+    fn inject_http(own: &str) -> FakeHttp {
+        FakeHttp::new().with_get("https://api.opensuse.org/source/home:test/_config", own)
+    }
+
+    #[test]
+    fn inject_rpmcrab_into_empty_config_puts_the_stanza() {
+        let http = inject_http("").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.applied);
+        assert!(!result.already_present);
+        assert_eq!(result.added, RPMCRAB_STANZA);
+        assert!(result.added_whole_stanza());
+        assert_eq!(result.config, format!("{RPMCRAB_STANZA}\n"));
+        assert_eq!(http.put_calls()[0].1, result.config);
+    }
+
+    #[test]
+    fn inject_rpmcrab_dry_run_writes_nothing() {
+        let http = inject_http("");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &dry)
+            .unwrap();
+        assert!(!result.applied);
+        assert!(!result.already_present);
+        assert_eq!(result.added, RPMCRAB_STANZA);
+        assert_eq!(result.config, format!("{RPMCRAB_STANZA}\n"));
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: put config for home:test with the rpmcrab stanza added"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_rpmcrab_into_config_with_stanza_is_a_noop() {
+        let own = format!("Prefer: foo\n\n{RPMCRAB_STANZA}\n");
+        let http = inject_http(&own);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(!result.applied);
+        assert!(result.already_present);
+        assert!(result.added.is_empty());
+        assert_eq!(result.config, own);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn inject_rpmcrab_directives_without_comment_count_as_present() {
+        // The comment is documentation; the directives are the
+        // effect. A hand-added equivalent is never duplicated.
+        let own = "Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat\n";
+        let http = inject_http(own);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.already_present);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn inject_rpmcrab_whitespace_and_comment_variants_count_as_present() {
+        // Extra whitespace and a trailing comment do not change the
+        // directive: the stanza is present and never duplicated.
+        let own = "Prefer:  rpmcrab-rpmlint-compat   -rpmlint-mini  -rpmlint  # hand-added\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat\n";
+        let http = inject_http(own);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.already_present);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn inject_rpmcrab_hash_glued_to_a_token_is_not_a_comment() {
+        // A `#` glued to a token is part of the token, not a
+        // comment: the solver sees a bogus package name, so the
+        // Substitute is still missing and gets added.
+        let own = "Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat#x\n";
+        let http = inject_http(own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.applied);
+        assert!(!result.added_whole_stanza());
+        assert!(result
+            .added
+            .ends_with("Substitute: rpmlint rpmcrab-rpmlint-compat"));
+        assert_eq!(http.put_calls()[0].1, result.config);
+    }
+
+    #[test]
+    fn inject_rpmcrab_completes_a_partial_stanza_without_duplicating() {
+        // Only the Prefer is there: the completion adds the comment
+        // and the two missing Substitutes, not a second Prefer.
+        let own = "Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\n";
+        let http = inject_http(own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.applied);
+        assert!(!result.already_present);
+        let comment: String = RPMCRAB_STANZA
+            .lines()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let added = format!(
+            "{comment}\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat"
+        );
+        assert_eq!(result.added, added);
+        assert_eq!(result.config, format!("{own}\n{added}\n"));
+        assert_eq!(http.put_calls()[0].1, result.config);
+        assert_eq!(
+            result
+                .config
+                .matches("Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint")
+                .count(),
+            1,
+            "the Prefer directive appears once, never duplicated: {}",
+            result.config
+        );
+    }
+
+    #[test]
+    fn inject_rpmcrab_completes_a_comment_only_config_without_duplicating_the_comment() {
+        let comment: String = RPMCRAB_STANZA
+            .lines()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let own = format!("{comment}\n");
+        let http = inject_http(&own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        let directives = "Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat";
+        assert_eq!(result.added, directives);
+        // Only the directives were appended: the comment was already
+        // there, so this is a completion, not a whole-stanza addition.
+        assert!(!result.added_whole_stanza());
+        assert_eq!(result.config, format!("{own}\n{directives}\n"));
+        assert_eq!(http.put_calls()[0].1, result.config);
+    }
+
+    #[test]
+    fn inject_rpmcrab_completes_a_partial_comment_without_duplicating_it() {
+        // Only the first comment line is missing: the completion
+        // adds that one line and the missing Substitutes, not the
+        // comment lines already there.
+        let comment_tail: String = RPMCRAB_STANZA
+            .lines()
+            .skip(1)
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let own =
+            format!("{comment_tail}\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\n");
+        let http = inject_http(&own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.applied);
+        let first_line = RPMCRAB_STANZA.lines().next().unwrap();
+        let added = format!(
+            "{first_line}\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat\nSubstitute: rpmlint rpmcrab-rpmlint-compat"
+        );
+        assert_eq!(result.added, added);
+        for line in RPMCRAB_STANZA.lines().skip(1) {
+            assert_eq!(
+                result.config.matches(line).count(),
+                1,
+                "comment line appears once, never duplicated: {line}"
+            );
+        }
+        assert_eq!(http.put_calls()[0].1, result.config);
+    }
+
+    #[test]
+    fn inject_rpmcrab_comment_whitespace_variant_counts_as_present() {
+        // A double space inside the first comment line does not
+        // change it: the line is recognised and never duplicated.
+        let own = "# Prefer  rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros.\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\n";
+        let http = inject_http(own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert!(result.applied);
+        assert!(!result.added.contains("from the base distros."));
+        assert!(result
+            .added
+            .contains("The rpmcrab-rpmlint-compat subpackage Provides"));
+        assert_eq!(http.put_calls()[0].1, result.config);
+    }
+
+    #[test]
+    fn inject_rpmcrab_completion_adds_missing_directives_in_canonical_order() {
+        // Only one Substitute is there: the missing lines arrive in
+        // canonical order — Prefer first, then the other Substitute.
+        let own = "Substitute: rpmlint rpmcrab-rpmlint-compat\n";
+        let http = inject_http(own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        let comment: String = RPMCRAB_STANZA
+            .lines()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let added = format!(
+            "{comment}\nPrefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint\nSubstitute: rpmlint-mini rpmcrab-rpmlint-compat"
+        );
+        assert_eq!(result.added, added);
+        assert_eq!(result.config, format!("{own}\n{added}\n"));
+    }
+
+    #[test]
+    fn inject_rpmcrab_appends_after_existing_config() {
+        let http = inject_http("Prefer: foo\n").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert_eq!(result.config, format!("Prefer: foo\n\n{RPMCRAB_STANZA}\n"));
+        assert_eq!(http.put_calls()[0].1, result.config);
+    }
+
+    #[test]
+    fn inject_rpmcrab_keeps_crlf_terminators() {
+        let http = inject_http("Prefer: foo\r\n").with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        let stanza_crlf = RPMCRAB_STANZA.replace('\n', "\r\n");
+        assert_eq!(result.added, stanza_crlf);
+        assert_eq!(
+            result.config,
+            format!("Prefer: foo\r\n\r\n{stanza_crlf}\r\n")
+        );
+    }
+
+    #[test]
+    fn inject_rpmcrab_mixed_endings_follow_the_first_line() {
+        // The first line is LF and a later line is CRLF: the
+        // appended block follows the first line, not any CRLF.
+        let own = "Prefer: foo\nPrefer: bar\r\n";
+        let http = inject_http(own).with_put(
+            "https://api.opensuse.org/source/home:test/_config",
+            "<status code=\"ok\"/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let result = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap();
+        assert_eq!(result.added, RPMCRAB_STANZA);
+        assert_eq!(result.config, format!("{own}\n{RPMCRAB_STANZA}\n"));
+    }
+
+    #[test]
+    fn inject_rpmcrab_refuses_when_config_changed_since_read() {
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/home:test/_config",
+            &["", "Prefer: other\n"],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let err = client
+            .inject_rpmcrab_into_project_config("home:test", &live)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn inject_rpmcrab_rejects_an_invalid_project_name() {
+        let http = inject_http("");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let err = client
+            .inject_rpmcrab_into_project_config("bad name!", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn inject_rpmcrab_rejects_an_invalid_project_name_live() {
+        // The name gate runs before any read, live as well as dry.
+        let http = inject_http("");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let live = DryRun::new(false);
+        let err = client
+            .inject_rpmcrab_into_project_config("bad name!", &live)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]

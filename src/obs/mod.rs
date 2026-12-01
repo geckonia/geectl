@@ -210,6 +210,7 @@ pub use self::prjconf::prjconf_skipped_line;
 pub use self::prjconf::PrjconfCleanResult;
 pub use self::prjconf::PrjconfFinding;
 pub use self::prjconf::PrjconfFindingKind;
+pub use self::prjconf::PrjconfInjectResult;
 pub use self::prjconf::PrjconfSeverity;
 pub use self::prjconf::PrjconfSkipped;
 pub use self::prjconf::PrjconfValidation;
