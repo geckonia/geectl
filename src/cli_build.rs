@@ -4319,18 +4319,10 @@ mod tests {
         assert!(message.contains("is a directory"), "{message}");
     }
 
-    /// Serializes the soname auto-detect tests that mutate the
-    /// process-wide config and cache variables. It coordinates
-    /// only its own holders: other modules' tests mutate the same
-    /// variables without taking it (the pre-existing `guard_home`
-    /// pattern), so it does not make the mutation race-free — it
-    /// only keeps the soname tests from racing each other.
-    static SONAME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn check_sonames_auto_detect_falls_back_to_the_default_cache_dir_on_a_malformed_config() {
-        use crate::obs::test_support::RestoreVar;
-        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-malformed-config-{}",
             std::process::id()
@@ -4381,8 +4373,8 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_keeps_the_two_configs_guard_loud() {
-        use crate::obs::test_support::RestoreVar;
-        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-two-configs-{}",
             std::process::id()
@@ -4446,8 +4438,8 @@ mod tests {
     #[test]
     fn check_sonames_auto_detect_uses_the_valid_sibling_config() {
         // XDG malformed, HOME valid: the valid sibling governs.
-        use crate::obs::test_support::RestoreVar;
-        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-valid-sibling-{}",
             std::process::id()
@@ -4476,8 +4468,8 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_uses_the_xdg_config_when_home_is_malformed() {
-        use crate::obs::test_support::RestoreVar;
-        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-xdg-sibling-{}",
             std::process::id()
@@ -4510,8 +4502,8 @@ mod tests {
 
     #[test]
     fn check_sonames_auto_detect_falls_back_when_both_configs_are_malformed() {
-        use crate::obs::test_support::RestoreVar;
-        let _lock = SONAME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::obs::test_support::{RestoreVar, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "geectl-check-sonames-both-malformed-{}",
             std::process::id()
