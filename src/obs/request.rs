@@ -3878,6 +3878,7 @@ impl<'a> ObsClient<'a> {
         &self,
         id: &str,
         changes_entry: Option<&str>,
+        allowed_missing_factory_deps: &[String],
         dry_run: &DryRun,
     ) -> Result<ForwardResult, GeectlError> {
         let request = self.show_request(id)?;
@@ -3908,7 +3909,8 @@ impl<'a> ObsClient<'a> {
         // refuses the whole forward, and must not leave earlier
         // actions filed.
         let hops = self.resolve_forward_hops(&request)?;
-        let filing = SrFiling::new(self, dry_run);
+        let filing = SrFiling::new(self, dry_run)
+            .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
         let mut actions = Vec::new();
         let mut hops = hops.into_iter();
         while let Some(hop) = hops.next() {
@@ -4252,6 +4254,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         description: &str,
         changes_entry: &str,
+        allowed_missing_factory_deps: &[String],
         dry_run: &DryRun,
     ) -> Result<ForwardActionResult, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
@@ -4286,7 +4289,8 @@ impl<'a> ObsClient<'a> {
             } => {
                 let source = format!("{source_project}/{source_package}");
                 let target = format!("{target_project}/{target_package}");
-                let filing = SrFiling::new(self, dry_run);
+                let filing = SrFiling::new(self, dry_run)
+                    .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 match maintenance {
                     Some(maintenance_project) => {
                         let incident = MaintenanceIncidentPayload::new(
@@ -5551,7 +5555,9 @@ mod tests {
     use crate::auth::Credentials;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, payload, search_without_states, FakeHttp};
+    use crate::obs::test_support::{
+        basic_credentials, factory_specs, payload, search_without_states, spec_url, FakeHttp,
+    };
 
     #[test]
     fn has_open_sr_detects_request() {
@@ -5737,7 +5743,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -5753,7 +5759,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(result.id, 1398492);
         assert_eq!(result.actions.len(), 1);
         assert_eq!(
@@ -5785,6 +5793,97 @@ mod tests {
     }
 
     #[test]
+    fn forward_request_refuses_a_new_dep_missing_from_factory() {
+        // The forwarded source adds `Requires: baz` over the
+        // Factory copy, and Factory has no such package: the
+        // forward is refused before anything is filed — the same
+        // check that gates `request file`, on the forward path.
+        let search_url =
+            own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let http = factory_specs(FakeHttp::new())
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+            .with_get(
+                FORWARD_FACTORY_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                FORWARD_CREATE_URL,
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let err = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(text.contains("`baz`"), "{text}");
+        assert!(text.contains("not in openSUSE:Factory"), "{text}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn forward_request_files_when_the_missing_dep_is_allowed() {
+        // The same missing dep, named on the forward: the check
+        // passes it and the forward files.
+        let search_url =
+            own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let http = factory_specs(FakeHttp::new())
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+            .with_get(
+                FORWARD_FACTORY_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                FORWARD_CREATE_URL,
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let result = client
+            .forward_request("1398492", None, &["baz".to_string()], &dry_run)
+            .unwrap();
+        assert_eq!(result.actions.len(), 1);
+        assert_eq!(
+            result.actions[0],
+            ForwardActionResult::Forwarded {
+                source: "devel:languages:python/foo".to_string(),
+                target: "openSUSE:Factory/foo".to_string(),
+                new_id: Some("1400001".to_string()),
+            }
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
     fn forward_request_dry_run_resolves_the_hop_without_filing() {
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
@@ -5796,7 +5895,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(result.actions.len(), 1);
         assert_eq!(
             result.actions[0],
@@ -5833,7 +5934,15 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         client
-            .forward_request("1398492", Some("- Forward to Factory.\n"), &dry_run)
+            .forward_request(
+                "1398492",
+                Some(
+                    "- Forward to Factory.
+",
+                ),
+                &[],
+                &dry_run,
+            )
             .unwrap();
         let plan = dry_run.plan();
         assert!(
@@ -5857,7 +5966,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Skipped {
@@ -5880,7 +5991,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -5900,7 +6011,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(result.id, 1398492);
         assert_eq!(
             result.actions,
@@ -5937,7 +6050,9 @@ mod tests {
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META);
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Forwarded {
@@ -5978,7 +6093,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Skipped {
@@ -6002,7 +6119,9 @@ mod tests {
             .with_get_error(FORWARD_FACTORY_PUBLIC_META_URL, ErrorKind::NotFound);
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Skipped {
@@ -6030,7 +6149,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is broken"), "error: {err}");
@@ -6043,7 +6162,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is new"), "error: {err}");
@@ -6058,7 +6177,9 @@ mod tests {
         );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(result.id, 1398492);
         assert!(result.actions.is_empty());
         assert_eq!(http.get_calls().len(), 1);
@@ -6090,7 +6211,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Incident {
@@ -6127,7 +6250,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &two_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6151,7 +6274,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![
@@ -6193,7 +6318,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is broken"), "error: {err}");
@@ -6215,7 +6340,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Forwarded {
@@ -6242,7 +6369,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(
             result.actions,
             vec![ForwardActionResult::Incident {
@@ -6267,7 +6396,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal names the change-devel command that records
@@ -6311,7 +6440,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -6331,7 +6460,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
@@ -6352,6 +6481,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap();
@@ -6400,6 +6530,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap();
@@ -6444,6 +6575,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap();
@@ -6484,6 +6616,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap();
@@ -6509,7 +6642,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(
                 FORWARD_DIR_URL,
                 "<directory><entry name=\"foo.spec\" /></directory>",
@@ -6534,6 +6667,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap();
@@ -6562,6 +6696,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap_err();
@@ -6586,6 +6721,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap_err();
@@ -6628,6 +6764,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap();
@@ -6695,7 +6832,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -6717,7 +6854,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal names the change-devel command that records
@@ -6767,6 +6904,7 @@ mod tests {
                 "foo",
                 FORWARD_PACKAGE_DESCRIPTION,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
                 &dry_run,
             )
             .unwrap_err();
@@ -6807,7 +6945,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -6875,7 +7013,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6891,7 +7029,9 @@ mod tests {
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
-        let result = client.forward_request("1398492", None, &dry_run).unwrap();
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
         assert_eq!(result.actions.len(), 1);
         // The meta read carried the credentials, and no public
         // meta URL was ever requested.
@@ -6931,7 +7071,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &three_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6969,7 +7109,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         let text = err.to_string();
@@ -7013,7 +7153,7 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &three_action_request_xml())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -7051,7 +7191,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &dry_run)
+            .forward_request("1398492", None, &[], &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         let text = err.to_string();

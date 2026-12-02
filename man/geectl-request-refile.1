@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-refile \- File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH SYNOPSIS
-\fBgeectl request refile\fR [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-target\-project\fR> <\fB\-\-target\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
+\fBgeectl request refile\fR [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-target\-project\fR> <\fB\-\-target\-package\fR> <\fB\-\-description\fR> <\fB\-\-changes\-entry\fR> <\fB\-\-supersede\fR> 
 .SH DESCRIPTION
 File a submit request and supersede an old one with it, plus every other open submit request for the same hop from the same user: the new request is filed first, and only then is each open one superseded pointing at it
 .SH OPTIONS
@@ -32,6 +32,9 @@ A CVE this submission claims to fix. Repeatable; each one must be named in `\-\-
 .TP
 \fB\-\-without\-cleanup\fR
 Keep the source branch on accept instead of deleting it. Cleanup is the default for a home source; a non\-home source is refused without this flag, since cleanup applies to home projects only
+.TP
+\fB\-\-allow\-missing\-factory\-dep\fR \fI<ALLOW_MISSING_FACTORY_DEP>\fR
+Allow this new hard dependency to be missing from Factory when filing: repeatable, one dep name per flag. A new hard dep with no same\-named Factory package — a virtual provide, or a dep that lands with the submission — is otherwise refused at file time
 .TP
 \fB\-\-supersede\fR \fI<SUPERSEDE>\fR
 The open request this filing supersedes

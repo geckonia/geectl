@@ -7,18 +7,21 @@ use super::validate_request_id;
 use super::ActionShape;
 use super::ActionTarget;
 use super::CveId;
+use super::DirectoryListing;
 use super::DryRun;
 use super::ObsClient;
 use super::RequestAction;
 use super::RequestSearch;
 use super::RequestState;
 use super::FACTORY_PROJECT;
+use crate::changelog::spec::{parse_spec, SpecInfo};
 use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_home_project, valid_obs_name};
 use crate::xml::xml_escape;
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 /// What OBS does with the source branch when a submit request is
 /// accepted. The values are exactly the server's
@@ -1666,6 +1669,12 @@ pub struct SrFiling<'a> {
     /// the dry-run path returns no `FiledRequest`, so the CLI
     /// reads the outcome here to render the remedy.
     no_recorded_devel: RefCell<Option<NoRecordedDevel>>,
+    /// Dep names the filer explicitly allows to be missing from
+    /// Factory (`--allow-missing-factory-dep`): the new-dep check
+    /// refuses any other missing dep, so a virtual provide or a
+    /// dep that lands with the submission is named, never silently
+    /// passed.
+    allowed_missing_factory_deps: Vec<String>,
 }
 
 /// The change-devel coordinates: the proposed devel project and
@@ -1827,6 +1836,199 @@ enum FactoryDevelCheck {
     NoRecordedDevel,
 }
 
+/// The package one dep expression names, when it names one:
+/// the first token, with `%{name}` / `%name` expanded from the
+/// spec's `Name:`. `None` for an expression that names no package —
+/// a boolean dep (`(foo or bar)`), a file dep (`/usr/bin/foo`),
+/// a capability (`pkgconfig(foo)`, `libfoo.so.1()(64bit)`), or a
+/// macro that does not resolve (`%{foo}-bar`). See
+/// [`dep_package_names`] for a whole `Requires:` value.
+fn dep_package_name(value: &str, spec_name: Option<&str>) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('(') {
+        return None;
+    }
+    let name = value.split_whitespace().next()?;
+    if name.contains('/') || name.contains('(') {
+        return None;
+    }
+    // A version constraint glued to the name (`foo>=1.0`): the
+    // name ends at the operator.
+    let name = name.split(['=', '<', '>', '!']).next().unwrap_or(name);
+    let expanded = match spec_name {
+        Some(spec_name) if !spec_name.is_empty() => name
+            .replace("%{name}", spec_name)
+            .replace("%name", spec_name),
+        _ => name.to_string(),
+    };
+    if expanded.is_empty() || expanded.contains('%') {
+        return None;
+    }
+    Some(expanded)
+}
+
+/// Split one `Requires:` (or `Provides:`) value into its dep
+/// expressions: RPM lists are comma- or whitespace-separated
+/// (`bar, baz`, `bar baz`, `bar >= 2.7, baz = 2.1`), and a version
+/// constraint belongs to the dep before it. A parenthesised boolean
+/// dep (`(foo or bar)`) stays whole — it names no package, and
+/// [`dep_package_name`] rejects it as one expression. A whole-line
+/// value must never be read as a single dep: every dep after the
+/// first on a line would be silently dropped, and a first dep
+/// followed by a comma (`bar,`) would fail the name check and drop
+/// the whole line.
+fn split_dep_expressions(value: &str) -> Vec<String> {
+    // Phase one: split on top-level commas, tracking paren and
+    // brace depth so a comma inside a boolean dep (`(foo or bar)`)
+    // or a macro body (`%{?foo:bar, baz}`) never splits.
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for ch in value.chars() {
+        match ch {
+            '(' | '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                segments.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    segments.push(current);
+    // Phase two: within a segment, group whitespace-separated tokens
+    // into expressions — a version operator and its version belong to
+    // the dep before them — while keeping parenthesised tokens whole.
+    let mut expressions: Vec<String> = Vec::new();
+    for segment in segments {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut token = String::new();
+        let mut depth = 0usize;
+        for ch in segment.chars() {
+            match ch {
+                '(' | '{' => {
+                    depth += 1;
+                    token.push(ch);
+                }
+                ')' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    token.push(ch);
+                }
+                _ if ch.is_whitespace() && depth == 0 => {
+                    if !token.is_empty() {
+                        tokens.push(std::mem::take(&mut token));
+                    }
+                }
+                _ => token.push(ch),
+            }
+        }
+        if !token.is_empty() {
+            tokens.push(token);
+        }
+        let mut expression = String::new();
+        let mut expect_version = false;
+        for token in tokens {
+            if !expression.is_empty() && is_version_operator(&token) {
+                expression.push(' ');
+                expression.push_str(&token);
+                expect_version = true;
+                continue;
+            }
+            if expect_version {
+                expression.push(' ');
+                expression.push_str(&token);
+                expect_version = false;
+                expressions.push(std::mem::take(&mut expression));
+                continue;
+            }
+            if !expression.is_empty() {
+                expressions.push(std::mem::take(&mut expression));
+            }
+            expression = token;
+        }
+        if !expression.is_empty() {
+            expressions.push(expression);
+        }
+    }
+    expressions
+}
+
+/// A version comparison operator in a dep expression.
+fn is_version_operator(token: &str) -> bool {
+    matches!(token, "<" | "<=" | "=" | "==" | ">" | ">=" | "!=" | "<>")
+}
+
+/// The package names one `Requires:` (or `Provides:`) value names:
+/// each dep expression in the list, parsed to a package name.
+fn dep_package_names(value: &str, spec_name: Option<&str>) -> Vec<String> {
+    split_dep_expressions(value)
+        .iter()
+        .filter_map(|expression| dep_package_name(expression, spec_name))
+        .collect()
+}
+
+/// A hard dep the source spec adds over the target spec: its package
+/// name, and whether every `Requires:` line naming it sits inside a
+/// `%if` block — the condition is not evaluated (see
+/// [`parse_spec`]), so a guarded dep is checked as if the condition
+/// held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NewHardDep {
+    name: String,
+    guarded: bool,
+}
+
+/// The hard dep names the source spec adds over the target spec:
+/// `Requires:` values (any qualifier), split into their dep
+/// expressions and parsed to package names, minus the names the
+/// target already carries and the names the submitted package itself
+/// provides (its own name, its subpackages, and what its spec
+/// `Provides:` — a new subpackage is not in Factory until this
+/// submission lands). Sorted by name, deduplicated; a dep named by
+/// both a guarded and an unguarded line counts as unguarded.
+fn new_hard_dep_names(source: &SpecInfo, target: &SpecInfo) -> Vec<NewHardDep> {
+    let source_name = source.name.as_deref();
+    let mut provided: HashSet<String> = HashSet::new();
+    if let Some(name) = source_name {
+        provided.insert(name.to_string());
+    }
+    for sub in &source.subpackages {
+        provided.insert(sub.clone());
+    }
+    for value in &source.provides {
+        provided.extend(dep_package_names(value, source_name));
+    }
+    let target_names: HashSet<String> = target
+        .requires
+        .iter()
+        .flat_map(|value| dep_package_names(value, target.name.as_deref()))
+        .collect();
+    let mut new: Vec<NewHardDep> = Vec::new();
+    for (index, value) in source.requires.iter().enumerate() {
+        let guarded = source
+            .requires_conditional
+            .get(index)
+            .copied()
+            .unwrap_or(false);
+        for name in dep_package_names(value, source_name) {
+            if target_names.contains(&name) || provided.contains(&name) {
+                continue;
+            }
+            match new.iter_mut().find(|dep| dep.name == name) {
+                Some(dep) => dep.guarded &= guarded,
+                None => new.push(NewHardDep { name, guarded }),
+            }
+        }
+    }
+    new.sort_by(|a, b| a.name.cmp(&b.name));
+    new
+}
+
 impl<'a> SrFiling<'a> {
     pub fn new(obs: &'a ObsClient<'a>, dry_run: &'a DryRun) -> Self {
         SrFiling {
@@ -1836,6 +2038,7 @@ impl<'a> SrFiling<'a> {
             dry_run,
             debug: Debug::disabled(),
             no_recorded_devel: RefCell::new(None),
+            allowed_missing_factory_deps: Vec::new(),
         }
     }
 
@@ -1867,6 +2070,16 @@ impl<'a> SrFiling<'a> {
     /// [`SrFiling::check_source_freshness`].
     pub fn with_scm_head_resolver(mut self, resolver: Option<&'a ScmHeadResolver<'a>>) -> Self {
         self.scm_head_resolver = resolver;
+        self
+    }
+
+    /// Allow these dep names to be missing from Factory in the
+    /// new-dep check: the filer names each one, so a virtual
+    /// provide (satisfiable without a same-named Factory package)
+    /// or a dep that lands with the submission files explicitly.
+    /// Anything else missing still refuses the filing.
+    pub fn with_allowed_missing_factory_deps(mut self, deps: &[String]) -> Self {
+        self.allowed_missing_factory_deps = deps.to_vec();
         self
     }
 
@@ -2270,6 +2483,16 @@ impl<'a> SrFiling<'a> {
                 supersede.join(", ")
             ));
         }
+        // A version bump can introduce a new mandatory dep that is
+        // not in Factory yet: refuse the filing until the dep lands
+        // (or the filer names it allowed), so the submit never
+        // commits to an update Factory cannot install. The last
+        // gate before the filing POST, after every other refusal:
+        // a filing refused elsewhere never pays for the spec reads.
+        // Live-only, like the freshness check: a dry-run plan
+        // prints "would file" for a filing the live check would
+        // refuse.
+        self.check_new_factory_dependencies(payload)?;
         let id = self.obs.create_request(payload)?;
         let superseded = self.supersede_all(&supersede, &id)?;
         Ok(Some(FiledRequest {
@@ -2460,6 +2683,167 @@ impl<'a> SrFiling<'a> {
                 )),
                 None => Ok(FactoryDevelCheck::NoRecordedDevel),
             },
+        }
+    }
+
+    /// Refuse a filing whose source spec adds a hard dependency
+    /// (`Requires:`, any qualifier) the target spec does not carry
+    /// and openSUSE:Factory does not hold as a package: a version
+    /// bump that introduces a new mandatory dep must not commit
+    /// to an update Factory cannot install. The OBS search index
+    /// carries no provides, so presence is package existence in
+    /// Factory — a dep satisfiable only as a virtual provide (no
+    /// same-named Factory package) is refused with the flag that
+    /// allows it by name. Deps the submitted package itself
+    /// provides (its own name, its subpackages) are exempt: a new
+    /// subpackage is not in Factory until this submission lands.
+    /// Capability, file and boolean deps (`pkgconfig(foo)`,
+    /// `/usr/bin/foo`, `(foo or bar)`) name no package and are
+    /// skipped, as are macro names that do not resolve. A source
+    /// with no spec skips the check — there is nothing to diff —
+    /// and a missing target package reads as no target deps, so a
+    /// first submission checks every hard dep. Live-only: see the
+    /// call site in [`SrFiling::file_with_supersede`].
+    fn check_new_factory_dependencies(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+        let source = format!("{}/{}", payload.source_project, payload.source_package);
+        let target = format!("{}/{}", payload.target_project, payload.target_package);
+        let Some(source_spec) =
+            self.spec_requires(&payload.source_project, &payload.source_package)?
+        else {
+            self.debug.emit(&format!(
+                "decision: no spec file in {source}; skipping the new-dependency check"
+            ));
+            return Ok(());
+        };
+        let target_spec = self
+            .spec_requires(&payload.target_project, &payload.target_package)?
+            .unwrap_or_default();
+        let new = new_hard_dep_names(&source_spec, &target_spec);
+        if new.is_empty() {
+            self.debug.emit(&format!(
+                "decision: no new hard dependency in {source} against {target}"
+            ));
+            return Ok(());
+        }
+        let mut missing: Vec<NewHardDep> = Vec::new();
+        for dep in &new {
+            let name = &dep.name;
+            if !valid_obs_name(name) {
+                self.debug.emit(&format!(
+                    "decision: skipping new hard dependency {name}: not a package name"
+                ));
+                continue;
+            }
+            match self.obs.package_meta_authenticated(FACTORY_PROJECT, name) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => missing.push(dep.clone()),
+                Err(err) => return Err(err),
+            }
+        }
+        missing.retain(|dep| {
+            !self
+                .allowed_missing_factory_deps
+                .iter()
+                .any(|allowed| allowed == &dep.name)
+        });
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (noun, verb, pronoun) = if missing.len() == 1 {
+            ("dependency", "is", "it")
+        } else {
+            ("dependencies", "are", "them")
+        };
+        let names = missing
+            .iter()
+            .map(|dep| {
+                if dep.guarded {
+                    format!("`{}` (inside a `%if` block)", dep.name)
+                } else {
+                    format!("`{}`", dep.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let allowed = missing
+            .iter()
+            .map(|dep| format!("--allow-missing-factory-dep {}", dep.name))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // A guarded dep is refused like any other, but the refusal
+        // says so: the condition is not evaluated (see
+        // [`parse_spec`]), so a dep that does not apply to Factory
+        // is allowed with its flag, never silently passed.
+        let conditional_note = if missing.iter().any(|dep| dep.guarded) {
+            "; a dep inside a `%if` block is checked as if the condition held — conditions are not evaluated, so a dep that does not apply to Factory is allowed with its --allow-missing-factory-dep flag"
+        } else {
+            ""
+        };
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to submit {source} to {target}: new hard {noun} {names} {verb} not in openSUSE:Factory — file the {noun} first, or allow {pronoun} with {allowed}{conditional_note}"
+            ),
+        ))
+    }
+
+    /// The hard deps (`Requires:`, any qualifier) of a package's
+    /// spec: `None` when the package has no spec file — or no
+    /// package at all. The spec is `<package>.spec` when it
+    /// exists, else the first `*.spec` in the package listing.
+    /// Reads ride the route the credentials allow (authenticated
+    /// when held, public otherwise), so a hidden package reads
+    /// with credentials and a public one without. Any read failure
+    /// other than a missing file or package propagates: a failed
+    /// read must not silently skip the check.
+    fn spec_requires(&self, project: &str, package: &str) -> Result<Option<SpecInfo>, GeectlError> {
+        let spec = format!("{package}.spec");
+        match self.spec_text(project, package, &spec) {
+            Ok(text) => Ok(Some(parse_spec(&text))),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let listing = match self.spec_listing(project, package) {
+                    Ok(listing) => listing,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                let mut specs: Vec<&str> = listing
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .filter(|name| name.ends_with(".spec"))
+                    .collect();
+                specs.sort_unstable();
+                let Some(&spec) = specs.first() else {
+                    return Ok(None);
+                };
+                match self.spec_text(project, package, spec) {
+                    Ok(text) => Ok(Some(parse_spec(&text))),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Read one spec file of a package, on the route the
+    /// credentials allow. A missing file is `NotFound`, never an
+    /// empty read.
+    fn spec_text(&self, project: &str, package: &str, file: &str) -> Result<String, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs.authed_cat(project, package, file)
+        } else {
+            self.obs.cat(project, package, file, None)
+        }
+    }
+
+    /// List a package's files, on the route the credentials
+    /// allow. A missing package is `NotFound`.
+    fn spec_listing(&self, project: &str, package: &str) -> Result<DirectoryListing, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs.authed_directory_listing(project, package, &[])
+        } else {
+            self.obs.directory_listing(project, package, None, false)
         }
     }
 
@@ -2906,7 +3290,10 @@ mod tests {
     use crate::auth::Credentials;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, payload, FakeHttp};
+    use crate::obs::test_support::{
+        basic_credentials, factory_specs, gsl_specs, payload, payload_specs, spec_url, with_specs,
+        FakeHttp,
+    };
     use crate::url::build_url;
     use std::cell::Cell;
 
@@ -3757,7 +4144,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
@@ -3775,8 +4162,9 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The open-request search ran first, then the filing POST.
-        assert_eq!(http.get_calls().len(), 1);
+        // The open-request search ran first, then the two spec
+        // reads, then the filing POST.
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -3807,7 +4195,7 @@ mod tests {
     fn file_live_factory_target_from_recorded_devel_files() {
         // The source is the recorded devel project and package of
         // the target: the Factory submission files.
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
@@ -3830,8 +4218,9 @@ mod tests {
             })
         );
         // The devel check read the target meta first, then the
-        // open-request search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 2);
+        // open-request search ran, then the two spec reads, then
+        // the filing POST.
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -3846,7 +4235,7 @@ mod tests {
     fn file_live_factory_target_new_package_files() {
         // No Factory record yet: the first submission from devel
         // proceeds.
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
@@ -3872,6 +4261,776 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn new_dep_present_in_factory_files() {
+        // The source adds `Requires: baz` over the target: baz
+        // exists in Factory, so the filing proceeds.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz >= 1.0\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                "<package name=\"baz\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        // The open-request search, the two spec reads, then the
+        // Factory meta read for the new dep.
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn new_deps_missing_from_factory_refuse() {
+        // The source adds `Requires: baz` and `Requires: qux`:
+        // neither is in Factory, so the filing is refused before
+        // anything is filed, naming both deps and the flag that
+        // allows each one.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\nRequires: qux\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("new hard dependencies"),
+            "refusal names the plural: {}",
+            err.context
+        );
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("--allow-missing-factory-dep qux"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+        // The open-request search, the two spec reads, then the two
+        // Factory meta reads.
+        assert_eq!(http.get_calls().len(), 5);
+    }
+
+    #[test]
+    fn missing_dep_allowed_by_flag_files() {
+        // The same missing dep as the refusal, but named on the
+        // filing: the check passes it and the filing proceeds.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing =
+            SrFiling::new(&obs, &dry).with_allowed_missing_factory_deps(&["baz".to_string()]);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn new_dep_on_one_multi_dep_line_refuses() {
+        // The source adds `Requires: bar, baz` on ONE line: both
+        // deps are parsed, not just the first — baz is new and
+        // missing from Factory, so the filing is refused before
+        // anything is filed. (A whole-line read would have filed:
+        // `bar,` fails the name check and `baz` would never have
+        // been seen.)
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar, baz\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(!err.context.contains("`bar`"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+        // The open-request search, the two spec reads, then the
+        // Factory meta read for the new dep on the line — `bar` is
+        // already in the target, so it is never read.
+        assert_eq!(http.get_calls().len(), 4);
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.ends_with("openSUSE:Factory/bar/_meta")),
+            "{:?}",
+            http.get_calls()
+        );
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url.ends_with("openSUSE:Factory/baz/_meta")),
+            "{:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn new_dep_on_one_space_separated_line_refuses() {
+        // The same, space-separated with a version operator:
+        // `Requires: bar baz >= 2.0` names both deps.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar baz >= 2.0\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+        // The open-request search, the two spec reads, then the
+        // Factory meta read for the new dep.
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn bare_soname_dep_refuses() {
+        // A bare soname with no `()(64bit)` qualifier is a package
+        // name for the check: Factory has no such package, so the
+        // filing is refused naming it.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: libfoo.so.1\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/libfoo.so.1/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`libfoo.so.1`"), "{}", err.context);
+        assert!(
+            err.context
+                .contains("--allow-missing-factory-dep libfoo.so.1"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn bare_soname_dep_allowed_by_flag_files() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: libfoo.so.1\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/libfoo.so.1/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry)
+            .with_allowed_missing_factory_deps(&["libfoo.so.1".to_string()]);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn guarded_dep_refusal_names_the_if_block() {
+        // A dep under `%if` is checked as if the condition held,
+        // but the refusal says so — the filer can tell a
+        // conditional dep from a real miss and allow it.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n%if %{defined sle_version}\nRequires: baz\n%endif\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("`baz` (inside a `%if` block)"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("conditions are not evaluated"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("--allow-missing-factory-dep baz"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn no_new_dep_makes_no_factory_read() {
+        // Source and target carry the same hard dep: the check
+        // finds nothing new and reads no Factory meta.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = payload_specs(FakeHttp::new())
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("openSUSE:Factory")),
+            "no Factory read: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn self_provided_new_dep_not_checked() {
+        // The source adds `Requires: %{name}-lang` for a new
+        // `-lang` subpackage: the submitted package provides it
+        // itself, so no Factory read runs.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: %{name}-lang\n%package -n foo-lang\nSummary: lang\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("openSUSE:Factory")),
+            "no Factory read: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn non_package_deps_not_checked() {
+        // New capability, file and boolean deps name no package:
+        // the check skips them and reads no Factory meta.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: pkgconfig(libfoo)\nRequires: /usr/bin/foo\nRequires: (a or b)\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("openSUSE:Factory")),
+            "no Factory read: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn source_without_spec_skips_check() {
+        // The source carries no spec file: there is nothing to
+        // diff, so the check is off and the filing proceeds.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get_error(&spec_url("home:scarabeus_iv", "foo"), ErrorKind::NotFound)
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo-2.0.tar.gz\"/></directory>",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        // The open-request search, the missing source spec, then
+        // the source listing: the skip returns before the target
+        // spec is read.
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn new_package_checks_every_dep() {
+        // The target package does not exist yet: every source hard
+        // dep is new, and the missing one refuses the filing.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get_error(
+                &spec_url("devel:languages:python", "foo"),
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(!err.context.contains("`bar`"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+        // The open-request search, the source spec, the missing
+        // target spec and listing, then the two Factory meta reads.
+        assert_eq!(http.get_calls().len(), 6);
+    }
+
+    #[test]
+    fn dep_package_name_parses_plain_and_versioned() {
+        assert_eq!(dep_package_name("bar", None).as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar >= 1.0", None).as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar = 1.0", None).as_deref(), Some("bar"));
+        assert_eq!(dep_package_name("bar>=1.0", None).as_deref(), Some("bar"));
+    }
+
+    #[test]
+    fn dep_package_name_skips_non_package_deps() {
+        assert_eq!(dep_package_name("(foo or bar)", None), None);
+        assert_eq!(dep_package_name("/usr/bin/foo", None), None);
+        assert_eq!(dep_package_name("pkgconfig(foo)", None), None);
+        assert_eq!(dep_package_name("libfoo.so.1()(64bit)", None), None);
+        assert_eq!(dep_package_name("perl(Foo::Bar)", None), None);
+        assert_eq!(dep_package_name("%{foo}-bar", Some("foo")), None);
+        assert_eq!(dep_package_name("", None), None);
+    }
+
+    #[test]
+    fn dep_package_name_expands_name_macro() {
+        assert_eq!(
+            dep_package_name("%{name}-lang", Some("foo")).as_deref(),
+            Some("foo-lang")
+        );
+        assert_eq!(
+            dep_package_name("%name-doc", Some("foo")).as_deref(),
+            Some("foo-doc")
+        );
+        // No spec name: the macro does not resolve.
+        assert_eq!(dep_package_name("%{name}-lang", None), None);
+    }
+
+    #[test]
+    fn new_hard_dep_names_diffs_by_name_not_value() {
+        // A version bump of an existing dep is not new; a dep the
+        // target lacks is new; a self-provided dep is not new.
+        let source = parse_spec(
+            "Name: foo\nVersion: 2.0\nRequires: bar >= 2.0\nRequires: baz\nRequires: %{name}-lang\n%package -n foo-lang\nSummary: lang\n",
+        );
+        let target = parse_spec("Name: foo\nVersion: 1.0\nRequires: bar >= 1.0\n");
+        assert_eq!(
+            new_hard_dep_names(&source, &target),
+            vec![NewHardDep {
+                name: "baz".to_string(),
+                guarded: false
+            }]
+        );
+    }
+
+    #[test]
+    fn new_hard_dep_names_counts_qualified_requires() {
+        let source = parse_spec("Name: foo\nVersion: 2.0\nRequires(pre): coreutils\n");
+        let target = parse_spec("Name: foo\nVersion: 1.0\n");
+        assert_eq!(
+            new_hard_dep_names(&source, &target),
+            vec![NewHardDep {
+                name: "coreutils".to_string(),
+                guarded: false
+            }]
+        );
+    }
+
+    #[test]
+    fn dep_package_names_splits_multi_dep_lines() {
+        // One `Requires:` line can carry several deps, comma- or
+        // space-separated, with version operators: every dep on the
+        // line is named, never just the first.
+        assert_eq!(
+            dep_package_names("bar, baz", None),
+            vec!["bar".to_string(), "baz".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("bar baz", None),
+            vec!["bar".to_string(), "baz".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("bar >= 2.7, baz = 2.1", None),
+            vec!["bar".to_string(), "baz".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("bar, (foo or baz)", None),
+            vec!["bar".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("libfoo.so.1()(64bit), bar", None),
+            vec!["bar".to_string()]
+        );
+        // A comma or space inside a macro body never splits: the
+        // whole macro is one expression, and it names no package
+        // when it does not resolve.
+        assert_eq!(
+            dep_package_names("%{?foo:bar, baz}", None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            dep_package_names("%{?foo:bar baz}", None),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn dep_package_name_parses_bare_soname_as_a_package_name() {
+        // A bare soname with no `()(64bit)` qualifier is a package
+        // name for the check: it is refused when Factory has no
+        // such package, and allowed by name with the flag.
+        assert_eq!(
+            dep_package_name("libfoo.so.1", None).as_deref(),
+            Some("libfoo.so.1")
+        );
+    }
+
+    #[test]
+    fn new_hard_dep_names_splits_multi_dep_lines() {
+        let source =
+            parse_spec("Name: foo\nVersion: 2.0\nRequires: bar, baz >= 2.0\nRequires: qux quux\n");
+        let target = parse_spec("Name: foo\nVersion: 1.0\nRequires: bar\n");
+        assert_eq!(
+            new_hard_dep_names(&source, &target)
+                .iter()
+                .map(|dep| dep.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["baz", "quux", "qux"]
+        );
+    }
+
+    #[test]
+    fn new_hard_dep_names_exempts_provided_deps() {
+        // A package that `Provides: baz` and `Requires: baz` is not
+        // refused for it: the submission itself provides the dep.
+        let source = parse_spec(
+            "Name: foo\nVersion: 2.0\nProvides: baz = 2.0\nRequires: baz\nRequires: qux\n",
+        );
+        let target = parse_spec("Name: foo\nVersion: 1.0\n");
+        assert_eq!(
+            new_hard_dep_names(&source, &target)
+                .iter()
+                .map(|dep| dep.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["qux"]
+        );
+    }
+
+    #[test]
+    fn new_hard_dep_names_marks_if_guarded_deps() {
+        // A dep under `%if` is new but guarded; a dep named by both
+        // a guarded and an unguarded line counts as unguarded.
+        let source = parse_spec(
+            "Name: foo\nVersion: 2.0\n%if %{defined sle_version}\nRequires: guarded\n%endif\nRequires: guarded\nRequires: plain\n",
+        );
+        let target = parse_spec("Name: foo\nVersion: 1.0\n");
+        assert_eq!(
+            new_hard_dep_names(&source, &target),
+            vec![
+                NewHardDep {
+                    name: "guarded".to_string(),
+                    guarded: false
+                },
+                NewHardDep {
+                    name: "plain".to_string(),
+                    guarded: false
+                },
+            ]
+        );
+        let guarded_only = parse_spec(
+            "Name: foo\nVersion: 2.0\n%if %{defined sle_version}\nRequires: guarded\n%endif\n",
+        );
+        assert_eq!(
+            new_hard_dep_names(&guarded_only, &target),
+            vec![NewHardDep {
+                name: "guarded".to_string(),
+                guarded: true
+            }]
+        );
     }
 
     #[test]
@@ -3967,7 +5126,7 @@ mod tests {
         // The target records no devel project at all: the submit is
         // allowed and the filed request carries the change-devel
         // coordinates.
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
@@ -4092,7 +5251,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        let http = FakeHttp::new()
+        let http = with_specs(FakeHttp::new(), ("home:scarabeus_iv:branches:openSUSE:Factory", "foo"), ("openSUSE:Factory", "foo"))
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
@@ -4335,7 +5494,7 @@ mod tests {
                 .search_url_for_target("devel:languages:python", "bar", "openSUSE:Factory", "foo")
                 .unwrap()
         };
-        let http = FakeHttp::new()
+        let http = with_specs(FakeHttp::new(), ("devel:languages:python", "bar"), ("openSUSE:Factory", "foo"))
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
@@ -4567,7 +5726,7 @@ mod tests {
     #[test]
     fn file_live_current_git_backed_source_files() {
         // The OBS side carries the git head: the filing proceeds.
-        let http = FakeHttp::new()
+        let http = gsl_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
@@ -4594,7 +5753,7 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4605,7 +5764,7 @@ mod tests {
         // the git-backed source, the freshness check runs, and
         // the filing proceeds. The obsinfo is read once: the
         // fallback's body is reused for the `commit:` check.
-        let http = FakeHttp::new()
+        let http = gsl_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 "<package name=\"gsl\" project=\"science\"></package>",
@@ -4644,6 +5803,15 @@ mod tests {
                     true
                 ),
                 (gsl_search_url(), true),
+                (
+                    "https://api.opensuse.org/source/science/gsl/gsl.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/gsl.spec"
+                        .to_string(),
+                    true
+                ),
             ]
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -4654,7 +5822,7 @@ mod tests {
         // No `<scmsync>` on the source and no `_scmsync.obsinfo`:
         // not git-backed, so the check costs the source-meta
         // read plus the obsinfo read and the filing proceeds.
-        let http = FakeHttp::new()
+        let http = gsl_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 "<package name=\"gsl\" project=\"science\"></package>",
@@ -4681,7 +5849,7 @@ mod tests {
                 freshness: FreshnessOutcome::NotGitBacked,
             })
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4690,7 +5858,7 @@ mod tests {
         // No SCM head reader wired in: the check is off and the filing
         // reads nothing extra — the canned source meta is never
         // requested, so a git-backed source files exactly as before.
-        let http = FakeHttp::new()
+        let http = gsl_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
@@ -4712,7 +5880,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4723,7 +5891,7 @@ mod tests {
         // laziness the CLI wiring relies on. The fallback still
         // reads the obsinfo to confirm the source is not
         // git-backed, so the read is stubbed as a 404.
-        let http = FakeHttp::new()
+        let http = gsl_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 "<package name=\"gsl\" project=\"science\"></package>",
@@ -4755,7 +5923,7 @@ mod tests {
             })
         );
         assert!(!resolved.get());
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4800,7 +5968,7 @@ mod tests {
         // The resolver resolves to no head: the check is off and
         // the filing reads nothing extra — a git-backed source files
         // exactly as before.
-        let http = FakeHttp::new()
+        let http = gsl_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
@@ -4823,7 +5991,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -4956,7 +6124,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        let http = FakeHttp::new()
+        let http = with_specs(FakeHttp::new(), ("network:messaging:xmpp", "dino"), ("devel:languages:python", "dino"))
             .with_get(
                 "https://api.opensuse.org/source/network:messaging:xmpp/dino/_meta",
                 &format!(
@@ -4987,7 +6155,7 @@ mod tests {
         );
         // Source meta, obsinfo, open-request search — no branch
         // read: the pin is the expected head.
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -5003,7 +6171,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -5032,7 +6200,7 @@ mod tests {
         // then the supersede POST — file before supersede, so
         // superseded_by always names a request that exists. The
         // search ran against the hop-scoped URL.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.get_calls()[0].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
@@ -5058,7 +6226,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 &search_url,
                 "<collection matches=\"3\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:other\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -5085,7 +6253,7 @@ mod tests {
         );
         // The search ran against the hop-scoped URL, then the
         // filing POST, then the one supersede POST.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.get_calls()[0].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
@@ -5109,7 +6277,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 &forward_guard_search_url(), "<collection matches=\"0\"></collection>",
             )
@@ -5140,7 +6308,7 @@ mod tests {
         // The guard search ran first, then the supersede search
         // against the hop-scoped URL, then the filing POST, then
         // the one supersede POST.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(http.get_calls()[0].0, forward_guard_search_url());
         assert_eq!(http.get_calls()[1].0, search_url);
         let posted = http.post_calls();
@@ -5180,7 +6348,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -5219,7 +6387,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 &search_url,
                 "<collection matches=\"2\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -5304,7 +6472,7 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        FakeHttp::new()
+        payload_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
@@ -5339,7 +6507,7 @@ mod tests {
         // open-request search, then the filing POST, then the
         // supersede POST — file before supersede, so superseded_by
         // always names a request that exists.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/request/1397357?withhistory=1"
@@ -5365,7 +6533,7 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
@@ -5408,7 +6576,7 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
@@ -5469,7 +6637,7 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
@@ -5558,7 +6726,7 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_OTHER_SOURCE_SAME_TARGET_XML,
@@ -5690,7 +6858,7 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 "https://api.opensuse.org/request/1397357?withhistory=1",
                 OLD_SAME_HOP_XML,
@@ -6439,7 +7607,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
@@ -6463,7 +7631,9 @@ mod tests {
             [
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
-                "decision: no open submit request targets foo; filing".to_string()
+                "decision: no open submit request targets foo; filing".to_string(),
+                "decision: no new hard dependency in home:scarabeus_iv/foo against devel:languages:python/foo"
+                    .to_string()
             ]
         );
     }
@@ -6476,7 +7646,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
@@ -6508,6 +7678,8 @@ mod tests {
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: filing for foo; superseding open submit request(s) 1398492 with the new request"
+                    .to_string(),
+                "decision: no new hard dependency in home:scarabeus_iv/foo against devel:languages:python/foo"
                     .to_string()
             ]
         );
@@ -6521,7 +7693,7 @@ mod tests {
         let search_url = obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
-        let http = FakeHttp::new()
+        let http = payload_specs(FakeHttp::new())
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",

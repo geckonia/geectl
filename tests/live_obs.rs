@@ -8563,7 +8563,7 @@ fn live_working_copy_submit_files_a_request() {
     ));
     let pr_client = PullRequestClient::new(Some(&client), None);
     let submitted = pr_client
-        .submit(&target, &DryRun::new(false))
+        .submit(&target, &[], &DryRun::new(false))
         .expect("submit from the working copy")
         .expect("live submit returns a handle");
     let PullRequestRef::Obs(id) = submitted.reference else {

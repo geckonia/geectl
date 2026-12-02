@@ -215,6 +215,12 @@ pub struct SubmitArgs {
     /// is refused without this flag. OBS only.
     #[arg(long)]
     without_cleanup: bool,
+    /// Allow this new hard dependency to be missing from Factory
+    /// when filing: repeatable, one dep name per flag. A new hard
+    /// dep with no same-named Factory package is otherwise refused
+    /// at file time. OBS only.
+    #[arg(long)]
+    allow_missing_factory_dep: Vec<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only; the parent of the checkout's origin remote
     /// (the fork's parent, never the fork) when unset. When the
@@ -370,6 +376,12 @@ pub struct MergeArgs {
     /// bullet.
     #[arg(short = 'm', long = "forward-message", allow_hyphen_values = true)]
     forward_message: Option<String>,
+    /// Allow this new hard dependency to be missing from Factory
+    /// on the forward: repeatable, one dep name per flag. The
+    /// forward files the same new-dep check as `request file`, so
+    /// a false refusal there needs the same override.
+    #[arg(long)]
+    allow_missing_factory_dep: Vec<String>,
     /// The Gitea merge style (Gitea only; refused on an OBS ref).
     #[arg(long, value_parser = ["merge", "rebase", "rebase-merge", "squash", "fast-forward-only"])]
     method: Option<String>,
@@ -665,6 +677,7 @@ pub fn run_pull_request(
                     message,
                     args.force,
                     forward_message,
+                    &args.allow_missing_factory_dep,
                     live,
                     instance,
                 ),
@@ -675,6 +688,7 @@ pub fn run_pull_request(
                     method,
                     args.no_forward,
                     forward_message,
+                    &args.allow_missing_factory_dep,
                     live,
                     instance,
                 ),
@@ -1058,6 +1072,7 @@ fn submit_filing(args: &SubmitArgs) -> SubmitFiling {
         changes_entry: args.changes_entry.clone(),
         cve: args.cve.clone(),
         without_cleanup: args.without_cleanup,
+        allow_missing_factory_deps: args.allow_missing_factory_dep.clone(),
         repo: args.repo.clone(),
         head: args.head.clone(),
         base: args.base.clone(),
@@ -1316,12 +1331,14 @@ fn review_act_text(
 /// `-m` / `--forward-message`. The merge, forward, and cleanup all
 /// run in the library ([`PullRequestClient::merge_with_forward`]);
 /// this leaf renders the outcome.
+#[allow(clippy::too_many_arguments)]
 fn merge_obs(
     debug: &Debug,
     id: u64,
     message: Option<&str>,
     force: bool,
     forward_message: Option<&str>,
+    allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
@@ -1337,6 +1354,7 @@ fn merge_obs(
                 force,
                 forward: true,
                 forward_message,
+                allow_missing_factory_deps: allow_missing_factory_dep,
             },
             &dry_run,
         )?;
@@ -1413,6 +1431,7 @@ fn merge_gitea(
     method: Option<GiteaMergeMethod>,
     no_forward: bool,
     forward_message: Option<&str>,
+    allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
@@ -1435,6 +1454,7 @@ fn merge_gitea(
                 force: false,
                 forward: !no_forward,
                 forward_message,
+                allow_missing_factory_deps: allow_missing_factory_dep,
             },
             &dry_run,
         )?;
@@ -4628,6 +4648,7 @@ mod tests {
             title: Some("Update foo".to_string()),
             body: None,
             draft: false,
+            allow_missing_factory_dep: Vec::new(),
         }
     }
 
@@ -5248,6 +5269,45 @@ mod tests {
         assert!(matches!(
             PullRequestCommand::from_arg_matches(&matches).unwrap(),
             PullRequestCommand::Comment(CommentArgs { body, .. }) if body == "noted"
+        ));
+    }
+
+    #[test]
+    fn merge_and_submit_accept_allow_missing_factory_dep() {
+        use clap::FromArgMatches;
+        let command = PullRequestCommand::augment_subcommands(clap::Command::new("pull-request"));
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "pull-request",
+                "merge",
+                "obs:1",
+                "--allow-missing-factory-dep",
+                "baz",
+            ])
+            .unwrap();
+        assert!(matches!(
+            PullRequestCommand::from_arg_matches(&matches).unwrap(),
+            PullRequestCommand::Merge(MergeArgs {
+                allow_missing_factory_dep,
+                ..
+            }) if allow_missing_factory_dep == vec!["baz".to_string()]
+        ));
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "pull-request",
+                "submit",
+                "--allow-missing-factory-dep",
+                "baz",
+            ])
+            .unwrap();
+        assert!(matches!(
+            PullRequestCommand::from_arg_matches(&matches).unwrap(),
+            PullRequestCommand::Submit(SubmitArgs {
+                allow_missing_factory_dep,
+                ..
+            }) if allow_missing_factory_dep == vec!["baz".to_string()]
         ));
     }
 }

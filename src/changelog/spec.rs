@@ -21,6 +21,13 @@ pub struct SpecInfo {
     pub patches: Vec<String>,
     /// `Requires:` values (any qualifier), in order.
     pub requires: Vec<String>,
+    /// Whether each `Requires:` value sits inside a `%if` /
+    /// `%ifarch` / `%ifnarch` block, in the same order as
+    /// `requires`: the condition is not evaluated (see
+    /// [`parse_spec`]).
+    pub requires_conditional: Vec<bool>,
+    /// `Provides:` values, in order.
+    pub provides: Vec<String>,
     /// `BuildRequires:` values, in order.
     pub build_requires: Vec<String>,
 }
@@ -34,6 +41,15 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// Parse a spec file's text.
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
+    // The `%if` / `%ifarch` / `%ifnarch` nesting depth at the
+    // current line: a `Requires:` under a condition is recorded as
+    // conditional, but the condition itself is NOT evaluated — that
+    // would need RPM macro expansion (`%{defined foo}`,
+    // `0%{?suse_version}`), and there is no macro engine in this
+    // layer. Consumers check a guarded dep as if the condition
+    // held (fail-closed) and name the guard in the refusal, so the
+    // filer can tell it from a real miss and allow it.
+    let mut if_depth = 0usize;
     for line in text.lines() {
         if info.name.is_none() {
             if let Some(value) = tag_value(line, "Name") {
@@ -76,6 +92,14 @@ pub fn parse_spec(text: &str) -> SpecInfo {
                 }
             }
         }
+        if is_if_line(trimmed) {
+            if_depth += 1;
+        } else if is_endif_line(trimmed) {
+            if_depth = if_depth.saturating_sub(1);
+        }
+        if let Some(value) = tag_value(line, "Provides") {
+            info.provides.push(value.to_string());
+        }
         if let Some(value) = tag_value(line, "Source") {
             // `Source:` with no number, or `Source0:` etc. — the tag
             // prefix match above takes the longest tag only when the
@@ -92,12 +116,32 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         }
         if let Some(value) = requires_value(line, "Requires") {
             info.requires.push(value.to_string());
+            info.requires_conditional.push(if_depth > 0);
         }
         if let Some(value) = requires_value(line, "BuildRequires") {
             info.build_requires.push(value.to_string());
         }
     }
     info
+}
+
+/// A `%if` / `%ifarch` / `%ifnarch` line: it opens a conditional
+/// block. `%else` / `%elif` do not change the depth.
+fn is_if_line(trimmed: &str) -> bool {
+    trimmed == "%if"
+        || trimmed.starts_with("%if ")
+        || trimmed.starts_with("%if\t")
+        || trimmed == "%ifarch"
+        || trimmed.starts_with("%ifarch ")
+        || trimmed.starts_with("%ifarch\t")
+        || trimmed == "%ifnarch"
+        || trimmed.starts_with("%ifnarch ")
+        || trimmed.starts_with("%ifnarch\t")
+}
+
+/// A `%endif` line: it closes a conditional block.
+fn is_endif_line(trimmed: &str) -> bool {
+    trimmed == "%endif" || trimmed.starts_with("%endif ") || trimmed.starts_with("%endif\t")
 }
 
 /// `Source0:` / `Patch12:` forms: the tag plus digits, then `:`.
@@ -178,7 +222,22 @@ mod tests {
         assert_eq!(info.patches, ["fix-crash.patch"]);
         assert_eq!(info.build_requires, ["pkgconfig"]);
         assert_eq!(info.requires, ["bar >= 1.0"]);
+        assert_eq!(info.requires_conditional, [false]);
+        assert_eq!(info.provides, Vec::<String>::new());
         assert_eq!(info.subpackages, ["foo-doc", "foo-devel"]);
+    }
+
+    #[test]
+    fn parse_spec_records_provides_and_conditional_requires() {
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\nProvides: foo-bar = 2.0\nRequires: plain\n%if %{defined sle_version}\nRequires: guarded, also-guarded\n%endif\nRequires: plain-again\n",
+        );
+        assert_eq!(info.provides, ["foo-bar = 2.0"]);
+        assert_eq!(
+            info.requires,
+            ["plain", "guarded, also-guarded", "plain-again"]
+        );
+        assert_eq!(info.requires_conditional, [false, true, false]);
     }
 
     #[test]

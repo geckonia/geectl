@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-accept \- Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless `\-\-no\-forward` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request\*(Aqs `.changes` entry is the original description, overridable with `\-m` / `\-\-forward\-message`. Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
-\fBgeectl request accept\fR [\fB\-\-comment\fR] [\fB\-\-force\fR] [\fB\-m\fR|\fB\-\-forward\-message\fR] [\fB\-\-no\-forward\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIID\fR> 
+\fBgeectl request accept\fR [\fB\-\-comment\fR] [\fB\-\-force\fR] [\fB\-m\fR|\fB\-\-forward\-message\fR] [\fB\-\-no\-forward\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIID\fR> 
 .SH DESCRIPTION
 Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless `\-\-no\-forward` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request\*(Aqs `.changes` entry is the original description, overridable with `\-m` / `\-\-forward\-message`. Dry\-run by default; mutates only with `\-\-live`
 .SH OPTIONS
@@ -20,6 +20,9 @@ The changes entry for the forwarded request, overriding the original description
 .TP
 \fB\-\-no\-forward\fR
 Do not forward the request after accepting it: by default an accepted request is forwarded to its link parent
+.TP
+\fB\-\-allow\-missing\-factory\-dep\fR \fI<ALLOW_MISSING_FACTORY_DEP>\fR
+Allow this new hard dependency to be missing from Factory on the forward: repeatable, one dep name per flag. The forward files the same new\-dep check as `request file`, so a false refusal there needs the same override
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

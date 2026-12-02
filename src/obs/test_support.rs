@@ -1309,6 +1309,52 @@ pub(crate) fn search_without_states() -> RequestSearch {
     RequestSearch::new().states(Vec::new())
 }
 
+/// The spec URL for a package's `<package>.spec` read: the
+/// authenticated source route the new-dep check reads, since the
+/// test clients carry credentials.
+pub(crate) fn spec_url(project: &str, package: &str) -> String {
+    format!("https://api.opensuse.org/source/{project}/{package}/{package}.spec")
+}
+
+/// A spec body for `package` carrying one shared hard dep, so
+/// source and target specs built from it diff to no new dep.
+pub(crate) fn spec_body(package: &str) -> String {
+    format!("Name: {package}\nVersion: 2.0\nRequires: shared-dep\n")
+}
+
+/// Stub both spec reads of a hop on `http`: source and target
+/// carry the same hard dep, so the new-dep check finds nothing
+/// new and reads no Factory meta. Live filing tests chain this
+/// onto their `FakeHttp` — the check reads both specs after the
+/// open-request search, before the filing POST.
+pub(crate) fn with_specs(http: FakeHttp, source: (&str, &str), target: (&str, &str)) -> FakeHttp {
+    http.with_get(&spec_url(source.0, source.1), &spec_body(source.1))
+        .with_get(&spec_url(target.0, target.1), &spec_body(target.1))
+}
+
+/// The standard hop for `payload()`: home branch to devel.
+pub(crate) fn payload_specs(http: FakeHttp) -> FakeHttp {
+    with_specs(
+        http,
+        ("home:scarabeus_iv", "foo"),
+        ("devel:languages:python", "foo"),
+    )
+}
+
+/// The `science/gsl` hop the git-backed filing tests use.
+pub(crate) fn gsl_specs(http: FakeHttp) -> FakeHttp {
+    with_specs(http, ("science", "gsl"), ("devel:languages:python", "gsl"))
+}
+
+/// The standard hop for a devel-to-Factory filing: devel to Factory.
+pub(crate) fn factory_specs(http: FakeHttp) -> FakeHttp {
+    with_specs(
+        http,
+        ("devel:languages:python", "foo"),
+        ("openSUSE:Factory", "foo"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

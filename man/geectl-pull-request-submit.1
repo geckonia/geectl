@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-pull\-request\-submit \- File a submission from the working copy in the current directory: an OBS submit request from an OBS\-native checkout, a Gitea pull request from a git\-backed one. The checkout\*(Aqs backend decides; the other arm\*(Aqs flags are refused, except the submission text: `\-\-title`/`\-\-body` work on both arms, and on OBS they compose `\-\-description` (the title as the headline, the body after a blank line). Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
-\fBgeectl pull\-request submit\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-description\fR] [\fB\-\-changes\-entry\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgeectl pull\-request submit\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-description\fR] [\fB\-\-changes\-entry\fR] [\fB\-\-cve\fR] [\fB\-\-without\-cleanup\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 File a submission from the working copy in the current directory: an OBS submit request from an OBS\-native checkout, a Gitea pull request from a git\-backed one. The checkout\*(Aqs backend decides; the other arm\*(Aqs flags are refused, except the submission text: `\-\-title`/`\-\-body` work on both arms, and on OBS they compose `\-\-description` (the title as the headline, the body after a blank line). Dry\-run by default; mutates only with `\-\-live`
 .SH OPTIONS
@@ -26,6 +26,9 @@ A CVE this submission claims to fix. Repeatable; each one must be named in `\-\-
 .TP
 \fB\-\-without\-cleanup\fR
 Keep the source branch on accept instead of deleting it. Cleanup is the default for a home source; a non\-home source is refused without this flag. OBS only
+.TP
+\fB\-\-allow\-missing\-factory\-dep\fR \fI<ALLOW_MISSING_FACTORY_DEP>\fR
+Allow this new hard dependency to be missing from Factory when filing: repeatable, one dep name per flag. A new hard dep with no same\-named Factory package is otherwise refused at file time. OBS only
 .TP
 \fB\-\-repo\fR \fI<REPO>\fR
 The repo to open the pull request in (`owner/repo`). Gitea only; the parent of the checkout\*(Aqs origin remote (the fork\*(Aqs parent, never the fork) when unset. When the checkout\*(Aqs origin is the target repo itself, the head comes from the checkout\*(Aqs `fork` remote, which must name a fork of the target
