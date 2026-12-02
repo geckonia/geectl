@@ -223,19 +223,16 @@ fn subpackage_name(main: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// A `%{macro}` in a `Source:`/`Patch:` value matches any run of
-/// characters; the rest matches literally. A small glob: `*` matches
-/// any run, `?` one character.
+/// A small glob: `*` matches any run, `?` one character.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     glob_here(&pat, 0, &txt, 0)
 }
 
-/// Iterative `*`/`?` glob: the recursive version backtracked over
-/// every split per `*` (exponential worst case). The star remembers
-/// where it started and the match restarts from there, consuming one
-/// more character per retry — linear in the text per star.
+/// Iterative `*`/`?` glob, linear in the text per star: the
+/// recursive version backtracked over every split per `*`
+/// (exponential worst case).
 fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0;
@@ -305,11 +302,10 @@ pub(crate) fn source_value_matches(value: &str, file: &str) -> bool {
 
 /// Expand the macros the spec itself pins — `%{name}`/`%name` and
 /// `%{version}`/`%version` — in a `Source:`/`Patch:` value, leaving
-/// every other macro in place for the glob: an unknown braced macro
-/// stays literal (the glob turns it into `*`), an unknown bare macro
-/// becomes `*` directly, and a lone `%` stays literal. A macro name
-/// runs to the first character that cannot be part of one, so
-/// `%name_suffix` is one unknown macro, never `%name` plus a suffix.
+/// every other macro for the glob to wildcard: pinning catches
+/// version drift. A macro name runs to the first character that
+/// cannot be part of one, so `%name_suffix` is one unknown macro,
+/// never `%name` plus a suffix.
 fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;

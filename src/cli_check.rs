@@ -4,18 +4,11 @@
 //!
 //! `check install-conflicts` downloads the built RPMs of two
 //! packages in one project, repository and architecture, and joins
-//! their sorted file lists the way Factory installcheck does: a
-//! shared path conflicts unless both sides ship it as the same
-//! directory, the same symlink, or the same ghost — two regular
-//! files with identical mode and flags still conflict, because no
-//! checksums are compared. A path only one side ships is not a
-//! conflict.
+//! their sorted file lists the way Factory installcheck does.
 //!
 //! The check is a pre-check only: Factory installcheck already does
 //! this server-side when the packages land, so this leaf answers
-//! the question before the submission, not instead of it. It
-//! replaces the manual `download-binary` + `rpm -qp` + `join`
-//! recipe in the skill's `shlib-alternatives.md`.
+//! the question before the submission, not instead of it.
 //!
 //! The verdict follows `changelog validate`: clean exits 0 with
 //! `verdict: "pass"`; a conflict fails the run with
@@ -37,8 +30,7 @@
 //! own tags, so a Source: naming one version while another is
 //! committed fails instead of passing on the glob. Other macros stay
 //! wildcards, as in changelog validation's V7 rule, which this leaf
-//! mirrors for the committed package (V7 only ever sees a local
-//! directory). The package itself (`.spec`, `.changes`), OBS state
+//! mirrors for the committed package. The package itself (`.spec`, `.changes`), OBS state
 //! (`_`-prefixed files), hidden files, and the build-side files no
 //! spec ever names (`baselibs.conf`, `pre_checkin.sh`, `*.keyring`,
 //! `*-rpmlintrc`) need no entry. Links are expanded, so a linked
@@ -282,21 +274,8 @@ struct MissingSource {
     value: String,
 }
 
-/// Whether a committed file needs no `Source:`/`Patch:` line: the
-/// package itself (`.spec`, `.changes`), OBS state (`_`-prefixed:
-/// `_link`, `_service`, `_service:*`, `_constraints`, `_multibuild`),
-/// hidden files, and the build-side files no spec ever names —
-/// `baselibs.conf` (the baselibs build config) and `pre_checkin.sh`
-/// (the check-in hook) — plus the keyring and rpmlintrc files the
-/// build reads by name from the source directory, not through the
-/// spec — plus the `.obscpio` archives (service and backend outputs:
-/// the `obs_scm` intermediate and the backend's `build.specials`
-/// dotfile pack, regenerated on every run) and the `.obsinfo`
-/// metadata `obs_scm` writes beside them (no spec can name it: it
-/// carries the checkout metadata, not a source) and the `.spec.in`
-/// templates (consumed by check-in-time generation, e.g.
-/// `change_spec` from `pre_checkin.sh`: a spec cannot meaningfully
-/// name the template it was generated from). Everything else
+/// Whether a committed file needs no `Source:`/`Patch:` line:
+/// the exempt set the module doc lists. Everything else
 /// unreferenced is a stray file.
 fn needs_no_source_line(file: &str) -> bool {
     file.ends_with(".spec")
