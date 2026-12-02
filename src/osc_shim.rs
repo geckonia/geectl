@@ -188,6 +188,13 @@ pub struct OscContext<'a> {
     /// that name no `--incident-project`: a dry-run plan never
     /// reads, so those must pass `--incident-project` instead.
     pub maintenance_project: Option<&'a dyn Fn() -> Result<String, GeectlError>>,
+    /// The authenticated OBS login, injected so tests pin it
+    /// without credentials. Called only for live `mr` filings
+    /// from a `home:<user>:branches:` source with neither
+    /// `--cleanup` nor `--no-cleanup`: the auto-cleanup matches
+    /// only the current user's own tree, and a dry-run plan
+    /// never reads, so it never shows the auto-cleanup.
+    pub authenticated_login: Option<&'a dyn Fn() -> Result<Option<String>, GeectlError>>,
 }
 
 /// The working-copy coordinates translation needs: the project and
@@ -1267,7 +1274,28 @@ pub fn translate(cli: &OscCli, ctx: &OscContext<'_>) -> Result<OscPlan, GeectlEr
                 argv.push("--supersede".to_string());
                 argv.push(old.clone());
             }
-            if *cleanup || home_branches_default(&source_project, *cleanup, *no_cleanup) {
+            // Auto-cleanup matches only the current user's own
+            // tree: the login resolves from the authenticated
+            // credentials, live only — a dry-run plan never reads,
+            // so it never shows the auto-cleanup — and only when
+            // the source has the home-branches shape with neither
+            // flag passed, so an unrelated filing never pays for
+            // (or fails on) the lookup.
+            let login = if live
+                && !*cleanup
+                && !*no_cleanup
+                && home_branches_user(&source_project).is_some()
+            {
+                match &ctx.authenticated_login {
+                    Some(lookup) => lookup()?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if *cleanup
+                || home_branches_default(&source_project, *cleanup, *no_cleanup, login.as_deref())
+            {
                 argv.push("--with-cleanup".to_string());
             }
             steps.push(OscStep::Run(geectl_argv(argv, live, instance.clone())));
@@ -1536,21 +1564,38 @@ fn mr_coords(
     Ok((source_project, packages, Some(release)))
 }
 
-/// Whether a maintenance filing auto-deletes its source on accept:
-/// osc deletes only from `home:<user>:branches:` sources (or with
-/// `--cleanup`); geectl defaults the incident to survive, so the
-/// shim opts in exactly on that rule. The project must be exactly
+/// The user segment of a `home:<user>:branches:<...>` source,
+/// when the source has that shape: the project must be exactly
 /// `home:<user>:branches:<...>` — deeper nesting under another
 /// user's tree is not a branch source.
-fn home_branches_default(source_project: &str, cleanup: bool, no_cleanup: bool) -> bool {
+fn home_branches_user(source_project: &str) -> Option<&str> {
+    let mut parts = source_project.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("home"), Some(user), Some("branches"), Some(_)) if !user.is_empty() => Some(user),
+        _ => None,
+    }
+}
+
+/// Whether a maintenance filing auto-deletes its source on accept:
+/// osc deletes only from the current user's own
+/// `home:<login>:branches:` tree (or with `--cleanup`); geectl
+/// defaults the incident to survive, so the shim opts in exactly
+/// on that rule. `login` is the authenticated login, or `None`
+/// when it is not known — a foreign tree never matches, and
+/// neither does a token-only credential, which carries no login.
+fn home_branches_default(
+    source_project: &str,
+    cleanup: bool,
+    no_cleanup: bool,
+    login: Option<&str>,
+) -> bool {
     if cleanup || no_cleanup {
         return false;
     }
-    let mut parts = source_project.split(':');
-    matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some("home"), Some(user), Some("branches"), Some(_)) if !user.is_empty()
-    )
+    match (home_branches_user(source_project), login) {
+        (Some(user), Some(login)) => user == login,
+        _ => false,
+    }
 }
 
 /// Resolve the maintenance project for an `mr` filing that names
@@ -1570,6 +1615,21 @@ pub fn resolve_incident_target(
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     client.maintenance_project()
+}
+
+/// Resolve the authenticated OBS login for an `mr` filing's
+/// auto-cleanup match: the Basic username the configured
+/// credentials carry, or `None` when they carry none (no
+/// credentials, a token, an SSH key). Live only (main never calls
+/// this on a dry-run plan); it reads the config and the
+/// credentials, like the maintenance-project lookup, but makes
+/// no network call.
+pub fn resolve_authenticated_login(instance: Option<&str>) -> Result<Option<String>, GeectlError> {
+    let path = config::config_path()?;
+    let file_config = config::load_config_at(&path)?;
+    let base = config::obs_base_url(instance, &file_config)?;
+    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
+    Ok(credentials.username().map(str::to_string))
 }
 
 /// Fail when an unmapped flag was passed, naming the gap
@@ -1703,6 +1763,7 @@ mod tests {
             message_file: None,
             read_file: &no_read,
             maintenance_project: None,
+            authenticated_login: None,
         }
     }
 
@@ -1718,6 +1779,7 @@ mod tests {
             message_file: None,
             read_file: &no_read,
             maintenance_project: None,
+            authenticated_login: None,
         }
     }
 
@@ -1733,6 +1795,7 @@ mod tests {
             message_file: None,
             read_file: &no_read,
             maintenance_project: Some(&maintenance_stub),
+            authenticated_login: None,
         }
     }
 
@@ -2440,6 +2503,7 @@ mod tests {
                 message_file: Some("msg.txt".to_string()),
                 read_file: &canned_read,
                 maintenance_project: None,
+                authenticated_login: None,
             }
         }
         let cli = parse(&["osc", "sr", "SP", "SQ", "TP", "TQ", "-F", "msg.txt"]);
@@ -2468,6 +2532,7 @@ mod tests {
             message_file: Some("gone.txt".to_string()),
             read_file: &failing_read,
             maintenance_project: None,
+            authenticated_login: None,
         };
         let err = translate(&cli, &bad).unwrap_err();
         assert!(err.context.contains("gone.txt"));
@@ -2534,6 +2599,7 @@ mod tests {
             message_file: None,
             read_file: &no_read,
             maintenance_project: None,
+            authenticated_login: None,
         };
         let err = translate(&cli, &no_lookup).unwrap_err();
         assert!(err.context.contains("--incident-project"));
@@ -2637,6 +2703,7 @@ mod tests {
             message_file: None,
             read_file: &no_read,
             maintenance_project: None,
+            authenticated_login: None,
         };
         for args in [
             vec!["osc", "co", "P", "Q"],
@@ -2675,28 +2742,173 @@ mod tests {
 
     #[test]
     fn home_branches_sources_default_cleanup_on_mr() {
+        // Only the current user's own tree matches: the login
+        // must equal the user segment.
         assert!(home_branches_default(
             "home:alice:branches:foo",
             false,
-            false
+            false,
+            Some("alice")
         ));
         assert!(!home_branches_default(
             "home:alice:branches:foo",
             false,
-            true
+            false,
+            Some("bob")
+        ));
+        assert!(!home_branches_default(
+            "home:alice:branches:foo",
+            false,
+            false,
+            None
+        ));
+        assert!(!home_branches_default(
+            "home:alice:branches:foo",
+            false,
+            true,
+            Some("alice")
         ));
         assert!(!home_branches_default(
             "home:alice:branches:foo",
             true,
-            false
+            false,
+            Some("alice")
         ));
-        assert!(!home_branches_default("devel:tools", false, false));
-        assert!(!home_branches_default("home:alice", false, false));
+        assert!(!home_branches_default(
+            "devel:tools",
+            false,
+            false,
+            Some("alice")
+        ));
+        assert!(!home_branches_default(
+            "home:alice",
+            false,
+            false,
+            Some("alice")
+        ));
         // Not a branch source: the user segment is not a single
         // name, is empty, or the branches tail is missing.
-        assert!(!home_branches_default("home:a:b:branches:c", false, false));
-        assert!(!home_branches_default("home::branches:foo", false, false));
-        assert!(!home_branches_default("home:alice:branches", false, false));
+        assert!(!home_branches_default(
+            "home:a:b:branches:c",
+            false,
+            false,
+            Some("a")
+        ));
+        assert!(!home_branches_default(
+            "home::branches:foo",
+            false,
+            false,
+            Some("")
+        ));
+        assert!(!home_branches_default(
+            "home:alice:branches",
+            false,
+            false,
+            Some("alice")
+        ));
+    }
+
+    fn login_ctx(login: Option<&'static str>) -> OscContext<'static> {
+        fn alice() -> Result<Option<String>, GeectlError> {
+            Ok(Some("alice".to_string()))
+        }
+        fn bob() -> Result<Option<String>, GeectlError> {
+            Ok(Some("bob".to_string()))
+        }
+        let login_fn: &'static dyn Fn() -> Result<Option<String>, GeectlError> = match login {
+            Some("alice") => &alice,
+            Some("bob") => &bob,
+            _ => &|| Ok(None),
+        };
+        OscContext {
+            instances: &[],
+            working_copy: &no_wc,
+            message: Some("fix".to_string()),
+            message_file: None,
+            read_file: &no_read,
+            maintenance_project: Some(&maintenance_stub),
+            authenticated_login: Some(login_fn),
+        }
+    }
+
+    #[test]
+    fn mr_auto_cleanup_matches_only_the_current_users_tree() {
+        // Own tree, live: the plan carries --with-cleanup.
+        let cli = parse(&[
+            "osc",
+            "mr",
+            "home:alice:branches:foo",
+            "a",
+            "REL",
+            "-m",
+            "fix",
+            "--incident-project",
+            "IP",
+        ]);
+        let plan = translate(&cli, &login_ctx(Some("alice"))).unwrap();
+        assert!(to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        // Another user's tree, same login: no auto-cleanup.
+        let cli = parse(&[
+            "osc",
+            "mr",
+            "home:bob:branches:foo",
+            "a",
+            "REL",
+            "-m",
+            "fix",
+            "--incident-project",
+            "IP",
+        ]);
+        let plan = translate(&cli, &login_ctx(Some("alice"))).unwrap();
+        assert!(!to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        // No login known (a token carries none): no auto-cleanup.
+        let plan = translate(&cli, &login_ctx(None)).unwrap();
+        assert!(!to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+        // Explicit --cleanup still opts in on a foreign tree.
+        let cli = parse(&[
+            "osc",
+            "mr",
+            "home:bob:branches:foo",
+            "a",
+            "REL",
+            "-m",
+            "fix",
+            "--incident-project",
+            "IP",
+            "--cleanup",
+        ]);
+        let plan = translate(&cli, &login_ctx(Some("alice"))).unwrap();
+        assert!(to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
+    }
+
+    #[test]
+    fn mr_dry_run_never_reads_the_login() {
+        fn boom() -> Result<Option<String>, GeectlError> {
+            panic!("a dry-run plan never reads the login");
+        }
+        let ctx = OscContext {
+            instances: &[],
+            working_copy: &no_wc,
+            message: Some("fix".to_string()),
+            message_file: None,
+            read_file: &no_read,
+            maintenance_project: None,
+            authenticated_login: Some(&boom),
+        };
+        let cli = parse(&[
+            "osc",
+            "--dry-run",
+            "mr",
+            "home:alice:branches:foo",
+            "a",
+            "REL",
+            "-m",
+            "fix",
+            "--incident-project",
+            "IP",
+        ]);
+        let plan = translate(&cli, &ctx).unwrap();
+        assert!(!to_std(run_step(&plan)).contains(&"--with-cleanup".to_string()));
     }
 
     #[test]
