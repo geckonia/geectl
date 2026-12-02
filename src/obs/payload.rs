@@ -45,20 +45,11 @@ pub enum SourceUpdate {
     Cleanup,
     /// Keep the source package, updated to the accepted state. This
     /// is what [`SrPayload::without_cleanup`] selects. It renders
-    /// as no `<options>` element at all — except when the source is
-    /// the filer's branch project for the target
-    /// (`home:<login>:branches:<target>`), where the explicit
+    /// as no `<options>` element at all — except from the filer's
+    /// branch project for the target, where the explicit
     /// `<sourceupdate>update</sourceupdate>` is kept: the server
-    /// backfills `cleanup` for an omitted value there
-    /// (`BsRequestAction#cleanup_sourceupdate`), which would delete
-    /// the branch on accept — the exact outcome the opt-out exists
-    /// to prevent. Any `<options>` element on a submit action
-    /// requires source-package maintainership (#738), so the
-    /// explicit form 403s for a filer who does not maintain the
-    /// source package — but the filer maintains their own branch,
-    /// so the explicit form is safe exactly where it is kept, and
-    /// the omission is safe everywhere else: a source that is not
-    /// the filer's branch project is never backfilled.
+    /// backfills `cleanup` for an omitted value there. See
+    /// [`SrPayload::to_xml_for_filer`] for the full rule.
     Update,
     /// Leave the source package untouched on accept.
     NoUpdate,
@@ -99,13 +90,8 @@ impl SourceUpdate {
 /// branch on accept. Cleanup applies to home projects only, so a
 /// caller whose branch must survive — a forward from a devel
 /// project, where the source is a package that must keep existing —
-/// opts out with [`SrPayload::without_cleanup`], which omits the
-/// `<options>` element: with no value given the server keeps the
-/// source, so the source is kept without asking for source
-/// maintainership — except when the source is the filer's branch
-/// project for the target, where the server backfills `cleanup`
-/// for an omitted value and the explicit `update` is kept instead
-/// (see [`SourceUpdate::Update`]).
+/// opts out with [`SrPayload::without_cleanup`] (see
+/// [`SourceUpdate::Update`] for how the omission renders).
 ///
 /// The fields are private: a payload can only be built through
 /// [`SrPayload::new`], so a struct literal cannot bypass the
@@ -622,18 +608,12 @@ impl SrPayload {
     /// accepted branches pile up as leftovers. This selects the
     /// `update` value, not `noupdate`: the source is still updated
     /// to the accepted state, it is just not deleted. The value
-    /// renders as no `<options>` element at all, not as an explicit
-    /// `<sourceupdate>update</sourceupdate>`: any `<options>`
-    /// element on a submit action requires source-package
-    /// maintainership (#738), so the explicit form 403s for a filer
-    /// who does not maintain the source package. The omission is
-    /// scoped: when the source is the filer's branch project for
-    /// the target (`home:<login>:branches:<target>`), the explicit
-    /// value is kept — the server backfills `cleanup` for an
-    /// omitted value there, which would delete the branch on
-    /// accept, and the filer maintains their own branch, so the
-    /// explicit form is safe there. A non-home source must use
-    /// this: cleanup from one is refused.
+    /// renders as no `<options>` element — except from the filer's
+    /// branch project for the target, where the explicit `update`
+    /// is kept instead: the server backfills `cleanup` for an
+    /// omitted value there. See [`SourceUpdate::Update`] for the
+    /// full rule. A non-home source must use this: cleanup from
+    /// one is refused.
     pub fn without_cleanup(mut self) -> Self {
         self.source_update = SourceUpdate::Update;
         self
@@ -675,15 +655,10 @@ impl SrPayload {
     /// XML-escaped, so a description containing `&` or `<` cannot break
     /// out of its element. The action carries
     /// `<options><sourceupdate>…</sourceupdate></options>` with the
-    /// payload's source-update value (`cleanup` by default for a home source) —
-    /// except `update` from a source that is not the filer's branch
-    /// project for the target, which renders no `<options>` element
-    /// at all: any `<options>` element on a submit action requires
-    /// source-package maintainership (#738), and with no value
-    /// given the server keeps the source. From the filer's branch
-    /// project the explicit `update` is kept instead: the server
-    /// backfills `cleanup` for an omitted value there. See
-    /// [`SrPayload::to_xml_for_filer`].
+    /// payload's source-update value — except `update` from a source
+    /// that is not the filer's branch project for the target, which
+    /// renders no `<options>` element at all. See
+    /// [`SrPayload::to_xml_for_filer`] for the rule.
     ///
     /// Crate-internal: the rendering is used by [`SrFiling`] (the
     /// dry-run note) and by the unit tests. Consumers never see XML;
@@ -749,6 +724,13 @@ impl SrPayload {
     /// carries one, is also checked against the values the server
     /// accepts. This is a structural check on the generated XML, not
     /// a re-derivation of the payload.
+    ///
+    /// This validates the no-login rendering ([`SrPayload::to_xml`]):
+    /// the filed rendering comes from [`SrPayload::to_xml_for_filer`]
+    /// with the authenticated login, and the two differ only in
+    /// whether `<options>` is present when the source is another
+    /// user's branch project — both shapes are structurally valid,
+    /// so the no-login shape covers the filed one.
     pub fn validate_xml(&self) -> Result<(), GeectlError> {
         validate_sr_xml(&self.to_xml())
     }
@@ -764,13 +746,11 @@ fn validate_sr_xml(xml: &str) -> Result<(), GeectlError> {
     check_well_formed(xml, SUBMIT_REQUIRED_PATHS)?;
     // The rendered XML carries at most one <sourceupdate> in the
     // action block, with a value the server accepts — or none at
-    // all: `Update` renders no `<options>` element from a source
-    // that is not the filer's branch project for the target, and
-    // any options element requires source-package maintainership
-    // (#738). The value comes from the `SourceUpdate` enum, so it
-    // is always one of the three — this check exists so a future
-    // edit to `to_xml` that drops or mangles the attribute fails
-    // here, at payload build time, instead of at the API.
+    // all (see [`SrPayload::to_xml_for_filer`]). The value comes
+    // from the `SourceUpdate` enum, so it is always one of the
+    // three — this check exists so a future edit to `to_xml` that
+    // drops or mangles the attribute fails here, at payload build
+    // time, instead of at the API.
     // A duplicated element reads as absent from
     // `sourceupdate_value`, so it is refused here first. The count
     // is scoped to the action block: a description literally
