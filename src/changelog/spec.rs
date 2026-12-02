@@ -24,9 +24,9 @@ pub struct SpecInfo {
     /// `Requires:` values (any qualifier), in order.
     pub requires: Vec<String>,
     /// Whether each `Requires:` value sits inside a `%if` /
-    /// `%ifarch` / `%ifnarch` block, in the same order as
-    /// `requires`: the condition is not evaluated (see
-    /// [`parse_spec`]).
+    /// `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos` block, in the
+    /// same order as `requires`: the condition is not evaluated
+    /// (see [`parse_spec`]).
     pub requires_conditional: Vec<bool>,
     /// `Provides:` values, in order.
     pub provides: Vec<String>,
@@ -49,8 +49,9 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// it carries no tags.
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
-    // The `%if` / `%ifarch` / `%ifnarch` nesting depth at the
-    // current line: a `Requires:` under a condition is recorded as
+    // The `%if` / `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos`
+    // nesting depth at the current line: a `Requires:` under a
+    // condition is recorded as
     // conditional, but the condition itself is NOT evaluated — that
     // would need RPM macro expansion (`%{defined foo}`,
     // `0%{?suse_version}`), and there is no macro engine in this
@@ -194,8 +195,10 @@ impl SpecInfo {
     }
 }
 
-/// A `%if` / `%ifarch` / `%ifnarch` line: it opens a conditional
-/// block. `%else` / `%elif` do not change the depth.
+/// A conditional-opener line: `%if`, `%ifarch`, `%ifnarch`,
+/// `%ifos`, `%ifnos` — the whole set rpm supports. `%else` /
+/// `%elif` / `%elifarch` / `%elifos` are mid-block and do not
+/// change the depth.
 fn is_if_line(trimmed: &str) -> bool {
     trimmed == "%if"
         || trimmed.starts_with("%if ")
@@ -206,6 +209,12 @@ fn is_if_line(trimmed: &str) -> bool {
         || trimmed == "%ifnarch"
         || trimmed.starts_with("%ifnarch ")
         || trimmed.starts_with("%ifnarch\t")
+        || trimmed == "%ifos"
+        || trimmed.starts_with("%ifos ")
+        || trimmed.starts_with("%ifos\t")
+        || trimmed == "%ifnos"
+        || trimmed.starts_with("%ifnos ")
+        || trimmed.starts_with("%ifnos\t")
 }
 
 /// A `%endif` line: it closes a conditional block.
@@ -491,6 +500,38 @@ mod tests {
             ["plain", "guarded, also-guarded", "plain-again"]
         );
         assert_eq!(info.requires_conditional, [false, true, false]);
+    }
+
+    #[test]
+    fn parse_spec_marks_every_if_variant_requires_conditional() {
+        // Every conditional opener rpm supports marks the
+        // `Requires:` under it — `%if`, `%ifarch`, `%ifnarch`,
+        // `%ifos`, `%ifnos` — while `%elif`, `%elifarch`,
+        // `%elifos` and `%else` are mid-block and change nothing:
+        // the dep after one is still guarded, and the dep after
+        // `%endif` is plain again.
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\n%if 0%{?suse_version}\nRequires: if-guarded\n%elif 0%{?sle_version}\nRequires: elif-guarded\n%endif\n%ifarch x86_64\nRequires: arch-guarded\n%elifarch aarch64\nRequires: elifarch-guarded\n%endif\n%ifnarch ppc64\nRequires: narch-guarded\n%endif\n%ifos linux\nRequires: os-guarded\n%elifos darwin\nRequires: elifos-guarded\n%else\nRequires: else-guarded\n%endif\n%ifnos windows\nRequires: nos-guarded\n%endif\nRequires: plain\n",
+        );
+        assert_eq!(
+            info.requires,
+            [
+                "if-guarded",
+                "elif-guarded",
+                "arch-guarded",
+                "elifarch-guarded",
+                "narch-guarded",
+                "os-guarded",
+                "elifos-guarded",
+                "else-guarded",
+                "nos-guarded",
+                "plain",
+            ]
+        );
+        assert_eq!(
+            info.requires_conditional,
+            [true, true, true, true, true, true, true, true, true, false]
+        );
     }
 
     #[test]
