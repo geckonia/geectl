@@ -5,9 +5,7 @@ use super::common::{parse_obsinfo_commit, parse_obsinfo_scmsync};
 use super::element_text;
 use super::elements;
 use super::filter_history;
-use super::maintenance::{
-    devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
-};
+use super::maintenance::{refuse_devel_project_target, refuse_maintained_product_target};
 use super::meta_envelope;
 use super::meta_roles;
 use super::parse_search_matches;
@@ -3025,14 +3023,7 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "upload-file",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(self, project, package, "upload-file", bypass)?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
@@ -3097,14 +3088,7 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "upload-file",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(self, project, package, "upload-file", bypass)?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
@@ -5573,14 +5557,7 @@ impl<'a> ObsClient<'a> {
         // below: off by default, `--force` bypasses it. It runs
         // before the dry-run plan, so the plan refuses a delete
         // the live path would refuse.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "delete-file",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(self, project, package, "delete-file", bypass)?;
         // The dry-run guard: in dry-run the delete is recorded in the
         // plan and nothing is deleted — not even the credentials
         // check runs. Without this, a dry-run caller invoking delete
@@ -5778,14 +5755,7 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard: off by default,
         // `--force` bypasses it. It runs before the dry-run plan,
         // so the plan refuses a restore the live path would refuse.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "undelete-package",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(self, project, package, "undelete-package", bypass)?;
         // The dry-run guard: in dry-run the restore is recorded in
         // the plan and nothing is restored — not even the credentials
         // check runs.

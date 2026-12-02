@@ -1,5 +1,5 @@
 use super::elements;
-use super::maintenance::{devel_write_guard_enabled, refuse_devel_project_target};
+use super::maintenance::refuse_devel_project_target;
 use super::parse_package_meta;
 use super::parse_project_meta;
 use super::parse_status_ok;
@@ -827,14 +827,7 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard: off by default,
         // `--force` bypasses it. It runs before the dry-run plan,
         // so the plan refuses a write the live path would refuse.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "set-package-meta",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
         if !dry_run.allow(&format!("set package meta of {project}/{package}")) {
             return Ok(());
         }
@@ -995,7 +988,6 @@ impl<'a> ObsClient<'a> {
             project,
             package,
             "update-package-meta-from-spec",
-            devel_write_guard_enabled()?,
             bypass,
         )?;
         if !dry_run.allow(&format!(
