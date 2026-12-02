@@ -2855,9 +2855,9 @@ impl<'a> SrFiling<'a> {
             let mut all = true;
             for (source_package, target_project) in incident_actions {
                 any = true;
-                let package_matches = source_package.as_deref().is_some_and(|package| {
-                    payload.source_packages.iter().any(|p| p == package)
-                });
+                let package_matches = source_package
+                    .as_deref()
+                    .is_some_and(|package| payload.source_packages.iter().any(|p| p == package));
                 if target_project != &payload.target_project || !package_matches {
                     all = false;
                 }
@@ -2876,14 +2876,12 @@ impl<'a> SrFiling<'a> {
             } => Some((source_project, source_package, target_project)),
             _ => None,
         }) {
-            Some((source_project, source_package, target_project)) => {
-                match source_package {
-                    Some(source_package) => {
-                        format!("{source_project}/{source_package} to {target_project}")
-                    }
-                    None => format!("{source_project} to {target_project}"),
+            Some((source_project, source_package, target_project)) => match source_package {
+                Some(source_package) => {
+                    format!("{source_project}/{source_package} to {target_project}")
                 }
-            }
+                None => format!("{source_project} to {target_project}"),
+            },
             None => "no maintenance incident action".to_string(),
         };
         Err(GeectlError::new(
@@ -11566,7 +11564,8 @@ Release: 1
     }
 
     #[test]
-    fn file_maintenance_incident_live_does_not_supersede_an_open_incident_with_a_stored_release_project() {
+    fn file_maintenance_incident_live_does_not_supersede_an_open_incident_with_a_stored_release_project(
+    ) {
         // The open incident carries a stored release project and the
         // filing names none: the server resolves the filing-time value
         // from the link, so the stored value may name another release

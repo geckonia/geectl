@@ -75,11 +75,12 @@ use crate::obs::payload::change_devel_remediation;
 use crate::obs::request::{validate_request_id, validate_supersede_ids};
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
-    DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest, ForwardActionResult, ForwardCheckResult,
-    ForwardResult, FreshnessOutcome, MaintenanceIncidentPayload, NoRecordedDevel, ObsClient,
-    Request, RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch,
-    RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState,
-    ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
+    DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest,
+    ForwardActionResult, ForwardCheckResult, ForwardResult, FreshnessOutcome,
+    MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request, RequestAction, RequestComment,
+    RequestHistory, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
+    RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling, SrPayload,
+    FACTORY_PROJECT,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -1425,8 +1426,12 @@ fn file_request(
     let _ = SrPayload::new(
         &file.source_project,
         &file.source_package,
-        file.target_project.as_deref().unwrap_or(&file.source_project),
-        file.target_package.as_deref().unwrap_or(&file.source_package),
+        file.target_project
+            .as_deref()
+            .unwrap_or(&file.source_project),
+        file.target_package
+            .as_deref()
+            .unwrap_or(&file.source_package),
         &file.description,
         &file.changes_entry,
         &cves,
@@ -5408,10 +5413,8 @@ mod tests {
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
         let client = ObsClient::new(&http);
-        let mut file = file_args_for_target(
-            "home:alice:branches:devel:languages:python",
-            "python-foo",
-        );
+        let mut file =
+            file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
         file.target_package = Some("foo".to_string());
         assert_eq!(
             resolve_file_target(&client, &file).unwrap(),
@@ -5454,15 +5457,14 @@ mod tests {
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
         );
         let client = ObsClient::new(&http);
-        let mut file = file_args_for_target(
-            "home:alice:branches:devel:languages:python",
-            "python-foo",
-        );
+        let mut file =
+            file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
         file.target_package = Some("foo".to_string());
         let err = resolve_file_target(&client, &file).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            err.context.contains("no recorded devel project for openSUSE:Factory/foo"),
+            err.context
+                .contains("no recorded devel project for openSUSE:Factory/foo"),
             "context: {}",
             err.context
         );
@@ -5654,8 +5656,7 @@ mod tests {
             id: "1400001".to_string(),
             superseded: vec!["1399001".to_string(), "1399002".to_string()],
         };
-        let value =
-            file_maintenance_incident_json(Some("1400001"), Some(&filed), &incident);
+        let value = file_maintenance_incident_json(Some("1400001"), Some(&filed), &incident);
         assert_eq!(value["id"], json!(1400001));
         assert_eq!(value["superseded"], json!([1399001, 1399002]));
         let value = file_maintenance_incident_json(None, None, &incident);
