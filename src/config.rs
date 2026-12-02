@@ -272,12 +272,9 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
 /// cache settings: env vars (`GEECTL_OBS_URL` /
 /// `GEECTL_GITEA_URL` / `GEECTL_FORMAT`) win over the config file,
 /// which wins over the built-in defaults.
-/// URLs only — never a secret. An env value is validated like a
-/// file value (see [`validate_endpoint_url`]); a bad one is a
-/// `ConfigError` naming the variable. The format value is validated
-/// the same way (see [`validate_format`]). The `[build]`
-/// values are validated the same way: an empty cache dir or a zero
-/// cap is a `ConfigError`.
+/// URLs only — never a secret. Values are revalidated here, not
+/// trusted from the parse path: env values and hand-built configs
+/// alike arrive unvalidated.
 pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError> {
     // One snapshot for the URLs and the format: the resolutions see
     // the same environment.
@@ -288,9 +285,8 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
             return Ok((value, "environment"));
         }
         if let Some(value) = from_file {
-            // Validated like the env value: parse_config validates
-            // too, but effective_config takes any Config, and a value
-            // built without the parse path must not slip through.
+            // Revalidated: a Config built without the parse path
+            // must not slip through.
             let value = validate_endpoint_url(value, "config file")?;
             return Ok((value, "config"));
         }
@@ -302,18 +298,13 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
     let (format, format_source) = match env_url(&env, FORMAT_VAR) {
         Some(value) => (validate_format(&value, FORMAT_VAR)?, "environment"),
         None => match &config.format {
-            // Validated like the env value: parse_config validates
-            // too, but effective_config takes any Config, and a value
-            // built without the parse path must not slip through.
+            // Same revalidation as the URLs above.
             Some(value) => (validate_format(value, "config file")?, "config"),
             None => ("json".to_string(), "default"),
         },
     };
-    // The [build] tunables carry through like the identity: the
-    // parse path validates them too, but effective_config takes any
-    // Config, and a value built without the parse path must not
-    // slip through — an empty dir or a zero cap would reach the
-    // local-build vertical unvalidated.
+    // Same revalidation as the URLs above: an empty dir or a
+    // zero cap would reach the local-build vertical unvalidated.
     let build_cache_dir = match &config.build_cache_dir {
         Some(dir) => {
             let dir = dir.trim();
