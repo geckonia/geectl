@@ -40,7 +40,8 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest.trim())
 }
 
-/// Parse a spec file's text.
+/// Parse a spec file's text, up to `%changelog`: the prose after
+/// it carries no tags.
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
     // The `%if` / `%ifarch` / `%ifnarch` nesting depth at the
@@ -79,7 +80,11 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             || trimmed.starts_with("%changelog ")
             || trimmed.starts_with("%changelog\t")
         {
+            // The changelog prose is not spec: a `Requires:` line
+            // or a `%if` mention in an entry must not leak into
+            // the tag lists, so collection stops here.
             info.has_changelog = true;
+            break;
         }
         if trimmed == "%check" || trimmed.starts_with("%check ") || trimmed.starts_with("%check\t")
         {
@@ -452,6 +457,22 @@ mod tests {
         assert_eq!(info.subpackages, ["foo"]);
         let info = parse_spec("Name: foo\n%package -n foo-doc\nSummary: docs\n");
         assert_eq!(info.subpackages, ["foo-doc"]);
+    }
+
+    #[test]
+    fn parse_spec_stops_collecting_at_the_changelog() {
+        // Changelog prose mentioning spec tags must not leak into
+        // the gate's classification: a `Requires:` line, a `%if`
+        // mention, a `Source:` line and a `%package` line in an
+        // entry are prose, not dependencies or subpackages.
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%changelog\n* Wed May 27 2026 Jane <jane@example.com>\n- Update to 2.0\n  Requires: phantom\n  %if 0%{?suse_version}\n  Source: ghost.tar.gz\n  %package -n foo-ghost\n",
+        );
+        assert!(info.has_changelog);
+        assert_eq!(info.sources, ["foo-2.0.tar.gz"]);
+        assert!(info.requires.is_empty());
+        assert!(info.build_requires.is_empty());
+        assert!(info.subpackages.is_empty());
     }
 
     #[test]
