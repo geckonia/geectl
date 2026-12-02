@@ -260,7 +260,10 @@ reported, and a broken link refuses the forward. The forwarded
 description is `Forwarded request #{id} from {creator}` plus the
 original description, and the `.changes` entry is the original
 description. A maintained hop target files a
-maintenance incident instead of a submit request. The forwarded
+maintenance incident instead of a submit request. The new hard
+dependency check applies to regular Factory filings only: a forward
+that files a maintenance incident does not run it. An incident files
+to the maintenance project, not Factory. The forwarded
 payload is built with `SrPayload::new_forward`. A Factory target is
 permitted from the recorded devel project and package, and the rule
 is verified live on the filing path. `request accept` accepts the
