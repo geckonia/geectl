@@ -4834,7 +4834,9 @@ fn obs_maintainers_with_scope(
 
 /// Merge the OBS maintainers and the git package maintainers
 /// into one sorted, de-duplicated list: a name in both indexes
-/// is one row naming both sources. The OBS scope is `package`
+/// is one row naming both sources. The match is ASCII case-insensitive:
+/// an OBS/Gitea login case divergence is one row, not two, and
+/// the first-seen spelling wins. The OBS scope is `package`
 /// when any OBS entry carrying the name names the package
 /// itself, else `project`. The email is the OBS one — the git
 /// index carries none — and the first non-None OBS email in row
@@ -4845,7 +4847,10 @@ fn union_maintainers(
 ) -> Vec<UnionMaintainer> {
     let mut rows: Vec<UnionMaintainer> = Vec::new();
     for (name, scope, email) in obs {
-        match rows.iter_mut().find(|row| row.name == name) {
+        match rows
+            .iter_mut()
+            .find(|row| row.name.eq_ignore_ascii_case(&name))
+        {
             Some(row) => {
                 if row.obs_scope == Some(ObsMaintainerScope::Project)
                     && scope == ObsMaintainerScope::Package
@@ -4865,7 +4870,10 @@ fn union_maintainers(
         }
     }
     for name in git {
-        match rows.iter_mut().find(|row| row.name == name) {
+        match rows
+            .iter_mut()
+            .find(|row| row.name.eq_ignore_ascii_case(&name))
+        {
             Some(row) => {
                 if !row.sources.contains(&"git") {
                     row.sources.push("git");
@@ -10658,6 +10666,50 @@ mod tests {
             vec![],
         );
         assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].obs_scope, Some(ObsMaintainerScope::Package));
+        assert_eq!(merged[0].email.as_deref(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn union_maintainers_matches_names_case_insensitively() {
+        // An OBS/Gitea login case divergence is one person, not
+        // two rows: the first-seen spelling wins, and the row
+        // carries both sources and the OBS email.
+        let merged = union_maintainers(
+            vec![
+                (
+                    "Alice".to_string(),
+                    ObsMaintainerScope::Package,
+                    Some("alice@example.com".to_string()),
+                ),
+                ("bob".to_string(), ObsMaintainerScope::Project, None),
+            ],
+            vec!["alice".to_string(), "BOB".to_string()],
+        );
+        assert_eq!(merged.len(), 2);
+        let alice = &merged[0];
+        assert_eq!(alice.name, "Alice");
+        assert_eq!(alice.sources, vec!["obs", "git"]);
+        assert_eq!(alice.obs_scope, Some(ObsMaintainerScope::Package));
+        assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+        let bob = &merged[1];
+        assert_eq!(bob.name, "bob");
+        assert_eq!(bob.sources, vec!["obs", "git"]);
+        assert_eq!(bob.obs_scope, Some(ObsMaintainerScope::Project));
+        // The same divergence inside the OBS index alone.
+        let merged = union_maintainers(
+            vec![
+                ("Alice".to_string(), ObsMaintainerScope::Project, None),
+                (
+                    "alice".to_string(),
+                    ObsMaintainerScope::Package,
+                    Some("alice@example.com".to_string()),
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Alice");
         assert_eq!(merged[0].obs_scope, Some(ObsMaintainerScope::Package));
         assert_eq!(merged[0].email.as_deref(), Some("alice@example.com"));
     }
