@@ -620,7 +620,7 @@ fn package_file_list(
         // Parse-then-delete: the file is no longer needed once
         // parsed, so it goes now instead of lingering until the
         // scratch directory is dropped — the peak disk for a side
-        // is one RPM, not every RPM of both sides (#744). A delete
+        // is one RPM, not every RPM of both sides. A delete
         // failure is an internal error: the scratch directory is
         // removed on drop either way, but a file just created in
         // our own scratch refusing deletion means the disk is
@@ -878,7 +878,7 @@ mod tests {
 
     /// A parsed RPM is deleted at once: the side directory holds
     /// no RPM after the call, so the peak disk for a side is one
-    /// RPM, not every RPM of both sides (#744).
+    /// RPM, not every RPM of both sides.
     #[test]
     fn package_file_list_deletes_each_rpm_after_parsing() {
         let rpm = build_rpm_with_flags("foo", &[], &[("/usr/bin/x", 0o100755, 0, "")]);

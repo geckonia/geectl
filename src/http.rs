@@ -23,8 +23,8 @@
 //! download (`get_to_file`): a stalled transfer restarts from
 //! scratch. On an in-memory read a timeout returns at once — the
 //! attempt already consumed the timeout budget, and retrying it
-//! multiplies the documented total into a multi-minute stall
-//! (#747). Client errors (other 4xx), auth failures, and TLS
+//! multiplies the documented total into a multi-minute stall.
+//! Client errors (other 4xx), auth failures, and TLS
 //! failures are returned immediately.
 
 //!
@@ -162,26 +162,19 @@ pub const RETRY_POLICY: RetryPolicy = RetryPolicy {
     backoff_base: Duration::from_secs(1),
 };
 
-/// True when the method may be retried. POST (and PATCH) are never
-/// retried: a retried mutation can create a duplicate. DELETE is not
-/// retried either, even though it is idempotent in the HTTP sense: a
-/// retried delete cannot tell "the first attempt never ran" from "the
-/// first attempt deleted it and the response was lost", so the second
-/// attempt 404s and a successful delete reads as a failure. DELETE is
-/// single-attempt by design (see `UreqClient::delete`).
+/// True when the method may be retried (see the retry policy
+/// in the module docs).
 pub fn is_retryable_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "PUT")
 }
 
 /// True when a body-read failure may retry within [`RETRY_POLICY`]:
-/// a transport failure (a severed transfer) always retries. A
-/// timeout retries only for a download (`retry_timeouts`): the read
-/// already consumed the timeout budget, and retrying it on an
-/// in-memory read multiplies the documented total into a
-/// multi-minute stall (#747). Anything else fails the same way on
-/// every attempt — an over-cap body stays over the cap, a disk
-/// failure stays a disk failure, an already-existing destination
-/// stays existing — so retrying it only repeats the failure.
+/// a transport failure always retries; a timeout retries only for
+/// a download (`retry_timeouts`) — the read already consumed the
+/// timeout budget, and retrying it on an in-memory read multiplies
+/// the documented total into a multi-minute stall. Anything else
+/// fails the same way on every attempt, so retrying it only
+/// repeats the failure.
 fn is_retryable_body_error(e: &GeectlError, retry_timeouts: bool) -> bool {
     match e.kind() {
         ErrorKind::NetworkError => true,
@@ -368,16 +361,10 @@ pub trait HttpClient: Sync {
     /// drops re-issues the GET from byte zero (restart, not resume —
     /// the backends are not required to answer Range requests) after
     /// deleting the partial file. The per-attempt total deadline
-    /// still bounds each attempt, so a download that needs more
-    /// than one deadline of continuous transfer still fails: the
-    /// retry recovers a stalled or severed transfer, at up to four
-    /// attempts' cost — that is the download contract, and it is why
-    /// in-memory reads do not retry timeouts (#747). A read timeout
-    /// surfaces as `Timeout`,
-    /// not `NetworkError`, so a stalled transfer is distinguishable
-    /// from a severed one; other read failures stay `NetworkError`.
-    /// Non-retryable body failures (an over-cap body, a disk write
-    /// failure, an already-existing destination) return at once.
+    /// still bounds each attempt. A read timeout surfaces as
+    /// `Timeout`, not `NetworkError`, so a stalled transfer is
+    /// distinguishable from a severed one; other read failures stay
+    /// `NetworkError`. Non-retryable body failures return at once.
     fn get_to_file(
         &self,
         url: &str,
@@ -737,11 +724,10 @@ impl UreqClient {
     /// silent even though it shares this loop.
     ///
     /// `retry_timeouts` selects whether a timed-out attempt retries:
-    /// a download retries it — a stalled transfer restarts from
-    /// scratch, which is the documented download contract. An
-    /// in-memory read does not: the attempt already consumed the
-    /// timeout budget, and retrying it multiplies the documented
-    /// total into a multi-minute stall (#747).
+    /// a download retries it, an in-memory read does not — the
+    /// attempt already consumed the timeout budget, and retrying
+    /// it multiplies the documented total into a multi-minute
+    /// stall.
     // Seven parameters: the loop is shared by every GET shape, and
     // the timeout-retry flag is a deliberate per-caller policy knob,
     // not a parameter to bundle away.
@@ -811,14 +797,10 @@ impl UreqClient {
                         // returns at once on an in-memory read: the
                         // read already consumed the timeout budget,
                         // and retrying it multiplies the documented
-                        // total into a multi-minute stall (#747). A
+                        // total into a multi-minute stall. A
                         // download retries it instead (see
                         // `retry_timeouts`). Only a transport failure
-                        // retries unconditionally: an over-cap body,
-                        // a disk failure, or a destination that
-                        // already exists fails the same way on every
-                        // attempt, so retrying it would only repeat
-                        // the failure.
+                        // retries unconditionally.
                         match read_body(resp.into_body(), attempt) {
                             Ok(body) => return Ok(body),
                             Err(e) if is_retryable_body_error(&e, retry_timeouts) => {
@@ -945,12 +927,9 @@ impl UreqClient {
                     // A timeout is terminal for an in-memory read:
                     // the attempt already consumed the timeout
                     // budget, and retrying it multiplies the
-                    // documented total into a multi-minute stall
-                    // (#747) — a stalled server surfaces as a
-                    // Timeout at once, like a TLS failure surfaces
-                    // at once. A download retries it instead: a
-                    // stalled transfer restarts from scratch, which
-                    // is the documented download contract.
+                    // documented total into a multi-minute stall.
+                    // A download retries it instead: a stalled
+                    // transfer restarts from scratch.
                     let err = GeectlError::new(
                         ErrorKind::Timeout,
                         format!("request to {} timed out", sanitize_url_for_error(url)),
@@ -3155,7 +3134,7 @@ mod tests {
 
     #[test]
     fn get_with_a_server_that_never_answers_fails_as_a_timeout() {
-        // #747: a server that accepts the connection and then never
+        // A server that accepts the connection and then never
         // sends response headers must fail as a Timeout within the
         // configured bounds, not hang the caller. The read timeout
         // bounds the wait for headers, the way the per-read timeout
@@ -3219,7 +3198,7 @@ mod tests {
 
     #[test]
     fn body_read_timeout_retries_only_for_downloads() {
-        // #747: a timed-out body read retries only for a download —
+        // A timed-out body read retries only for a download —
         // on an in-memory read it returns at once, so a stalled
         // server cannot multiply the documented total into a
         // multi-minute stall. A severed transfer retries either way.
