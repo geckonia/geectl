@@ -2828,11 +2828,8 @@ impl<'a> SrFiling<'a> {
     /// plan records the outcome — or the skip, for a home/branch
     /// source to a non-Factory target and for a non-Factory
     /// dry-run without credentials.
-    /// A scmsync-fed target is refused on the live path only:
-    /// after the dry-run branch, the target project meta is read
-    /// authenticated, and a `<scmsync>` on it refuses the filing,
-    /// naming the target — a dry-run plan still prints "would
-    /// file", like the freshness check below.
+    /// A scmsync-fed target is refused on the live path only (see
+    /// [`check_scmsync_target`]).
     /// In live mode the order is the guarantee: the new
     /// request is filed FIRST, and only then is each open one
     /// superseded pointing at it, so `superseded_by` always names a
@@ -2958,12 +2955,8 @@ impl<'a> SrFiling<'a> {
             }
             return Ok(None);
         }
-        // A scmsync-fed target takes no submit requests: the
-        // target project meta carries `<scmsync>`, so the filing
-        // is refused here, on the live path only -- after the
-        // dry-run branch, so a dry-run plan still prints "would
-        // file" for a filing the live check would refuse, like
-        // the freshness check below.
+        // Live-only, after the dry-run branch: see
+        // [`check_scmsync_target`].
         self.check_scmsync_target(payload)?;
         // A git-backed source must be current before anything
         // files: the OBS side must carry the git head, or the
@@ -3412,17 +3405,26 @@ impl<'a> SrFiling<'a> {
     /// credentials configured the check is off: a live filing
     /// always carries credentials, so the guard always runs live.
     /// A meta
-    /// read that fails — a missing target, a hidden project, a
-    /// transport error — proceeds: the filing POST produces the
+    /// read that fails proceeds: the filing POST produces the
     /// authoritative error, and an unreadable target must never
-    /// block a filing the server would accept.
+    /// block a filing the server would accept. A 404 — a missing
+    /// target, a hidden project — proceeds silently; any other
+    /// failure is logged on the debug channel first, so a
+    /// transport failure is visible instead of swallowed.
     fn check_scmsync_target(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         if !self.obs.has_auth() {
             return Ok(());
         }
         let scmsync = match self.obs.project_meta_authenticated(&payload.target_project) {
             Ok(meta) => meta.scmsync,
-            Err(_) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                self.debug.emit(&format!(
+                    "decision: proceeding without the scmsync guard for {}: the target meta read failed: {err}",
+                    payload.target_project
+                ));
+                return Ok(());
+            }
         };
         match scmsync.as_deref().map(str::trim) {
             Some(url) if !url.is_empty() => Err(GeectlError::new(
@@ -4488,6 +4490,127 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn scmsync_target_failed_meta_read_proceeds_and_logs() {
+        // A meta read that fails for any reason but a 404 proceeds —
+        // the filing POST produces the authoritative error — but the
+        // failure is logged, not swallowed silently.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "devel:tools",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let (debug, lines) = Debug::captured(true, false);
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target(
+                "home:alice:branches:devel:tools",
+                "foo",
+                "devel:tools",
+                "foo",
+            )
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:alice:branches:devel:tools",
+            "foo",
+            "2.0",
+            "devel:tools",
+            "foo",
+            "1.0",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:tools/_meta",
+            ErrorKind::NetworkError,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry).with_debug(debug);
+        assert_eq!(
+            filing.file(&payload).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert!(
+            got.iter()
+                .any(|line| line.contains("proceeding without the scmsync guard for devel:tools")),
+            "the failed read is logged: {got:?}"
+        );
+    }
+
+    #[test]
+    fn scmsync_target_missing_meta_read_proceeds_silently() {
+        // A 404 on the target meta — a missing target, a hidden
+        // project — is the expected no-scmsync case: the filing
+        // proceeds with no debug line for the guard.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "devel:tools",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let (debug, lines) = Debug::captured(true, false);
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target(
+                "home:alice:branches:devel:tools",
+                "foo",
+                "devel:tools",
+                "foo",
+            )
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:alice:branches:devel:tools",
+            "foo",
+            "2.0",
+            "devel:tools",
+            "foo",
+            "1.0",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:tools/_meta",
+            ErrorKind::NotFound,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry).with_debug(debug);
+        assert!(filing.file(&payload).unwrap().is_some());
+        assert_eq!(http.post_calls().len(), 1);
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert!(
+            !got.iter().any(|line| line.contains("scmsync guard")),
+            "a 404 logs nothing for the guard: {got:?}"
+        );
     }
 
     #[test]
@@ -11678,6 +11801,8 @@ Release: 1
         assert_eq!(
             got,
             [
+                "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
+                    .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: filed version 2.0 is not older than 1.0 in devel:languages:python/foo; filing"
@@ -11734,6 +11859,8 @@ Release: 1
         assert_eq!(
             got,
             [
+                "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
+                    .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
                     .to_string(),
                 "decision: filed version 2.0 is not older than 1.0 in devel:languages:python/foo; filing"
