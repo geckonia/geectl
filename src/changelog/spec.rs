@@ -476,6 +476,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_spec_collects_entries_inside_conditionals() {
+        // The check has no conditional evaluation: a Source: or
+        // Patch: inside any %if variant still names a file the
+        // package must carry, so every variant collects.
+        let info = parse_spec(
+            "Name: foo\nVersion: 2.0\n%if 0%{?suse_version} >= 1500\nSource0: new.tar.gz\n%else\nSource0: old.tar.gz\n%endif\n%ifarch x86_64\nPatch0: x86.patch\n%endif\n%ifnarch ppc64\nRequires: ppc-only\n%endif\n",
+        );
+        assert_eq!(info.sources, ["new.tar.gz", "old.tar.gz"]);
+        assert_eq!(info.patches, ["x86.patch"]);
+        assert_eq!(info.requires, ["ppc-only"]);
+    }
+
+    #[test]
     fn numbered_tags_parse() {
         assert_eq!(
             numbered_tag_value("Source12: foo.tar.gz", "Source"),

@@ -1374,6 +1374,30 @@ mod tests {
         );
     }
 
+    /// A Source: inside a conditional still names a file the
+    /// package must carry: the check has no conditional evaluation,
+    /// so the %ifarch-wrapped entry is missing, not skipped.
+    #[test]
+    fn source_files_flags_a_conditional_source_with_no_file() {
+        let spec = "Name: foo\nVersion: 2.0\n%ifarch x86_64\nSource0: foo-2.0.tar.gz\n%endif\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let err = source_files(&client, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(
+            err.context,
+            "Source: entries do not match the committed files of foo in home:alice\nSource: foo-2.0.tar.gz in foo.spec matches no committed file"
+        );
+    }
+
     /// A committed file no entry names fails on its own: the missing
     /// list stays empty.
     #[test]
@@ -1419,6 +1443,7 @@ mod tests {
                     "gcc.spec.in",
                     "_link",
                     "_service",
+                    "_multibuild",
                     ".gitignore",
                 ]),
             )
@@ -1429,7 +1454,7 @@ mod tests {
         let client = source_files_client(&http);
         let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
-        assert_eq!(payload["files"], 12);
+        assert_eq!(payload["files"], 13);
     }
 
     /// The `obs_scm` + buildtime `tar`/`recompress` shape (live:
@@ -1544,6 +1569,7 @@ mod tests {
             "_service",
             "_service:download_files:foo.tar.gz",
             "_constraints",
+            "_multibuild",
             ".gitignore",
             "baselibs.conf",
             "pre_checkin.sh",

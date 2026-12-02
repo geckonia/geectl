@@ -12590,6 +12590,16 @@ mod tests {
             "Fix the th\u{e9}\n"
         );
         assert!(http.get_calls().is_empty());
+        // The `.changes` read goes through `get_bytes`, not `get`:
+        // the URL and the unauthenticated flag pin the routing.
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?expand=1"
+                    .to_string(),
+                false
+            )]
+        );
     }
 
     #[test]
