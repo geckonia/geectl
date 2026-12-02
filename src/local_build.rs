@@ -100,6 +100,15 @@ pub const DEFAULT_IMAGE: &str = "registry.opensuse.org/opensuse/tumbleweed:lates
 /// ever touches digests of this repository, never the machine's
 /// other images.
 const IMAGE_REPOSITORY: &str = "registry.opensuse.org/opensuse/tumbleweed";
+/// Fallback mirror for the container's `repo-oss`: the plain
+/// Tumbleweed image's baked-in repository points at
+/// `download.opensuse.org`, whose MirrorBrain redirect lands on
+/// mirrors that sometimes lack the snapshot's `appdata.xml.gz` —
+/// a 404 there fails every zypper refresh in the container. GWDG
+/// serves the same snapshot with the file present, so an install
+/// that fails on repository metadata retrieval re-points
+/// `repo-oss` at this mirror and retries once.
+const TUMBLEWEED_OSS_FALLBACK_URL: &str = "https://ftp.gwdg.de/pub/opensuse/tumbleweed/repo/oss/";
 /// The default cache cap in GiB (low-water is 80% of it).
 pub const DEFAULT_CACHE_CAP_GIB: u64 = 20;
 /// The low-water mark as a fraction of the cap.
@@ -1626,7 +1635,7 @@ impl<'a> LocalBuild<'a> {
         // the mounts bind-fallback, so the engine mounts inside a
         // rootless container.
         let container = BuildContainer::start(self, &source_dir, &root, req.privileged, deadline)?;
-        container.install_engine(deadline)?;
+        container.install_engine(deadline, &self.debug)?;
         if !req.privileged {
             container.patch_engine(&engine_root, deadline)?;
         }
@@ -4798,6 +4807,103 @@ struct BuildContainer {
 
 static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a zypper stderr reports a repository metadata
+/// retrieval failure: the refresh failed, so no provider of the
+/// requested packages is known. Only this failure retries
+/// against the fallback mirror — a package-not-found or other
+/// install failure reports as-is.
+fn is_repo_metadata_failure(stderr: &str) -> bool {
+    stderr.contains("Failed to retrieve new repository metadata")
+}
+
+/// The argv that re-points the container's `repo-oss` at the
+/// fallback mirror: drop the baked-in entry and add the mirror
+/// under the same alias, with autorefresh on so the retry
+/// install refreshes it like the original.
+fn swap_repo_oss_to_fallback_argv() -> [Vec<String>; 2] {
+    [
+        vec![
+            "zypper".to_string(),
+            "--non-interactive".to_string(),
+            "removerepo".to_string(),
+            "repo-oss".to_string(),
+        ],
+        vec![
+            "zypper".to_string(),
+            "--non-interactive".to_string(),
+            "addrepo".to_string(),
+            "--refresh".to_string(),
+            TUMBLEWEED_OSS_FALLBACK_URL.to_string(),
+            "repo-oss".to_string(),
+        ],
+    ]
+}
+
+/// The service-container form of the re-point argv: the same two
+/// zypper commands under the `setpriv` elevation. The service
+/// container runs as the invoking user, and zypper refuses a
+/// non-root repo change — without the elevation the swap fails,
+/// the retry never happens, and the caller sees the original
+/// install output. The build container runs as root, so its
+/// re-point uses the plain form.
+fn service_swap_repo_oss_to_fallback_argv() -> [Vec<String>; 2] {
+    let mut argv = swap_repo_oss_to_fallback_argv();
+    for cmd in argv.iter_mut() {
+        let mut elevated = service_setpriv_prefix();
+        elevated.append(cmd);
+        *cmd = elevated;
+    }
+    argv
+}
+
+/// The exec seam for a container install: run `argv` in the
+/// container before `deadline`.
+type ContainerExec<'a> =
+    &'a dyn Fn(&[String], std::time::Instant) -> Result<std::process::Output, GeectlError>;
+
+/// Run a zypper install in a container, retrying once against the
+/// fallback mirror when the install fails because the repository
+/// metadata cannot be retrieved. Any other failure — or a failed
+/// re-point command — reports the original install's output, so the
+/// caller's error keeps the failure that actually happened. A
+/// re-point the exec cannot run at all (a transport error)
+/// propagates instead. The caller supplies the re-point argv for
+/// its container: the plain form for the build container, which
+/// runs as root, the elevated form for the service container,
+/// which runs as the invoking user.
+fn install_with_repo_fallback(
+    exec: ContainerExec<'_>,
+    install_argv: &[String],
+    swap_argv: &[Vec<String>],
+    deadline: std::time::Instant,
+    debug: &Debug,
+) -> Result<std::process::Output, GeectlError> {
+    let install = exec(install_argv, deadline)?;
+    if install.status.success() {
+        return Ok(install);
+    }
+    let stderr = String::from_utf8_lossy(&install.stderr);
+    if !is_repo_metadata_failure(&stderr) {
+        return Ok(install);
+    }
+    debug.emit(&format!(
+        "local-build: repository metadata fetch failed; re-pointing repo-oss at {TUMBLEWEED_OSS_FALLBACK_URL} and retrying the install once"
+    ));
+    for argv in swap_argv {
+        let swap = exec(argv, deadline)?;
+        if !swap.status.success() {
+            debug.emit(&format!(
+                "local-build: re-pointing repo-oss at {TUMBLEWEED_OSS_FALLBACK_URL} failed: {} exited {}: {}",
+                argv.join(" "),
+                swap.status.code().unwrap_or(-1),
+                last_lines(&String::from_utf8_lossy(&swap.stderr), 5).join(" ")
+            ));
+            return Ok(install);
+        }
+    }
+    exec(install_argv, deadline)
+}
+
 /// The install exec argv for the build container: the `build`
 /// package plus the perl modules its scripts use, plus `git`. The
 /// modules are the package's own Recommends, named as capabilities:
@@ -4813,8 +4919,8 @@ static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// PATH to check file status — every working-copy checkout
 /// triggers it, so the container carries git. The container runs
 /// as root, so no elevation is needed (unlike the service
-/// container, which runs as the invoking user and elevates only
-/// the install).
+/// container, which runs as the invoking user and elevates the
+/// install and the repo re-point).
 fn build_engine_install_argv() -> Vec<String> {
     vec![
         "zypper".to_string(),
@@ -5044,8 +5150,18 @@ impl BuildContainer {
     /// Install the `build` engine package inside the container.
     /// The image is plain Tumbleweed: the engine arrives with the
     /// container, not with the host.
-    fn install_engine(&self, deadline: std::time::Instant) -> Result<(), GeectlError> {
-        let output = self.exec(&build_engine_install_argv(), deadline)?;
+    fn install_engine(
+        &self,
+        deadline: std::time::Instant,
+        debug: &Debug,
+    ) -> Result<(), GeectlError> {
+        let output = install_with_repo_fallback(
+            &|argv, d| self.exec(argv, d),
+            &build_engine_install_argv(),
+            &swap_repo_oss_to_fallback_argv(),
+            deadline,
+            debug,
+        )?;
         if output.status.success() {
             return Ok(());
         }
@@ -8301,7 +8417,7 @@ impl<'a> LocalBuild<'a> {
         // fresh in-container root, and the engine enters the copy.
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
         let container = BuildContainer::start(self, source_dir, &root, false, deadline)?;
-        container.install_engine(deadline)?;
+        container.install_engine(deadline, &self.debug)?;
         container.patch_engine(&engine_root, deadline)?;
         container.copy_into(&root.join(".mount"), &engine_root.join(".mount"), deadline)?;
         // The synced `.build.packages` is a real directory of RPM
@@ -9405,9 +9521,12 @@ impl<'a> LocalBuild<'a> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let container =
             ServiceContainer::start(self, &source_dir, DEFAULT_IMAGE, remaining.as_secs(), None)?;
-        let install = container.exec(
+        let install = install_with_repo_fallback(
+            &|argv, d| container.exec(argv, d),
             &service_install_argv(&["spec-cleaner".to_string()]),
+            &service_swap_repo_oss_to_fallback_argv(),
             deadline,
+            &self.debug,
         )?;
         if !install.status.success() {
             return Err(GeectlError::new(
@@ -9564,7 +9683,13 @@ impl<'a> LocalBuild<'a> {
         )?;
         let packages = service_packages(selected);
         let install_argv = service_install_argv(&packages);
-        let install = container.exec(&install_argv, deadline)?;
+        let install = install_with_repo_fallback(
+            &|argv, d| container.exec(argv, d),
+            &install_argv,
+            &service_swap_repo_oss_to_fallback_argv(),
+            deadline,
+            &self.debug,
+        )?;
         if !install.status.success() {
             return Err(GeectlError::new(
                 ErrorKind::ServiceFailed,
@@ -9907,7 +10032,7 @@ fn source_tree_diff(before: &[SourceTreeEntry], after: &[SourceTreeEntry]) -> Ve
 
 /// Capabilities the service container keeps: `DAC_OVERRIDE` for
 /// the cpio writes of the package install, `SETGID`/`SETUID` for
-/// the `setpriv` elevation of the install exec. Every other
+/// the `setpriv` elevation of the install and re-point execs. Every other
 /// capability is dropped.
 const SERVICE_CONTAINER_CAPS: &str = "DAC_OVERRIDE,SETGID,SETUID";
 
@@ -9926,7 +10051,7 @@ const SERVICE_CONTAINER_PIDS_LIMIT: &str = "1024";
 /// container runs as the invoking user (`--userns=keep-id` maps
 /// that user into the container, so the bind-mounted source
 /// directory is owned by the container user and service writes
-/// land there). Only the package install elevates, via
+/// land there). Only the package install and the repo-oss re-point elevate, via
 /// `setpriv --reuid=0 --regid=0 --clear-groups` under the
 /// granted capabilities, to the container's root user,
 /// unprivileged on the host. Capabilities are dropped except the
@@ -9953,21 +10078,32 @@ struct ServiceContainer {
 
 static SERVICE_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// The install exec argv for the service container: `zypper`
-/// under a scoped `setpriv` elevation to the container's root
-/// user. The container runs as the invoking user, and `zypper`
-/// refuses a non-root install, so only this exec elevates.
-fn service_install_argv(packages: &[String]) -> Vec<String> {
-    let mut argv = vec![
+/// The `setpriv` elevation to the service container's root user,
+/// shared by the install exec and the repo-oss re-point: the
+/// container runs as the invoking user, and zypper refuses a
+/// non-root install and a non-root repo change alike.
+fn service_setpriv_prefix() -> Vec<String> {
+    vec![
         "setpriv".to_string(),
         "--reuid=0".to_string(),
         "--regid=0".to_string(),
         "--clear-groups".to_string(),
+    ]
+}
+
+/// The install exec argv for the service container: `zypper`
+/// under a scoped `setpriv` elevation to the container's root
+/// user. The container runs as the invoking user, and `zypper`
+/// refuses a non-root install, so this exec elevates (the
+/// repo-oss re-point elevates the same way).
+fn service_install_argv(packages: &[String]) -> Vec<String> {
+    let mut argv = service_setpriv_prefix();
+    argv.extend([
         "zypper".to_string(),
         "--non-interactive".to_string(),
         "install".to_string(),
         "--no-recommends".to_string(),
-    ];
+    ]);
     argv.extend(packages.iter().cloned());
     argv
 }
@@ -12415,7 +12551,16 @@ if [ "$1" = "exec" ]; then
   if [ "$1" = "-w" ]; then shift 2; fi
   shift 1
   if [ "$1" = "tar" ]; then shift 1; {tar_line}; fi
-  if [ "$1" = "zypper" ]; then {install_line}; fi
+  if [ "$1" = "zypper" ]; then
+  if [ "$3" = "install" ] && [ -f "{dir}/fail-install-metadata-once" ] && [ ! -f "{dir}/install-metadata-failed" ]; then
+    echo "Repository 'openSUSE-Tumbleweed-Oss' is invalid." >&2
+    echo "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata." >&2
+    echo " - File './repodata/a00e5cdb-appdata.xml.gz' not found on medium 'http://download.opensuse.org/tumbleweed/repo/oss/'" >&2
+    touch "{dir}/install-metadata-failed"
+    exit 1
+  fi
+  {install_line}
+fi
   if [ "$1" = "rpm" ]; then {version_line}; exit 0; fi
   if [ "$1" = "build" ]; then
     {sleep_line}
@@ -12464,6 +12609,7 @@ exit 0
 "#,
                     call_log = call_log.display(),
                     argv_log = argv_log.display(),
+                    dir = dir.display(),
                     digest_line = digest_line,
                     with_image = opts.with_image,
                     podman_rootless = opts.podman_rootless,
@@ -18004,6 +18150,65 @@ exit 0
         }
 
         #[test]
+        fn engine_install_retries_once_on_the_fallback_mirror_after_a_metadata_failure() {
+            // The container's repo-oss fails to retrieve its
+            // metadata (the live Tumbleweed 404 on appdata.xml.gz):
+            // the install re-points repo-oss at the fallback mirror
+            // and retries once, and the build succeeds.
+            let dir = TempDir::new();
+            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
+            let (podman, call_log, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            let calls = fs::read_to_string(&call_log).unwrap();
+            let zypper: Vec<&str> = calls
+                .lines()
+                .filter(|line| line.contains(" zypper --non-interactive "))
+                .collect();
+            assert_eq!(zypper.len(), 4, "calls:\n{calls}");
+            assert!(zypper[0].contains(" install build "));
+            assert!(zypper[1].contains(" removerepo repo-oss"));
+            // The build container runs as root, so its re-point
+            // carries no elevation — unlike the service container.
+            assert!(!zypper[1].contains("setpriv"), "calls:\n{calls}");
+            assert!(!zypper[2].contains("setpriv"), "calls:\n{calls}");
+            assert!(zypper[2].contains(&format!(
+                " addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+            )));
+            assert!(zypper[3].contains(" install build "));
+        }
+
+        #[test]
+        fn engine_install_failure_without_a_metadata_error_does_not_swap_the_mirror() {
+            // A plain install failure (no metadata error) reports
+            // as-is: no re-point, no retry.
+            let dir = TempDir::new();
+            let (podman, call_log, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    install_fails: true,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
+            assert!(err.to_string().contains("cannot install the build engine"));
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(!calls.contains("removerepo"), "calls:\n{calls}");
+            assert!(!calls.contains("addrepo"), "calls:\n{calls}");
+        }
+
+        #[test]
         fn engine_install_argv_carries_git_for_git_checkouts() {
             // The engine's copy_sources takes the git branch
             // whenever the source directory (or a parent) holds
@@ -18013,6 +18218,53 @@ exit 0
             let argv = build_engine_install_argv();
             assert!(argv.iter().any(|s| s == "git"));
             assert!(argv.iter().any(|s| s == "build"));
+        }
+
+        #[test]
+        fn repo_metadata_failure_is_the_zypper_refresh_error_only() {
+            // The live failure text: the refresh fails, so no
+            // provider is known. A package-not-found failure is
+            // not a metadata failure and must not trigger the
+            // fallback.
+            assert!(is_repo_metadata_failure(
+                "Repository 'openSUSE-Tumbleweed-Oss' is invalid.\n[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata.\nHistory:\n - File './repodata/a00e5cdb-appdata.xml.gz' not found on medium 'http://download.opensuse.org/tumbleweed/repo/oss/'"
+            ));
+            assert!(!is_repo_metadata_failure("No provider of 'build' found."));
+            assert!(!is_repo_metadata_failure(""));
+        }
+
+        #[test]
+        fn repo_oss_fallback_swap_repoints_the_same_alias() {
+            let argv = swap_repo_oss_to_fallback_argv();
+            assert_eq!(
+                argv[0].iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["zypper", "--non-interactive", "removerepo", "repo-oss"]
+            );
+            assert_eq!(
+                argv[1].iter().map(String::as_str).collect::<Vec<_>>(),
+                vec![
+                    "zypper",
+                    "--non-interactive",
+                    "addrepo",
+                    "--refresh",
+                    TUMBLEWEED_OSS_FALLBACK_URL,
+                    "repo-oss"
+                ]
+            );
+        }
+
+        #[test]
+        fn service_swap_repo_oss_to_fallback_argv_elevates_both_commands() {
+            // The service container runs as the invoking user: both
+            // re-point commands carry the setpriv elevation, and the
+            // rest matches the plain form command for command.
+            let plain = swap_repo_oss_to_fallback_argv();
+            let elevated = service_swap_repo_oss_to_fallback_argv();
+            let prefix = service_setpriv_prefix();
+            for (plain_cmd, elevated_cmd) in plain.iter().zip(elevated.iter()) {
+                assert_eq!(&elevated_cmd[..prefix.len()], &prefix[..]);
+                assert_eq!(&elevated_cmd[prefix.len()..], &plain_cmd[..]);
+            }
         }
 
         #[test]
@@ -23146,10 +23398,25 @@ if [ "$1" = "exec" ]; then
   shift 1
   if [ "$1" = "-w" ]; then shift 2; fi
   shift 1
-  # The install exec elevates via setpriv: skip the prefix to
-  # reach the installed command.
-  if [ "$1" = "setpriv" ]; then shift 4; fi
-  if [ "$1" = "zypper" ]; then if [ -f "{DIR}/fail-spec-cleaner-install" ]; then echo "cannot install spec-cleaner" >&2; exit 1; fi; exit 0; fi
+  # The install and re-point execs elevate via setpriv: skip the
+  # prefix to reach the installed command.
+  elevated=0
+  if [ "$1" = "setpriv" ]; then shift 4; elevated=1; fi
+  if [ "$1" = "zypper" ]; then
+    # Repo modification needs root: a plain (non-elevated) zypper
+    # removerepo/addrepo fails in the service container, which runs
+    # as the invoking user. A `fail-repo-swap` marker fails the swap
+    # even elevated, to pin the failed re-point path.
+    case "$3" in
+      removerepo|addrepo)
+        if [ "$elevated" = "0" ]; then echo "zypper: root privileges are required to modify system repositories" >&2; exit 1; fi
+        if [ -f "{DIR}/fail-repo-swap" ]; then echo "zypper: cannot modify repository 'repo-oss'" >&2; exit 1; fi
+        ;;
+    esac
+    if [ "$3" = "install" ] && [ -f "{DIR}/fail-install-metadata-once" ] && [ ! -f "{DIR}/install-metadata-failed" ]; then echo "Repository 'openSUSE-Tumbleweed-Oss' is invalid." >&2; echo "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata." >&2; touch "{DIR}/install-metadata-failed"; exit 1; fi
+    if [ -f "{DIR}/fail-spec-cleaner-install" ]; then echo "cannot install spec-cleaner" >&2; exit 1; fi
+    exit 0
+  fi
   if [ "$1" = "bash" ]; then cd "{SRC}" && bash ./pre_checkin.sh; exit $?; fi
   if [ "$1" = "spec-cleaner" ]; then
     if [ -f "{DIR}/fail-spec-cleaner-binary" ]; then echo "spec-cleaner failed" >&2; exit 3; fi
@@ -23601,6 +23868,113 @@ exit 0
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains("setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends obs-service-alpha obs-service-beta"));
             assert!(calls.contains("run -d --rm --name geectl-service-"));
+        }
+
+        #[test]
+        fn service_run_retries_the_install_on_the_fallback_mirror_after_a_metadata_failure() {
+            // The service install hits the same repo-oss metadata
+            // failure as the engine install: the container
+            // re-points repo-oss at the fallback mirror, retries
+            // once, and the run succeeds.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            assert_eq!(record.ran[0].name, "alpha");
+            let calls = fs::read_to_string(&call_log).unwrap();
+            let install = calls
+                .find("zypper --non-interactive install --no-recommends obs-service-alpha")
+                .expect("install ran");
+            let removerepo = calls
+                .find("zypper --non-interactive removerepo repo-oss")
+                .expect("swap ran");
+            let addrepo = calls
+                .find(&format!(
+                    "zypper --non-interactive addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+                ))
+                .expect("addrepo ran");
+            assert!(install < removerepo && removerepo < addrepo);
+            assert_eq!(
+                calls
+                    .matches("zypper --non-interactive install --no-recommends obs-service-alpha")
+                    .count(),
+                2
+            );
+            // The re-point runs in the service container as the
+            // invoking user, so it elevates like the install: a
+            // plain zypper removerepo/addrepo fails there (the
+            // stub models the non-root constraint), and without
+            // the elevation this test fails.
+            assert!(calls.contains(
+                "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive removerepo repo-oss"
+            ));
+            assert!(calls.contains(&format!(
+                "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+            )));
+        }
+
+        #[test]
+        fn service_run_reports_the_original_install_output_when_the_repo_swap_fails() {
+            // The service install hits the repo-oss metadata
+            // failure, but the re-point itself fails: the run
+            // reports the original install's output (the metadata
+            // failure), never retries the install, and the debug
+            // channel names the failed re-point.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
+            fs::write(dir.path().join("fail-repo-swap"), "").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServiceFailed);
+            assert!(
+                err.to_string()
+                    .contains("Failed to retrieve new repository metadata"),
+                "error: {err}"
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert_eq!(
+                calls
+                    .matches("zypper --non-interactive install --no-recommends obs-service-alpha")
+                    .count(),
+                1,
+                "calls:\n{calls}"
+            );
+            assert!(calls.contains("removerepo repo-oss"), "calls:\n{calls}");
+            assert!(!calls.contains("addrepo"), "calls:\n{calls}");
+            let lines = lines.lock().expect("debug lines readable");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("local-build: re-pointing repo-oss at")
+                        && line.contains("removerepo")
+                        && line.contains("exited 1")),
+                "debug misses the failed re-point:\n{}",
+                lines.join("\n")
+            );
         }
 
         #[test]
@@ -25229,6 +25603,37 @@ exit 0
                 err.context.contains("cannot install spec-cleaner"),
                 "got: {}",
                 err.context
+            );
+        }
+
+        #[test]
+        fn spec_cleaner_install_retries_on_the_fallback_mirror_after_a_metadata_failure() {
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.spec"), "Name: foo\n").unwrap();
+            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let result = vertical
+                .spec_cleaner(&src, Path::new("foo.spec"), &[], 3600, false)
+                .unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert!(fs::read_to_string(src.join("foo.spec"))
+                .unwrap()
+                .contains("# spec-cleaner ran"));
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(
+                calls.contains("zypper --non-interactive removerepo repo-oss"),
+                "calls:\n{calls}"
+            );
+            assert!(
+                calls.contains(&format!(
+                    "zypper --non-interactive addrepo --refresh {TUMBLEWEED_OSS_FALLBACK_URL} repo-oss"
+                )),
+                "calls:\n{calls}"
             );
         }
 
