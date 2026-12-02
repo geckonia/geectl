@@ -3465,8 +3465,10 @@ impl<'a> SrFiling<'a> {
     /// submission it blocks, so unwrapped it would surface
     /// without the "refusing to submit …" prefix every other
     /// guard error carries. Any other failure — a transport
-    /// error, an invalid name — passes through unwrapped: a
-    /// failed read is not a refusal decision.
+    /// error — passes through unwrapped: a failed read is not a
+    /// refusal decision. (An invalid name is `InvalidInput`, so
+    /// it would wrap too; unreachable in practice, since
+    /// `SrPayload::new` validates all four names.)
     fn wrap_version_read_error(err: GeectlError, source: &str, target: &str) -> GeectlError {
         if err.kind() == ErrorKind::InvalidInput {
             let context = err.context.clone();
