@@ -3921,7 +3921,7 @@ impl<'a> ObsClient<'a> {
         // An explicit override is authoritative: it is used as
         // given, and the payload validation rejects it when it is
         // empty. Otherwise the original description, falling back
-        // to the single-line forward prefix when that is empty too.
+        // to geectl's own forwarding line when that is empty too.
         let changes_entry = match changes_entry {
             Some(entry) => entry.to_string(),
             None if !request.description.trim().is_empty() => request.description.clone(),
