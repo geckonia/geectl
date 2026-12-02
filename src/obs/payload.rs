@@ -2267,14 +2267,43 @@ enum TargetDevelCheck {
 /// Expand `%{name}` / `%name` in a name from the spec's `Name:`.
 /// The same rule serves dep names and `%package -n` subpackage
 /// names, so a subpackage the spec names one way is recognised
-/// when a `Requires:` names it the other way.
+/// when a `Requires:` names it the other way. A bare `%name`
+/// expands only when it stands alone — at the end of the string
+/// or followed by a character that cannot continue a macro name.
+/// A longer macro (`%namedir`, `%name2-doc`, `%name_suffix`) is
+/// a different macro, not this spec's name, and stays unexpanded
+/// so the dep is rejected as unresolvable rather than checked
+/// under a wrong name.
 fn expand_spec_name(name: &str, spec_name: Option<&str>) -> String {
-    match spec_name {
-        Some(spec_name) if !spec_name.is_empty() => name
-            .replace("%{name}", spec_name)
-            .replace("%name", spec_name),
-        _ => name.to_string(),
+    let Some(spec_name) = spec_name.filter(|name| !name.is_empty()) else {
+        return name.to_string();
+    };
+    let mut expanded = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('%') {
+        expanded.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("%{name}") {
+            expanded.push_str(spec_name);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("%name") {
+            let boundary = after
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            if boundary {
+                expanded.push_str(spec_name);
+            } else {
+                expanded.push_str("%name");
+            }
+            rest = after;
+        } else {
+            expanded.push('%');
+            rest = &rest[1..];
+        }
     }
+    expanded.push_str(rest);
+    expanded
 }
 
 /// Pin a spec's own name-macros: expand `%{name}` / `%name`
@@ -8860,6 +8889,27 @@ mod tests {
         );
         // No spec name: the macro does not resolve.
         assert_eq!(dep_package_name("%{name}-lang", None), None);
+    }
+
+    #[test]
+    fn dep_package_name_expands_only_standalone_name_macro() {
+        // A bare `%name` at the end or before a separator expands.
+        assert_eq!(
+            dep_package_name("%name", Some("foo")).as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            dep_package_name("%name-doc", Some("foo")).as_deref(),
+            Some("foo-doc")
+        );
+        // A longer macro is a different macro, not this spec's name:
+        // it stays unexpanded, so the dep names no package.
+        assert_eq!(dep_package_name("%namedir", Some("foo")), None);
+        assert_eq!(dep_package_name("%name2-doc", Some("foo")), None);
+        assert_eq!(dep_package_name("%name_suffix", Some("foo")), None);
+        // `%%name` is unchanged: the escaped percent survives and the
+        // name still carries a `%`, so it names no package.
+        assert_eq!(dep_package_name("%%name", Some("foo")), None);
     }
 
     #[test]
