@@ -1108,6 +1108,7 @@ pub fn commit(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    force: bool,
 ) -> Result<(Value, String), GeectlError> {
     // Refused before anything is resolved: an empty message
     // aborts the git commit and sends an empty comment on the
@@ -1142,6 +1143,7 @@ pub fn commit(
         !no_meta_sync,
         auth.as_ref(),
         &dry_run,
+        force,
     )?;
     Ok(commit_result(
         &wc,
@@ -2119,6 +2121,7 @@ mod tests {
             &Debug::disabled(),
             false,
             None,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -2131,6 +2134,7 @@ mod tests {
             &Debug::disabled(),
             false,
             None,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);

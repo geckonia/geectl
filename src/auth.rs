@@ -1747,7 +1747,7 @@ fn load_dotenv_uncached() -> Result<Option<HashMap<String, String>>, GeectlError
 /// wins, and the `.env` file fills only the names the environment
 /// leaves unset. Pure, for tests: the process environment is not
 /// touched here.
-fn merge_snapshot(
+pub(crate) fn merge_snapshot(
     names: &[&str],
     real: &HashMap<String, String>,
     dotenv: &HashMap<String, String>,

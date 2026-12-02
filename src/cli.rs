@@ -259,6 +259,12 @@ pub enum Command {
         /// hand-curated meta alone.
         #[arg(long)]
         no_meta_sync: bool,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): write into the
+        /// package's devel project directly. Without it, an
+        /// opted-in guard refuses the commit.
+        #[arg(long)]
+        force: bool,
     },
     /// Pull a linked package to the link target's latest revision.
     Pull,
@@ -358,6 +364,20 @@ mod tests {
                 noservice: true,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn commit_accepts_force() {
+        let cli = Cli::parse_from(["geectl", "commit", "--message", "x"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit { force: false, .. })
+        ));
+        let cli = Cli::parse_from(["geectl", "commit", "--message", "x", "--force"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit { force: true, .. })
         ));
     }
 }

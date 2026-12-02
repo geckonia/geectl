@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-commit \- Commit the staged changes
 .SH SYNOPSIS
-\fBgeectl commit\fR [\fB\-\-no\-service\fR] [\fB\-\-no\-local\-services\fR] [\fB\-\-no\-server\-services\fR] [\fB\-\-no\-meta\-sync\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-m\fR|\fB\-\-message\fR> 
+\fBgeectl commit\fR [\fB\-\-no\-service\fR] [\fB\-\-no\-local\-services\fR] [\fB\-\-no\-server\-services\fR] [\fB\-\-no\-meta\-sync\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-m\fR|\fB\-\-message\fR> 
 .SH DESCRIPTION
 Commit the staged changes
 .SH OPTIONS
@@ -23,6 +23,9 @@ Skip the server\-side services for the commit only (`noservice=1` on the commit)
 .TP
 \fB\-\-no\-meta\-sync\fR
 Skip the package\-meta sync after the commit lands (Summary to title, Url to URL, %description to description). On by default: pass this to leave a hand\-curated meta alone
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): write into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the commit
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

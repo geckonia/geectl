@@ -1,4 +1,5 @@
 use super::elements;
+use super::maintenance::{devel_write_guard_enabled, refuse_devel_project_target};
 use super::parse_package_meta;
 use super::parse_project_meta;
 use super::parse_status_ok;
@@ -792,12 +793,17 @@ impl<'a> ObsClient<'a> {
     /// maintains it. The devel package attribute is omitted when the
     /// devel package keeps this package's name, like
     /// `set_devel_project`.
+    ///
+    /// `force` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses a meta write into the package's devel project.
     pub fn set_package_meta(
         &self,
         project: &str,
         package: &str,
         meta: &PackageMeta,
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -817,6 +823,17 @@ impl<'a> ObsClient<'a> {
             ));
         }
         validate_roles(&meta.persons, &meta.groups)?;
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a write the live path would refuse.
+        refuse_devel_project_target(
+            self,
+            project,
+            package,
+            "set-package-meta",
+            devel_write_guard_enabled()?,
+            force,
+        )?;
         if !dry_run.allow(&format!("set package meta of {project}/{package}")) {
             return Ok(());
         }
@@ -941,12 +958,17 @@ impl<'a> ObsClient<'a> {
     /// An agent updates package meta from the spec after editing the
     /// spec, so the meta shown on the server matches the package
     /// without hand-editing XML.
+    ///
+    /// `force` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses a meta update into the package's devel project.
     pub fn update_package_meta_from_spec(
         &self,
         project: &str,
         package: &str,
         spec: Option<&str>,
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -964,6 +986,17 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a write the live path would refuse.
+        refuse_devel_project_target(
+            self,
+            project,
+            package,
+            "update-package-meta-from-spec",
+            devel_write_guard_enabled()?,
+            force,
+        )?;
         if !dry_run.allow(&format!(
             "update package meta of {project}/{package} from spec"
         )) {
@@ -1296,7 +1329,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
     use crate::obs::{BuildFlag, DownloadMaster, ReleaseTarget, RepositoryDownload};
 
     const PROJECT_META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build></project>";
@@ -2501,7 +2534,13 @@ mod tests {
         meta.url = None;
         meta.devel = Some(("devel:languages:python".to_string(), "bar".to_string()));
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2540,7 +2579,13 @@ mod tests {
             },
         ];
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2569,7 +2614,13 @@ mod tests {
         let client = project_client(&http);
         let meta = parse_package_meta(PACKAGE_META).unwrap();
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2600,7 +2651,13 @@ mod tests {
             arch: None,
         }];
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2629,7 +2686,13 @@ mod tests {
         let client = project_client(&http);
         let meta = parse_package_meta(&with_build).unwrap();
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         assert!(http.put_calls().is_empty());
     }
@@ -2649,7 +2712,13 @@ mod tests {
         let mut meta = parse_package_meta(PACKAGE_META).unwrap();
         meta.devel = Some(("devel:other".to_string(), "foo".to_string()));
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2672,7 +2741,13 @@ mod tests {
         let mut meta = parse_package_meta(PACKAGE_META).unwrap();
         meta.devel = Some(("devel:other".to_string(), "foo".to_string()));
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2686,7 +2761,13 @@ mod tests {
         );
         let client = project_client(&http);
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         assert!(http.put_calls().is_empty());
     }
@@ -2700,7 +2781,13 @@ mod tests {
         let client = project_client(&http);
         let meta = parse_package_meta(PACKAGE_META).unwrap();
         assert!(client
-            .set_package_meta("home:scarabeus_iv", "foo", &meta, &DryRun::new(false))
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         assert!(http.put_calls().is_empty());
     }
@@ -2774,7 +2861,13 @@ mod tests {
         let http = update_stubs(FakeHttp::new(), SPEC);
         let client = update_client(&http);
         assert!(client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &DryRun::new(false))
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -2811,7 +2904,8 @@ mod tests {
                 "home:scarabeus_iv",
                 "foo",
                 Some("other.spec"),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                false
             )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
@@ -2825,7 +2919,13 @@ mod tests {
         let http = update_stubs(FakeHttp::new(), spec);
         let client = update_client(&http);
         assert!(client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &DryRun::new(false))
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &DryRun::new(false),
+                false
+            )
             .is_ok());
         assert!(http.put_calls().is_empty());
     }
@@ -2838,7 +2938,13 @@ mod tests {
         );
         let client = update_client(&http);
         let err = client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &DryRun::new(false))
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &DryRun::new(false),
+                false,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -2848,7 +2954,13 @@ mod tests {
         );
         let client = update_client(&http);
         let err = client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &DryRun::new(false))
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &DryRun::new(false),
+                false,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -2860,7 +2972,7 @@ mod tests {
         let client = update_client(&http);
         let dry = DryRun::new(true);
         assert!(client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &dry)
+            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &dry, false)
             .is_ok());
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
@@ -2879,10 +2991,105 @@ mod tests {
         use crate::auth::Credentials;
         let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let err = client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &DryRun::new(false))
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &DryRun::new(false),
+                false,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(http.get_calls().is_empty());
+    }
+
+    /// Helper run only as a subprocess by `update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper(
+    ) {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+        );
+        let client = update_client(&http);
+        let err = client
+            .update_package_meta_from_spec("devel:tools", "foo", None, &DryRun::new(false), false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        // The guard's Factory lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on() {
+        run_test_in_subprocess(
+            "obs::meta::tests::update_package_meta_from_spec_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `update_package_meta_from_spec_force_bypasses_the_devel_project_guard`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn update_package_meta_from_spec_force_bypasses_the_devel_project_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/foo",
+                DIRECTORY_ONE_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/foo/foo.spec",
+                SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<package name=\"foo\" project=\"devel:tools\"><title>Old title</title><description>Old description</description><url>https://example.com/old</url></package>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = update_client(&http);
+        assert!(client
+            .update_package_meta_from_spec("devel:tools", "foo", None, &DryRun::new(false), true)
+            .is_ok());
+        assert_eq!(http.put_calls().len(), 1);
+    }
+    #[test]
+    fn update_package_meta_from_spec_force_bypasses_the_devel_project_guard() {
+        run_test_in_subprocess(
+            "obs::meta::tests::update_package_meta_from_spec_force_bypasses_the_devel_project_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
     }
 
     #[test]

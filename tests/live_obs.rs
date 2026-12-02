@@ -484,7 +484,7 @@ fn file_live_request_with_file(
     let (source_project, target_project, package) = setup_branch(client);
     let dry = DryRun::new(false);
     client
-        .upload_file(&source_project, &package, filename, content, &dry)
+        .upload_file(&source_project, &package, filename, content, &dry, false)
         .expect("upload a file into the source branch on the live instance");
     let filing = SrFiling::new(client, &dry);
     let payload = live_payload(&source_project, &package, &target_project, version);
@@ -807,6 +807,7 @@ fn live_without_cleanup_from_branch_project_files_explicit_update() {
             &format!("{package}.spec"),
             "Name: geectl-live-pkg\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload the v1 spec to the live instance");
     // Branch the package: the server creates the branch in the
@@ -832,6 +833,7 @@ fn live_without_cleanup_from_branch_project_files_explicit_update() {
             &format!("{package}.spec"),
             "Name: geectl-live-pkg\nVersion: 2.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload the v2 spec to the branch on the live instance");
     let dry = DryRun::new(false);
@@ -1182,6 +1184,7 @@ fn live_upload_file_reads_back_on_server() {
             "geectl-live-pkg.spec",
             content,
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file to the live instance");
     assert_eq!(
@@ -1216,6 +1219,7 @@ fn add_package(client: &ObsClient<'_>, project: &str, package: &str, content: &s
             &format!("{package}.spec"),
             content,
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file to the live instance")
 }
@@ -1405,6 +1409,7 @@ fn live_cat_reads_back_uploaded_file() {
             "geectl-live-pkg.spec",
             v1,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the first spec on the live instance");
     authed
@@ -1414,6 +1419,7 @@ fn live_cat_reads_back_uploaded_file() {
             "geectl-live-pkg.spec",
             v2,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the second spec on the live instance");
     let public = live_client(&base);
@@ -1489,6 +1495,7 @@ fn live_download_reads_back_uploaded_file() {
             "geectl-live.bin",
             v1,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the first binary on the live instance");
     authed
@@ -1498,6 +1505,7 @@ fn live_download_reads_back_uploaded_file() {
             "geectl-live.bin",
             v2,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the second binary on the live instance");
     let public = live_client(&base);
@@ -1540,6 +1548,7 @@ fn live_list_files_and_packages_read_back() {
             "a.spec",
             "Name: a\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a.spec on the live instance");
     authed
@@ -1549,6 +1558,7 @@ fn live_list_files_and_packages_read_back() {
             "b.spec",
             "Name: b\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload b.spec on the live instance");
     let public = live_client(&base);
@@ -1592,6 +1602,7 @@ fn live_list_files_at_revision() {
             "a.spec",
             "Name: a\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a.spec on the live instance");
     authed
@@ -1601,6 +1612,7 @@ fn live_list_files_at_revision() {
             "b.spec",
             "Name: b\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload b.spec on the live instance");
     let public = live_client(&base);
@@ -1671,6 +1683,7 @@ fn live_list_files_include_deleted_reads_a_deleted_package() {
             "a.spec",
             "Name: a\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a.spec on the live instance");
     let public = live_client(&base);
@@ -1747,6 +1760,7 @@ fn live_package_log_newest_first_and_range() {
             "geectl-live-pkg.spec",
             "Name: geectl-live-pkg\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload the first spec on the live instance");
     authed
@@ -1756,6 +1770,7 @@ fn live_package_log_newest_first_and_range() {
             "geectl-live-pkg.spec",
             "Name: geectl-live-pkg\nVersion: 1.1\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload the second spec on the live instance");
     let log = wait_until_log(&authed, &source_project, &package, 2);
@@ -1813,6 +1828,7 @@ fn live_revision_patch_diffs_revisions() {
             "geectl-live-pkg.spec",
             "Name: geectl-live-pkg\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload the first spec on the live instance");
     authed
@@ -1822,6 +1838,7 @@ fn live_revision_patch_diffs_revisions() {
             "geectl-live-pkg.spec",
             "Name: geectl-live-pkg\nVersion: 1.1\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload the second spec on the live instance");
     let public = live_client(&base);
@@ -2016,6 +2033,7 @@ fn live_link_target_reads_linkinfo() {
             "_link",
             &format!("<link project=\"{source_project}\" package=\"{target_package}\"/>"),
             &DryRun::new(false),
+            false,
         )
         .expect("upload the _link file on the live instance");
     let public = live_client(&base);
@@ -2156,6 +2174,7 @@ fn live_diff_packages_diffs_two_packages() {
                 "pkg.spec",
                 &format!("Name: pkg\nVersion: {version}\n"),
                 &DryRun::new(false),
+                false,
             )
             .expect("upload a spec file on the live instance");
     }
@@ -2166,6 +2185,7 @@ fn live_diff_packages_diffs_two_packages() {
             "extra.txt",
             "extra\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload an added file on the live instance");
     let public = live_client(&base);
@@ -2962,6 +2982,7 @@ fn setup_copy_source(client: &ObsClient<'_>) -> (String, String, String, String)
             &filename,
             content,
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file into the source package");
     (source_project, package, filename, content.to_string())
@@ -3541,6 +3562,7 @@ fn live_repair_link_repairs_broken_link() {
             "bad.patch",
             "this is not a patch\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a bad patch file into the linked package");
     put_link(
@@ -3834,7 +3856,7 @@ fn live_detach_branch() {
     let client = live_client_authed(&base);
     let (_, target_project, package) = setup_link(&client);
     let rev = client
-        .detach_branch(&target_project, &package, &DryRun::new(false))
+        .detach_branch(&target_project, &package, &DryRun::new(false), false)
         .expect("detach the branch on the live instance");
     assert!(rev.is_some(), "detaching commits a new revision");
     let directory = read_directory(&base, &target_project, &package);
@@ -3869,7 +3891,7 @@ fn live_detach_branch_drops_link_when_target_removed() {
     // Dropping the link reports no revision: the API's file delete
     // answers status-ok, not a revision document.
     client
-        .detach_branch(&target_project, &package, &DryRun::new(false))
+        .detach_branch(&target_project, &package, &DryRun::new(false), false)
         .expect("detach the branch with a removed target on the live instance");
     let directory = read_directory(&base, &target_project, &package);
     assert!(
@@ -3998,7 +4020,7 @@ fn live_undelete_package() {
         )
         .expect("delete the package on the live instance");
     client
-        .undelete_package(&source_project, &package, &DryRun::new(false))
+        .undelete_package(&source_project, &package, &DryRun::new(false), false)
         .expect("restore the deleted package on the live instance");
     let meta = read_meta(&base, &source_project, &package);
     assert!(
@@ -4380,6 +4402,7 @@ fn live_scmsync_obsinfo_public_shape_and_malformed() {
             "_scmsync.obsinfo",
             &body,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the obsinfo on the live instance");
     // The public route returns the file's bytes, credential-free.
@@ -4404,6 +4427,7 @@ fn live_scmsync_obsinfo_public_shape_and_malformed() {
             "_scmsync.obsinfo",
             &format!("mtime: 1774534342\nurl: {repo}\n"),
             &DryRun::new(false),
+            false,
         )
         .expect("overwrite the obsinfo with a malformed one on the live instance");
     let err = authed
@@ -5015,6 +5039,7 @@ fn live_branch_new_package_copies_devel_sources() {
             "devel-marker.txt",
             "devel source\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a marker file to the devel package");
     client
@@ -5872,6 +5897,7 @@ fn live_maintenance_incident_without_release_project_resolves_via_link_on_server
             "_link",
             &format!("<link project=\"{release_project}\" package=\"{package}\"/>"),
             &DryRun::new(false),
+            false,
         )
         .expect("upload a _link file to the live instance");
     // A pure link diffs empty against the release package, so the
@@ -5884,6 +5910,7 @@ fn live_maintenance_incident_without_release_project_resolves_via_link_on_server
             "geectl-live-pkg.spec",
             "Name: geectl-live-pkg\nVersion: 2.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a bumped spec file to the live instance");
     let target_project = create_kind_project(&client, &base, "maintenance");
@@ -6176,6 +6203,7 @@ fn upload_spec(client: &ObsClient<'_>, project: &str, package: &str) {
             "geectl-live-pkg.spec",
             "Name: geectl-live-pkg\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file to the live instance");
 }
@@ -6396,6 +6424,7 @@ fn live_buildinfo_reports_the_unresolvable_dependency() {
             &format!("{package}.spec"),
             &spec,
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file to the live instance");
     // The repository builds against an empty repository: its
@@ -6844,6 +6873,7 @@ fn live_list_services_round_trips_stored_file() {
             "_service",
             LIVE_SERVICE_MIXED,
             &DryRun::new(false),
+            false,
         )
         .expect("upload _service on the live instance");
     let public = live_client(&base);
@@ -6887,6 +6917,7 @@ fn live_list_services_osc_fixture_parses() {
             "_service",
             LIVE_SERVICE_INVALID_OSC,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the osc fixture _service on the live instance");
     let public = live_client(&base);
@@ -6959,6 +6990,7 @@ fn live_list_services_on_project_reads_project_file() {
             "_service",
             project_service,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the project _service on the live instance");
     let services = authed
@@ -7042,6 +7074,7 @@ fn live_trigger_service_runs_on_live_instance() {
             "_service",
             LIVE_SERVICE_MIXED,
             &DryRun::new(false),
+            false,
         )
         .expect("upload _service on the live instance");
     let triggered = authed
@@ -7069,6 +7102,7 @@ fn live_trigger_service_with_named_service_runs_on_live_instance() {
             "_service",
             LIVE_SERVICE_MIXED,
             &DryRun::new(false),
+            false,
         )
         .expect("upload _service on the live instance");
     let triggered = authed
@@ -7101,6 +7135,7 @@ fn live_trigger_service_with_unknown_service_is_not_found() {
             "_service",
             LIVE_SERVICE_MIXED,
             &DryRun::new(false),
+            false,
         )
         .expect("upload _service on the live instance");
     assert_eq!(
@@ -7166,6 +7201,7 @@ fn live_trigger_service_dry_run_sends_nothing() {
             "_service",
             LIVE_SERVICE_MIXED,
             &DryRun::new(false),
+            false,
         )
         .expect("upload _service on the live instance");
     // The unnamed form plans without posting.
@@ -7308,7 +7344,7 @@ fn live_search_packages_by_person_finds_the_maintainer() {
         realname: None,
     }];
     client
-        .set_package_meta(&project, &package, &meta, &DryRun::new(false))
+        .set_package_meta(&project, &package, &meta, &DryRun::new(false), false)
         .expect("grant Admin the maintainer role on the live instance");
     let matches = client
         .search_packages_by_person("Admin")
@@ -7348,7 +7384,7 @@ fn live_search_packages_by_devel_project_finds_the_developed_package() {
         .expect("read the package meta on the live instance");
     meta.devel = Some((devel_project.clone(), package.clone()));
     client
-        .set_package_meta(&project, &package, &meta, &DryRun::new(false))
+        .set_package_meta(&project, &package, &meta, &DryRun::new(false), false)
         .expect("set the devel project on the live instance");
     let matches = client
         .search_packages_by_devel_project(&devel_project, None)
@@ -7534,7 +7570,7 @@ fn live_set_package_meta_writes_and_reads_back() {
     meta.title = Some("geectl live test retitled package".to_string());
     meta.url = Some("https://example.com/live-pkg".to_string());
     client
-        .set_package_meta(&project, &package, &meta, &DryRun::new(false))
+        .set_package_meta(&project, &package, &meta, &DryRun::new(false), false)
         .expect("write the package meta on the live instance");
     let read_back = client
         .package_meta(&project, &package)
@@ -8257,10 +8293,11 @@ fn live_update_package_meta_from_spec_writes_the_spec_fields() {
             "geectl-live-pkg.spec",
             spec,
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file to the live instance");
     client
-        .update_package_meta_from_spec(&project, &package, None, &DryRun::new(false))
+        .update_package_meta_from_spec(&project, &package, None, &DryRun::new(false), false)
         .expect("update the package meta from the spec on the live instance");
     let meta = client
         .package_meta(&project, &package)
@@ -8314,6 +8351,7 @@ fn live_delete_file_removes_the_file() {
             filename,
             "Name: geectl-live-pkg\nVersion: 1.0\n",
             &DryRun::new(false),
+            false,
         )
         .expect("upload a spec file to the live instance");
     let before = read_directory(&base, &source_project, &package);
@@ -8322,7 +8360,13 @@ fn live_delete_file_removes_the_file() {
         "the uploaded file must be listed before the delete; directory: {before}"
     );
     client
-        .delete_file(&source_project, &package, filename, &DryRun::new(false))
+        .delete_file(
+            &source_project,
+            &package,
+            filename,
+            &DryRun::new(false),
+            false,
+        )
         .expect("delete the file on the live instance");
     let after = read_directory(&base, &source_project, &package);
     assert!(
@@ -8433,7 +8477,14 @@ fn live_working_copy_checkout_edit_commit_update() {
     let v2 = "Name: geectl-live-pkg\nVersion: 2.0\n";
     let v3 = "Name: geectl-live-pkg\nVersion: 3.0\n";
     client
-        .upload_file(&source_project, &package, &spec, v1, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v1,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v1 spec to the live instance");
     let notes = "notes.txt";
     let notes_v1 = "geectl live notes\n";
@@ -8444,6 +8495,7 @@ fn live_working_copy_checkout_edit_commit_update() {
             notes,
             notes_v1,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the notes file to the live instance");
     let dir = TempDir::new();
@@ -8481,6 +8533,7 @@ fn live_working_copy_checkout_edit_commit_update() {
         true,
         None,
         &DryRun::new(false),
+        false,
     )
     .expect("commit the edit")
     .expect("commit is live, not a dry run");
@@ -8502,7 +8555,14 @@ fn live_working_copy_checkout_edit_commit_update() {
     );
     // A second agent's upload lands as revision 4; update rebases onto it.
     client
-        .upload_file(&source_project, &package, &spec, v3, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v3,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v3 spec to the live instance");
     let update = working_copy::update(&mut wc, &client, None, None, &DryRun::new(false))
         .expect("update the working copy")
@@ -8535,7 +8595,14 @@ fn live_working_copy_checkout_by_md5_records_the_numeric_revision() {
     let spec = format!("{package}.spec");
     let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
     client
-        .upload_file(&source_project, &package, &spec, v1, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v1,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v1 spec to the live instance");
     let dir = TempDir::new();
     let wc = working_copy::checkout(
@@ -8603,7 +8670,14 @@ fn live_working_copy_submit_files_a_request() {
     let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
     let v2 = "Name: geectl-live-pkg\nVersion: 2.0\n";
     client
-        .upload_file(&source_project, &package, &spec, v1, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v1,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v1 spec to the live instance");
     let dir = TempDir::new();
     let mut wc = working_copy::checkout(
@@ -8629,6 +8703,7 @@ fn live_working_copy_submit_files_a_request() {
         true,
         None,
         &DryRun::new(false),
+        false,
     )
     .expect("commit the edit")
     .expect("commit is live, not a dry run");
@@ -8678,7 +8753,14 @@ fn live_pull_request_submit_cli_files_a_request() {
     let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
     let v2 = "Name: geectl-live-pkg\nVersion: 2.0\n";
     client
-        .upload_file(&source_project, &package, &spec, v1, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v1,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v1 spec to the live instance");
     let dir = TempDir::new();
     let mut wc = working_copy::checkout(
@@ -8704,6 +8786,7 @@ fn live_pull_request_submit_cli_files_a_request() {
         true,
         None,
         &DryRun::new(false),
+        false,
     )
     .expect("commit the edit")
     .expect("commit is live, not a dry run");
@@ -8779,7 +8862,14 @@ fn live_working_copy_pull_pulls_a_linked_package() {
     let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
     let v2 = "Name: geectl-live-pkg\nVersion: 2.0\n";
     client
-        .upload_file(&source_project, &package, &spec, v1, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v1,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v1 spec to the live instance");
     let source_srcmd5 = directory_srcmd5(&base, &source_project, &package);
     let link_package = format!("{package}-link");
@@ -8801,7 +8891,7 @@ fn live_working_copy_pull_pulls_a_linked_package() {
                 "<link project=\"{source_project}\" package=\"{package}\" baserev=\"{source_srcmd5}\"/>"
             ),
             &DryRun::new(false),
-        )
+         false)
         .expect("upload the _link file on the live instance");
     let dir = TempDir::new();
     let mut wc = working_copy::checkout(
@@ -8820,7 +8910,14 @@ fn live_working_copy_pull_pulls_a_linked_package() {
         "the link checkout holds no target files before pull"
     );
     client
-        .upload_file(&source_project, &package, &spec, v2, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v2,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v2 spec to the live instance");
     let report = working_copy::pull(&mut wc, &client, &DryRun::new(false))
         .expect("pull the link package")
@@ -8860,7 +8957,14 @@ fn live_working_copy_diff_shows_the_link_target_content_diff() {
     let spec = format!("{package}.spec");
     let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
     client
-        .upload_file(&source_project, &package, &spec, v1, &DryRun::new(false))
+        .upload_file(
+            &source_project,
+            &package,
+            &spec,
+            v1,
+            &DryRun::new(false),
+            false,
+        )
         .expect("upload the v1 spec to the live instance");
     let notes = "notes.txt";
     let notes_v1 = "geectl live notes\n";
@@ -8871,6 +8975,7 @@ fn live_working_copy_diff_shows_the_link_target_content_diff() {
             notes,
             notes_v1,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the notes file to the live instance");
     let source_srcmd5 = directory_srcmd5(&base, &source_project, &package);
@@ -8893,7 +8998,7 @@ fn live_working_copy_diff_shows_the_link_target_content_diff() {
                 "<link project=\"{source_project}\" package=\"{package}\" baserev=\"{source_srcmd5}\"/>"
             ),
             &DryRun::new(false),
-        )
+         false)
         .expect("upload the _link file on the live instance");
     // The link's own override of the target's notes file.
     let link_notes = "geectl live link notes\n";
@@ -8904,6 +9009,7 @@ fn live_working_copy_diff_shows_the_link_target_content_diff() {
             notes,
             link_notes,
             &DryRun::new(false),
+            false,
         )
         .expect("upload the link notes file on the live instance");
     let dir = TempDir::new();

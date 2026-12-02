@@ -52,6 +52,32 @@ impl Drop for TestTempDir {
     }
 }
 
+/// Run one test in a fresh process with a controlled environment:
+/// env-dependent behaviour cannot be pinned in-process, because
+/// setting a process variable would change what other tests in
+/// the shared process read. The helper test (named by `path`)
+/// runs only when its marker variable is set and does nothing
+/// when run directly, so a plain `cargo test` run never mutates
+/// the process environment.
+#[cfg(test)]
+pub(crate) fn run_test_in_subprocess(path: &str, vars: &[(&str, &str)]) {
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg(path).arg("--exact").arg("--nocapture");
+    for (name, _) in vars {
+        cmd.env_remove(name);
+    }
+    for (name, value) in vars {
+        cmd.env(name, value);
+    }
+    let out = cmd.output().expect("spawn helper");
+    assert!(
+        out.status.success(),
+        "{path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// An environment variable restored (or removed) on drop: process-wide variables must not leak into later tests.
 pub(crate) struct RestoreVar(&'static str, Option<std::ffi::OsString>);
 

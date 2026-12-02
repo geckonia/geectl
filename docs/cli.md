@@ -188,10 +188,10 @@ directory's `.env` only.
 - `geectl remote package-log <PROJECT> <PACKAGE>` — Show the commit history of a package; key flags: --range <RANGE>, --limit <LIMIT>
 - `geectl remote revision-patch <PROJECT> <PACKAGE> <REV>` — Show the per-file diff of one revision against the previous one.
 - `geectl remote project-meta <PROJECT>` — Show a project's meta (title, description, persons, repositories).
-- `geectl remote set-project-meta <PROJECT>` — Set a project's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>
+- `geectl remote set-project-meta <PROJECT>` — Set a project's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>; not covered by the devel-project write guard: project-scoped, no package to resolve a devel mapping from
 - `geectl remote package-meta <PROJECT> <PACKAGE>` — Show a package's meta (title, description, persons, devel project).
-- `geectl remote set-package-meta <PROJECT> <PACKAGE>` — Set a package's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --devel-package <DEVEL_PACKAGE>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>
-- `geectl remote update-package-meta-from-spec <PROJECT> <PACKAGE>` — Update a package's meta from its spec file; key flags: --spec <SPEC>
+- `geectl remote set-package-meta <PROJECT> <PACKAGE>` — Set a package's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --devel-package <DEVEL_PACKAGE>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>, --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
+- `geectl remote update-package-meta-from-spec <PROJECT> <PACKAGE>` — Update a package's meta from its spec file; key flags: --spec <SPEC>, --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl remote search-packages [TERM]` — Search packages by name; key flags: --exact, --devel-project <DEVEL_PROJECT>
 - `geectl remote devel-packages <DEVEL_PROJECT>` — List the packages a devel project develops, as Factory's devel mapping records them.
 - `geectl remote search-projects <TERM>` — Search projects by name; key flags: --exact
@@ -212,18 +212,18 @@ directory's `.env` only.
 - `geectl remote devel-project <PACKAGE>` — Show the devel project and devel package of a package, when it has one; key flags: --target-project <TARGET_PROJECT>
 - `geectl remote repo-add --arch <ARCH> --path <PATH> <PROJECT> <NAME>` — Add a repository to a project; key flags: --disable-publish
 - `geectl remote repo-remove <PROJECT> <NAME>` — Remove a repository from a project.
-- `geectl remote upload-file --from <FROM> <PROJECT> <PACKAGE> <FILE>` — Upload a file into a package; key flags: --binary; refuses a maintained-product target, exit 40
+- `geectl remote upload-file --from <FROM> <PROJECT> <PACKAGE> <FILE>` — Upload a file into a package; key flags: --binary, --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl remote create-project --title <TITLE> --description <DESCRIPTION> <PROJECT>` — Create a project.
 - `geectl remote create-package --title <TITLE> --description <DESCRIPTION> <PROJECT> <PACKAGE>` — Create a package; key flags: --scmsync <SCMSYNC>, --force
 - `geectl remote create-token --operation <OPERATION>` — Create an operation-scoped trigger token for the authenticated user; key flags: --project <PROJECT>, --package <PACKAGE>, --description <DESCRIPTION>, --scm-token <TOKEN>; without --scm-token the SCM token comes from GEECTL_SCM_TOKEN (or GEECTL_SCM_TOKEN_FILE), which keeps it out of ps and shell history
 - `geectl remote list-tokens` — List the authenticated user's operation-scoped tokens.
 - `geectl remote delete-token <ID>` — Delete one of the authenticated user's operation-scoped tokens, by id.
-- `geectl remote delete-package <PROJECT> <PACKAGE>` — Delete a package; key flags: --force, --comment <COMMENT>
-- `geectl remote delete-link <PROJECT> <PACKAGE>` — Delete a `_link` file from a package.
-- `geectl remote delete-file <PROJECT> <PACKAGE> <FILE>` — Delete a file from a package. The delete is not idempotent: deleting a file that is already gone is refused by the server (NotFound). The server records the delete with the fixed comment `removed <file>`; there is no `--comment` option, unlike `delete-package` — the asymmetry is intentional.
+- `geectl remote delete-package <PROJECT> <PACKAGE>` — Delete a package; key flags: --force, --comment <COMMENT>; not covered by the devel-project write guard
+- `geectl remote delete-link <PROJECT> <PACKAGE>` — Delete a `_link` file from a package; not covered by the devel-project write guard.
+- `geectl remote delete-file <PROJECT> <PACKAGE> <FILE>` — Delete a file from a package; key flags: --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43. The delete is not idempotent: deleting a file that is already gone is refused by the server (NotFound). The server records the delete with the fixed comment `removed <file>`; there is no `--comment` option, unlike `delete-package` — the asymmetry is intentional.
 - `geectl remote delete-project <PROJECT>` — Delete a project; key flags: --recursive, --force, --comment <COMMENT>
-- `geectl remote undelete-package <PROJECT> <PACKAGE>` — Restore a deleted package.
-- `geectl remote undelete-project <PROJECT>` — Restore a deleted project.
+- `geectl remote undelete-package <PROJECT> <PACKAGE>` — Restore a deleted package; key flags: --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43.
+- `geectl remote undelete-project <PROJECT>` — Restore a deleted project; not covered by the devel-project write guard: project-scoped, no package to resolve a devel mapping from.
 - `geectl remote aggregate-package <SOURCE_PROJECT> <SOURCE_PACKAGE> <TARGET_PROJECT> <TARGET_PACKAGE>` — Aggregate a package's binaries into another package; key flags: --repository-map <REPOSITORY_MAP>, --no-sources, --disable-publish
 - `geectl remote release-package <PROJECT> <PACKAGE>` — Release a package's sources and binaries; key flags: --repository <REPOSITORY>, --arch <ARCH>, --target-project <TARGET_PROJECT>, --target-repository <TARGET_REPOSITORY>, --set-release <SET_RELEASE>, --no-delay
 - `geectl remote release-project <PROJECT>` — Release a whole project's sources and binaries; key flags: --repository <REPOSITORY>, --arch <ARCH>, --target-project <TARGET_PROJECT>, --target-repository <TARGET_REPOSITORY>, --set-release <SET_RELEASE>, --no-delay
@@ -262,7 +262,7 @@ directory's `.env` only.
 
 - `geectl branch create --project <PROJECT> --package <PACKAGE>` — Branch a git-backed package: Gitea fork + OBS fork into a test project with the source project's repositories; key flags: --new-repo-name <NEW_REPO_NAME>, --organization <ORGANIZATION>, --git-branch <GIT_BRANCH>, --no-devel-project, --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --first-build-deadline-secs <FIRST_BUILD_DEADLINE_SECS>; refuses a maintained-product target, exit 40
 - `geectl branch branch-package --project <PROJECT> --package <PACKAGE>` — Branch a package: create a linked copy under a branch project; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --add-repositories, --maintenance, --revision <REVISION>, --force, --new-package, --with-rpmcrab; refuses a maintained-product target, exit 40
-- `geectl branch copy-package --source-project <SOURCE_PROJECT> --source-package <SOURCE_PACKAGE> --target-project <TARGET_PROJECT> --target-package <TARGET_PACKAGE>` — Copy a package to another project (or another OBS instance with `--to-api-url`); key flags: --revision <REVISION>, --keep-link, --expand, --comment <COMMENT>, --no-service, --to-api-url <TO_APIURL>; refuses a maintained-product target, exit 40
+- `geectl branch copy-package --source-project <SOURCE_PROJECT> --source-package <SOURCE_PACKAGE> --target-project <TARGET_PROJECT> --target-package <TARGET_PACKAGE>` — Copy a package to another project (or another OBS instance with `--to-api-url`); key flags: --revision <REVISION>, --keep-link, --expand, --comment <COMMENT>, --no-service, --to-api-url <TO_APIURL>, --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl branch copy-project --source-project <SOURCE_PROJECT> --target-project <TARGET_PROJECT>` — Copy a whole project; key flags: --with-binaries, --with-history, --no-service, --comment <COMMENT>
 - `geectl branch set-devel-project --project <PROJECT> --package <PACKAGE>` — Set (or, without `--devel-project`, remove) the devel project of a package; key flags: --devel-project <DEVEL_PROJECT>, --devel-package <DEVEL_PACKAGE>
 - `geectl branch link-package --source-project <SOURCE_PROJECT> --source-package <SOURCE_PACKAGE> --target-project <TARGET_PROJECT> --target-package <TARGET_PACKAGE>` — Link a package to another package; key flags: --force, --revision <REVISION>, --vrev <VREV>, --missing-target, --disable-build, --disable-publish
@@ -270,7 +270,7 @@ directory's `.env` only.
 - `geectl branch set-link-rev --project <PROJECT> --package <PACKAGE> --revision <REVISION>` — Set the revision a link expands at.
 - `geectl branch set-link-rev-project --project <PROJECT> --revision <REVISION>` — Set the revision every linked package in a project expands at.
 - `geectl branch link-to-branch --project <PROJECT> --package <PACKAGE>` — Turn a link into a branch: replace the link with a copy of the linked files.
-- `geectl branch detach-branch --project <PROJECT> --package <PACKAGE>` — Detach a branch: replace the branch link with a copy of the branched files; refuses a maintained-product target, exit 40
+- `geectl branch detach-branch --project <PROJECT> --package <PACKAGE>` — Detach a branch: replace the branch link with a copy of the branched files; key flags: --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 
 ## `build` — build status
 
@@ -391,7 +391,7 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 
 ## `meta` — unified meta write
 
-- `geectl meta set` — Set the meta of an OBS project, an OBS package, or a Gitea repository: the description and/or URL. The target selects the backend: `--project` (with `--package` for a package) writes OBS meta, `--repo` writes Gitea repo settings. A mutation: dry-run is the default (only the plan is printed); `--live` performs the write. Only the given fields change; the rest of the meta is kept as it is. Clear a field with `--clear description` / `--clear url` instead of setting it; key flags: --project <PROJECT>, --package <PACKAGE>, --repo <REPO>, --description <DESCRIPTION>, --url <URL>, --clear <CLEAR>
+- `geectl meta set` — Set the meta of an OBS project, an OBS package, or a Gitea repository: the description and/or URL. The target selects the backend: `--project` (with `--package` for a package) writes OBS meta, `--repo` writes Gitea repo settings. A mutation: dry-run is the default (only the plan is printed); `--live` performs the write. Only the given fields change; the rest of the meta is kept as it is. Clear a field with `--clear description` / `--clear url` instead of setting it; key flags: --project <PROJECT>, --package <PACKAGE>, --repo <REPO>, --description <DESCRIPTION>, --url <URL>, --clear <CLEAR>, --force; on the OBS package arm, with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 
 ## `changelog` — `.changes` validation and generation
 
@@ -420,7 +420,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 - `geectl add <FILES>...` — Stage files for commit.
 - `geectl rm <FILES>...` — Remove files from the working copy.
 - `geectl addremove` — Stage new files and worktree deletions.
-- `geectl commit --message <MESSAGE>` — Commit the staged changes, then sync the package meta from the spec (Summary to title, Url to URL, %description to description); key flags: --no-service, --no-meta-sync; refuses a maintained-product target, exit 40
+- `geectl commit --message <MESSAGE>` — Commit the staged changes, then sync the package meta from the spec (Summary to title, Url to URL, %description to description); key flags: --no-service, --no-meta-sync, --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl pull` — Pull a linked package to the link target's latest revision.
 - `geectl resolve` — Stage the resolved files and continue a stopped rebase.
 - `geectl push` — Push the working copy's branch to its origin, lease-guarded; the leaf that completes a rebase.

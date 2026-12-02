@@ -146,6 +146,12 @@ pub enum ErrorKind {
     /// from git and takes no submit requests. The context names
     /// the refused target.
     ScmsyncFedTarget,
+    /// A write into a devel project was refused while the opt-in
+    /// guard is on (`GEECTL_GUARD_DEVEL_WRITES=1`): the target
+    /// project is the devel project of the package being written,
+    /// and it is not a home project. The context names the refused
+    /// target, the package, and the operation.
+    DevelProjectWrite,
 }
 
 impl ErrorKind {
@@ -192,6 +198,7 @@ impl ErrorKind {
             ErrorKind::TooManyRepositories => "too_many_repositories",
             ErrorKind::MaintainedProductWrite => "maintained_product_write",
             ErrorKind::ScmsyncFedTarget => "scmsync_fed_target",
+            ErrorKind::DevelProjectWrite => "devel_project_write",
         }
     }
 
@@ -248,6 +255,7 @@ impl ErrorKind {
             }
             ErrorKind::MaintainedProductWrite => "writing into a maintained product is refused",
             ErrorKind::ScmsyncFedTarget => "filing into a scmsync-fed target is refused",
+            ErrorKind::DevelProjectWrite => "writing directly into a devel project is refused",
         }
     }
 
@@ -356,6 +364,9 @@ impl ErrorKind {
             ErrorKind::ScmsyncFedTarget => {
                 "file against the git source the target syncs from instead; a scmsync-fed project takes no submit requests"
             }
+            ErrorKind::DevelProjectWrite => {
+                "branch the package into your home project and file it from there, or pass --force to write into the devel project directly"
+            }
         }
     }
 
@@ -407,6 +418,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedOs => 33,
             ErrorKind::MaintainedProductWrite => 40,
             ErrorKind::ScmsyncFedTarget => 42,
+            ErrorKind::DevelProjectWrite => 43,
         }
     }
 
@@ -453,6 +465,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedOs,
             ErrorKind::MaintainedProductWrite,
             ErrorKind::ScmsyncFedTarget,
+            ErrorKind::DevelProjectWrite,
         ]
     }
 }
@@ -682,7 +695,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 40);
+        assert_eq!(ErrorKind::all().len(), 41);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

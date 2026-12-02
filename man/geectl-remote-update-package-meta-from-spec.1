@@ -4,13 +4,16 @@
 .SH NAME
 geectl\-remote\-update\-package\-meta\-from\-spec \- Update a package\*(Aqs meta from its spec file. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the update. The spec file is found by listing the package files when exactly one `*.spec` exists; otherwise name it with `\-\-spec`
 .SH SYNOPSIS
-\fBgeectl remote update\-package\-meta\-from\-spec\fR [\fB\-\-spec\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+\fBgeectl remote update\-package\-meta\-from\-spec\fR [\fB\-\-spec\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
 Update a package\*(Aqs meta from its spec file. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the update. The spec file is found by listing the package files when exactly one `*.spec` exists; otherwise name it with `\-\-spec`
 .SH OPTIONS
 .TP
 \fB\-\-spec\fR \fI<SPEC>\fR
 The spec file to read the meta from
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): update the meta into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the update
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

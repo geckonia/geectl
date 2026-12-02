@@ -7,9 +7,11 @@ use super::MaintainedInstance;
 use super::MaintenanceBranchOptions;
 use super::MaintenanceBranchResult;
 use super::ObsClient;
+use super::FACTORY_PROJECT;
+use crate::auth::snapshot_env;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{is_maintained_product, valid_obs_name};
+use crate::obs_name::{is_home_project, is_maintained_product, valid_obs_name};
 use crate::url::build_url;
 
 /// Refuse a write into a maintained product: the target project
@@ -41,6 +43,82 @@ pub(crate) fn refuse_maintained_product_target(
         ));
     }
     Ok(())
+}
+
+/// The opt-in variable for the devel-project write guard:
+/// `GEECTL_GUARD_DEVEL_WRITES=1` in the real process
+/// environment, else the loaded `.env` file: the real
+/// environment wins over the same key in the file, like
+/// `GEECTL_DEBUG`. Only the literal value `1` opts in, like
+/// `GEECTL_DEBUG` and `GEECTL_DOTENV`.
+///
+/// The guard covers direct package writes into the package's
+/// own devel project: `commit`, `upload-file`, `copy-package`
+/// (including the cross-instance copy and `detach-branch`),
+/// `delete-file`, `set-package-meta`,
+/// `update-package-meta-from-spec`, and `undelete-package`.
+/// Project-scoped writes carry no package to resolve a devel
+/// mapping from, so `set-project-meta` and `undelete-project`
+/// are not covered. `delete-package` and `delete-link` are
+/// likewise not covered.
+pub(crate) const DEVEL_WRITE_GUARD_VAR: &str = "GEECTL_GUARD_DEVEL_WRITES";
+
+/// Whether the value of the opt-in variable opts into the
+/// devel-project write guard. Pure, for tests: the
+/// real-environment read is in [`devel_write_guard_enabled`].
+fn devel_write_guard_enabled_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether the devel-project write guard is opted in, resolved
+/// from the real process environment first, else the loaded
+/// `.env` file ([`snapshot_env`]): a user opting in via `.env`
+/// gets the guard, and a real-environment value wins over the
+/// file. A set variable that is not valid UTF-8, or a malformed
+/// `.env` file, is an error, never a silent opt-out.
+pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
+    let snapshot = snapshot_env(&[DEVEL_WRITE_GUARD_VAR])?;
+    Ok(devel_write_guard_enabled_from(
+        snapshot.get(DEVEL_WRITE_GUARD_VAR).map(String::as_str),
+    ))
+}
+
+/// Refuse a write into a devel project while the opt-in guard is
+/// on: the target project is the devel project of the package
+/// being written (`devel_project` in Factory names it), and it is
+/// not a home project — the rule is to branch the package into
+/// the home project first and iterate there. A package with no
+/// devel mapping in Factory has nothing to protect, so it is
+/// allowed; a failed lookup is an error, never a silent allow.
+/// `force` is the `--force` bypass. The refusal runs before the
+/// dry-run plan, like the maintained-product refusal, so the plan
+/// refuses a write the live path would refuse. `operation` names
+/// the refused leaf (`commit`, `upload-file`, `copy-package`,
+/// `delete-file`, `set-package-meta`,
+/// `update-package-meta-from-spec`, `undelete-package`,
+/// `detach-branch`).
+pub(crate) fn refuse_devel_project_target(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    operation: &str,
+    enabled: bool,
+    force: bool,
+) -> Result<(), GeectlError> {
+    if !enabled || force || is_home_project(project) {
+        return Ok(());
+    }
+    match client.devel_project(FACTORY_PROJECT, package)? {
+        Some((devel_project, _)) if devel_project.as_str() == project => {
+            Err(GeectlError::new(
+                ErrorKind::DevelProjectWrite,
+                format!(
+                    "refusing to {operation} into devel project {project} for package {package}: branch the package into your home project first, or pass --force"
+                ),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The maintained instances in a dry-run branch report:
@@ -641,5 +719,201 @@ mod tests {
         }
         assert!(refuse_maintained_product_target("home:alice", "commit").is_ok());
         assert!(refuse_maintained_product_target("openSUSE:Factory", "commit").is_ok());
+    }
+
+    #[test]
+    fn devel_write_guard_opt_in_is_literal_one_only() {
+        assert!(devel_write_guard_enabled_from(Some("1")));
+        assert!(!devel_write_guard_enabled_from(None));
+        assert!(!devel_write_guard_enabled_from(Some("")));
+        assert!(!devel_write_guard_enabled_from(Some("true")));
+        assert!(!devel_write_guard_enabled_from(Some("0")));
+    }
+
+    #[test]
+    fn devel_write_guard_opt_in_resolves_real_first_then_dotenv() {
+        // The guard reads the merged snapshot (`snapshot_env`):
+        // the `.env` value opts in when the real environment
+        // leaves the variable unset, and the real value wins
+        // when it sets one. The merge itself is `merge_snapshot`,
+        // the function `snapshot_env` merges with — the test
+        // pins the resolution through it, never the
+        // process-global dotenv cache.
+        use crate::auth::merge_snapshot;
+        use std::collections::HashMap;
+        let names = [DEVEL_WRITE_GUARD_VAR];
+        let merged = merge_snapshot(
+            &names,
+            &HashMap::new(),
+            &HashMap::from([(DEVEL_WRITE_GUARD_VAR.to_string(), "1".to_string())]),
+        );
+        assert!(devel_write_guard_enabled_from(
+            merged.get(DEVEL_WRITE_GUARD_VAR).map(String::as_str)
+        ));
+        let merged = merge_snapshot(
+            &names,
+            &HashMap::from([(DEVEL_WRITE_GUARD_VAR.to_string(), "0".to_string())]),
+            &HashMap::from([(DEVEL_WRITE_GUARD_VAR.to_string(), "1".to_string())]),
+        );
+        assert!(!devel_write_guard_enabled_from(
+            merged.get(DEVEL_WRITE_GUARD_VAR).map(String::as_str)
+        ));
+    }
+
+    #[test]
+    fn devel_project_target_refusal_names_each_guarded_operation() {
+        // The refusal names the leaf it refused, so the caller
+        // knows which operation to retry with `--force`.
+        for operation in [
+            "commit",
+            "upload-file",
+            "copy-package",
+            "delete-file",
+            "set-package-meta",
+            "update-package-meta-from-spec",
+            "undelete-package",
+            "detach-branch",
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+            );
+            let client = ObsClient::new(&http);
+            let err = refuse_devel_project_target(
+                &client,
+                "devel:languages:python",
+                "foo",
+                operation,
+                true,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+            assert!(err.to_string().contains(operation));
+        }
+    }
+
+    #[test]
+    fn devel_project_target_guard_off_by_default() {
+        // Guard off: a devel-project target writes, with no HTTP
+        // at all — the lookup never runs.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(refuse_devel_project_target(
+            &client,
+            "devel:languages:python",
+            "foo",
+            "commit",
+            false,
+            false
+        )
+        .is_ok());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn devel_project_target_refused_when_guard_on() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = refuse_devel_project_target(
+            &client,
+            "devel:languages:python",
+            "foo",
+            "commit",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("devel:languages:python"));
+        assert!(err.to_string().contains("commit"));
+        assert!(err.to_string().contains("--force"));
+    }
+
+    #[test]
+    fn devel_project_target_force_bypasses() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(refuse_devel_project_target(
+            &client,
+            "devel:languages:python",
+            "foo",
+            "upload-file",
+            true,
+            true
+        )
+        .is_ok());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn devel_project_target_home_target_allowed() {
+        // A home project is never a guard target, even when it is
+        // recorded as the package's devel project — the lookup
+        // never runs.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(
+            refuse_devel_project_target(&client, "home:alice", "foo", "commit", true, false)
+                .is_ok()
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn devel_project_target_other_project_allowed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert!(
+            refuse_devel_project_target(&client, "devel:tools", "foo", "commit", true, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn devel_project_target_no_devel_mapping_allowed() {
+        // A package with no devel mapping in Factory (or not in
+        // Factory at all) has nothing to protect.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert!(refuse_devel_project_target(
+            &client,
+            "devel:languages:python",
+            "foo",
+            "commit",
+            true,
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn devel_project_target_lookup_failure_is_error() {
+        // Any failed lookup other than a 404 stays an error, never
+        // a silent allow.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            ErrorKind::ServerError,
+        );
+        let client = ObsClient::new(&http);
+        let err = refuse_devel_project_target(
+            &client,
+            "devel:languages:python",
+            "foo",
+            "commit",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 }
