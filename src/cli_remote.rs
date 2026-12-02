@@ -300,6 +300,8 @@ pub enum RemoteCommand {
         remove_person: Vec<String>,
     },
     /// Show a package's meta (title, description, persons, devel project).
+    /// Reads the authenticated route when credentials are configured,
+    /// the public route otherwise.
     PackageMeta {
         /// The project the package lives in.
         project: String,
@@ -966,14 +968,17 @@ pub enum RemoteCommand {
 /// disagree about whether a command uses credentials. The
 /// fallthrough is `false`: an unlisted command uses the
 /// credentials, so a future read that depends on them fails
-/// closed rather than planning anonymously.
+/// closed rather than planning anonymously. PackageMeta is
+/// not among them: it takes the authenticated route when
+/// credentials are configured, the public route otherwise (see
+/// `package_meta_for_read`), so it resolves strictly like any
+/// other credential-using read.
 fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
     match command {
         RemoteCommand::Cat { .. }
         | RemoteCommand::Download { .. }
         | RemoteCommand::ListPackages { .. }
         | RemoteCommand::ProjectMeta { .. }
-        | RemoteCommand::PackageMeta { .. }
         | RemoteCommand::LinkTarget { .. }
         | RemoteCommand::DevelProject { .. }
         | RemoteCommand::RevisionPatch { .. }
@@ -1008,6 +1013,26 @@ fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
         | RemoteCommand::AddChannels { .. }
         | RemoteCommand::AddContainers { .. } => !live,
         _ => false,
+    }
+}
+
+/// Read a package's meta for `remote package-meta`: the
+/// authenticated route when the client carries credentials, the
+/// public route otherwise. The public route caches a 404 for a
+/// package created after an earlier read of the same name, so a
+/// credentialed caller must never rely on it — and the
+/// authenticated read also carries the `<scmsync>` element the
+/// public route omits. Checkout takes the same split; this is
+/// the `remote package-meta` half of it.
+fn package_meta_for_read(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<PackageMeta, GeectlError> {
+    if client.has_auth() {
+        client.package_meta_authenticated(project, package)
+    } else {
+        client.package_meta(project, package)
     }
 }
 
@@ -1226,7 +1251,7 @@ pub fn run_remote(
             Ok((payload, render_project_meta(&meta)))
         }
         RemoteCommand::PackageMeta { project, package } => {
-            let meta = client.package_meta(&project, &package)?;
+            let meta = package_meta_for_read(&client, &project, &package)?;
             let payload = package_meta_json(&meta);
             Ok((payload, render_package_meta(&meta)))
         }
@@ -7981,6 +8006,64 @@ mod tests {
                 "cannot parse meta file {}: <person> without role",
                 path.display()
             )
+        );
+    }
+
+    #[test]
+    fn package_meta_read_uses_the_authenticated_route_with_credentials() {
+        // With credentials configured the read takes the authenticated
+        // route, never the public one: the public route keeps answering
+        // 404 for a package created after an earlier read of the same
+        // name, while the authenticated route sees it at once. The
+        // authenticated body also carries the `<scmsync>` the public
+        // route omits.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title><scmsync>https://example.org/foo#main</scmsync></package>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let meta = package_meta_for_read(&client, "openSUSE:Factory", "foo").unwrap();
+        assert_eq!(meta.name, "foo");
+        assert_eq!(meta.project, "openSUSE:Factory");
+        assert_eq!(
+            meta.scmsync.as_deref(),
+            Some("https://example.org/foo#main")
+        );
+        assert!(http.get_calls().contains(&(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+            true
+        )));
+        assert!(
+            !http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta"),
+            "the credentialed package-meta read must not use the public route: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn package_meta_read_uses_the_public_route_without_credentials() {
+        // Without credentials the read stays on the public route: the
+        // credential-free read of a public package keeps working.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title></package>",
+        );
+        let client = ObsClient::new(&http);
+        let meta = package_meta_for_read(&client, "openSUSE:Factory", "foo").unwrap();
+        assert_eq!(meta.name, "foo");
+        assert_eq!(meta.project, "openSUSE:Factory");
+        assert!(http.get_calls().contains(&(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
+            false
+        )));
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"),
+            "the credential-free package-meta read must not use the authenticated route: {:?}",
+            http.get_calls()
         );
     }
 
