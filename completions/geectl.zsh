@@ -388,8 +388,8 @@ _arguments "${_arguments_options[@]}" : \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 ':devel_project -- The devel project to list the Factory packages of:_default' \
 && ret=0
 ;;
@@ -6798,7 +6798,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
-'devel-packages:List the packages a devel project develops, as Factory'\''s devel mapping records them\: only the packages whose Factory meta names the project as their devel project. A project'\''s own listing also holds aggregates and links and packages another project develops, so sweeping that list submits to the wrong project; this leaf lists what Factory attributes to the devel project' \
+'devel-packages:List the packages a devel project develops' \
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
 'search-projects-by-person:Search projects by a person'\''s login\: every project whose meta names the login in a role' \
 'search-packages-by-person:Search packages by a person'\''s login\: every package whose meta names the login in a role' \
@@ -7841,7 +7841,7 @@ _geectl__subcmd__remote_commands() {
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
-'devel-packages:List the packages a devel project develops, as Factory'\''s devel mapping records them\: only the packages whose Factory meta names the project as their devel project. A project'\''s own listing also holds aggregates and links and packages another project develops, so sweeping that list submits to the wrong project; this leaf lists what Factory attributes to the devel project' \
+'devel-packages:List the packages a devel project develops' \
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
 'search-projects-by-person:Search projects by a person'\''s login\: every project whose meta names the login in a role' \
 'search-packages-by-person:Search packages by a person'\''s login\: every package whose meta names the login in a role' \
@@ -7993,7 +7993,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
-'devel-packages:List the packages a devel project develops, as Factory'\''s devel mapping records them\: only the packages whose Factory meta names the project as their devel project. A project'\''s own listing also holds aggregates and links and packages another project develops, so sweeping that list submits to the wrong project; this leaf lists what Factory attributes to the devel project' \
+'devel-packages:List the packages a devel project develops' \
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
 'search-projects-by-person:Search projects by a person'\''s login\: every project whose meta names the login in a role' \
 'search-packages-by-person:Search packages by a person'\''s login\: every package whose meta names the login in a role' \

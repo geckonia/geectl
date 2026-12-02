@@ -424,13 +424,12 @@ pub enum RemoteCommand {
         #[arg(long)]
         devel_project: Option<String>,
     },
-    /// List the packages a devel project develops, as Factory's
-    /// devel mapping records them: only the packages whose Factory
-    /// meta names the project as their devel project. A project's
-    /// own listing also holds aggregates and links and packages
-    /// another project develops, so sweeping that list submits to
-    /// the wrong project; this leaf lists what Factory attributes
-    /// to the devel project.
+    /// List the packages a devel project develops.
+    ///
+    /// Only the packages Factory attributes to the project: a
+    /// project's own listing also holds aggregates, links, and
+    /// packages another project develops, so sweeping that list
+    /// submits to the wrong project.
     DevelPackages {
         /// The devel project to list the Factory packages of.
         devel_project: String,
@@ -4334,28 +4333,29 @@ fn add_containers_result(
 }
 
 fn list_packages_result(project: &str, packages: Vec<String>) -> (Value, String) {
-    let payload = json!({
-        "project": project,
-        "packages": packages,
-    });
-    (
-        payload,
-        with_header(
-            &format!("project: {project}"),
-            render_package_names(&packages),
-        ),
-    )
+    packages_result("project", "project", project, packages)
 }
 
 fn devel_packages_result(devel_project: &str, packages: Vec<String>) -> (Value, String) {
-    let payload = json!({
-        "devel_project": devel_project,
-        "packages": packages,
-    });
+    packages_result("devel_project", "devel-project", devel_project, packages)
+}
+
+/// One body for both package-list renderings: the payload carries
+/// the project under `key`, the text a `{label}:` header over the
+/// name table.
+fn packages_result(
+    key: &str,
+    label: &str,
+    project: &str,
+    packages: Vec<String>,
+) -> (Value, String) {
+    let mut payload = serde_json::Map::new();
+    payload.insert(key.to_string(), json!(project));
+    payload.insert("packages".to_string(), json!(packages));
     (
-        payload,
+        Value::Object(payload),
         with_header(
-            &format!("devel-project: {devel_project}"),
+            &format!("{label}: {project}"),
             render_package_names(&packages),
         ),
     )

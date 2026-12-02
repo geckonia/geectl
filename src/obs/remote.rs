@@ -4639,19 +4639,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// List the packages devel project `project` develops, as
-    /// Factory's devel mapping records them: the names of the
-    /// packages whose Factory meta names `project` as their devel
-    /// project, sorted. The search attributes packages to their
-    /// devel project across projects, so only the Factory ones are
-    /// kept — a project also carries aggregates and links of other
-    /// projects' binaries and packages whose Factory devel project
-    /// is a sibling, and a submission for one of those goes to the
-    /// wrong project. Requires credentials; an unexpected response
-    /// is an error, never an empty list.
-    ///
-    /// An agent lists a devel project's Factory packages to sweep
-    /// it for updates, for example when enumerating what needs a
-    /// version bump.
+    /// Factory's devel mapping records them, sorted. Only the
+    /// Factory matches are kept: the search attributes packages
+    /// across projects, and a submission for an aggregate, a link,
+    /// or a sibling project's package goes to the wrong project.
+    /// Requires credentials; an unexpected response is an error,
+    /// never an empty list.
     pub fn devel_packages(&self, project: &str) -> Result<Vec<String>, GeectlError> {
         let mut names: Vec<String> = self
             .search_packages_by_devel_project(project, None)?
