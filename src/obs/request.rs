@@ -6042,6 +6042,17 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_SEARCH_URL,
                 "<collection matches=\"0\"></collection>",
+            )
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -6080,6 +6091,17 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_SEARCH_URL,
                 "<collection matches=\"0\"></collection>",
+            )
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -6198,6 +6220,8 @@ mod tests {
         // credential-requiring search is issued for it (#445).
         // No maintenance-search or hop-scoped search stub is
         // registered: an unexpected GET fails the test loudly.
+        // The dry-run new-dependency check reads both specs; those
+        // reads are registered below.
         let http = FakeHttp::new()
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
@@ -6205,7 +6229,18 @@ mod tests {
                 "<directory><entry name=\"foo.spec\" /></directory>",
             )
             .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
-            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META);
+            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -6552,6 +6587,17 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_SEARCH_URL,
                 "<collection matches=\"0\"></collection>",
+            )
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -6749,6 +6795,17 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_SEARCH_URL,
                 "<collection matches=\"0\"></collection>",
+            )
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
