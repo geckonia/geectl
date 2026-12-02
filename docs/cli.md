@@ -3,9 +3,9 @@
 The command reference for the geectl binary: one subcommand per
 operation, grouped under a top-level noun (`remote`, `request`,
 `branch`, `build`, `local-build`, `maintenance`, `service`, `gitea`, `pull-request`, `person`, `meta`, `changelog`, `prjconf`), plus `version`
-and `config`, plus the twelve working-copy leaves (`checkout`, `checkout-pr`, `update`,
+and `config`, plus the thirteen working-copy leaves (`checkout`, `checkout-pr`, `update`,
 `status`, `diff`, `add`, `rm`, `addremove`, `commit`, `pull`,
-`resolve`, `push`) that operate on the checkout in the current directory.
+`resolve`, `push`, `adopt`) that operate on the checkout in the current directory.
 The reference below lists every command with what it does
 and its key flags. The binary's `--help` is the source of
 truth for the full text: run `geectl --help` or
@@ -417,6 +417,7 @@ config (`geectl.apiurl`, `geectl.project`, `geectl.package`,
 
 - `geectl checkout <PROJECT> [PACKAGE]` — Check out a package into a git working copy, under the current directory; without a package, every package in the project; key flags: --rev <REV>
 - `geectl checkout-pr gitea:<owner>/<repo>#<number>` — Check out a Gitea pull request into a git working copy, under the current directory: the pull request's head repo at its head branch.
+- `geectl adopt [DIR]` — Adopt an existing osc working copy (`.osc/`) as a geectl working copy, in place, at the same base revision; key flags: --recursive
 - `geectl update` — Update the working copy in the current directory to the latest base; key flags: --rev <REV>, --continue, --abort
 - `geectl status` — Show the working copy's state against the base.
 - `geectl diff` — Show the diff of the worktree and the index against the base, plus the link diff on a linked checkout.

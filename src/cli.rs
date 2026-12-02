@@ -196,6 +196,19 @@ pub enum Command {
         /// `gitea:<owner>/<repo>#<number>`.
         reference: String,
     },
+    /// Adopt an existing osc working copy (`.osc/`) as a geectl
+    /// working copy, in place, at the same base revision. With
+    /// `--recursive`, report over the tree of osc checkouts under
+    /// the directory instead, converting only with `--live`.
+    Adopt {
+        /// The directory holding the osc checkout. The current
+        /// directory when omitted.
+        dir: Option<PathBuf>,
+        /// Report over the tree of osc checkouts under the
+        /// directory; convert the clean and changed ones when live.
+        #[arg(long)]
+        recursive: bool,
+    },
     /// Update the working copy in the current directory to the
     /// latest base.
     Update {

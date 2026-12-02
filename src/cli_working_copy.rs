@@ -1,11 +1,13 @@
 //! Working-copy CLI leaves (`geectl checkout`, `checkout-pr`,
 //! `update`, `status`, `diff`, `add`, `rm`, `addremove`, `commit`,
-//! `pull`, `resolve`, `push`).
+//! `pull`, `resolve`, `push`, `adopt`).
 //!
 //! Top-level leaves, not a group: the working copy is the agent's
 //! checkout, and the leaves read like verbs. Each leaf operates on
 //! the checkout in the current directory, except `checkout`, which
-//! creates `<project>/<package>/` under the current directory.
+//! creates `<project>/<package>/` under the current directory,
+//! and `adopt`, which takes the directory to adopt (the current
+//! directory when omitted).
 //! The agent checks out, moves into the checkout, and works there:
 //! `status`, `diff`, `add`, `rm`, `addremove`, `commit`, `pull`,
 //! `resolve`, and `push` take no path.
@@ -64,11 +66,12 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
     })
 }
 
-/// Whether the leaf uses OBS credentials: `pull` and `checkout`
-/// read authed routes, `commit`, `update` and `push` mutate, but
-/// only when live — a dry-run commit, update or push plans against
-/// public routes and local git reads, like the rest; the rest read
-/// public routes. The single source of truth for the credential
+/// Whether the leaf uses OBS credentials: `pull`, `checkout` and
+/// `adopt` read authed routes, `commit`, `update` and `push`
+/// mutate, but only when live — a dry-run commit, update or push
+/// plans against public routes and local git reads, like the rest;
+/// the rest read public routes. The single source of truth for the
+/// credential
 /// wiring, pinned by the `leaf_credential_wiring` test; read only
 /// through `obs_client`, which is the single choke point.
 /// Credentials resolve for every leaf (see `obs_client`): a
@@ -78,7 +81,7 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
 /// otherwise.
 fn needs_obs_credentials(leaf: &str, live: bool) -> bool {
     match leaf {
-        "pull" | "checkout" => true,
+        "pull" | "checkout" | "adopt" => true,
         "commit" | "update" | "push" => live,
         _ => false,
     }
@@ -330,6 +333,164 @@ fn mutation_result(
     (payload, lines.join("\n"))
 }
 
+/// Adopt the osc working copy at `dir` (the current directory
+/// when omitted) into a geectl working copy, in place; with
+/// `recursive`, report over the tree of osc checkouts under `dir`
+/// instead of adopting one directory.
+pub fn adopt(
+    dir: Option<&Path>,
+    recursive: bool,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let endpoints = endpoints(instance)?;
+    let client = obs_client(&http, &endpoints, "adopt", live, debug)?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    // The Gitea token resolves for the plan too: in dry-run an
+    // absent token is none, a malformed one fails fast.
+    let auth = gitea_auth(&endpoints, instance)?;
+    let auth = gitea_auth_ref(&auth);
+    let dir = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => current_dir()?,
+    };
+    if recursive {
+        let report = working_copy::adopt_recursive(
+            &client,
+            &endpoints.instances,
+            &dir,
+            auth.as_ref(),
+            &dry_run,
+        )?;
+        Ok(adopt_recursive_result(&dir, &report, dry_run.enabled()))
+    } else {
+        let report =
+            working_copy::adopt(&client, &endpoints.instances, &dir, auth.as_ref(), &dry_run)?;
+        Ok(adopt_result(
+            &dir,
+            report.as_ref(),
+            dry_run.enabled(),
+            plan_of(&dry_run),
+        ))
+    }
+}
+
+/// The `adopt` result: the adopted checkout's record when live,
+/// the directory and the plan when dry-run.
+fn adopt_result(
+    dir: &Path,
+    report: Option<&working_copy::AdoptReport>,
+    dry_run: bool,
+    plan: Option<Vec<String>>,
+) -> (Value, String) {
+    let header = format!("dir: {}", dir.display());
+    match report {
+        Some(report) => {
+            let wc = &report.working_copy;
+            let payload = json!({
+                "project": wc.project,
+                "package": wc.package,
+                "dir": wc.root.to_string_lossy(),
+                "backend": backend_name(wc.backend),
+                "base": wc.base.to_json(),
+                "added": report.added,
+                "deleted": report.deleted,
+                "status": report.status.iter().map(|entry| json!({
+                    "path": entry.path,
+                    "code": status_name(entry.code),
+                })).collect::<Vec<_>>(),
+            });
+            let result_line = format!(
+                "adopted {}/{} into {} ({} base {})",
+                wc.project,
+                wc.package,
+                wc.root.display(),
+                backend_name(wc.backend),
+                wc.base.display()
+            );
+            mutation_result(payload, header, result_line, dry_run, plan)
+        }
+        None => {
+            let payload = json!({
+                "dir": dir.to_string_lossy(),
+            });
+            let result_line = format!("dry-run: would adopt {}", dir.display());
+            mutation_result(payload, header, result_line, dry_run, plan)
+        }
+    }
+}
+
+/// The `adopt --recursive` result: the counts and one line per
+/// directory, with the converted record when live. The report is
+/// the result, not a plan: the per-directory lines follow the
+/// count line, and `dry_run` still leads.
+fn adopt_recursive_result(
+    dir: &Path,
+    report: &working_copy::AdoptRecursiveReport,
+    dry_run: bool,
+) -> (Value, String) {
+    let header = format!("dir: {}", dir.display());
+    let mut entries = Vec::new();
+    let mut detail = Vec::new();
+    for entry in &report.entries {
+        let (outcome, outcome_text, reason) = match &entry.outcome {
+            working_copy::AdoptScanOutcome::Clean => ("clean", "clean".to_string(), None),
+            working_copy::AdoptScanOutcome::Changed => ("changed", "changed".to_string(), None),
+            working_copy::AdoptScanOutcome::Refused(reason) => (
+                "refused",
+                format!("refused: {reason}"),
+                Some(reason.clone()),
+            ),
+        };
+        let mut item = json!({
+            "dir": entry.dir.to_string_lossy(),
+            "outcome": outcome,
+        });
+        if let Some(reason) = reason {
+            item["reason"] = json!(reason);
+        }
+        if let Some(project) = &entry.project {
+            item["project"] = json!(project);
+        }
+        if let Some(package) = &entry.package {
+            item["package"] = json!(package);
+        }
+        if let Some(converted) = &entry.converted {
+            let wc = &converted.working_copy;
+            item["backend"] = json!(backend_name(wc.backend));
+            item["base"] = wc.base.to_json();
+        }
+        entries.push(item);
+        let mut line = format!("{}: {outcome_text}", entry.dir.display());
+        if let Some(converted) = &entry.converted {
+            let wc = &converted.working_copy;
+            line.push_str(&format!(
+                " ({} base {})",
+                backend_name(wc.backend),
+                wc.base.display()
+            ));
+        }
+        detail.push(line);
+    }
+    let mut payload = json!({
+        "dir": dir.to_string_lossy(),
+        "clean": report.clean,
+        "changed": report.changed,
+        "refused": report.refused,
+        "converted": report.converted,
+        "entries": entries,
+    });
+    payload["dry_run"] = json!(dry_run);
+    let result_line = format!(
+        "clean: {} changed: {} refused: {} converted: {}",
+        report.clean, report.changed, report.refused, report.converted
+    );
+    let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
+    lines.extend(detail);
+    (payload, lines.join("\n"))
+}
 /// Check out package `package` in project `project` into
 /// `<project>/<package>/` under the current directory; without a
 /// package, every package in the project, one working copy each.
@@ -1527,6 +1688,101 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn adopt_result_live_carries_the_record() {
+        let dir = PathBuf::from("/tmp").join("foo");
+        let report = working_copy::AdoptReport {
+            working_copy: wc(),
+            added: vec!["new.txt".to_string()],
+            deleted: vec!["old.txt".to_string()],
+            status: vec![StatusEntry {
+                path: "foo.spec".to_string(),
+                code: StatusCode::Modified,
+            }],
+        };
+        let (payload, text) = adopt_result(&dir, Some(&report), false, None);
+        assert_eq!(payload["project"], json!("home:alice"));
+        assert_eq!(payload["package"], json!("foo"));
+        assert_eq!(payload["added"], json!(["new.txt"]));
+        assert_eq!(payload["deleted"], json!(["old.txt"]));
+        assert_eq!(payload["status"][0]["path"], json!("foo.spec"));
+        // `display` spells the path per-platform: `\tmp\foo` on Windows.
+        assert!(text.contains(&format!("dir: {}", dir.display())));
+        assert!(text.contains("dry_run: false"));
+        assert!(text.contains(&format!(
+            "adopted home:alice/foo into {} (obs base 1)",
+            wc().root.display()
+        )));
+    }
+
+    #[test]
+    fn adopt_result_dry_run_carries_the_dir_and_the_plan() {
+        let dir = PathBuf::from("/tmp").join("foo");
+        let dir_text = dir.display().to_string();
+        let (payload, text) = adopt_result(
+            &dir,
+            None,
+            true,
+            Some(vec![format!("adopt {dir_text} (home:alice/foo)")]),
+        );
+        assert_eq!(payload["dry_run"], json!(true));
+        assert_eq!(payload["dir"], json!(dir_text));
+        assert_eq!(
+            payload["plan"],
+            json!([format!("adopt {dir_text} (home:alice/foo)")])
+        );
+        assert!(text.contains(&format!("dry-run: would adopt {dir_text}")));
+    }
+
+    #[test]
+    fn adopt_recursive_result_counts_and_lines() {
+        let dir = PathBuf::from("/tmp").join("tree");
+        let clean = working_copy::AdoptScanEntry {
+            dir: dir.join("clean-pkg"),
+            project: Some("home:alice".to_string()),
+            package: Some("clean-pkg".to_string()),
+            outcome: working_copy::AdoptScanOutcome::Clean,
+            converted: None,
+        };
+        let changed = working_copy::AdoptScanEntry {
+            dir: dir.join("changed-pkg"),
+            project: Some("home:alice".to_string()),
+            package: Some("changed-pkg".to_string()),
+            outcome: working_copy::AdoptScanOutcome::Changed,
+            converted: Some(working_copy::AdoptReport {
+                working_copy: wc(),
+                added: vec![],
+                deleted: vec![],
+                status: vec![],
+            }),
+        };
+        let refused = working_copy::AdoptScanEntry {
+            dir: dir.join("broken-pkg"),
+            project: Some("home:alice".to_string()),
+            package: Some("broken-pkg".to_string()),
+            outcome: working_copy::AdoptScanOutcome::Refused("conflict state".to_string()),
+            converted: None,
+        };
+        let report = working_copy::AdoptRecursiveReport {
+            entries: vec![clean, changed, refused],
+            clean: 1,
+            changed: 1,
+            refused: 1,
+            converted: 1,
+        };
+        let (payload, text) = adopt_recursive_result(&dir, &report, false);
+        assert_eq!(payload["clean"], json!(1));
+        assert_eq!(payload["changed"], json!(1));
+        assert_eq!(payload["refused"], json!(1));
+        assert_eq!(payload["converted"], json!(1));
+        assert_eq!(payload["entries"][2]["outcome"], json!("refused"));
+        assert_eq!(payload["entries"][2]["reason"], json!("conflict state"));
+        assert!(text.contains("clean: 1 changed: 1 refused: 1 converted: 1"));
+        assert!(text.contains("clean-pkg: clean"));
+        assert!(text.contains("changed-pkg: changed (obs base 1)"));
+        assert!(text.contains("broken-pkg: refused: conflict state"));
+    }
+
     fn wc_for(package: &str) -> WorkingCopy {
         WorkingCopy {
             root: PathBuf::from("/tmp").join("home%3Aalice").join(package),
@@ -1945,11 +2201,11 @@ mod tests {
 
     #[test]
     fn leaf_credential_wiring_pins_which_leaves_need_credentials() {
-        // `pull` and `checkout` need OBS credentials in both
-        // modes; `commit`, `update` and `push` only when live — a
-        // dry-run plans against public routes and local git reads;
-        // the rest read public routes.
-        for leaf in ["pull", "checkout"] {
+        // `pull`, `checkout` and `adopt` need OBS credentials in
+        // both modes; `commit`, `update` and `push` only when live
+        // — a dry-run plans against public routes and local git
+        // reads; the rest read public routes.
+        for leaf in ["pull", "checkout", "adopt"] {
             assert!(needs_obs_credentials(leaf, true));
             assert!(needs_obs_credentials(leaf, false));
         }

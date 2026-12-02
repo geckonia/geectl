@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-adopt 1  "geectl-adopt 0.3.2" 
+.SH NAME
+geectl\-adopt \- Adopt an existing osc working copy (`.osc/`) as a geectl working copy, in place, at the same base revision. With `\-\-recursive`, report over the tree of osc checkouts under the directory instead, converting only with `\-\-live`
+.SH SYNOPSIS
+\fBgeectl adopt\fR [\fB\-\-recursive\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIDIR\fR] 
+.SH DESCRIPTION
+Adopt an existing osc working copy (`.osc/`) as a geectl working copy, in place, at the same base revision. With `\-\-recursive`, report over the tree of osc checkouts under the directory instead, converting only with `\-\-live`
+.SH OPTIONS
+.TP
+\fB\-\-recursive\fR
+Report over the tree of osc checkouts under the directory; convert the clean and changed ones when live
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+[\fIDIR\fR]
+The directory holding the osc checkout. The current directory when omitted
+.SH VERSION
+v0.3.2
