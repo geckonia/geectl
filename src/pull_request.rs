@@ -957,6 +957,12 @@ pub struct SubmitFiling {
     /// Keep the source branch on accept instead of deleting it.
     /// OBS only.
     pub without_cleanup: bool,
+    /// Allow these new hard dependencies to be missing from Factory
+    /// when filing: repeatable, one dep name per flag
+    /// (`--allow-missing-factory-dep` on the CLI). OBS only; a new
+    /// hard dep with no same-named Factory package is otherwise
+    /// refused at file time.
+    pub allow_missing_factory_deps: Vec<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only.
     pub repo: Option<String>,
@@ -1843,13 +1849,17 @@ impl<'a> PullRequestClient<'a> {
                         preflight_skipped: false,
                     }
                 } else {
-                    obs.forward_request(&id.to_string(), options.forward_message, dry_run)
-                        .map(MergeForwardOutcome::Obs)
-                        .map_err(|err| {
-                            let message =
-                                format!("merged request {id}, but the forward failed: {err}");
-                            err.with_context(message)
-                        })?
+                    obs.forward_request(
+                        &id.to_string(),
+                        options.forward_message,
+                        options.allow_missing_factory_deps,
+                        dry_run,
+                    )
+                    .map(MergeForwardOutcome::Obs)
+                    .map_err(|err| {
+                        let message = format!("merged request {id}, but the forward failed: {err}");
+                        err.with_context(message)
+                    })?
                 };
                 Ok(MergeOutcome {
                     status: outcome.status,
@@ -1888,6 +1898,7 @@ impl<'a> PullRequestClient<'a> {
                                 repo,
                                 *number,
                                 options.forward_message,
+                                options.allow_missing_factory_deps,
                             )?;
                         }
                         _ => {
@@ -1913,13 +1924,18 @@ impl<'a> PullRequestClient<'a> {
                 } else if dry_run.enabled() {
                     MergeForwardOutcome::Planned { preflight_skipped }
                 } else {
-                    self.forward_gitea(owner, repo, *number, options.forward_message)
-                        .map(MergeForwardOutcome::Gitea)
-                        .map_err(|err| {
-                            let message =
-                                format!("merged {reference}, but the forward failed: {err}");
-                            err.with_context(message)
-                        })?
+                    self.forward_gitea(
+                        owner,
+                        repo,
+                        *number,
+                        options.forward_message,
+                        options.allow_missing_factory_deps,
+                    )
+                    .map(MergeForwardOutcome::Gitea)
+                    .map_err(|err| {
+                        let message = format!("merged {reference}, but the forward failed: {err}");
+                        err.with_context(message)
+                    })?
                 };
                 Ok(MergeOutcome {
                     status: outcome.status,
@@ -1947,6 +1963,7 @@ impl<'a> PullRequestClient<'a> {
         repo: &str,
         number: u64,
         forward_message: Option<&str>,
+        allowed_missing_factory_deps: &[String],
     ) -> Result<(), GeectlError> {
         let obs = self.obs.ok_or_else(missing_obs_arm)?;
         let inputs = self.gitea_forward_inputs(owner, repo, number, forward_message)?;
@@ -1966,6 +1983,7 @@ impl<'a> PullRequestClient<'a> {
                 &inputs.description,
                 Some(&inputs.forward_line),
                 &inputs.changes_entry,
+                allowed_missing_factory_deps,
                 &dry_run,
             )?;
         }
@@ -1984,6 +2002,7 @@ impl<'a> PullRequestClient<'a> {
         repo: &str,
         number: u64,
         forward_message: Option<&str>,
+        allowed_missing_factory_deps: &[String],
     ) -> Result<ForwardActionResult, GeectlError> {
         let obs = self.obs.ok_or_else(missing_obs_arm)?;
         let inputs = self.gitea_forward_inputs(owner, repo, number, forward_message)?;
@@ -2003,6 +2022,7 @@ impl<'a> PullRequestClient<'a> {
                 &inputs.description,
                 Some(&inputs.forward_line),
                 &inputs.changes_entry,
+                allowed_missing_factory_deps,
                 &dry_run,
             ),
             None => Ok(ForwardActionResult::Skipped {
@@ -2327,6 +2347,7 @@ impl<'a> PullRequestClient<'a> {
     pub fn submit(
         &self,
         target: &SubmitTarget,
+        allowed_missing_factory_deps: &[String],
         dry_run: &DryRun,
     ) -> Result<Option<Submitted>, GeectlError> {
         match target {
@@ -2335,7 +2356,8 @@ impl<'a> PullRequestClient<'a> {
                 let filing = SrFiling::new(obs, dry_run)
                     .with_debug(self.debug.clone())
                     .with_scm_head(self.gitea.map(|gitea| gitea as &dyn ScmHead))
-                    .with_scm_head_resolver(self.scm_head_resolver);
+                    .with_scm_head_resolver(self.scm_head_resolver)
+                    .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 let filed = filing.file(payload)?;
                 let Some(filed) = filed else {
                     return Ok(None);
@@ -2417,7 +2439,8 @@ impl<'a> PullRequestClient<'a> {
                 let target = obs_submit_target(wc, filing)?;
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 refuse_not_submittable_obs(wc, obs)?;
-                let submitted = self.submit(&target, dry_run)?;
+                let submitted =
+                    self.submit(&target, &filing.allow_missing_factory_deps, dry_run)?;
                 Ok(SubmitOutcome { submitted, target })
             }
             Backend::Git => {
@@ -2455,7 +2478,7 @@ impl<'a> PullRequestClient<'a> {
                     }),
                 };
                 refuse_not_submittable_git(wc, auth.as_ref(), Some(&verification), dry_run)?;
-                let submitted = self.submit(&target, dry_run)?;
+                let submitted = self.submit(&target, &[], dry_run)?;
                 Ok(SubmitOutcome { submitted, target })
             }
         }
@@ -2660,6 +2683,11 @@ pub struct MergeOptions<'a> {
     /// The `.changes` entry for the forwarded request, overriding
     /// the default; `-m` / `--forward-message` on the CLI.
     pub forward_message: Option<&'a str>,
+    /// Dep names the forward may allow to be missing from Factory
+    /// (`--allow-missing-factory-dep` on the CLI): the forward
+    /// files the same new-dep check as `request file`, so a false
+    /// refusal there needs the same override.
+    pub allow_missing_factory_deps: &'a [String],
 }
 
 /// The outcome of a pull-request act (merge, decline, withdraw,
@@ -3640,6 +3668,12 @@ fn refuse_obs_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
         return Err(GeectlError::new(
             ErrorKind::UnsupportedFlagForBackend,
             "--without-cleanup does not apply to a git-backed checkout: OBS-only",
+        ));
+    }
+    if !filing.allow_missing_factory_deps.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            "--allow-missing-factory-dep does not apply to a git-backed checkout: OBS-only",
         ));
     }
     Ok(())
@@ -7361,7 +7395,7 @@ please fix this</comment></comments>"#,
         let http = FakeHttp::new();
         let obs = obs_client(&http);
         let submitted = act_client(Some(&obs), None)
-            .submit(&SubmitTarget::Obs(sr_payload()), &DryRun::new(true))
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(true))
             .unwrap();
         assert!(submitted.is_none());
         assert!(http.get_calls().is_empty());
@@ -7398,7 +7432,7 @@ please fix this</comment></comments>"#,
             );
         let obs = obs_client(&http);
         let submitted = act_client(Some(&obs), None)
-            .submit(&SubmitTarget::Obs(sr_payload()), &DryRun::new(false))
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap()
             .unwrap();
         assert_eq!(submitted.reference, PullRequestRef::Obs(1400001));
@@ -7419,6 +7453,7 @@ please fix this</comment></comments>"#,
                     repo: "geectl".to_string(),
                     options: pr_options(),
                 },
+                &[],
                 &DryRun::new(false),
             )
             .unwrap()
@@ -7452,6 +7487,7 @@ please fix this</comment></comments>"#,
                     repo: "geectl".to_string(),
                     options: pr_options(),
                 },
+                &[],
                 &DryRun::new(true),
             )
             .unwrap();
@@ -7470,13 +7506,14 @@ please fix this</comment></comments>"#,
                     repo: "geectl".to_string(),
                     options: pr_options(),
                 },
+                &[],
                 &DryRun::new(false),
             )
             .expect_err("a Gitea submit without a Gitea arm must fail");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
-            .submit(&SubmitTarget::Obs(sr_payload()), &DryRun::new(false))
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .expect_err("an OBS submit without an OBS arm must fail");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
@@ -7834,6 +7871,7 @@ please fix this</comment></comments>"#,
             force: false,
             forward: true,
             forward_message: None,
+            allow_missing_factory_deps: &[],
         }
     }
 
@@ -8650,6 +8688,75 @@ please fix this</comment></comments>"#,
         };
         assert_eq!(payload.target_project(), "home:devel");
         assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn refuse_obs_flags_rejects_allow_missing_factory_dep() {
+        let mut filing = gitea_submit_filing();
+        filing.allow_missing_factory_deps = vec!["baz".to_string()];
+        let err = refuse_obs_flags(&filing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(
+            err.to_string().contains("--allow-missing-factory-dep"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn submit_from_checkout_obs_missing_dep_allowed_by_flag_files() {
+        // The checkout's spec adds a hard dep Factory does not
+        // hold; named with the allow flag on the filing, the
+        // unified submit files instead of refusing — the flag
+        // reaches `SrFiling` on this path too.
+        let (_dir, wc) = obs_submit_checkout();
+        let search_url = {
+            let probe = FakeHttp::new();
+            obs_client(&probe)
+                .search_url_for_target("home:alice", "foo", "home:devel", "foo")
+                .unwrap()
+        };
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:alice",
+            "foo",
+            "2.0",
+            "home:devel",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+            "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            OBS_LISTING_REV1,
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = obs_client(&http);
+        let mut filing = obs_submit_filing();
+        filing.allow_missing_factory_deps = vec!["baz".to_string()];
+        let outcome = act_client(Some(&obs), None)
+            .submit_from_checkout(&wc, &filing, None, None, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(
+            outcome.submitted,
+            Some(Submitted {
+                reference: PullRequestRef::Obs(1400001),
+                superseded: vec![],
+                provenance: None,
+                freshness: Some(FreshnessOutcome::SkippedNoClient),
+            })
+        );
         assert_eq!(http.post_calls().len(), 1);
     }
 

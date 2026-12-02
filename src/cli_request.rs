@@ -253,6 +253,12 @@ pub enum RequestCommand {
         /// parent.
         #[arg(long)]
         no_forward: bool,
+        /// Allow this new hard dependency to be missing from Factory
+        /// on the forward: repeatable, one dep name per flag. The
+        /// forward files the same new-dep check as `request file`,
+        /// so a false refusal there needs the same override.
+        #[arg(long)]
+        allow_missing_factory_dep: Vec<String>,
     },
     /// Decline a submit request, with a comment as the reason.
     Decline {
@@ -518,6 +524,13 @@ pub struct FileArgs {
     /// projects only.
     #[arg(long)]
     without_cleanup: bool,
+    /// Allow this new hard dependency to be missing from Factory
+    /// when filing: repeatable, one dep name per flag. A new hard
+    /// dep with no same-named Factory package — a virtual provide,
+    /// or a dep that lands with the submission — is otherwise
+    /// refused at file time.
+    #[arg(long)]
+    allow_missing_factory_dep: Vec<String>,
 }
 
 /// The flags shared by `request file-maintenance-incident` and
@@ -823,6 +836,7 @@ pub fn run(
             force,
             no_forward,
             forward_message,
+            allow_missing_factory_dep,
         } => accept(
             debug,
             &id,
@@ -830,6 +844,7 @@ pub fn run(
             force,
             no_forward,
             forward_message.as_deref(),
+            &allow_missing_factory_dep,
             live,
             instance,
         ),
@@ -1424,7 +1439,8 @@ fn file_request(
         |client| {
             let filing = SrFiling::new(client, &dry_run)
                 .with_debug(debug.clone())
-                .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
+                .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+                .with_allowed_missing_factory_deps(&file.allow_missing_factory_dep);
             let filed_request = match supersede {
                 Some(old_id) => filing.refile(&payload, old_id)?,
                 None => filing.file(&payload)?,
@@ -1805,6 +1821,7 @@ fn accept(
     force: bool,
     no_forward: bool,
     forward_message: Option<&str>,
+    allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
@@ -1847,11 +1864,18 @@ fn accept(
         return Ok((payload, text));
     }
     // Live: the accept landed; forward the now-accepted request.
-    let (forward_payload, forward_text) = forward(debug, id, forward_message, live, instance)
-        .map_err(|err| {
-            let message = format!("accepted request {id}, but the forward failed: {err}");
-            err.with_context(message)
-        })?;
+    let (forward_payload, forward_text) = forward(
+        debug,
+        id,
+        forward_message,
+        allow_missing_factory_dep,
+        live,
+        instance,
+    )
+    .map_err(|err| {
+        let message = format!("accepted request {id}, but the forward failed: {err}");
+        err.with_context(message)
+    })?;
     if let Value::Object(map) = &mut payload {
         map.insert("forward".to_string(), forward_payload);
     }
@@ -2027,12 +2051,13 @@ pub(crate) fn forward(
     debug: &Debug,
     id: &str,
     message: Option<&str>,
+    allow_missing_factory_dep: &[String],
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     with_client(debug, false, instance, |client| {
-        let result = client.forward_request(id, message, &dry_run)?;
+        let result = client.forward_request(id, message, allow_missing_factory_dep, &dry_run)?;
         Ok((
             forward_json(&result, &dry_run),
             forward_text(&result, &dry_run),
@@ -4521,6 +4546,29 @@ mod tests {
     }
 
     #[test]
+    fn clap_accepts_allow_missing_factory_dep() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "accept",
+            "42",
+            "--allow-missing-factory-dep",
+            "baz",
+            "--allow-missing-factory-dep",
+            "qux",
+        ])
+        .expect("allow flags parse");
+        match cli.command {
+            RequestCommand::Accept {
+                allow_missing_factory_dep,
+                ..
+            } => {
+                assert_eq!(allow_missing_factory_dep, ["baz", "qux"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn clap_accept_without_a_forward_message_leaves_it_empty() {
         let cli = TestCli::try_parse_from(["geectl", "accept", "42"])
             .expect("an accept without -m parses");
@@ -4621,6 +4669,7 @@ mod tests {
             changes_entry: "- Fix a bug (CVE-2026-1234)".to_string(),
             cve: vec!["CVE-2026-1234".to_string()],
             without_cleanup: false,
+            allow_missing_factory_dep: Vec::new(),
         }
     }
 
