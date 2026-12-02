@@ -5352,16 +5352,23 @@ impl<'a> ObsClient<'a> {
 
     /// Comment on submit request `id` (`POST
     /// /comments/request/:id`), with `parent_id` naming the comment
-    /// being replied to, when this is a reply. An agent comments to
-    /// discuss a request — asking a question, leaving a note for the
-    /// reviewer — without changing its state. The comment text
-    /// travels as the request body, as plain text; an empty comment
-    /// is refused, since a comment that says nothing is not a
-    /// comment. Requires credentials; without them the call fails
-    /// loudly before any request. Takes the caller's [`DryRun`]: in
-    /// dry-run the comment is recorded in the plan and nothing is
-    /// posted. Success is the `<status code="ok"/>` body: any other
-    /// body is a server error, never success.
+    /// being replied to, when this is a reply. A new comment cannot
+    /// be anchored to a diff position: the API create takes only
+    /// the body and `parent_id`, so the diff position
+    /// (`diff_file_index`, `diff_line_number`, `source_rev`,
+    /// `target_rev`) has nowhere to go — anchoring a new comment
+    /// needs the server to accept it. Replying to a diff comment
+    /// is the only anchoring the API offers: the reply's
+    /// `parent_id` resolves to the diff comment's action. An agent
+    /// comments to discuss a request — asking a question, leaving a
+    /// note for the reviewer — without changing its state. The
+    /// comment text travels as the request body, as plain text; an
+    /// empty comment is refused, since a comment that says nothing
+    /// is not a comment. Requires credentials; without them the call
+    /// fails loudly before any request. Takes the caller's
+    /// [`DryRun`]: in dry-run the comment is recorded in the plan
+    /// and nothing is posted. Success is the `<status code="ok"/>`
+    /// body: any other body is a server error, never success.
     pub fn add_comment(
         &self,
         id: &str,
