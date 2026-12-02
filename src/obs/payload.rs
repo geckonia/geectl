@@ -9080,6 +9080,30 @@ mod tests {
     }
 
     #[test]
+    fn dep_package_names_treats_bare_macro_version_as_version() {
+        // A version constraint that is itself a bare macro
+        // (`Requires: bar >= %{version}`) groups with its dep:
+        // the macro is the version, never a dep of its own — in
+        // any spacing, and mixed with other deps.
+        assert_eq!(
+            dep_package_names("bar >= %{version}", None),
+            vec!["bar".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("bar>=%{version}", None),
+            vec!["bar".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("bar >=%{version}", None),
+            vec!["bar".to_string()]
+        );
+        assert_eq!(
+            dep_package_names("bar >= %{version}, baz", None),
+            vec!["bar".to_string(), "baz".to_string()]
+        );
+    }
+
+    #[test]
     fn dep_package_name_skips_bare_soname() {
         // A bare soname with no `()(64bit)` qualifier is a
         // capability, not a package: it names no package, like the
