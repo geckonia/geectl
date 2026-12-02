@@ -199,11 +199,14 @@ pub fn parse_header(line: &str) -> Option<Header> {
     })
 }
 
-/// A line of three or more dashes (trailing whitespace allowed)
-/// starts a new entry.
+/// A line of twenty or more dashes (trailing whitespace allowed)
+/// starts a new entry — the same threshold the reference scripts
+/// split on (`^-{20,}$`): a bare `---` inside an entry body is
+/// prose, not a separator, so it never splits the entry or opens
+/// a phantom one after it.
 pub fn is_separator(line: &str) -> bool {
     let trimmed = line.trim_end();
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-')
+    trimmed.len() >= 20 && trimmed.chars().all(|c| c == '-')
 }
 
 /// One entry: its separator, its header, and its body lines.
@@ -574,6 +577,34 @@ mod tests {
         let file = parse_changes("- Update to 2.0\n");
         assert!(!file.starts_with_separator);
         assert!(file.entries.is_empty());
+    }
+
+    #[test]
+    fn parse_changes_ignores_a_short_dash_line_inside_an_entry() {
+        // A bare `---` in the body is prose, not a separator: the
+        // entry stays whole instead of splitting at the phantom
+        // header the short line would open.
+        let sep = separator_line();
+        let text = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>\n\n- Update to 2.0\n---\n- Still the same entry\n"
+        );
+        let file = parse_changes(&text);
+        assert_eq!(file.entries.len(), 1);
+        assert!(file.entries[0].body.iter().any(|(_, line)| line == "---"));
+    }
+
+    #[test]
+    fn parse_changes_splits_on_twenty_dashes_but_not_nineteen() {
+        let twenty = "-".repeat(20);
+        let nineteen = "-".repeat(19);
+        let header = "Wed May 27 16:31:48 UTC 2026 - Jane <jane@example.com>";
+        let text = format!(
+            "{twenty}\n{header}\n\n- First\n{nineteen}\n- Still first\n{twenty}\n{header}\n\n- Second\n"
+        );
+        let file = parse_changes(&text);
+        assert_eq!(file.entries.len(), 2);
+        assert_eq!(file.entries[0].separator_line, 1);
+        assert_eq!(file.entries[1].separator_line, 7);
     }
 
     #[test]
