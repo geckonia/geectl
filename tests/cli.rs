@@ -2523,7 +2523,7 @@ fn remote_unknown_command_in_text_mode_stays_json() {
     assert_eq!(value["error"]["code"], "invalid_input");
 }
 
-// --- remote credential resolution (issue #82, #616) ---
+// --- remote credential resolution ---
 //
 // Credentials resolve once, the same in dry-run and live: a half-set
 // env (username without password) fails fast with a config error
@@ -3386,7 +3386,7 @@ fn remote_list_scmsync_projects_past_the_end_text_mode_flags_the_empty_page() {
     assert!(stdout.contains("3 matches in total"));
 }
 
-// --- unconfigured credentialed read (issue #108) ---
+// --- unconfigured credentialed read ---
 //
 // With nothing configured the credentialed read goes out without
 // credentials: the server answers 401 and the CLI reports the auth
@@ -5513,7 +5513,7 @@ fn remote_repo_remove_live_with_half_set_credentials_fails_with_config_error() {
     );
 }
 
-// --- remote mutation CLI pins (issue #129) ---
+// --- remote mutation CLI pins ---
 //
 // The live-creds failure and the invalid-input rejections,
 // parametrized across the remote mutation leaves. Credentials resolve
@@ -11899,7 +11899,7 @@ fn gitea_build_comment_dry_run_plans_and_posts_nothing() {
 
 #[test]
 fn gitea_build_comment_dry_run_plans_without_a_token() {
-    // Issue #616: a dry-run act plans without its arm's
+    // A dry-run act plans without its arm's
     // credentials — the build-comment plan needs no Gitea token.
     let (gitea, recorded, dir) = build_comment_setup();
     let mut cmd = geectl_isolated(&dir);
@@ -13691,7 +13691,7 @@ fn changelog_validate_bare_update_with_news_exits_24() {
 
 #[test]
 fn changelog_validate_author_mismatch_exits_24() {
-    // #730: the fixture entry is authored by Jane Packager; an
+    // the fixture entry is authored by Jane Packager; an
     // env-resolved identity for someone else flags V14.
     let dir = TempDir::new();
     let pkg = changelog_fixture(
@@ -13717,7 +13717,7 @@ fn changelog_validate_author_mismatch_exits_24() {
 
 #[test]
 fn changelog_validate_git_ref_reads_the_committed_tree() {
-    // #735: the working tree carries a bare update, but the
+    // the working tree carries a bare update, but the
     // committed tree is clean — plain validate fails, --git-ref
     // HEAD passes. The repo's git identity is the fixture author,
     // so V14 matches on both paths.
@@ -13795,7 +13795,7 @@ fn changelog_validate_git_ref_reads_the_committed_tree() {
 
 #[test]
 fn changelog_validate_git_ref_errors_are_invalid_input() {
-    // #735: a ref outside a repository, and an unknown ref, fail
+    // a ref outside a repository, and an unknown ref, fail
     // as invalid input — never as a validation failure.
     let dir = TempDir::new();
     let pkg = changelog_fixture(
@@ -13996,7 +13996,7 @@ fn changelog_generate_message_hotfix_carries_only_the_message() {
 
 #[test]
 fn changelog_identity_instance_flag_resolves_the_author_on_the_flagged_instance() {
-    // #440 P2: `changelog identity` built the OBS client from the
+    // `changelog identity` built the OBS client from the
     // default endpoint even with `--instance X`, so the author
     // resolved on the default instance. The fixture is the flagged
     // instance only and no plain credentials are set, so success
@@ -14027,7 +14027,7 @@ fn changelog_identity_instance_flag_resolves_the_author_on_the_flagged_instance(
 
 #[test]
 fn changelog_identity_instance_without_credentials_falls_through_to_git() {
-    // #640: with `--instance` and no credential configured for the
+    // with `--instance` and no credential configured for the
     // named instance, the OBS level yields nothing and the chain
     // falls through to git identity — the same as no `--instance`
     // with nothing configured. The fake server answers the whois
@@ -14068,7 +14068,7 @@ fn changelog_identity_instance_without_credentials_falls_through_to_git() {
 
 #[test]
 fn changelog_identity_instance_half_set_credential_still_errors() {
-    // #640: a half-set credential for the named instance is still
+    // a half-set credential for the named instance is still
     // a configuration error — it is reported, never silently
     // papered over by the git author. Git identity is present, so
     // falling through would succeed; the failure proves the
@@ -14107,7 +14107,7 @@ fn changelog_identity_instance_half_set_credential_still_errors() {
 
 #[test]
 fn changelog_validate_target_read_with_missing_instance_credentials() {
-    // #640: the target read takes no credentials, so a missing
+    // the target read takes no credentials, so a missing
     // instance credential never breaks it: the fake server
     // answers nothing, the target 404s and reads as a new
     // package, and the local fixture still validates clean.
@@ -16467,7 +16467,7 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
     );
 }
 
-/// Issue #616: one mode-independent credential rule, proven across
+/// One mode-independent credential rule, proven across
 /// every command group that resolves OBS credentials. Each row is a
 /// mutation (or, for `working-copy`, `local-build`, and `changelog`,
 /// a leaf that resolves credentials before its own failure) run in
@@ -16813,12 +16813,12 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
     }
 }
 
-/// Issue #616: the Gitea token follows the same rule as the OBS
+/// The Gitea token follows the same rule as the OBS
 /// credentials — a conflicting token (both the variable and the
 /// file) fails in dry-run and live alike.
 #[test]
 fn gitea_repo_create_dry_run_with_absent_instance_alias_plans_without_a_token() {
-    // Issue #616: with `--instance` and no Gitea token configured
+    // With `--instance` and no Gitea token configured
     // for any scope, a dry-run act builds the planning client
     // instead of failing on the absent alias.
     let dir = TempDir::new();

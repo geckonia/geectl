@@ -3465,7 +3465,7 @@ mod tests {
 
     #[test]
     fn v5_flags_a_meego_style_old_header() {
-        // The #993 case: a canonical entry prepended over a
+        // A canonical entry prepended over a
         // Meego-style old entry (separator, but a header with no
         // ` - ` separator and no time). The prepend succeeds, but
         // the gate's local-only validate run refuses the file: V5
@@ -4326,7 +4326,7 @@ mod tests {
 
     #[test]
     fn v9_flags_bare_update_in_other_phrasings() {
-        // #726: `Update 2.0` (no "to"), `Upgrade to 2.0`,
+        // `Update 2.0` (no "to"), `Upgrade to 2.0`,
         // `Bump to 2.0`, and an unbulleted `Update to 2.0` line are
         // update lines too — each fires the bare-update finding on
         // its own. A version-named line keeps the version message.
@@ -4389,7 +4389,7 @@ mod tests {
 
     #[test]
     fn v9_url_only_body_pins_wrapped_pairs_and_ignores_empty_bullets() {
-        // #726: two wrapped URLs side by side on one line, one
+        // two wrapped URLs side by side on one line, one
         // layer each of angle brackets and parentheses, and a body
         // of URLs plus a degenerate empty bullet line, are still
         // only URLs.
@@ -4462,7 +4462,7 @@ mod tests {
 
     #[test]
     fn v10_flags_a_license_change_the_entry_does_not_mention() {
-        // #734: the reverse direction — a spec License: tag changed
+        // the reverse direction — a spec License: tag changed
         // vs the target with an entry that never mentions a license
         // change is a finding. Mentioning the license, by word or
         // by a known license id, covers it.
@@ -4680,7 +4680,7 @@ mod tests {
 
     #[test]
     fn v11_flags_an_entry_over_the_20_line_ceiling() {
-        // #728: the ~20-line summarise rule is a check now, over
+        // the ~20-line summarise rule is a check now, over
         // non-blank body lines. 21 lines flag; 20 pass.
         let long_body = (1..=21)
             .map(|n| format!("- Item {n}"))
@@ -4725,7 +4725,7 @@ mod tests {
 
     #[test]
     fn v11_flags_a_zero_padded_day_in_the_newest_entry() {
-        // #729: the canonical header writes the day space-padded
+        // the canonical header writes the day space-padded
         // (`Jul  9`); a zero-padded day (`Jul 09`) is a V11
         // finding on the newest entry, while a space-padded
         // single-digit day passes. An old entry keeps its form —
@@ -4774,7 +4774,7 @@ mod tests {
 
     #[test]
     fn v14_flags_an_entry_authored_under_another_name() {
-        // #730: the newest entry's author is matched against the
+        // the newest entry's author is matched against the
         // resolved submitter identity. A different name and email
         // flags; the same identity, an email that differs only by
         // case, and a name spelled differently with the same email
@@ -4864,7 +4864,7 @@ mod tests {
 
     #[test]
     fn v14_skips_without_an_identity() {
-        // #730: with no resolved identity the rule is skipped with
+        // with no resolved identity the rule is skipped with
         // a reason, never passed silently.
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -4886,7 +4886,7 @@ mod tests {
 
     #[test]
     fn v11_flags_a_branch_or_scratch_project_name_in_the_entry() {
-        // #731: a branch or scratch-project name in the entry body
+        // a branch or scratch-project name in the entry body
         // is a V11 finding, like an SR number — the entry ships in
         // the RPM and outlives the branch.
         for body in [
@@ -4927,7 +4927,7 @@ mod tests {
 
     #[test]
     fn v15_flags_an_uncovered_requires_floor() {
-        // #732: a same-version spec change that alters the built
+        // a same-version spec change that alters the built
         // package needs coverage in the new entry. A Requires floor
         // the entry never mentions flags; naming the dependency, or
         // dependencies generically, covers it.
@@ -4973,7 +4973,7 @@ mod tests {
 
     #[test]
     fn v15_flags_an_uncovered_check_section_and_baselibs() {
-        // #732: a %check addition and a baselibs.conf addition are
+        // a %check addition and a baselibs.conf addition are
         // spec-only changes too. Mentioning the tests or baselibs
         // covers them.
         let target = snapshot(&[
@@ -5060,7 +5060,7 @@ mod tests {
 
     #[test]
     fn v15_header_words_do_not_cover_requirements() {
-        // #732: the coverage text is the new entries' bodies only —
+        // the coverage text is the new entries' bodies only —
         // the header's author and date words must never satisfy
         // coverage: `Requires: utc` is not covered by `UTC` in the
         // header, `Requires: mon` is not covered by a Monday
@@ -5142,7 +5142,7 @@ mod tests {
 
     #[test]
     fn v15_a_word_containing_the_dependency_does_not_cover_it() {
-        // #732: coverage needs the dependency as a whole word — a
+        // coverage needs the dependency as a whole word — a
         // body word merely containing it (`library` for `lib`)
         // does not cover the requirement.
         let target = snapshot(&[
@@ -5180,7 +5180,7 @@ mod tests {
 
     #[test]
     fn v15_build_dependencies_phrase_covers_buildrequires() {
-        // #732: a `build-dependencies` phrase (hyphenated) covers a
+        // a `build-dependencies` phrase (hyphenated) covers a
         // BuildRequires change like the spaced phrase does.
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -5224,7 +5224,7 @@ mod tests {
 
     #[test]
     fn v15_baselibs_change_reports_once_across_changes_files() {
-        // #732: `baselibs.conf` is a package-level fact — a package
+        // `baselibs.conf` is a package-level fact — a package
         // with two .changes files reports its addition once, not
         // once per file.
         let bar_spec = SPEC.replace("Name:           foo", "Name:           bar");
@@ -5272,7 +5272,7 @@ mod tests {
 
     #[test]
     fn v15_skips_a_version_bump_a_missing_entry_and_no_target() {
-        // #732: a version bump is the coverage for a version change;
+        // a version bump is the coverage for a version change;
         // with no new entries V2 already reports the missing entry;
         // without a target the rule is skipped with a reason.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
@@ -5343,7 +5343,7 @@ mod tests {
 
     #[test]
     fn v16_flags_a_version_claim_with_no_version_change() {
-        // #733: an entry claiming a version bump with no Version
+        // an entry claiming a version bump with no Version
         // change behind it is a finding — the bump did not happen
         // in this diff. An entry without an update line is not a
         // version claim at all.
@@ -5390,7 +5390,7 @@ mod tests {
 
     #[test]
     fn v16_flags_a_version_claim_that_does_not_match_the_spec() {
-        // #733: an update line naming a version the spec does not
+        // an update line naming a version the spec does not
         // carry is a finding; naming the spec's Version passes.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
@@ -5425,7 +5425,7 @@ mod tests {
 
     #[test]
     fn v16_version_claim_ignores_a_leading_v() {
-        // #733: the claimed version and the spec Version compare by
+        // the claimed version and the spec Version compare by
         // the script's ordering, like V13 — a leading `v` on either
         // side is not a difference, and a spec that only gains a
         // `v` prefix has not changed its Version.
@@ -5491,7 +5491,7 @@ mod tests {
 
     #[test]
     fn v16_flags_patch_claims_the_diff_does_not_show() {
-        // #733: a patch the entry says is added or dropped must be
+        // a patch the entry says is added or dropped must be
         // added or dropped in the file list, and a patch named with
         // no verb must exist in the package or the spec.
         let target = snapshot(&[
@@ -5553,7 +5553,7 @@ mod tests {
 
     #[test]
     fn v16_skips_without_a_target() {
-        // #733: without a target there is no diff to check claims
+        // without a target there is no diff to check claims
         // against — the rule is skipped with a reason.
         let local = snapshot(&[
             ("foo.spec", SPEC),
