@@ -61,10 +61,27 @@ skipped. Any other fetch failure is a hard error.
   or license operation counts as non-substantive. When a NEWS section
   was found, the finding names it as the material to distill; without
   one, the finding asks for a summary anyway. A leftover `TODO`
-  slot is also a V9 finding. The update line is any recognised
-  update phrasing (`Update to`, `Update`, `Upgrade to`, `Bump to`,
-  bulleted or not); a body of only URLs is also a finding, and a
-  degenerate empty bullet line stops neither check.
+  slot is also a V9 finding.
+  An entry whose body is only URLs is also a finding: every
+  non-blank body line must hold nothing but URLs (an optional
+  bullet marker stripped, one layer of angle brackets and one
+  layer of parentheses stripped in turn, at the line level and
+  again for each URL token; schemes `http`/`https` only,
+  case-insensitive; a bare domain is not a URL), and any
+  human-readable line alongside the URLs passes. The update
+  line is any recognised update phrasing (`Update to`, `Update`,
+  `Upgrade to`, `Bump to`, bulleted or not) — the prefix must be
+  a whole word, and a bare `Update` only names an update line
+  when the next token looks like a version (`Update 2.0` fires,
+  `Update the docs` does not). It is not a URL,
+  so an update line plus only links fires exactly the bare-update
+  finding, links not counting as detail. A leftover `TODO`
+  slot fires its own finding and
+  suppresses both others, so an entry carries at most one V9
+  finding. A degenerate empty bullet line (`- ` or `1. ` alone)
+  is ignored by both checks: it is neither a URL nor other
+  detail, so a body of URLs plus one empty bullet is still only
+  URLs.
 - V10 — the license tokens in the newest entry match the spec
   `License:` (normalised: `GPLv3` → `GPL-3.0`, `-only`/`-or-later`
   stripped; a token must carry a letter and a digit, or be a known
