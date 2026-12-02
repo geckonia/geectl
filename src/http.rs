@@ -2129,10 +2129,8 @@ enum StatusAction {
 }
 
 /// Map a non-2xx status to an error and a retry decision. Only
-/// transient failures retry (408, 429, 5xx). Anything the caller can fix
-/// (other 4xx) is returned immediately as `InvalidInput` with the
-/// right exit code, instead of collapsing into `ServerError`. 407 is
-/// an auth failure and 410 is a not-found, like 401/403 and 404.
+/// transient failures retry; anything the caller can fix is
+/// returned immediately, so a retry never repeats a caller error.
 /// `summary` is the server's own diagnosis from the error body (see [`status_summary`]): when present it is appended to the code, so the error names the cause instead of only the URL and status.
 fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusAction {
     // The server's diagnosis, when the error body carried one.
@@ -2146,12 +2144,9 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             ErrorKind::AuthFailed,
             format!("{safe_url} returned {code}{suffix}"),
         )),
-        // 409 is a conflict with existing state: the resource the
-        // caller tried to create already exists (a fork, a repo).
-        // It maps to AlreadyExists, not InvalidInput, so a caller
-        // can match the conflict specifically — a 400/422 InvalidInput
-        // must never be mistaken for one (the fork race re-reads
-        // its target only on AlreadyExists).
+        // 409 maps to AlreadyExists, not InvalidInput, so a
+        // caller can match the conflict specifically — the fork
+        // race re-reads its target only on AlreadyExists.
         409 => StatusAction::Return(GeectlError::new(
             ErrorKind::AlreadyExists,
             format!("{safe_url} returned 409{suffix}"),
@@ -2169,15 +2164,13 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             format!("{safe_url} returned 410{suffix}"),
         )),
         // 429 and 5xx are transient: the server is telling us to wait,
-        // or is itself at fault. Retry; if retries run out the caller
-        // sees ServerError.
+        // or is itself at fault.
         429 | 500..=599 => StatusAction::Retry(GeectlError::new(
             ErrorKind::ServerError,
             format!("{safe_url} returned {code}{suffix}"),
         )),
-        // Any other 4xx is the caller's fault: wrong name, wrong flag,
-        // wrong method — 409 is handled above, as AlreadyExists.
-        // Retrying would not help.
+        // Any other 4xx is the caller's fault — 409 is handled
+        // above, as AlreadyExists. Retrying would not help.
         400..=499 => StatusAction::Return(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("{safe_url} returned {code}{suffix}"),

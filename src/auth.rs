@@ -773,15 +773,11 @@ pub fn resolve_obs_basic_for_url(
     )
 }
 
-/// Resolve one scope's OBS credentials: an API token when any token
-/// variable is set, a Basic pair when any Basic variable is set,
-/// [`Credentials::None`] when neither is. The token takes
-/// precedence over the Basic pair: both kinds set for one scope
-/// still resolves to the token, and the password is never fallen
-/// back to — a 401 on the token fails closed. Two sources for the
-/// token kind (token and token file) is still a `ConfigError`; two
-/// Basic sources are one only when no token is set, since a set
-/// token short-circuits before Basic validation runs.
+/// Resolve one scope's OBS credentials. The token takes
+/// precedence over a Basic pair, and a 401 on the token fails
+/// closed — the password is never fallen back to. A set token
+/// short-circuits before Basic validation runs, so a half-set
+/// Basic pair alongside a token is not an error.
 fn resolve_obs_scope(
     apikey_var: &str,
     apikey_file_var: &str,
@@ -920,22 +916,11 @@ pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
 /// Resolve OBS credentials — an API token (Bearer) or a
 /// username/password pair (Basic) — for one API URL.
 ///
-/// Precedence, in order:
-/// 1. The matching alias's variables win when any of them is set —
-///    resolved strictly from that set: a token when any token
-///    variable is set — the token takes precedence over a Basic
-///    pair set for the same alias — else a Basic pair when any
-///    Basic variable is set.
-///    The alias is the one whose configured URL matches this URL
-///    under [`same_api_url`].
-/// 2. Otherwise the plain variables apply when the URL is the
-///    configured default (`default_url`, compared with
-///    [`same_api_url`]): one configured URL works exactly as before.
-/// 3. Otherwise — a different URL, credentials configured for the
-///    default, none for this URL — a `ConfigError` naming what to
-///    set: the alias variables when an alias matches this URL, or
-///    the `[instances]` entry to add when none does. The default's
-///    credentials are never forwarded to another instance.
+/// Precedence: the matching alias's variables (see
+/// [`same_api_url`]), else the plain variables when this URL is
+/// the configured default, else a `ConfigError` naming what to
+/// set. The default's credentials are never forwarded to another
+/// instance.
 ///
 /// When nothing is configured at all the result is [`Credentials::None`]:
 /// public reads and dry runs need no credentials.
