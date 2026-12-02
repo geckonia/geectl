@@ -28,7 +28,7 @@ jobs:
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure
-          # The project is Apache-2.0; only licences that can be linked
+          # The project is Apache-2.0; only licenses that can be linked
           # into it are allowed. The allow list mirrors deny.toml
           # (the compile-time floor); this guards the PR-time graph.
           allow-licenses: '0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib'
