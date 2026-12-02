@@ -54,6 +54,7 @@ use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
+use crate::local_build::TARBALL_SUFFIXES;
 use crate::obs::ObsClient;
 use crate::obs::RevisionSpec;
 use crate::rpm::{
@@ -354,8 +355,9 @@ fn source_mismatch_message(
     missing: &[MissingSource],
     unreferenced: &[String],
 ) -> String {
-    let mut text =
-        format!("Source: entries do not match the committed files of {package} in {project}");
+    let mut text = format!(
+        "Source:/Patch: entries do not match the committed files of {package} in {project}"
+    );
     for entry in missing {
         text.push('\n');
         text.push_str(&format!(
@@ -372,23 +374,6 @@ fn source_mismatch_message(
     text
 }
 
-/// The archive suffixes a buildtime service generates from an
-/// `.obscpio` archive: `tar` in `buildtime` mode packs the checkout
-/// and `recompress` compresses it, so the generated tarball carries
-/// one of these.
-const ARCHIVE_SUFFIXES: [&str; 10] = [
-    ".tar.gz",
-    ".tar.bz2",
-    ".tar.xz",
-    ".tar.zst",
-    ".tar.lz",
-    ".tar.lzma",
-    ".tgz",
-    ".tbz2",
-    ".txz",
-    ".tar",
-];
-
 /// Whether a `Source:`/`Patch:` entry resolves to a committed
 /// `.obscpio` archive instead of a committed file: with `obs_scm` in
 /// `disabled` mode plus `tar`/`recompress` in `buildtime` mode, the
@@ -396,7 +381,9 @@ const ARCHIVE_SUFFIXES: [&str; 10] = [
 /// during the build and never committed (OBS user guide §16.1.1), so
 /// the entry's stem is matched against the archive's stem under the
 /// same macro rules — the version pin still applies, so a drifted
-/// archive does not resolve.
+/// archive does not resolve. The generated tarball carries one of
+/// the shared [`TARBALL_SUFFIXES`], so every suffix a buildtime
+/// service can produce resolves.
 fn resolves_via_obscpio(
     value: &str,
     name: Option<&str>,
@@ -404,7 +391,7 @@ fn resolves_via_obscpio(
     files: &[String],
 ) -> bool {
     let base = value.rsplit('/').next().unwrap_or(value);
-    let Some(suffix) = ARCHIVE_SUFFIXES
+    let Some(suffix) = TARBALL_SUFFIXES
         .iter()
         .find(|suffix| base.ends_with(*suffix))
     else {
@@ -1325,7 +1312,7 @@ mod tests {
         assert_eq!(err.exit_code(), 24);
         assert_eq!(
             err.context,
-            "Source: entries do not match the committed files of foo in home:alice\nSource: https://example.com/foo-2.0.tar.gz in foo.spec matches no committed file\nfoo-1.0.tar.gz is in the package but referenced by no Source: or Patch: in the spec"
+            "Source:/Patch: entries do not match the committed files of foo in home:alice\nSource: https://example.com/foo-2.0.tar.gz in foo.spec matches no committed file\nfoo-1.0.tar.gz is in the package but referenced by no Source: or Patch: in the spec"
         );
     }
 
@@ -1349,7 +1336,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         assert_eq!(
             err.context,
-            "Source: entries do not match the committed files of foo in home:alice\nSource: %{name}-%{version}.tar.gz in foo.spec matches no committed file\nfoo-1.0.tar.gz is in the package but referenced by no Source: or Patch: in the spec"
+            "Source:/Patch: entries do not match the committed files of foo in home:alice\nSource: %{name}-%{version}.tar.gz in foo.spec matches no committed file\nfoo-1.0.tar.gz is in the package but referenced by no Source: or Patch: in the spec"
         );
     }
 
@@ -1373,7 +1360,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         assert_eq!(
             err.context,
-            "Source: entries do not match the committed files of foo in home:alice\nSource: foo-2.0.tar.gz in foo.spec matches no committed file"
+            "Source:/Patch: entries do not match the committed files of foo in home:alice\nSource: foo-2.0.tar.gz in foo.spec matches no committed file"
         );
     }
 
@@ -1396,7 +1383,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         assert_eq!(
             err.context,
-            "Source: entries do not match the committed files of foo in home:alice\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
+            "Source:/Patch: entries do not match the committed files of foo in home:alice\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
         );
     }
 
@@ -1466,6 +1453,56 @@ mod tests {
         assert_eq!(payload["entries"], 1);
     }
 
+    /// The probe does not look at the entry kind: a `Patch:`
+    /// naming a tarball the build generates from the committed
+    /// `.obscpio` resolves against the archive like a `Source:`.
+    #[test]
+    fn source_files_resolves_a_patch_tarball_via_its_obscpio() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: foo-2.0.tar.xz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&[
+                    "foo.spec",
+                    "foo-2.0.tar.gz",
+                    "foo-2.0.obscpio",
+                    "foo.obsinfo",
+                    "_service",
+                ]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["files"], 5);
+        assert_eq!(payload["entries"], 2);
+    }
+
+    /// The shared suffix list covers the short forms too: a
+    /// `Source:` naming a `.tar.z` the build generates from the
+    /// committed `.obscpio` resolves against the archive.
+    #[test]
+    fn source_files_resolves_a_short_suffix_tarball_via_its_obscpio() {
+        let spec = "Name: foo\nVersion: 2.0\nSource0: foo-%{version}.tar.z\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.obscpio", "foo.obsinfo"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                spec,
+            );
+        let client = source_files_client(&http);
+        let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["files"], 3);
+        assert_eq!(payload["entries"], 1);
+    }
+
     /// The version pin still applies through the archive: an
     /// `.obscpio` carrying another version than the spec names does
     /// not resolve the entry, and the archive itself stays exempt —
@@ -1487,7 +1524,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         assert_eq!(
             err.context,
-            "Source: entries do not match the committed files of foo in home:alice\nSource: foo-%{version}.tar.xz in foo.spec matches no committed file"
+            "Source:/Patch: entries do not match the committed files of foo in home:alice\nSource: foo-%{version}.tar.xz in foo.spec matches no committed file"
         );
     }
 
@@ -1588,7 +1625,7 @@ mod tests {
                 }],
                 &["stray.txt".to_string()],
             ),
-            "Source: entries do not match the committed files of foo in p\nPatch: gone.patch in foo.spec matches no committed file\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
+            "Source:/Patch: entries do not match the committed files of foo in p\nPatch: gone.patch in foo.spec matches no committed file\nstray.txt is in the package but referenced by no Source: or Patch: in the spec"
         );
     }
 

@@ -9067,7 +9067,10 @@ const KNOWN_ARCHITECTURES: &[&str] = &[
 
 /// The tarball suffixes a source directory may carry: a plain
 /// `.tar` and the compressed forms, including the short spellings.
-const TARBALL_SUFFIXES: &[&str] = &[
+/// The `check source-files` probe shares this list: a buildtime
+/// service generates any of these from a committed `.obscpio`, so
+/// a `Source:`/`Patch:` naming one resolves against the archive.
+pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
     ".tar",
     ".tar.gz",
     ".tar.bz2",
