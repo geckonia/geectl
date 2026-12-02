@@ -1114,6 +1114,257 @@ fn request_file_live_version_downgrade_refuses() {
     );
 }
 
+/// The `request file --live` arguments for a devel to Factory
+/// filing: the new-dependency check runs on Factory targets only,
+/// so these tests file to openSUSE:Factory. A non-home source, so
+/// the filing opts out of cleanup.
+fn foo_file_args() -> Vec<&'static str> {
+    vec![
+        "--live",
+        "request",
+        "file",
+        "--source-project",
+        "devel:languages:python",
+        "--source-package",
+        "foo",
+        "--target-project",
+        "openSUSE:Factory",
+        "--target-package",
+        "foo",
+        "--description",
+        "Update foo to 2.0",
+        "--changes-entry",
+        "- Update to version 2.0.",
+        "--without-cleanup",
+    ]
+}
+
+/// A live `request file` whose source adds a hard dependency
+/// missing from Factory refuses before filing: the new dep is
+/// named, with the flag that allows it, and no submit request
+/// is created. The Factory meta read 404s on the stub, like a
+/// package Factory does not hold.
+#[test]
+fn request_file_live_new_dep_missing_from_factory_refuses() {
+    let (obs_addr, obs_seen) = serve_routes(vec![
+        (
+            "/source/devel:languages:python/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"home:scarabeus_iv\"></package>".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRequires: bar\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
+            "/request?cmd=create".to_string(),
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(foo_file_args())
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "invalid_input");
+    let context = err["error"]["context"].as_str().unwrap();
+    assert!(
+        context.contains("new hard dependency"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        context.contains("`baz`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        context.contains("not in openSUSE:Factory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        context.contains("--allow-missing-factory-dep baz"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !obs_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("cmd=create")),
+        "obs requests: {:?}",
+        obs_seen.lock().unwrap()
+    );
+}
+
+/// A missing dep on a ONE-line multi-dep `Requires:` is refused
+/// too: `Requires: bar, baz` checks both deps, not just the first.
+/// The stub holds `bar` in Factory and 404s `baz` (no route), so a
+/// whole-line read would have filed this — `bar,` fails the name
+/// check and `baz` would never have been seen.
+#[test]
+fn request_file_live_multi_dep_line_refuses() {
+    let (obs_addr, obs_seen) = serve_routes(vec![
+        (
+            "/source/devel:languages:python/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"home:scarabeus_iv\"></package>".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRequires: bar, baz\n".to_string(),
+        ),
+        (
+            // The target carries no deps, so both deps on the one
+            // line are new and both are read from Factory.
+            "/source/openSUSE:Factory/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/bar/_meta".to_string(),
+            "<package name=\"bar\" project=\"openSUSE:Factory\"/>".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
+            "/request?cmd=create".to_string(),
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args(foo_file_args())
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "invalid_input");
+    let context = err["error"]["context"].as_str().unwrap();
+    assert!(
+        context.contains("`baz`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        context.contains("not in openSUSE:Factory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = obs_seen.lock().unwrap();
+    assert!(
+        !seen.iter().any(|t| t.contains("cmd=create")),
+        "obs requests: {seen:?}"
+    );
+    // Both deps on the one line were read from Factory: `bar`
+    // exists, `baz` 404s — the refusal names the missing one.
+    assert!(
+        seen.iter()
+            .any(|t| t.contains("/source/openSUSE:Factory/bar/_meta")),
+        "obs requests: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|t| t.contains("/source/openSUSE:Factory/baz/_meta")),
+        "obs requests: {seen:?}"
+    );
+}
+
+/// The same missing dep, named with `--allow-missing-factory-dep`:
+/// the check passes it and the filing proceeds.
+#[test]
+fn request_file_live_missing_dep_allowed_by_flag_files() {
+    let (obs_addr, obs_seen) = serve_routes(vec![
+        (
+            "/source/devel:languages:python/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"home:scarabeus_iv\"></package>".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRequires: bar\n".to_string(),
+        ),
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
+            "/request?cmd=create".to_string(),
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
+        ),
+    ]);
+    let dir = TempDir::new();
+    let mut args = foo_file_args();
+    args.push("--allow-missing-factory-dep");
+    args.push("baz");
+    let out = geectl_isolated(&dir)
+        .args(args)
+        .env("GEECTL_OBS_URL", format!("http://{obs_addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], json!(1400001));
+    assert_eq!(value["dry_run"], false);
+    assert!(
+        obs_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("cmd=create")),
+        "obs requests: {:?}",
+        obs_seen.lock().unwrap()
+    );
+    assert!(
+        !obs_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.contains("/source/openSUSE:Factory/baz/_meta")),
+        "allowed dep costs no Factory read: {:?}",
+        obs_seen.lock().unwrap()
+    );
+}
+
 /// A live `request file` from a git-backed source files with no
 /// Gitea token configured: the freshness check resolves its client
 /// lazily, after the source meta says `<scmsync>` — and with no
