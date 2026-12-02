@@ -204,8 +204,15 @@ pub fn run_changelog(
 /// root when `dir` is the root). The listing and the reads run from
 /// the repository root: the pathspec and the `ref:path` form are
 /// root-relative, so a pathspec given from a package subdirectory
-/// would match nothing. Only top-level regular files; a
-/// `.changes` file is normalized at load like `from_dir`, a `.spec`
+/// would match nothing. The package subdirectory goes to `ls-tree`
+/// as a `:(literal)` pathspec, so a directory name holding glob
+/// characters or pathspec magic is matched literally. Only top-level
+/// regular files; a symlink to one reads through to the blob it
+/// names in the repository, and a symlink with no blob behind it is
+/// absent — the working-tree reader follows symlinks the same way.
+/// A `_service` file reads through a symlink too, through the same
+/// resolved path as the `.spec` and `.changes` reads.
+/// A `.changes` file is normalized at load like `from_dir`, a `.spec`
 /// file is read lossily, every other file is present by name only.
 /// Returns the snapshot and the ref's `_service` content, when the
 /// ref carries one — the V13 upstream lookup reads it instead of
@@ -257,25 +264,34 @@ fn load_from_git_ref(
         )
     })?;
     let rel = rel.to_string_lossy().replace('\\', "/");
+    let literal = format!(":(literal){rel}");
+    // `-z`: a name holding non-ASCII bytes arrives C-quoted without
+    // it (`"pkg-\303\244/foo.spec"`), so the strip below misses and
+    // the package reads empty. NUL-separated output carries the name
+    // raw, the way the working-copy loader's `ls_tree_entries` reads.
     let ls_args: Vec<&str> = if rel.is_empty() {
-        vec!["-r", &commit]
+        vec!["-r", "-z", &commit]
     } else {
-        vec!["-r", &commit, "--", &rel]
+        vec!["-r", "-z", &commit, "--", &literal]
     };
     let out = run_git(&root, "ls-tree", &ls_args, &[])?;
     if !out.success {
         return Err(git_ref_error("ls-tree", &out.stderr));
     }
     let listing = String::from_utf8_lossy(&out.stdout);
-    let mut names: Vec<(String, String)> = Vec::new();
-    for line in listing.lines() {
+    let mut names: Vec<(String, String, bool)> = Vec::new();
+    let mut listed: BTreeMap<String, String> = BTreeMap::new();
+    for line in listing.split('\0').filter(|field| !field.is_empty()) {
         let Some((meta, path)) = line.split_once('\t') else {
             continue;
         };
-        let kind = meta.split_whitespace().nth(1).unwrap_or("");
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
         if kind != "blob" {
             continue;
         }
+        listed.insert(path.to_string(), mode.to_string());
         let name = if rel.is_empty() {
             if path.contains('/') {
                 continue;
@@ -293,13 +309,21 @@ fn load_from_git_ref(
         if name.starts_with('.') {
             continue;
         }
-        names.push((name, path.to_string()));
+        names.push((name, path.to_string(), mode == "120000"));
     }
     let mut files = BTreeMap::new();
     let mut service_text = None;
-    for (name, full) in &names {
+    for (name, full, is_link) in &names {
+        let read_from = if *is_link {
+            match resolve_git_ref_link(&root, &commit, &listed, full)? {
+                Some(target) => target,
+                None => continue,
+            }
+        } else {
+            full.clone()
+        };
         if name == "_service" {
-            let out = run_git(&root, "show", &[&format!("{commit}:{full}")], &[])?;
+            let out = run_git(&root, "show", &[&format!("{commit}:{read_from}")], &[])?;
             if !out.success {
                 return Err(git_ref_error("show", &out.stderr));
             }
@@ -308,13 +332,13 @@ fn load_from_git_ref(
             continue;
         }
         let content = if name.ends_with(".changes") {
-            let out = run_git(&root, "show", &[&format!("{commit}:{full}")], &[])?;
+            let out = run_git(&root, "show", &[&format!("{commit}:{read_from}")], &[])?;
             if !out.success {
                 return Err(git_ref_error("show", &out.stderr));
             }
             normalize_changes_content(&out.stdout)
         } else if name.ends_with(".spec") {
-            let out = run_git(&root, "show", &[&format!("{commit}:{full}")], &[])?;
+            let out = run_git(&root, "show", &[&format!("{commit}:{read_from}")], &[])?;
             if !out.success {
                 return Err(git_ref_error("show", &out.stderr));
             }
@@ -325,6 +349,104 @@ fn load_from_git_ref(
         files.insert(name.clone(), content);
     }
     Ok((PackageSnapshot { files }, service_text))
+}
+
+/// Follow a symlink entry in the ref's tree to the blob it names:
+/// the link's blob holds the target path, resolved against the
+/// link's directory. The target may name a blob anywhere in the
+/// repository — the listing only covers the package directory, so a
+/// target outside it is probed with one `ls-tree`. A chain of links
+/// is followed up to eight hops; a target that is missing, is not a
+/// blob, escapes the repository, or chains too far reads as absent,
+/// the way the working-tree reader skips a broken link.
+fn resolve_git_ref_link(
+    root: &Path,
+    commit: &str,
+    listed: &BTreeMap<String, String>,
+    path: &str,
+) -> Result<Option<String>, GeectlError> {
+    let mut current = path.to_string();
+    for _ in 0..8 {
+        let out = run_git(root, "show", &[&format!("{commit}:{current}")], &[])?;
+        if !out.success {
+            return Err(git_ref_error("show", &out.stderr));
+        }
+        // The blob holds the target exactly: trimming the end would
+        // strip a trailing space that is part of the name, so the raw
+        // target is checked for empty/absolute instead.
+        let target = String::from_utf8_lossy(&out.stdout);
+        if target.is_empty() || target.starts_with('/') {
+            return Ok(None);
+        }
+        let Some(resolved) = resolve_link_path(&current, &target) else {
+            return Ok(None);
+        };
+        let mode = match listed.get(&resolved) {
+            Some(mode) => Some(mode.clone()),
+            None => git_ref_blob_mode(root, commit, &resolved)?,
+        };
+        match mode.as_deref() {
+            None => return Ok(None),
+            Some("120000") => current = resolved,
+            Some(_) => return Ok(Some(resolved)),
+        }
+    }
+    Ok(None)
+}
+
+/// The mode of one path at the ref, or `None` when the path names no
+/// blob there: a single-entry `ls-tree` with the path passed
+/// literally. The returned entry's path must be the probed path: a
+/// probe of a directory lists its children, and the first child's
+/// blob line must not stand in for the directory — a symlink to a
+/// directory reads as absent. `-z` carries a magic name raw so the
+/// comparison is exact.
+fn git_ref_blob_mode(root: &Path, commit: &str, path: &str) -> Result<Option<String>, GeectlError> {
+    let literal = format!(":(literal){path}");
+    let out = run_git(root, "ls-tree", &["-z", commit, "--", &literal], &[])?;
+    if !out.success {
+        return Err(git_ref_error("ls-tree", &out.stderr));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for field in text.split('\0').filter(|field| !field.is_empty()) {
+        let Some((meta, name)) = field.split_once('\t') else {
+            continue;
+        };
+        if name != path {
+            continue;
+        }
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        if kind == "blob" {
+            return Ok(Some(mode.to_string()));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// Resolve a symlink target against the link's directory, lexically:
+/// `.` and `..` collapse, and a target escaping the repository root
+/// reads as absent.
+fn resolve_link_path(link: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some((parent, _)) = link.rsplit_once('/') {
+        parts.extend(parent.split('/').filter(|part| !part.is_empty()));
+    }
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 /// A failed git read for `--git-ref`, as an input error: the ref
@@ -2068,5 +2190,238 @@ mod tests {
         );
         let outside = tempfile::tempdir().unwrap();
         assert!(load_from_git_ref(outside.path(), "HEAD").is_err());
+    }
+
+    fn commit_all(root: &Path) {
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Git Author"]);
+        git(&["config", "--local", "user.email", "git@example.com"]);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+    }
+
+    fn committed_changes() -> String {
+        let sep = "-".repeat(67);
+        format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        )
+    }
+
+    #[test]
+    fn load_from_git_ref_reads_a_package_directory_with_glob_characters() {
+        // A directory name holding glob characters is matched
+        // literally: the `ls-tree` pathspec is `:(literal)`, so the
+        // package loads instead of matching nothing — or a sibling
+        // the glob would name.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg[1]");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let committed = committed_changes();
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
+        assert!(snapshot
+            .files
+            .get("foo.spec")
+            .unwrap()
+            .contains("Version:        2.0"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_from_git_ref_reads_a_package_directory_named_like_pathspec_magic() {
+        // A directory whose name looks like pathspec magic is still
+        // just a directory: the literal pathspec reads it instead of
+        // parsing the name as magic and matching nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join(":(literal)pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let committed = committed_changes();
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
+        assert!(snapshot
+            .files
+            .get("foo.spec")
+            .unwrap()
+            .contains("Version:        2.0"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_from_git_ref_follows_symlinks_to_the_target_blob() {
+        // A symlinked .spec or .changes reads the target blob, not
+        // the link text: the working-tree reader follows the link,
+        // so the ref reader does too — including a target outside
+        // the package directory, while a link with no blob behind
+        // it is absent.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let committed = committed_changes();
+        let shared = committed.replace("- Update to 2.0", "- Shared update");
+        std::fs::write(
+            pkg.join("real.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("real.changes"), &committed).unwrap();
+        std::fs::write(root.join("shared.changes"), &shared).unwrap();
+        std::os::unix::fs::symlink("real.changes", pkg.join("foo.changes")).unwrap();
+        std::os::unix::fs::symlink("real.spec", pkg.join("foo.spec")).unwrap();
+        std::os::unix::fs::symlink("../shared.changes", pkg.join("bar.changes")).unwrap();
+        std::os::unix::fs::symlink("missing.changes", pkg.join("broken.changes")).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
+        assert!(snapshot
+            .files
+            .get("foo.spec")
+            .unwrap()
+            .contains("Version:        2.0"));
+        assert_eq!(snapshot.files.get("bar.changes").unwrap(), &shared);
+        assert!(!snapshot.files.contains_key("broken.changes"));
+    }
+
+    #[test]
+    fn load_from_git_ref_reads_a_package_directory_with_a_non_ascii_name() {
+        // A directory name holding non-ASCII bytes arrives C-quoted
+        // from `ls-tree` without `-z`, so the listing misses and the
+        // package reads empty; `-z` carries the name raw.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg-\u{e4}");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let committed = committed_changes();
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
+        assert!(snapshot
+            .files
+            .get("foo.spec")
+            .unwrap()
+            .contains("Version:        2.0"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_from_git_ref_treats_a_spec_symlink_to_a_directory_as_absent() {
+        // A `.spec` that is a symlink to a non-empty directory is
+        // absent, not the directory's first child and not a failed
+        // read: the probe only accepts a blob entry for the probed
+        // path, and a directory is no blob.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(pkg.join("dir")).unwrap();
+        let committed = committed_changes();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        std::fs::write(pkg.join("dir/file.txt"), "x\n").unwrap();
+        std::os::unix::fs::symlink("dir", pkg.join("foo.spec")).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert!(!snapshot.files.contains_key("foo.spec"));
+        assert_eq!(snapshot.files.get("foo.changes").unwrap(), &committed);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_from_git_ref_treats_a_name_only_symlink_to_a_directory_as_absent() {
+        // A name-only file that is a symlink to a directory reads
+        // absent too: the working-tree reader's `is_file` says no,
+        // so the ref reader must not list the name as present.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(pkg.join("dir")).unwrap();
+        std::fs::write(pkg.join("dir/file.txt"), "x\n").unwrap();
+        std::os::unix::fs::symlink("dir", pkg.join("README")).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert!(!snapshot.files.contains_key("README"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_from_git_ref_keeps_trailing_whitespace_in_a_symlink_target() {
+        // The link blob holds the target exactly: a target ending
+        // in a space names the file with the space, and trimming it
+        // would read the wrong file — or none at all.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("real.spec "),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real.spec ", pkg.join("foo.spec")).unwrap();
+        commit_all(root);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert!(snapshot
+            .files
+            .get("foo.spec")
+            .unwrap()
+            .contains("Version:        2.0"));
+    }
+
+    #[test]
+    fn git_ref_blob_mode_rejects_a_directory_listing_for_the_probed_path() {
+        // A probe whose path ends in a slash lists the directory's
+        // children; the first child's blob line is not the probed
+        // path's mode, so the probe reads absent — while a real blob
+        // and a real directory answer as themselves.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(pkg.join("dir")).unwrap();
+        std::fs::write(pkg.join("dir/file.txt"), "x\n").unwrap();
+        commit_all(root);
+        assert_eq!(git_ref_blob_mode(root, "HEAD", "pkg/dir/").unwrap(), None);
+        assert_eq!(git_ref_blob_mode(root, "HEAD", "pkg/dir").unwrap(), None);
+        assert_eq!(
+            git_ref_blob_mode(root, "HEAD", "pkg/dir/file.txt").unwrap(),
+            Some("100644".to_string())
+        );
+        assert_eq!(git_ref_blob_mode(root, "HEAD", "pkg/nope").unwrap(), None);
     }
 }
