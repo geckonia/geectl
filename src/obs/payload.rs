@@ -3822,6 +3822,13 @@ impl<'a> SrFiling<'a> {
                 ));
                 continue;
             }
+            // A name that cannot be a package name is skipped,
+            // not refused: it can never be a Factory package, so
+            // refusing could never catch a real missing package.
+            // Refusing would only false-positive on parser
+            // leftovers, with a misleading "file it first" for a
+            // name that cannot be filed. The skip is recorded on
+            // the debug channel.
             if !valid_obs_name(name) {
                 self.debug.emit(&format!(
                     "decision: skipping new hard dependency {name}: not a package name"
@@ -7620,6 +7627,69 @@ mod tests {
         // check read both specs and listed both packages, then
         // the two Factory meta reads ran.
         assert_eq!(http.get_calls().len(), 11);
+    }
+
+    #[test]
+    fn new_dep_with_invalid_name_is_skipped_not_refused() {
+        // The source adds `Requires: foo*`: `*` can never be part
+        // of a package name, so no Factory package could carry it —
+        // the check skips it instead of refusing, and the filing
+        // proceeds. No Factory meta read for it is ever attempted:
+        // the URL has no stub, and a probe would fail the filing.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: foo*\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&factory_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        // The devel check read the target meta, the scmsync check
+        // read the target project meta, the version guard read both
+        // specs, the open-request search ran, and the
+        // new-dependency check read both specs and listed both
+        // packages — and no Factory meta read for `foo*` ran.
+        assert_eq!(http.get_calls().len(), 9);
     }
 
     #[test]
