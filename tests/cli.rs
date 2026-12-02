@@ -16489,7 +16489,7 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
 /// modes (the context names the credential variable, proving the
 /// failure is the resolution, not the operation); conflicting
 /// credentials — a token and a Basic pair set for one scope —
-/// resolve to the token (issue #718), so they behave like valid
+/// resolve to the token, so they behave like valid
 /// credentials in both modes; absent and valid credentials pass
 /// resolution in both modes, so the dry run plans (or reaches the
 /// leaf's own failure) and the live run reaches the operation
@@ -16782,9 +16782,9 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                     }
                 } else {
                     // "conflicting" resolves like "valid": the token
-                    // takes precedence over the Basic pair (issue
-                    // #718), so the password is ignored and the run
-                    // proceeds on the token.
+                    // takes precedence over the Basic pair, so the
+                    // password is ignored and the run proceeds on
+                    // the token.
                     match (*state, live) {
                         ("half", _) => Expected::ResolutionConfigError,
                         ("absent", false) => row.dry_absent,
