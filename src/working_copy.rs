@@ -26,7 +26,7 @@
 //! repo-local identity `geectl` / `geectl@localhost`, never a real
 //! person's identity.
 
-use crate::auth::Credentials;
+use crate::auth::{alias_for_url, same_api_url, Credentials};
 use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::validate::{validate, PackageSnapshot, ValidateOptions};
 use crate::checkout_record::{
@@ -45,8 +45,9 @@ use crate::gitea::{
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
-    valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DevelGuardBypass, DirectoryListing,
-    DryRun, ObsClient, RevisionSpec, ServiceCode,
+    parse_directory, parse_directory_rev, valid_obs_filename, CommitFileEntry,
+    CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, ObsClient, RevisionSpec,
+    ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::pull_request::{
@@ -1746,11 +1747,17 @@ fn index_content(wc: &WorkingCopy, path: &str) -> Result<Vec<u8>, GeectlError> {
     )
 }
 
-/// The base tree's `(name, blob SHA)` entries, for the base
-/// `base` (resolved once by the caller): one `ls-tree` for the
-/// whole tree, so a per-file md5 never re-resolves the base.
-fn ls_tree_entries(wc: &WorkingCopy, base: &str) -> Result<Vec<(String, String)>, GeectlError> {
-    let out = git(&wc.root, "ls-tree", &["-r", "-z", base], &[])?;
+/// The base tree's `(name, mode, kind, blob SHA)` entries, for
+/// the base `base` (resolved once by the caller): one `ls-tree`
+/// for the whole tree, so a per-file md5 never re-resolves the
+/// base. The mode and kind travel with the SHA: adopt refuses a
+/// head entry that is not a plain file before hashing it, and
+/// compares the executable bit against the worktree.
+fn ls_tree_entries(
+    dir: &Path,
+    base: &str,
+) -> Result<Vec<(String, String, String, String)>, GeectlError> {
+    let out = git(dir, "ls-tree", &["-r", "-z", base], &[])?;
     let mut entries = Vec::new();
     for field in split_nul(&out) {
         let Some((meta, name)) = field.split_once('\t') else {
@@ -1760,15 +1767,30 @@ fn ls_tree_entries(wc: &WorkingCopy, base: &str) -> Result<Vec<(String, String)>
             ));
         };
         let mut parts = meta.split_whitespace();
-        let _mode = parts.next();
-        let _kind = parts.next();
+        let Some(mode) = parts.next() else {
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-tree output is malformed: an entry has no mode",
+            ));
+        };
+        let Some(kind) = parts.next() else {
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-tree output is malformed: an entry has no kind",
+            ));
+        };
         let Some(sha) = parts.next() else {
             return Err(GeectlError::new(
                 ErrorKind::WorkingCopyInconsistent,
                 "git ls-tree output is malformed: an entry has no blob SHA",
             ));
         };
-        entries.push((name.to_string(), sha.to_string()));
+        entries.push((
+            name.to_string(),
+            mode.to_string(),
+            kind.to_string(),
+            sha.to_string(),
+        ));
     }
     Ok(entries)
 }
@@ -2921,21 +2943,11 @@ fn checkout_git(
             ));
         }
     }
-    let tracking_branch = scmsync_tracking_branch(url);
-    let tracked_branch = match branch {
-        Some(fragment) if looks_like_commit_sha(fragment) => tracking_branch.as_deref(),
-        Some(fragment) if !fragment.is_empty() => Some(fragment),
-        // No fragment (or an empty one): the query still names
-        // the tracked branch, the way the parse defines it —
-        // otherwise a query-only URL would clone the repo
-        // default and record no branch, while the forward path
-        // says the package tracks the query's branch.
-        _ => tracking_branch.as_deref(),
-    };
+    let tracked_branch = scmsync_tracked_branch(url);
     let mut head = clone_git(
         "scmsync URL",
         clone_url,
-        tracked_branch,
+        tracked_branch.as_deref(),
         &target,
         dir,
         gitea_auth,
@@ -2960,7 +2972,7 @@ fn checkout_git(
         package,
         &Base::Git { head: head.clone() },
         Some(url),
-        tracked_branch,
+        tracked_branch.as_deref(),
     )?;
     Ok(WorkingCopy {
         root: target,
@@ -2971,7 +2983,7 @@ fn checkout_git(
         base: Base::Git { head },
         mtimes,
         scmsync_url: Some(url.to_string()),
-        scmsync_branch: tracked_branch.map(str::to_string),
+        scmsync_branch: tracked_branch,
         pr_ref: None,
         pr_head_repo: None,
         pr_head_branch: None,
@@ -3110,6 +3122,1750 @@ fn checkout_pull_request_inner(
         pr_head_repo: Some(head_repo.full_name.clone()),
         pr_head_branch: Some(head.branch.clone()),
     })
+}
+
+/// One file of an osc package checkout's base revision, as
+/// `.osc/_files` records it: the name and the md5 of the base
+/// content.
+struct OscFile {
+    name: String,
+    md5: String,
+}
+
+/// Whether an osc package checkout's `.osc/` store is the 1.0
+/// layout (pristine copies beside the metadata, in `.osc/` itself)
+/// or the 2.0 layout (pristine copies under `.osc/sources/`).
+/// Anything else is not a store this leaf understands.
+enum OscStoreVersion {
+    V1,
+    V2,
+}
+
+impl OscStoreVersion {
+    /// The pristine copy of `name` in this layout's store.
+    fn pristine_path(&self, store_dir: &Path, name: &str) -> PathBuf {
+        match self {
+            OscStoreVersion::V1 => store_dir.join(name),
+            OscStoreVersion::V2 => store_dir.join("sources").join(name),
+        }
+    }
+}
+
+/// An osc package checkout's store, read from `.osc/`: the
+/// coordinates (`_project`, `_package`, `_apiurl`), the base
+/// revision (`_files`), and the staged add/delete lists.
+struct OscStore {
+    dir: PathBuf,
+    project: String,
+    package: String,
+    apiurl: String,
+    rev: String,
+    srcmd5: String,
+    files: Vec<OscFile>,
+    to_be_added: Vec<String>,
+    to_be_deleted: Vec<String>,
+    version: OscStoreVersion,
+}
+
+/// How an osc checkout differs from its base: the base content
+/// per `_files` entry, whether the worktree still matches it, and
+/// the worktree files that are neither base files nor staged for
+/// addition.
+struct OscClassification {
+    /// The base content per `_files` entry: `(name, path of the
+    /// pristine copy or of the matching worktree file)`.
+    sources: Vec<(String, PathBuf)>,
+    /// `(name, changed)` per `_files` entry: `true` when the
+    /// worktree file is missing or its bytes differ from the base.
+    files: Vec<(String, bool)>,
+    /// Worktree files that are neither base files nor staged for
+    /// addition, relative to the checkout root, sorted.
+    untracked: Vec<String>,
+}
+
+impl OscClassification {
+    /// Whether the checkout holds no local changes at all: every
+    /// base file matches, nothing is staged for addition or
+    /// deletion, and no untracked file is in the worktree.
+    fn is_clean(&self, store: &OscStore) -> bool {
+        self.files.iter().all(|(_, changed)| !changed)
+            && store.to_be_added.is_empty()
+            && store.to_be_deleted.is_empty()
+            && self.untracked.is_empty()
+    }
+}
+
+/// The first line of a `.osc/` metadata file, trimmed, or `None`
+/// when the file is absent. A file that cannot be read is an
+/// inconsistent store, not a missing value.
+fn read_osc_string(store_dir: &Path, name: &str) -> Result<Option<String>, GeectlError> {
+    let path = store_dir.join(name);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the osc store at {} is unreadable: {}: {e}",
+                store_dir.display(),
+                path.display()
+            ),
+        )
+    })?;
+    Ok(text.lines().next().map(str::trim).map(str::to_string))
+}
+
+/// The lines of a `.osc/` list file (`_to_be_added`,
+/// `_to_be_deleted`, `_in_conflict`), or an empty list when the
+/// file is absent. A file that cannot be read is an inconsistent
+/// store.
+fn read_osc_list(store_dir: &Path, name: &str) -> Result<Vec<String>, GeectlError> {
+    let path = store_dir.join(name);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the osc store at {} is unreadable: {}: {e}",
+                store_dir.display(),
+                path.display()
+            ),
+        )
+    })?;
+    Ok(text.lines().map(str::to_string).collect())
+}
+
+/// The md5 of a worktree file, streamed: `None` when the file is
+/// missing, not a regular file, or unreadable. A symlink hashes
+/// its target string, never the target file: the base md5 of a
+/// symlink is the md5 of its target, so a link whose target
+/// matches the base reads as unchanged and a retargeted one as
+/// changed. Following the link would hash the target's bytes
+/// instead, and a dangling link would read as missing. A
+/// directory and a FIFO read as absent — neither holds base
+/// content.
+fn worktree_file_md5(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path).ok()?;
+        let mut context = md5::Context::new();
+        context.consume(target.as_os_str().as_encoded_bytes());
+        return Some(format!("{:x}", context.finalize()));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    md5_of_file(path).ok()
+}
+
+/// Read and validate the osc package checkout at `dir`: the store
+/// version, the coordinates, the base revision and file list, and
+/// the staged add/delete lists. Nothing is changed on disk. A
+/// directory that is not an osc package checkout, a store version
+/// this leaf does not know, a conflicted or mid-operation store,
+/// or a list that contradicts the file list is a refusal naming
+/// the file at fault.
+fn read_osc_store(dir: &Path) -> Result<OscStore, GeectlError> {
+    if !dir.is_dir() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    let store_dir = dir.join(".osc");
+    if !store_dir.is_dir() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is not an osc working copy: no .osc/ directory",
+                dir.display()
+            ),
+        ));
+    }
+    if dir.join(".git").exists() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is already a git checkout, not an osc working copy",
+                dir.display()
+            ),
+        ));
+    }
+    // `_scm` marks osc's SCM-managed form, not a classic package
+    // checkout: this leaf only reads the classic store. The
+    // refusal points at a fresh `geectl checkout`, the way in
+    // for a package whose osc checkout osc manages itself.
+    if store_dir.join("_scm").exists() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{} is managed via SCM (.osc/_scm present), not a classic osc package checkout; check the package out fresh with `geectl checkout` instead of adopting this checkout",
+                dir.display()
+            ),
+        ));
+    }
+    let version = match read_osc_string(&store_dir, "_osclib_version")?.as_deref() {
+        Some("1.0") => OscStoreVersion::V1,
+        Some("2.0") => OscStoreVersion::V2,
+        Some(other) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: unknown .osc/ format: _osclib_version is {other:?}, expected 1.0 or 2.0; check the package out again with a current osc",
+                    dir.display()
+                ),
+            ));
+        }
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: unknown .osc/ format: no _osclib_version; check the package out again with a current osc",
+                    dir.display()
+                ),
+            ));
+        }
+    };
+    let required = |name: &str| -> Result<String, GeectlError> {
+        match read_osc_string(&store_dir, name)? {
+            Some(value) if !value.is_empty() => Ok(value),
+            _ => Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: unknown .osc/ format: .osc/{name} is missing or empty",
+                    dir.display()
+                ),
+            )),
+        }
+    };
+    let project = required("_project")?;
+    let package = required("_package")?;
+    check_name_segment("project", &project)?;
+    check_name_segment("package", &package)?;
+    let mut apiurl = required("_apiurl")?;
+    // osc strips a trailing slash from the apiurl on write; the
+    // comparison below parses the URL, so strip it here too.
+    while apiurl.ends_with('/') {
+        apiurl.pop();
+    }
+    // A checkout left mid-operation holds a `_files` the pristine
+    // store no longer matches: refuse it, never adopt half of it.
+    for marker in ["_in_update", "_in_commit"] {
+        if store_dir.join(marker).exists() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: the osc checkout is mid-operation (.osc/{marker} present); finish or abort it in osc first",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    let in_conflict = read_osc_list(&store_dir, "_in_conflict")?;
+    if !in_conflict.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: the osc checkout has conflicted files ({}); resolve them in osc first",
+                dir.display(),
+                in_conflict.join(", ")
+            ),
+        ));
+    }
+    let files_path = store_dir.join("_files");
+    let files_text = std::fs::read_to_string(&files_path).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: unknown .osc/ format: .osc/_files cannot be read: {e}",
+                dir.display()
+            ),
+        )
+    })?;
+    let malformed_files = || {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: unknown .osc/ format: .osc/_files is not a <directory> document",
+                dir.display()
+            ),
+        )
+    };
+    let (rev, _vrev, srcmd5) = parse_directory_rev(&files_text).map_err(|_| malformed_files())?;
+    let rev = rev.filter(|rev| !rev.is_empty()).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: unknown .osc/ format: .osc/_files carries no revision",
+                dir.display()
+            ),
+        )
+    })?;
+    let srcmd5 = srcmd5.filter(|srcmd5| !srcmd5.is_empty()).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: unknown .osc/ format: .osc/_files carries no srcmd5",
+                dir.display()
+            ),
+        )
+    })?;
+    let listing = parse_directory(&files_text).map_err(|_| malformed_files())?;
+    let mut files = Vec::new();
+    for entry in listing.entries {
+        let Some(md5) = entry.md5 else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: unknown .osc/ format: .osc/_files entry {} carries no md5",
+                    dir.display(),
+                    entry.name
+                ),
+            ));
+        };
+        files.push(OscFile {
+            name: entry.name,
+            md5,
+        });
+    }
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    check_file_names(&names).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{}: .osc/_files: {err}", dir.display()),
+        )
+    })?;
+    let to_be_added = read_osc_list(&store_dir, "_to_be_added")?;
+    let to_be_deleted = read_osc_list(&store_dir, "_to_be_deleted")?;
+    let added_names: Vec<&str> = to_be_added.iter().map(String::as_str).collect();
+    check_file_names(&added_names).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{}: .osc/_to_be_added: {err}", dir.display()),
+        )
+    })?;
+    let deleted_names: Vec<&str> = to_be_deleted.iter().map(String::as_str).collect();
+    check_file_names(&deleted_names).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{}: .osc/_to_be_deleted: {err}", dir.display()),
+        )
+    })?;
+    for name in &to_be_added {
+        if files.iter().any(|file| &file.name == name) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: .osc/_to_be_added lists {name:?}, which is already in .osc/_files",
+                    dir.display()
+                ),
+            ));
+        }
+        if to_be_deleted.iter().any(|deleted| deleted == name) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: {name:?} is in both .osc/_to_be_added and .osc/_to_be_deleted",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    for name in &to_be_deleted {
+        if !files.iter().any(|file| &file.name == name) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: .osc/_to_be_deleted lists {name:?}, which is not in .osc/_files",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(OscStore {
+        dir: dir.to_path_buf(),
+        project,
+        package,
+        apiurl,
+        rev,
+        srcmd5,
+        files,
+        to_be_added,
+        to_be_deleted,
+        version,
+    })
+}
+
+/// The base content for every `_files` entry: the pristine copy
+/// when the store holds one, else the worktree file when it still
+/// matches the recorded md5. A file whose pristine copy is missing
+/// and whose worktree file differs (or is gone) cannot be told
+/// apart from the base, so the adopt refuses naming it. A pristine
+/// copy whose md5 disagrees with `_files` is an inconsistent
+/// store, not a base.
+fn resolve_osc_base(store: &OscStore) -> Result<Vec<(String, PathBuf)>, GeectlError> {
+    let store_dir = store.dir.join(".osc");
+    let mut sources = Vec::new();
+    for file in &store.files {
+        // `build.specials.obscpio` is server bookkeeping beside a
+        // git-backed package's sources, not package content: it is
+        // in `_files` but never on disk, so there is no base
+        // content to resolve for it. See
+        // `ObsClient::is_scmsync_internal_file`.
+        if file.name == "build.specials.obscpio" {
+            continue;
+        }
+        let pristine = store.version.pristine_path(&store_dir, &file.name);
+        if pristine.is_file() {
+            let md5 = md5_of_file(&pristine).map_err(|err| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: .osc/_files says {} is {}, but its pristine copy cannot be read: {err}",
+                        store.dir.display(),
+                        file.name,
+                        file.md5
+                    ),
+                )
+            })?;
+            if md5 != file.md5 {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: .osc/_files says {} is {}, but its pristine copy is {md5}: the store is inconsistent; check the package out again",
+                        store.dir.display(),
+                        file.name,
+                        file.md5
+                    ),
+                ));
+            }
+            sources.push((file.name.clone(), pristine));
+            continue;
+        }
+        // No pristine copy: the worktree file is the base content
+        // only when it still matches the recorded md5.
+        let worktree = store.dir.join(&file.name);
+        match worktree_file_md5(&worktree) {
+            Some(md5) if md5 == file.md5 => sources.push((file.name.clone(), worktree)),
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: cannot adopt {}: no pristine copy in .osc/ and the worktree file no longer matches the base; check the package out again",
+                        store.dir.display(),
+                        file.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(sources)
+}
+
+/// Validate the staged lists against the worktree: every file
+/// marked for addition is on disk as a regular file or a symlink,
+/// and neither list holds a directory. A file marked for addition
+/// that is gone, a directory in either list, or a FIFO, socket, or
+/// device marked for addition is an inconsistent store — `git add`
+/// stages regular files and symlinks only. A file marked for
+/// deletion may still be on disk — a re-created file stays there
+/// as untracked once the deletion stages.
+fn check_osc_staged(store: &OscStore) -> Result<(), GeectlError> {
+    for name in &store.to_be_added {
+        let path = store.dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: .osc/_to_be_added lists {name:?}, which is a directory",
+                        store.dir.display()
+                    ),
+                ));
+            }
+            Ok(meta) if !meta.is_file() && !meta.file_type().is_symlink() => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: .osc/_to_be_added lists {name:?}, which is neither a regular file nor a symlink; git cannot stage it",
+                        store.dir.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: .osc/_to_be_added lists {name:?}, which is not in the worktree",
+                        store.dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    for name in &store.to_be_deleted {
+        if let Ok(meta) = std::fs::symlink_metadata(store.dir.join(name)) {
+            if meta.is_dir() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: .osc/_to_be_deleted lists {name:?}, which is a directory",
+                        store.dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classify an osc checkout against its base: resolve the base
+/// content (an unresolvable file is a refusal, not a change),
+/// validate the staged lists, and compare every base file with
+/// the worktree. The untracked half is the worktree walk: every
+/// file that is neither a base file nor staged for addition.
+/// `.osc/` itself is skipped, at the top level only — package
+/// files are flat names, so a nested `.osc` is a worktree file
+/// like any other.
+fn classify_osc_store(store: &OscStore) -> Result<OscClassification, GeectlError> {
+    let sources = resolve_osc_base(store)?;
+    check_osc_staged(store)?;
+    let mut files = Vec::new();
+    for file in &store.files {
+        // `build.specials.obscpio` is server bookkeeping, not
+        // package content: it is in `_files` but never on disk,
+        // so it has no worktree state to compare.
+        if file.name == "build.specials.obscpio" {
+            continue;
+        }
+        let worktree = store.dir.join(&file.name);
+        let changed = worktree_file_md5(&worktree).as_deref() != Some(file.md5.as_str());
+        files.push((file.name.clone(), changed));
+    }
+    let mut untracked = Vec::new();
+    let mut stack = vec![store.dir.clone()];
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("failed to read {}: {e}", current.display()),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("failed to read an entry of {}: {e}", current.display()),
+                )
+            })?;
+            let path = entry.path();
+            if current.as_path() == store.dir.as_path() && entry.file_name() == ".osc" {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("failed to read {}: {e}", path.display()),
+                )
+            })?;
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() && !meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&store.dir)
+                .map_err(|_| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("{} is not under {}", path.display(), store.dir.display()),
+                    )
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if store.files.iter().any(|file| file.name == rel) {
+                continue;
+            }
+            if store.to_be_added.iter().any(|name| name == &rel) {
+                continue;
+            }
+            untracked.push(rel);
+        }
+    }
+    untracked.sort();
+    Ok(OscClassification {
+        sources,
+        files,
+        untracked,
+    })
+}
+
+/// The result of adopting one osc working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptReport {
+    /// The adopted working copy: its root, coordinates, and base.
+    pub working_copy: WorkingCopy,
+    /// Files staged for addition from `.osc/_to_be_added`.
+    pub added: Vec<String>,
+    /// Files staged for deletion from `.osc/_to_be_deleted`.
+    pub deleted: Vec<String>,
+    /// The working copy's state against the base after the adopt.
+    pub status: Vec<StatusEntry>,
+}
+
+/// One entry of a recursive adopt report: the directory, its
+/// coordinates when the store read that far, and the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptScanEntry {
+    /// The directory the entry is about.
+    pub dir: PathBuf,
+    /// The OBS project, when the store read that far.
+    pub project: Option<String>,
+    /// The OBS package, when the store read that far.
+    pub package: Option<String>,
+    /// The outcome for this directory.
+    pub outcome: AdoptScanOutcome,
+    /// The adopt result, when the entry was converted live.
+    pub converted: Option<AdoptReport>,
+}
+
+/// The outcome for one directory in a recursive adopt report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptScanOutcome {
+    /// A clean osc checkout: no local changes.
+    Clean,
+    /// A changed osc checkout: local modifications, additions,
+    /// deletions, or untracked files.
+    Changed,
+    /// The directory is not an adoptable osc checkout: the reason
+    /// names the refusal.
+    Refused(String),
+}
+
+/// The counts of a recursive adopt report, by outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptRecursiveReport {
+    /// One entry per osc package directory found, sorted by path.
+    pub entries: Vec<AdoptScanEntry>,
+    /// Entries with no local changes.
+    pub clean: usize,
+    /// Entries with local changes.
+    pub changed: usize,
+    /// Entries that refused, with the reason on the entry.
+    pub refused: usize,
+    /// Entries converted live (`--live` only).
+    pub converted: usize,
+}
+
+/// Refuse when the store's API URL is not the client's instance:
+/// the adopted checkout would record an apiurl the client cannot
+/// operate on. The refusal names the configured alias to pass
+/// (`--instance <alias>`) when one names the URL, else the
+/// one-time import that would configure it.
+fn check_osc_apiurl(
+    client: &ObsClient,
+    instances: &[(String, String)],
+    store: &OscStore,
+) -> Result<(), GeectlError> {
+    if same_api_url(&store.apiurl, &client.base)? {
+        return Ok(());
+    }
+    match alias_for_url(&store.apiurl, instances) {
+        Ok(Some(alias)) => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "the osc checkout at {} came from {}, not {}: pass --instance {alias} to adopt it from that instance",
+                store.dir.display(),
+                store.apiurl,
+                client.base
+            ),
+        )),
+        _ => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "the osc checkout at {} came from {}, which has no configured instance: run `geectl config import-oscrc` to configure it, then adopt again",
+                store.dir.display(),
+                store.apiurl
+            ),
+        )),
+    }
+}
+
+/// Strip the verbatim (`\\?\`) prefix `canonicalize` returns on
+/// Windows: git never accepts that spelling for a file argument
+/// or a clone target (`hash-object` reports the file missing,
+/// `clone` refuses the work tree), so every path adopt hands to
+/// git goes through here. A UNC path (`\\?\UNC\server\share`)
+/// becomes its plain spelling (`\\server\share`); anything else
+/// passes through unchanged.
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Adopt the osc package checkout at `dir` in place: read its
+/// `.osc/` store, set up the geectl working copy at the same base
+/// revision, and remove `.osc/` only after the working copy is
+/// verified. The worktree is never rewritten: local modifications
+/// stay unstaged against the new base, and the osc add/delete
+/// marks stage the same way. A scmsync package gets the git-backed
+/// form; anything else gets the synthesized OBS-native form.
+/// Returns `None` in dry-run, after planning the adopt.
+pub fn adopt(
+    client: &ObsClient,
+    instances: &[(String, String)],
+    dir: &Path,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+    dry_run: &DryRun,
+) -> Result<Option<AdoptReport>, GeectlError> {
+    // The git-backed path clones with cwd `dir.parent()` and a
+    // target under it, so a relative `dir` has no parent to run
+    // in (`.` and `pkg`) or clones into the wrong place (`a/pkg`
+    // lands in `a/a/`). Canonicalize first, so every path below
+    // is absolute — and strip the verbatim prefix canonicalize
+    // returns on Windows, a spelling git rejects for its file
+    // arguments and clone targets.
+    let dir = std::fs::canonicalize(dir).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot adopt {}: {e}", dir.display()),
+        )
+    })?;
+    let dir = without_verbatim_prefix(&dir);
+    let dir = &dir;
+    let store = read_osc_store(dir)?;
+    check_osc_apiurl(client, instances, &store)?;
+    let classification = classify_osc_store(&store)?;
+    // The scmsync detection is checkout's: the authenticated meta
+    // when credentials exist, the public one when they do not; a
+    // Factory package carries no `<scmsync>`, so the obsinfo
+    // fallback decides git-backed for it.
+    let meta = if client.has_auth() {
+        client.package_meta_authenticated(&store.project, &store.package)?
+    } else {
+        client.package_meta(&store.project, &store.package)?
+    };
+    let scmsync = client
+        .package_scmsync_with_obsinfo(meta.scmsync, &store.project, &store.package)?
+        .map(|(url, _)| url);
+    if !dry_run.allow(&format!(
+        "adopt {} ({}/{})",
+        dir.display(),
+        store.project,
+        store.package
+    )) {
+        match &scmsync {
+            Some(url) => dry_run.note(&format!(
+                "would clone {url} and adopt {} as {}/{} (git-backed)",
+                dir.display(),
+                store.project,
+                store.package
+            )),
+            None => dry_run.note(&format!(
+                "would adopt {} as {}/{} (obs base {})",
+                dir.display(),
+                store.project,
+                store.package,
+                store.rev
+            )),
+        }
+        if !store.to_be_added.is_empty() {
+            dry_run.note(&format!(
+                "would stage for addition: {}",
+                store.to_be_added.join(", ")
+            ));
+        }
+        if !store.to_be_deleted.is_empty() {
+            dry_run.note(&format!(
+                "would stage for deletion: {}",
+                store.to_be_deleted.join(", ")
+            ));
+        }
+        return Ok(None);
+    }
+    let report = match scmsync {
+        Some(url) => adopt_git(&store, &classification, &url, dir, gitea_auth)?,
+        None => adopt_obs(&store, &classification, dir)?,
+    };
+    Ok(Some(report))
+}
+
+/// Finish an adopt: snapshot the worktree's mtimes, drop the
+/// `.osc/` entries, write the pruned record, and only then
+/// remove `.osc/`. The prune and the write precede the removal,
+/// so a failure in either leaves `.osc/` in place and the error
+/// cleanup's `.git` removal is a clean rollback — the checkout is
+/// exactly as it was. Removing `.osc/` first would strand a
+/// checkout with neither its pristine base nor a `.git` when the
+/// config write fails.
+fn finish_adopt_mtimes(wc: &mut WorkingCopy) -> Result<(), GeectlError> {
+    let mut mtimes = snapshot_mtimes(&wc.root)?;
+    mtimes.retain(|mtime| !mtime.name.starts_with(".osc/"));
+    git_config_set(&wc.root, "mtimes", &encode_mtimes(&mtimes))?;
+    wc.mtimes = mtimes;
+    std::fs::remove_dir_all(wc.root.join(".osc")).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("failed to remove {}: {e}", wc.root.join(".osc").display()),
+        )
+    })?;
+    Ok(())
+}
+
+/// Adopt an OBS-native osc checkout in place: synthesize the root
+/// commit from the base content, stage the osc add/delete marks,
+/// verify the result against the osc state, and only then remove
+/// `.osc/`. A failure removes the fresh `.git`, leaving the osc
+/// checkout exactly as it was.
+fn adopt_obs(
+    store: &OscStore,
+    classification: &OscClassification,
+    dir: &Path,
+) -> Result<AdoptReport, GeectlError> {
+    // A failed init must not strand a `.git`: the next adopt
+    // would refuse the directory as already a git checkout.
+    if let Err(err) = git(dir, "init", &["--quiet"], &[]) {
+        let _ = std::fs::remove_dir_all(dir.join(".git"));
+        return Err(err);
+    }
+    let adopted = adopt_obs_inner(store, classification, dir);
+    if adopted.is_err() {
+        let _ = std::fs::remove_dir_all(dir.join(".git"));
+    }
+    adopted
+}
+
+fn adopt_obs_inner(
+    store: &OscStore,
+    classification: &OscClassification,
+    dir: &Path,
+) -> Result<AdoptReport, GeectlError> {
+    // The record first: the synthesized commit needs the
+    // repo-local identity, and the record is what makes the
+    // directory a working copy. The mtimes it snapshots still
+    // name `.osc/`; those entries are pruned before `.osc/` goes,
+    // in the finish below.
+    write_record(
+        dir,
+        &store.apiurl,
+        &store.project,
+        &store.package,
+        &Base::Obs {
+            rev: store.rev.clone(),
+            srcmd5: store.srcmd5.clone(),
+        },
+        None,
+        None,
+    )?;
+    let tree = build_adopt_tree(dir, &classification.sources)?;
+    let root = git(
+        dir,
+        "commit-tree",
+        &[
+            &tree,
+            "-m",
+            &format!("geectl base {} {}", store.rev, store.srcmd5),
+        ],
+        &[],
+    )?;
+    let root = root.trim().to_string();
+    git(dir, "update-ref", &["HEAD", &root], &[])?;
+    // The index starts at the base; the osc add/delete marks
+    // stage on top of it. The worktree is untouched throughout.
+    git(dir, "read-tree", &[&root], &[])?;
+    stage_osc_marks(dir, store)?;
+    let status = verify_adopted_wc(dir, store, classification)?;
+    // `.osc/` goes last: the mtimes prune and write run while it
+    // is still there, so a failure in either leaves the osc
+    // checkout intact and the error cleanup's `.git` removal is
+    // still a clean rollback.
+    let mut wc = open(dir)?;
+    finish_adopt_mtimes(&mut wc)?;
+    Ok(AdoptReport {
+        working_copy: wc,
+        added: store.to_be_added.clone(),
+        deleted: store.to_be_deleted.clone(),
+        status,
+    })
+}
+
+/// Hash `bytes` as a blob in `dir`'s object store: `git hash-object
+/// -w --stdin`, for content that has no file on disk. A symlink's
+/// blob holds its target string, never the target file's bytes, so
+/// the hash reads the link, not the file it points at.
+fn hash_blob_bytes(
+    dir: &Path,
+    bytes: &[u8],
+    extra_env: &[(&str, &str)],
+) -> Result<String, GeectlError> {
+    let mut cmd = git_command(dir, &[], "hash-object", &["-w", "--stdin"], extra_env);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("failed to run git hash-object: {e}"),
+        )
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("failed to run git hash-object: {e}"),
+        )
+    })?;
+    if !output.status.success() {
+        return Err(git_error("hash-object", &output.stderr));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Whether the worktree file at `path` is executable: any
+/// executable bit on Unix, never on platforms without one (git
+/// records no executable bit there, so every file reads as
+/// 100644). A missing or non-file path reads as not executable.
+#[cfg(unix)]
+fn worktree_is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// Whether the worktree file at `path` is executable: without an
+/// executable bit there is none to read, so every file reads as
+/// 100644.
+#[cfg(not(unix))]
+fn worktree_is_executable(_path: &Path) -> bool {
+    false
+}
+
+/// Hash one base file into the adopt's temporary index, with the
+/// mode the worktree carries: a symlink goes in as 120000 with
+/// the blob of its target string, a regular file as 100755 when
+/// it is executable, else 100644. The base has no mode of its
+/// own, so the worktree's is the adopted one: the index then
+/// matches the worktree, and a mode-only difference reads as
+/// clean instead of modified. A worktree file that is missing
+/// takes 100644: it contributes only to the tree, never to the
+/// status.
+fn add_adopt_file_to_tmp_index(
+    root: &Path,
+    index_env: &[(&str, &str)],
+    dest: &Path,
+    name: &str,
+) -> Result<(), GeectlError> {
+    let worktree = root.join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&worktree) {
+        if meta.file_type().is_symlink() {
+            // The base blob is the target string: the pristine
+            // copy holds it as a regular file, and a worktree
+            // file standing in for a missing pristine copy IS
+            // the link, so its target is the base. Hashing the
+            // worktree link's target instead would bake a
+            // retargeted link into the base tree as clean,
+            // instead of reporting it modified.
+            let blob = match std::fs::symlink_metadata(dest) {
+                Ok(dest_meta) if dest_meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(dest).map_err(|e| {
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("failed to read the link target of {}: {e}", dest.display()),
+                        )
+                    })?;
+                    hash_blob_bytes(root, target.as_os_str().as_encoded_bytes(), index_env)?
+                }
+                _ => {
+                    let dest_str = dest.to_string_lossy().into_owned();
+                    git(root, "hash-object", &["-w", &dest_str], index_env)?
+                        .trim()
+                        .to_string()
+                }
+            };
+            let cacheinfo = format!("120000,{blob},{name}");
+            git(
+                root,
+                "update-index",
+                &["--add", "--cacheinfo", &cacheinfo],
+                index_env,
+            )?;
+            return Ok(());
+        }
+    }
+    let mode = if worktree_is_executable(&worktree) {
+        "100755"
+    } else {
+        "100644"
+    };
+    let dest_str = dest.to_string_lossy().into_owned();
+    let blob = git(root, "hash-object", &["-w", &dest_str], index_env)?;
+    let blob = blob.trim();
+    let cacheinfo = format!("{mode},{blob},{name}");
+    git(
+        root,
+        "update-index",
+        &["--add", "--cacheinfo", &cacheinfo],
+        index_env,
+    )?;
+    Ok(())
+}
+
+/// The base tree for an adopt: the base content hashed into the
+/// object store and written into a temporary index, like the
+/// update's tree build but from local files, never downloads. The
+/// temporary index is removed on return, success or failure.
+fn build_adopt_tree(dir: &Path, sources: &[(String, PathBuf)]) -> Result<String, GeectlError> {
+    let git_dir = git(dir, "rev-parse", &["--absolute-git-dir"], &[])?;
+    let git_dir = PathBuf::from(git_dir.trim());
+    let tmp_index = git_dir.join("geectl-adopt-index");
+    let _cleanup = TempCleanup {
+        paths: vec![tmp_index.clone()],
+    };
+    let _ = std::fs::remove_file(&tmp_index);
+    let tmp_index_str = tmp_index.to_string_lossy().into_owned();
+    let index_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
+    git(dir, "read-tree", &["--empty"], &index_env)?;
+    for (name, source) in sources {
+        add_adopt_file_to_tmp_index(dir, &index_env, source, name)?;
+    }
+    let tree = git(dir, "write-tree", &[], &index_env)?;
+    Ok(tree.trim().to_string())
+}
+
+/// Stage the osc add/delete marks: files marked for addition are
+/// added (forced: they are package files the checkout already
+/// chose to add, whatever the ignore rules say), files marked for
+/// deletion are removed from the index only (a re-created file
+/// stays on disk as untracked). Nothing else is staged: local
+/// modifications stay unstaged against the base.
+fn stage_osc_marks(dir: &Path, store: &OscStore) -> Result<(), GeectlError> {
+    if !store.to_be_added.is_empty() {
+        let mut args = vec!["-f", "--"];
+        args.extend(store.to_be_added.iter().map(String::as_str));
+        git_literal(dir, "add", &args, &[])?;
+    }
+    if !store.to_be_deleted.is_empty() {
+        let mut args = vec!["--cached", "--"];
+        args.extend(store.to_be_deleted.iter().map(String::as_str));
+        git_literal(dir, "rm", &args, &[])?;
+    }
+    Ok(())
+}
+
+/// Verify the adopted working copy against the osc state it came
+/// from: open it through the normal read path and compare its
+/// status with the state the osc store describes. `.osc/` itself
+/// is still on disk at this point, so its untracked entries are
+/// ignored on both sides. A mismatch is an internal error: the
+/// adopt built a working copy that does not describe the checkout.
+fn verify_adopted_wc(
+    dir: &Path,
+    store: &OscStore,
+    classification: &OscClassification,
+) -> Result<Vec<StatusEntry>, GeectlError> {
+    let wc = open_read(dir)?;
+    let actual = status(&wc)?;
+    let expected = expected_adopt_status(dir, store, classification)?;
+    let mut actual: Vec<(String, StatusCode)> = actual
+        .into_iter()
+        .filter(|entry| entry.path != ".osc" && !entry.path.starts_with(".osc/"))
+        .map(|entry| (entry.path, entry.code))
+        .collect();
+    actual.sort();
+    if actual != expected {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!(
+                "the adopted working copy at {} does not match the osc checkout: expected {expected:?}, got {actual:?}",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(actual
+        .into_iter()
+        .map(|(path, code)| StatusEntry { path, code })
+        .collect())
+}
+
+/// The status an adopted working copy must show, from the osc
+/// state: staged deletions win over the worktree (a re-created
+/// file still shows as deleted), missing base files show as
+/// missing, modified ones as modified, staged additions as added,
+/// and the untracked half is the git untracked list itself (the
+/// ignore rules hide what the osc walk would list).
+fn expected_adopt_status(
+    dir: &Path,
+    store: &OscStore,
+    classification: &OscClassification,
+) -> Result<Vec<(String, StatusCode)>, GeectlError> {
+    let mut expected: Vec<(String, StatusCode)> = Vec::new();
+    for (name, changed) in &classification.files {
+        if store.to_be_deleted.iter().any(|deleted| deleted == name) {
+            expected.push((name.clone(), StatusCode::Deleted));
+        } else if *changed {
+            // A directory in the file's place is a missing file
+            // to git: the worktree diff reports it deleted, and
+            // the directory's own files list as untracked below.
+            match dir.join(name).symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {
+                    expected.push((name.clone(), StatusCode::Missing));
+                }
+                Ok(_) => {
+                    expected.push((name.clone(), StatusCode::Modified));
+                }
+                Err(_) => {
+                    expected.push((name.clone(), StatusCode::Missing));
+                }
+            }
+        }
+    }
+    for name in &store.to_be_added {
+        expected.push((name.clone(), StatusCode::Added));
+    }
+    let untracked = git(
+        dir,
+        "ls-files",
+        &["--others", "--exclude-standard", "-z"],
+        &[],
+    )?;
+    for path in split_nul(&untracked) {
+        if path == ".osc" || path.starts_with(".osc/") {
+            continue;
+        }
+        if expected.iter().any(|(name, _)| name == &path) {
+            continue;
+        }
+        expected.push((path, StatusCode::Unknown));
+    }
+    expected.sort();
+    Ok(expected)
+}
+
+/// Adopt every osc package checkout under `dir`, or report what
+/// each one is when dry-run is on: clean, changed, or refused
+/// with the reason. A refused directory never stops the scan: the
+/// report carries it and the scan moves on. In dry-run nothing is
+/// converted; live converts every clean or changed checkout, and
+/// a conversion that refuses is reported as refused with its
+/// reason. The classification itself is local: whether a
+/// git-backed checkout's base matches the sync head is decided
+/// only when it is converted.
+pub fn adopt_recursive(
+    client: &ObsClient,
+    instances: &[(String, String)],
+    dir: &Path,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+    dry_run: &DryRun,
+) -> Result<AdoptRecursiveReport, GeectlError> {
+    if !dir.is_dir() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    let mut entries = Vec::new();
+    if dir.join(".osc").is_dir() {
+        entries.push(scan_osc_dir(client, instances, dir, gitea_auth, dry_run));
+    } else {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let read = std::fs::read_dir(&current).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("failed to read {}: {e}", current.display()),
+                )
+            })?;
+            for entry in read {
+                let entry = entry.map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("failed to read an entry of {}: {e}", current.display()),
+                    )
+                })?;
+                let name = entry.file_name();
+                if name == ".osc" || name == ".git" {
+                    continue;
+                }
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("failed to read {}: {e}", path.display()),
+                    )
+                })?;
+                if !meta.is_dir() {
+                    continue;
+                }
+                if path.join(".osc").is_dir() {
+                    entries.push(scan_osc_dir(client, instances, &path, gitea_auth, dry_run));
+                } else {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.dir.cmp(&b.dir));
+    let clean = entries
+        .iter()
+        .filter(|entry| entry.outcome == AdoptScanOutcome::Clean)
+        .count();
+    let changed = entries
+        .iter()
+        .filter(|entry| entry.outcome == AdoptScanOutcome::Changed)
+        .count();
+    let refused = entries
+        .iter()
+        .filter(|entry| matches!(entry.outcome, AdoptScanOutcome::Refused(_)))
+        .count();
+    let converted = entries
+        .iter()
+        .filter(|entry| entry.converted.is_some())
+        .count();
+    Ok(AdoptRecursiveReport {
+        entries,
+        clean,
+        changed,
+        refused,
+        converted,
+    })
+}
+
+/// Scan one osc package directory for the recursive report:
+/// classify it locally, and convert it live when it classifies
+/// clean or changed. A conversion that refuses is reported as
+/// refused with its reason.
+fn scan_osc_dir(
+    client: &ObsClient,
+    instances: &[(String, String)],
+    dir: &Path,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+    dry_run: &DryRun,
+) -> AdoptScanEntry {
+    let store = match read_osc_store(dir) {
+        Ok(store) => store,
+        Err(err) => {
+            return AdoptScanEntry {
+                dir: dir.to_path_buf(),
+                project: None,
+                package: None,
+                outcome: AdoptScanOutcome::Refused(err.to_string()),
+                converted: None,
+            };
+        }
+    };
+    let project = Some(store.project.clone());
+    let package = Some(store.package.clone());
+    let refused = |reason: String| AdoptScanEntry {
+        dir: dir.to_path_buf(),
+        project: project.clone(),
+        package: package.clone(),
+        outcome: AdoptScanOutcome::Refused(reason),
+        converted: None,
+    };
+    if let Err(err) = check_osc_apiurl(client, instances, &store) {
+        return refused(err.to_string());
+    }
+    let outcome = match classify_osc_store(&store) {
+        Ok(classification) if classification.is_clean(&store) => AdoptScanOutcome::Clean,
+        Ok(_) => AdoptScanOutcome::Changed,
+        Err(err) => return refused(err.to_string()),
+    };
+    if dry_run.enabled() {
+        return AdoptScanEntry {
+            dir: dir.to_path_buf(),
+            project,
+            package,
+            outcome,
+            converted: None,
+        };
+    }
+    match adopt(client, instances, dir, gitea_auth, dry_run) {
+        Ok(Some(report)) => AdoptScanEntry {
+            dir: dir.to_path_buf(),
+            project,
+            package,
+            outcome,
+            converted: Some(report),
+        },
+        Ok(None) => refused(format!(
+            "the adopt of {} planned nothing to convert",
+            dir.display()
+        )),
+        Err(err) => refused(err.to_string()),
+    }
+}
+
+/// The branch a scmsync checkout tracks: the URL fragment, unless
+/// it pins a commit SHA (then the `trackingbranch` query, if any),
+/// else the `trackingbranch` query — a query-only URL still names
+/// the tracked branch, so the clone takes it instead of the repo
+/// default. Shared by the git-backed checkout and the git-backed
+/// adopt, so the two record the same branch for the same URL.
+fn scmsync_tracked_branch(url: &str) -> Option<String> {
+    let (_, branch) = split_scmsync_url(url);
+    let branch = branch.map(percent_decode);
+    let tracking = scmsync_tracking_branch(url);
+    match branch.as_deref() {
+        Some(fragment) if looks_like_commit_sha(fragment) => tracking,
+        Some(fragment) if !fragment.is_empty() => branch,
+        _ => tracking,
+    }
+}
+
+/// A temp sibling directory for a git-backed adopt's clone:
+/// `.geectl-adopt-<pid>-<n>` beside the package directory, so the
+/// clone and the later move stay on one filesystem. A stale one
+/// from a killed run never blocks the next: the counter makes each
+/// name unique.
+static ADOPT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn adopt_temp_dir(dir: &Path) -> PathBuf {
+    let n = ADOPT_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    dir.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".geectl-adopt-{}-{n}", std::process::id()))
+}
+
+/// Adopt a git-backed (scmsync) osc checkout in place: clone the
+/// scmsync repository, verify its head holds the checkout's base,
+/// move the clone's `.git` into the checkout, and finish like the
+/// OBS-native adopt. The worktree files are never moved: the
+/// clone's worktree is discarded with the temp directory once
+/// `.git` moves, and the checkout's own files stay where they are.
+/// A failure removes the moved-in `.git`, leaving the osc checkout
+/// as it was.
+fn adopt_git(
+    store: &OscStore,
+    classification: &OscClassification,
+    url: &str,
+    dir: &Path,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+) -> Result<AdoptReport, GeectlError> {
+    let (clone_url, branch) = split_scmsync_url(url);
+    // The `?...` query names the tracked branch, not the
+    // repository: strip it from the clone URL, like the checkout
+    // does. The recorded scmsync URL keeps the full original URL.
+    let clone_url = clone_url
+        .split_once('?')
+        .map(|(before, _)| before)
+        .unwrap_or(clone_url);
+    let pinned_sha = branch.filter(|fragment| looks_like_commit_sha(fragment));
+    let tracked_branch = scmsync_tracked_branch(url);
+    let temp = adopt_temp_dir(dir);
+    let _cleanup = TempCleanup {
+        paths: vec![temp.clone()],
+    };
+    let mut head = clone_git(
+        "scmsync URL",
+        clone_url,
+        tracked_branch.as_deref(),
+        &temp,
+        dir.parent().unwrap_or_else(|| Path::new(".")),
+        gitea_auth,
+    )?;
+    if let Some(sha) = pinned_sha {
+        // A fragment shaped like a commit SHA pins a commit
+        // instead of naming a branch: the clone takes the tracked
+        // branch, then moves to the pin, like the git-backed
+        // checkout does.
+        git(&temp, "checkout", &[sha], &[])?;
+        head = git(&temp, "rev-parse", &["HEAD"], &[])?.trim().to_string();
+    }
+    let head_md5s = verify_git_base(&temp, &head, store)?;
+    // Move the clone's repository in; its worktree goes with the
+    // temp directory.
+    std::fs::rename(temp.join(".git"), dir.join(".git")).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!(
+                "failed to move the cloned repository into {}: {e}",
+                dir.display()
+            ),
+        )
+    })?;
+    // The head files the checkout never had are materialized by
+    // the inner adopt; track the ones that did not exist before,
+    // so a failure removes exactly what the adopt added instead
+    // of stranding orphan files.
+    let mut materialized: Vec<String> = Vec::new();
+    for name in head_md5s.keys() {
+        if store.files.iter().any(|file| &file.name == name) {
+            continue;
+        }
+        if dir.join(name).symlink_metadata().is_ok() {
+            continue;
+        }
+        materialized.push(name.clone());
+    }
+    let adopted = adopt_git_inner(
+        store,
+        classification,
+        dir,
+        url,
+        tracked_branch.as_deref(),
+        &head,
+        &head_md5s,
+    );
+    if adopted.is_err() {
+        for name in &materialized {
+            remove_materialized_file(dir, name);
+        }
+        let _ = std::fs::remove_dir_all(dir.join(".git"));
+    }
+    adopted
+}
+
+/// Remove one file the adopt materialized, plus the empty parent
+/// directories its materialization created: a failed adopt leaves
+/// the checkout exactly as it was, with no orphan head files.
+fn remove_materialized_file(dir: &Path, name: &str) {
+    let path = dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_dir() => {
+            let _ = std::fs::remove_file(&path);
+        }
+        _ => return,
+    }
+    let mut parent = path.parent().map(Path::to_path_buf);
+    while let Some(candidate) = parent {
+        if candidate == dir {
+            break;
+        }
+        if std::fs::remove_dir(&candidate).is_err() {
+            break;
+        }
+        parent = candidate.parent().map(Path::to_path_buf);
+    }
+}
+
+fn adopt_git_inner(
+    store: &OscStore,
+    classification: &OscClassification,
+    dir: &Path,
+    url: &str,
+    tracked_branch: Option<&str>,
+    head: &str,
+    head_md5s: &std::collections::HashMap<String, String>,
+) -> Result<AdoptReport, GeectlError> {
+    write_record(
+        dir,
+        &store.apiurl,
+        &store.project,
+        &store.package,
+        &Base::Git {
+            head: head.to_string(),
+        },
+        Some(url),
+        tracked_branch,
+    )?;
+    // The index starts at the cloned head.
+    git(dir, "read-tree", &[head], &[])?;
+    // A head file the checkout never had is a base file, not a
+    // missing one: materialize it from the index. A head file the
+    // checkout deleted stays deleted — it is in `_files`, so it
+    // is not in this set.
+    let head_names: Vec<&String> = head_md5s.keys().collect();
+    for name in head_names {
+        if store.files.iter().any(|file| &file.name == name) {
+            continue;
+        }
+        if dir.join(name).symlink_metadata().is_ok() {
+            continue;
+        }
+        git_literal(dir, "checkout-index", &["--", name], &[])?;
+    }
+    stage_osc_marks(dir, store)?;
+    let status = verify_adopted_wc_git(dir, store, classification, head_md5s)?;
+    // `.osc/` goes last: the mtimes prune and write run while it
+    // is still there, so a failure in either leaves the osc
+    // checkout intact and the error cleanup's `.git` removal is
+    // still a clean rollback.
+    let mut wc = open(dir)?;
+    finish_adopt_mtimes(&mut wc)?;
+    Ok(AdoptReport {
+        working_copy: wc,
+        added: store.to_be_added.clone(),
+        deleted: store.to_be_deleted.clone(),
+        status,
+    })
+}
+
+/// Whether the worktree file at `dir/name` carries the mode
+/// the synced head records for it: a symlink head entry needs a
+/// symlink in the worktree, and a regular head entry needs the
+/// same executable bit. A mismatch refuses: git would report the
+/// file modified against the head while the osc state calls it
+/// clean, so the adopt could not verify. The worktree is never
+/// re-chmodded to match: the adopt leaves it untouched, and the
+/// checkout's mode is the user's to fix. A file missing from the
+/// worktree has no mode to compare and is skipped here — the
+/// verification below reports it missing instead. On platforms
+/// without an executable bit git records no mode difference, so
+/// the check is Unix-only.
+#[cfg(unix)]
+fn check_head_mode(dir: &Path, name: &str, head_mode: &str) -> Result<(), GeectlError> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Ok(());
+    };
+    let is_link = meta.file_type().is_symlink();
+    if head_mode == "120000" && !is_link {
+        // A directory in the symlink's place is not a regular
+        // file: name what the checkout actually holds.
+        let state = if meta.is_dir() {
+            "a directory"
+        } else if meta.is_file() {
+            "a regular file"
+        } else {
+            "a special file"
+        };
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: {name} is a symlink in the synced head but {state} in the checkout; replace it with a symlink to the same target and adopt again",
+                dir.display()
+            ),
+        ));
+    }
+    if head_mode != "120000" && is_link {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: {name} is a regular file in the synced head but a symlink in the checkout; replace it with the file content and adopt again",
+                dir.display()
+            ),
+        ));
+    }
+    if !is_link && meta.is_file() {
+        let executable = meta.permissions().mode() & 0o111 != 0;
+        let head_executable = head_mode == "100755";
+        if executable != head_executable {
+            let (have, want) = if executable {
+                ("executable", "non-executable")
+            } else {
+                ("non-executable", "executable")
+            };
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: {name} is {have} in the checkout but the synced head records it {want}; match the head's mode with chmod and adopt again",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the worktree file at `dir/name` carries the mode the
+/// synced head records for it: without an executable bit git
+/// records no mode difference, and a symlink head entry
+/// materializes as a regular file, so there is nothing to compare.
+#[cfg(not(unix))]
+fn check_head_mode(_dir: &Path, _name: &str, _head_mode: &str) -> Result<(), GeectlError> {
+    Ok(())
+}
+
+/// The HEAD tree's md5s, after verifying the cloned scmsync HEAD
+/// holds the osc checkout's base: every `_files` entry must exist
+/// in the HEAD tree with the same md5. Two entries never live in
+/// the git tree and are skipped: the internal scmsync files
+/// (`_scmsync.obsinfo`, `build.specials.obscpio` — OBS-side sync
+/// metadata, in the listing but not in the repository; see
+/// `ObsClient::is_scmsync_internal_file`) and service-generated
+/// files (regenerated by the server, not committed). A head entry
+/// that is not a plain file (a submodule pointer) refuses: adopt
+/// cannot verify the base against it. A base the sync has moved
+/// past refuses: adopting onto the newer head would show the
+/// checkout's own base content as local changes, so the checkout
+/// must be updated in osc first. The returned map also holds the
+/// other head files' md5s, for the expected status.
+fn verify_git_base(
+    temp: &Path,
+    head: &str,
+    store: &OscStore,
+) -> Result<std::collections::HashMap<String, String>, GeectlError> {
+    let tree: std::collections::HashMap<String, (String, String, String)> =
+        ls_tree_entries(temp, head)?
+            .into_iter()
+            .map(|(name, mode, kind, sha)| (name, (mode, kind, sha)))
+            .collect();
+    let mut batch = BlobBatch::new(temp)?;
+    let mut md5s = std::collections::HashMap::new();
+    for file in &store.files {
+        if ObsClient::is_scmsync_internal_file(&file.name) || is_service_generated(&file.name) {
+            continue;
+        }
+        let Some((mode, kind, sha)) = tree.get(&file.name) else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: the synced head has no {}: the checkout's base revision is behind the sync; run `osc up` in the checkout and adopt again",
+                    store.dir.display(),
+                    file.name
+                ),
+            ));
+        };
+        if kind != "blob" {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: the synced head holds {}, which is not a plain file; adopt cannot verify the base against it",
+                    store.dir.display(),
+                    file.name
+                ),
+            ));
+        }
+        let md5 = batch.md5(sha)?;
+        if md5 != file.md5 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: the synced head's {} differs from the checkout's base: the checkout's base revision is behind the sync; run `osc up` in the checkout and adopt again",
+                    store.dir.display(),
+                    file.name
+                ),
+            ));
+        }
+        // The mode the head records must match the worktree's: a
+        // mode-only difference would read as modified against the
+        // head while the osc state calls the file clean.
+        check_head_mode(&store.dir, &file.name, mode)?;
+        md5s.insert(file.name.clone(), md5);
+    }
+    for (name, (_, kind, sha)) in &tree {
+        if md5s.contains_key(name) {
+            continue;
+        }
+        if kind != "blob" {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: the synced head holds {name}, which is not a plain file; adopt cannot verify the base against it",
+                    store.dir.display()
+                ),
+            ));
+        }
+        match batch.md5(sha) {
+            Ok(md5) => {
+                md5s.insert(name.clone(), md5);
+            }
+            Err(_) => {
+                // A head entry with no blob is not a base file
+                // adopt can verify: refuse rather than adopt onto
+                // a base it cannot describe.
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: the synced head holds {name}, which is not a plain file; adopt cannot verify the base against it",
+                        store.dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(md5s)
+}
+
+/// Verify the adopted git-backed working copy against the osc
+/// state it came from: the OBS-native verification, plus the head
+/// files the checkout never had — a worktree file matching a head
+/// file's md5 is clean, a differing one is modified. A file staged
+/// for addition that the synced head already holds is modified
+/// against the head when its content differs, clean when it
+/// matches — never added, as the osc expectation has it. A head
+/// file the worktree cannot hold as a file refuses as invalid
+/// input, naming the state: the adopt materializes head files
+/// first, but it skips any path that already exists, so a
+/// directory occupying the name is never replaced by the head file.
+fn verify_adopted_wc_git(
+    dir: &Path,
+    store: &OscStore,
+    classification: &OscClassification,
+    head_md5s: &std::collections::HashMap<String, String>,
+) -> Result<Vec<StatusEntry>, GeectlError> {
+    let wc = open_read(dir)?;
+    let actual = status(&wc)?;
+    let mut expected = expected_adopt_status(dir, store, classification)?;
+    for (name, head_md5) in head_md5s {
+        if store.files.iter().any(|file| &file.name == name) {
+            continue;
+        }
+        // A file staged for addition that the synced head already
+        // holds is not an addition against the head: `git add`
+        // leaves it modified when the staged content differs from
+        // the head blob, clean when it matches — never added. Drop
+        // the Added entry the osc expectation pushed for it; the
+        // arms below push Modified, or nothing when identical.
+        if store.to_be_added.iter().any(|added| added == name) {
+            expected.retain(|(path, _)| path != name);
+        }
+        let worktree = dir.join(name);
+        match worktree_file_md5(&worktree) {
+            Some(md5) if md5 == *head_md5 => {}
+            Some(_) => expected.push((name.clone(), StatusCode::Modified)),
+            None => {
+                // The worktree cannot hold this head file as a
+                // file: a directory occupies the name, which the
+                // materialization never replaces. Refuse naming
+                // the state rather than failing the verification
+                // as an internal error.
+                let (state, remedy) = match worktree.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => {
+                        ("a directory", "remove the directory and adopt again")
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        ("an unreadable symlink", "remove it and adopt again")
+                    }
+                    Ok(_) => ("not a regular file", "remove it and adopt again"),
+                    Err(_) => ("missing", "adopt again"),
+                };
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "{}: {name} is {state} in the checkout but a file in the synced head; {remedy}",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    expected.sort();
+    let mut actual: Vec<(String, StatusCode)> = actual
+        .into_iter()
+        .filter(|entry| entry.path != ".osc" && !entry.path.starts_with(".osc/"))
+        .map(|entry| (entry.path, entry.code))
+        .collect();
+    actual.sort();
+    if actual != expected {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!(
+                "the adopted working copy at {} does not match the osc checkout: expected {expected:?}, got {actual:?}",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(actual
+        .into_iter()
+        .map(|(path, code)| StatusEntry { path, code })
+        .collect())
 }
 
 /// Write the checkout record: the repo-local identity for
@@ -3662,9 +5418,9 @@ fn build_staged_link_tree(wc: &WorkingCopy, target_tree: &str) -> Result<String,
     // staged tree unless the index overrides it below. Target
     // entries are 100644 by construction (`build_base_tree`
     // inserts that mode: the server listing carries none).
-    let target_entries: Vec<(String, String, String)> = ls_tree_entries(wc, target_tree)?
+    let target_entries: Vec<(String, String, String)> = ls_tree_entries(&wc.root, target_tree)?
         .into_iter()
-        .map(|(name, sha)| (name, "100644".to_string(), sha))
+        .map(|(name, _, _, sha)| (name, "100644".to_string(), sha))
         .collect();
     add_cacheinfo_entries(wc, &index_env, &target_entries)?;
     let staged: Vec<(String, String, String)> = ls_files_stage0_entries(wc)?
@@ -5042,12 +6798,12 @@ fn build_commit_entries(
     // the whole file list: the md5s stream through the batch
     // process instead of one `git show` spawn (and one
     // base-commit re-resolution) per file, buffering each blob.
-    let base_entries = ls_tree_entries(wc, &base)?;
+    let base_entries = ls_tree_entries(&wc.root, &base)?;
     let index_entries = ls_files_entries(wc)?;
     let mut batch = BlobBatch::new(&wc.root)?;
     let mut entries = Vec::new();
     let mut files = Vec::new();
-    for (name, sha) in &base_entries {
+    for (name, _, _, sha) in &base_entries {
         if is_service_generated(name) || changed_names.contains(name.as_str()) {
             continue;
         }
@@ -6454,8 +8210,10 @@ fn build_base_tree(
     // listing md5 matches the base blob is copied out of the
     // object store instead of re-downloaded.
     let base = wc.base_commit()?;
-    let base_blobs: std::collections::HashMap<String, String> =
-        ls_tree_entries(wc, &base)?.into_iter().collect();
+    let base_blobs: std::collections::HashMap<String, String> = ls_tree_entries(&wc.root, &base)?
+        .into_iter()
+        .map(|(name, _, _, sha)| (name, sha))
+        .collect();
     let mut batch = BlobBatch::new(&wc.root)?;
     for entry in &listing.entries {
         let dest = tmp_dir.join(&entry.name);
@@ -6690,8 +8448,10 @@ fn note_listing_changes(
     let base = wc.base_commit()?;
     // The base tree's entries, resolved once: the SHAs feed the
     // md5 comparison, the names feed the delete check below.
-    let base_blobs: std::collections::HashMap<String, String> =
-        ls_tree_entries(wc, &base)?.into_iter().collect();
+    let base_blobs: std::collections::HashMap<String, String> = ls_tree_entries(&wc.root, &base)?
+        .into_iter()
+        .map(|(name, _, _, sha)| (name, sha))
+        .collect();
     let base_names: std::collections::HashSet<&str> =
         base_blobs.keys().map(String::as_str).collect();
     let listing_names: std::collections::HashSet<&str> = listing
@@ -10024,8 +11784,8 @@ mod tests {
         let http = link_diff_http();
         let (_dir, wc) = link_diff_checkout(&http);
         let base = wc.base_commit().unwrap();
-        let entries = ls_tree_entries(&wc, &base).unwrap();
-        let (_, sha) = entries.first().expect("the base tree has a file");
+        let entries = ls_tree_entries(&wc.root, &base).unwrap();
+        let (_, _, _, sha) = entries.first().expect("the base tree has a file");
         // 2,000 entries at ~60 bytes of argv each: ~120 KiB,
         // several batches under the platform cap (two at the 64 KiB
         // Unix cap, eight at the 16 KiB Windows cap) — one call
@@ -21241,17 +23001,6 @@ mod tests {
         .unwrap();
     }
 
-    /// `canonicalize` returns a verbatim (`\\?\`) path on
-    /// Windows, a spelling git's output never carries: strip
-    /// the prefix so the canonicalized path compares equal to
-    /// the path git reports.
-    fn without_verbatim_prefix(path: &Path) -> PathBuf {
-        path.to_string_lossy()
-            .strip_prefix("\\\\?\\")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| path.to_path_buf())
-    }
-
     /// Point `HOME` (and `XDG_CONFIG_HOME`, the other global
     /// config location) at a fake home for the rest of the test,
     /// restoring both on drop.
@@ -25224,5 +26973,988 @@ mod tests {
         assert_eq!(autostash_entries(&wc).unwrap().len(), 1);
         assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
         let _ = origin;
+    }
+    #[test]
+    fn without_verbatim_prefix_strips_the_windows_verbatim_spelling() {
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\C:\pkg\foo.spec")),
+            PathBuf::from(r"C:\pkg\foo.spec")
+        );
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\UNC\server\share\foo.spec")),
+            PathBuf::from(r"\\server\share\foo.spec")
+        );
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"C:\pkg\foo.spec")),
+            PathBuf::from(r"C:\pkg\foo.spec")
+        );
+        assert_eq!(
+            without_verbatim_prefix(Path::new("/tmp/pkg/foo.spec")),
+            PathBuf::from("/tmp/pkg/foo.spec")
+        );
+    }
+
+    /// A classic osc package checkout in `dir`: the worktree files
+    /// plus the `.osc/` store (version 2.0) with pristine copies
+    /// matching the worktree. The `_files` revision is 1 with
+    /// srcmd5 `SRCMD5_1`; callers mutate the worktree and the
+    /// store lists after building.
+    fn osc_checkout(dir: &Path, files: &[(&str, &str)]) {
+        let store = dir.join(".osc");
+        std::fs::create_dir_all(store.join("sources")).unwrap();
+        std::fs::write(store.join("_osclib_version"), "2.0\n").unwrap();
+        std::fs::write(store.join("_project"), "home:alice\n").unwrap();
+        std::fs::write(store.join("_package"), "foo\n").unwrap();
+        std::fs::write(store.join("_apiurl"), "https://api.opensuse.org\n").unwrap();
+        let mut entries = String::new();
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+            std::fs::write(store.join("sources").join(name), content).unwrap();
+            let md5 = md5_of_file(&dir.join(name)).unwrap();
+            entries.push_str(&format!(
+                "<entry md5=\"{md5}\" mtime=\"1282047302\" name=\"{name}\" size=\"{}\" />",
+                content.len()
+            ));
+        }
+        let files_xml = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">{entries}</directory>"
+        );
+        std::fs::write(store.join("_files"), files_xml).unwrap();
+    }
+
+    /// Add one entry to a checkout's `.osc/_files` listing, with a
+    /// pristine copy holding `content` when given: the listing
+    /// entry for a file the `osc_checkout` helper did not create —
+    /// a symlink whose base md5 is its target string, or server
+    /// bookkeeping with no worktree file.
+    fn add_osc_files_entry(dir: &Path, name: &str, md5: &str, size: usize, pristine: Option<&str>) {
+        let files_path = dir.join(".osc").join("_files");
+        let text = std::fs::read_to_string(&files_path).unwrap();
+        let entry =
+            format!("<entry md5=\"{md5}\" mtime=\"1282047302\" name=\"{name}\" size=\"{size}\" />");
+        let text = text.replacen("</directory>", &format!("{entry}</directory>"), 1);
+        std::fs::write(&files_path, text).unwrap();
+        if let Some(content) = pristine {
+            std::fs::write(dir.join(".osc").join("sources").join(name), content).unwrap();
+        }
+    }
+
+    fn adopt_client(http: &FakeHttp) -> ObsClient<'_> {
+        ObsClient::with_credentials(http, basic_credentials()).unwrap()
+    }
+
+    fn do_adopt(dir: &Path, http: &FakeHttp) -> AdoptReport {
+        let client = adopt_client(http);
+        adopt(&client, &[], dir, None, &DryRun::new(false))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn adopt_obs_clean_checkout_adopts_at_the_base() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-clean");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        let report = do_adopt(&dir.path, &http);
+        let wc = &report.working_copy;
+        assert_eq!(wc.project, "home:alice");
+        assert_eq!(wc.package, "foo");
+        assert_eq!(wc.backend, Backend::Obs);
+        assert_eq!(
+            wc.base,
+            Base::Obs {
+                rev: REV1.to_string(),
+                srcmd5: SRCMD5_1.to_string()
+            }
+        );
+        assert_eq!(wc.apiurl, "https://api.opensuse.org");
+        assert!(report.status.is_empty());
+        assert!(report.added.is_empty());
+        assert!(report.deleted.is_empty());
+        // The worktree is untouched and `.osc/` is gone.
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        assert!(wc.root.join("foo.tar.gz").exists());
+        assert!(!wc.root.join(".osc").exists());
+        // The mtimes record names the package files, not `.osc/`.
+        assert!(wc
+            .mtimes
+            .iter()
+            .all(|mtime| !mtime.name.starts_with(".osc/")));
+        assert!(wc.mtimes.iter().any(|mtime| mtime.name == "foo.spec"));
+        // The checkout opens again: the record round-trips.
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, *wc);
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_obs_modified_file_shows_as_modified() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-modified");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        write_file(&dir.path, "foo.spec", "Name: foo\n# local\n");
+        let report = do_adopt(&dir.path, &http);
+        assert_eq!(
+            report.status,
+            vec![StatusEntry {
+                path: "foo.spec".to_string(),
+                code: StatusCode::Modified,
+            }]
+        );
+        assert_eq!(
+            read_file(&report.working_copy.root, "foo.spec"),
+            "Name: foo\n# local\n"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_obs_added_and_deleted_files_stage_the_same_way() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-add-del");
+        osc_checkout(
+            &dir.path,
+            &[
+                ("foo.spec", "Name: foo\n"),
+                ("foo.tar.gz", ""),
+                ("gone.txt", "gone\n"),
+            ],
+        );
+        // A new file, marked for addition in `.osc/`.
+        write_file(&dir.path, "new.patch", "new\n");
+        std::fs::write(dir.path.join(".osc").join("_to_be_added"), "new.patch\n").unwrap();
+        // A base file, deleted from the worktree and marked so.
+        std::fs::remove_file(dir.path.join("foo.tar.gz")).unwrap();
+        std::fs::write(dir.path.join(".osc").join("_to_be_deleted"), "foo.tar.gz\n").unwrap();
+        // A base file deleted from the worktree without the mark:
+        // missing, not staged.
+        std::fs::remove_file(dir.path.join("gone.txt")).unwrap();
+        let report = do_adopt(&dir.path, &http);
+        assert_eq!(report.added, vec!["new.patch".to_string()]);
+        assert_eq!(report.deleted, vec!["foo.tar.gz".to_string()]);
+        assert_eq!(
+            report.status,
+            vec![
+                StatusEntry {
+                    path: "foo.tar.gz".to_string(),
+                    code: StatusCode::Deleted,
+                },
+                StatusEntry {
+                    path: "gone.txt".to_string(),
+                    code: StatusCode::Missing,
+                },
+                StatusEntry {
+                    path: "new.patch".to_string(),
+                    code: StatusCode::Added,
+                },
+            ]
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_obs_dry_run_writes_nothing() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-dry-run");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        write_file(&dir.path, "foo.spec", "Name: foo\n# local\n");
+        let client = adopt_client(&http);
+        let report = adopt(&client, &[], &dir.path, None, &DryRun::new(true)).unwrap();
+        assert!(report.is_none());
+        assert!(!dir.path.join(".git").exists());
+        assert!(dir.path.join(".osc").exists());
+        assert_eq!(read_file(&dir.path, "foo.spec"), "Name: foo\n# local\n");
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_a_conflicted_checkout() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-conflict");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(dir.path.join(".osc").join("_in_conflict"), "foo.spec\n").unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("conflicted"), "err: {err}");
+        assert!(!dir.path.join(".git").exists());
+        assert!(dir.path.join(".osc").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_an_unknown_store_version() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-version");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(dir.path.join(".osc").join("_osclib_version"), "9.9\n").unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("unknown .osc/ format"),
+            "err: {err}"
+        );
+        assert!(!dir.path.join(".git").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_a_mid_update_store() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-mid-update");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(dir.path.join(".osc").join("_in_update"), "").unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("mid-operation"), "err: {err}");
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_an_scm_managed_checkout() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-scm");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        std::fs::create_dir(dir.path.join(".osc").join("_scm")).unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("geectl checkout"), "err: {err}");
+        assert!(!dir.path.join(".git").exists());
+        assert!(dir.path.join(".osc").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_a_missing_pristine_store_when_the_file_changed() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-no-pristine");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        std::fs::remove_file(dir.path.join(".osc").join("sources").join("foo.spec")).unwrap();
+        write_file(&dir.path, "foo.spec", "Name: foo\n# local\n");
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("no pristine copy"), "err: {err}");
+        assert!(!dir.path.join(".git").exists());
+        assert!(dir.path.join(".osc").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_uses_the_worktree_file_when_the_pristine_store_is_missing_but_the_file_is_clean() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-clean-no-pristine");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        std::fs::remove_file(dir.path.join(".osc").join("sources").join("foo.spec")).unwrap();
+        std::fs::remove_file(dir.path.join(".osc").join("sources").join("foo.tar.gz")).unwrap();
+        let report = do_adopt(&dir.path, &http);
+        assert!(report.status.is_empty());
+        assert_eq!(report.working_copy.backend, Backend::Obs);
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_an_apiurl_with_no_configured_instance() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-apiurl");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(
+            dir.path.join(".osc").join("_apiurl"),
+            "https://other.example.org\n",
+        )
+        .unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("no configured instance"),
+            "err: {err}"
+        );
+        assert!(err.to_string().contains("import-oscrc"), "err: {err}");
+        assert!(!dir.path.join(".git").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_names_the_alias_for_an_apiurl_with_a_configured_instance() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-apiurl-alias");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(
+            dir.path.join(".osc").join("_apiurl"),
+            "https://other.example.org\n",
+        )
+        .unwrap();
+        let client = adopt_client(&http);
+        let instances = vec![("other".to_string(), "https://other.example.org".to_string())];
+        let err = adopt(&client, &instances, &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("--instance other"), "err: {err}");
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_refuses_a_directory_that_is_already_a_git_checkout() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-git-dir");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("already a git checkout"),
+            "err: {err}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_store_1_0_reads_pristine_copies_from_the_store_dir() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-v1");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        // The 1.0 layout keeps pristine copies beside the metadata,
+        // not under `sources/`.
+        std::fs::rename(
+            dir.path.join(".osc").join("sources").join("foo.spec"),
+            dir.path.join(".osc").join("foo.spec"),
+        )
+        .unwrap();
+        std::fs::rename(
+            dir.path.join(".osc").join("sources").join("foo.tar.gz"),
+            dir.path.join(".osc").join("foo.tar.gz"),
+        )
+        .unwrap();
+        std::fs::remove_dir(dir.path.join(".osc").join("sources")).unwrap();
+        std::fs::write(dir.path.join(".osc").join("_osclib_version"), "1.0\n").unwrap();
+        write_file(&dir.path, "foo.spec", "Name: foo\n# local\n");
+        let report = do_adopt(&dir.path, &http);
+        assert_eq!(
+            report.status,
+            vec![StatusEntry {
+                path: "foo.spec".to_string(),
+                code: StatusCode::Modified,
+            }]
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_package_clones_the_scmsync_repo() {
+        let dir = TempDirGuard::new("adopt-git-backed");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let report = do_adopt(&pkg, &http);
+        let wc = &report.working_copy;
+        assert_eq!(wc.backend, Backend::Git);
+        assert_eq!(
+            wc.base,
+            Base::Git {
+                head: origin.head.clone()
+            }
+        );
+        assert_eq!(wc.scmsync_url, Some(format!("{}#main", origin.url)));
+        assert_eq!(wc.scmsync_branch, Some("main".to_string()));
+        assert!(report.status.is_empty());
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: foo\n");
+        assert!(!wc.root.join(".osc").exists());
+        assert!(wc.root.join(".git").exists());
+        let reopened = open(&wc.root).unwrap();
+        assert_eq!(reopened, *wc);
+        let _ = origin;
+        let _ = dir;
+    }
+
+    /// Serialize the tests that move the process working
+    /// directory: no other test in the suite reads the inherited
+    /// cwd (every subprocess call sets its own), but two cwd
+    /// moves at once would resolve each other's relative paths.
+    static CWD_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Move the process working directory, restoring it on drop.
+    struct RestoreCwd {
+        old: PathBuf,
+    }
+
+    impl RestoreCwd {
+        fn set(dir: &Path) -> Self {
+            let old = std::env::current_dir().unwrap();
+            std::env::set_current_dir(dir).unwrap();
+            RestoreCwd { old }
+        }
+    }
+
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.old);
+        }
+    }
+
+    /// No stray clone temp directory remains under `root`.
+    fn assert_no_stray_adopt_temp(root: &Path) {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            for entry in std::fs::read_dir(&current).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                assert!(
+                    !name.to_string_lossy().starts_with(".geectl-adopt-"),
+                    "stray adopt temp directory: {}",
+                    entry.path().display()
+                );
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adopt_git_backed_package_with_dot_dir() {
+        let _guard = CWD_GUARD.lock().unwrap();
+        let dir = TempDirGuard::new("adopt-git-dot");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let _cwd = RestoreCwd::set(&pkg);
+        let report = do_adopt(Path::new("."), &http);
+        assert_eq!(report.working_copy.backend, Backend::Git);
+        assert!(pkg.join(".git").exists());
+        assert!(!pkg.join(".osc").exists());
+        assert_no_stray_adopt_temp(&dir.path);
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_package_with_bare_name_dir() {
+        let _guard = CWD_GUARD.lock().unwrap();
+        let dir = TempDirGuard::new("adopt-git-bare-name");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let _cwd = RestoreCwd::set(&dir.path);
+        let report = do_adopt(Path::new("pkg"), &http);
+        assert_eq!(report.working_copy.backend, Backend::Git);
+        assert!(pkg.join(".git").exists());
+        assert!(!pkg.join(".osc").exists());
+        assert_no_stray_adopt_temp(&dir.path);
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_package_with_nested_relative_dir() {
+        let _guard = CWD_GUARD.lock().unwrap();
+        let dir = TempDirGuard::new("adopt-git-nested-relative");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("a").join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let _cwd = RestoreCwd::set(&dir.path);
+        let report = do_adopt(Path::new("a/pkg"), &http);
+        assert_eq!(report.working_copy.backend, Backend::Git);
+        assert!(pkg.join(".git").exists());
+        assert!(!pkg.join(".osc").exists());
+        // The pre-fix failure cloned into `a/a/` and left the
+        // stray temp directory behind.
+        assert_no_stray_adopt_temp(&dir.path);
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_package_refuses_a_base_behind_the_sync_head() {
+        let dir = TempDirGuard::new("adopt-git-behind");
+        let origin = git_origin(&dir.path);
+        // The sync moves on: the origin's head no longer holds the
+        // checkout's base content.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: foo\n# v2\n");
+        git_ok(&work, &["add", "foo.spec"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "v2"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &pkg, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("behind the sync"), "err: {err}");
+        assert!(!pkg.join(".git").exists());
+        assert!(pkg.join(".osc").exists());
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_recursive_reports_clean_changed_and_refused() {
+        let http = checkout_http();
+        let tree = TempDirGuard::new("adopt-tree");
+        let clean = tree.path.join("clean-pkg");
+        std::fs::create_dir_all(&clean).unwrap();
+        osc_checkout(&clean, &[("foo.spec", "Name: foo\n")]);
+        let changed = tree.path.join("changed-pkg");
+        std::fs::create_dir_all(&changed).unwrap();
+        osc_checkout(&changed, &[("foo.spec", "Name: foo\n")]);
+        write_file(&changed, "foo.spec", "Name: foo\n# local\n");
+        let broken = tree.path.join("broken-pkg");
+        std::fs::create_dir_all(&broken).unwrap();
+        osc_checkout(&broken, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(broken.join(".osc").join("_in_conflict"), "foo.spec\n").unwrap();
+        let plain = tree.path.join("not-a-pkg");
+        std::fs::create_dir_all(&plain).unwrap();
+        write_file(&plain, "foo.spec", "Name: foo\n");
+        let nested = tree.path.join("proj").join("nested-pkg");
+        std::fs::create_dir_all(&nested).unwrap();
+        osc_checkout(&nested, &[("foo.spec", "Name: foo\n")]);
+        let client = adopt_client(&http);
+        let report = adopt_recursive(&client, &[], &tree.path, None, &DryRun::new(true)).unwrap();
+        assert_eq!(report.clean, 2);
+        assert_eq!(report.changed, 1);
+        assert_eq!(report.refused, 1);
+        assert_eq!(report.converted, 0);
+        assert_eq!(report.entries.len(), 4);
+        // The relative dir is a path, not a string: its
+        // separator is `\` on Windows, so compare paths, not
+        // renderings.
+        let outcomes: Vec<(std::path::PathBuf, String)> = report
+            .entries
+            .iter()
+            .map(|entry| {
+                let outcome = match &entry.outcome {
+                    AdoptScanOutcome::Clean => "clean".to_string(),
+                    AdoptScanOutcome::Changed => "changed".to_string(),
+                    AdoptScanOutcome::Refused(reason) => format!("refused: {reason}"),
+                };
+                (
+                    entry.dir.strip_prefix(&tree.path).unwrap().to_path_buf(),
+                    outcome,
+                )
+            })
+            .collect();
+        assert!(outcomes
+            .iter()
+            .any(|(dir, outcome)| dir.as_path() == Path::new("clean-pkg") && outcome == "clean"));
+        assert!(outcomes.iter().any(
+            |(dir, outcome)| dir.as_path() == Path::new("changed-pkg") && outcome == "changed"
+        ));
+        assert!(outcomes.iter().any(|(dir, outcome)| {
+            dir.as_path() == Path::new("broken-pkg") && outcome.contains("conflicted")
+        }));
+        let nested = Path::new("proj").join("nested-pkg");
+        assert!(outcomes
+            .iter()
+            .any(|(dir, outcome)| dir.as_path() == nested.as_path() && outcome == "clean"));
+        // Dry-run converts nothing.
+        assert!(clean.join(".osc").exists());
+        assert!(!clean.join(".git").exists());
+        let _ = tree;
+    }
+
+    #[test]
+    fn adopt_recursive_live_converts_the_convertible_checkouts() {
+        let http = checkout_http();
+        let tree = TempDirGuard::new("adopt-tree-live");
+        let clean = tree.path.join("clean-pkg");
+        std::fs::create_dir_all(&clean).unwrap();
+        osc_checkout(&clean, &[("foo.spec", "Name: foo\n")]);
+        let changed = tree.path.join("changed-pkg");
+        std::fs::create_dir_all(&changed).unwrap();
+        osc_checkout(&changed, &[("foo.spec", "Name: foo\n")]);
+        write_file(&changed, "foo.spec", "Name: foo\n# local\n");
+        let broken = tree.path.join("broken-pkg");
+        std::fs::create_dir_all(&broken).unwrap();
+        osc_checkout(&broken, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(broken.join(".osc").join("_in_conflict"), "foo.spec\n").unwrap();
+        let client = adopt_client(&http);
+        let report = adopt_recursive(&client, &[], &tree.path, None, &DryRun::new(false)).unwrap();
+        assert_eq!(report.clean, 1);
+        assert_eq!(report.changed, 1);
+        assert_eq!(report.refused, 1);
+        assert_eq!(report.converted, 2);
+        assert!(clean.join(".git").exists());
+        assert!(!clean.join(".osc").exists());
+        assert!(changed.join(".git").exists());
+        assert!(!changed.join(".osc").exists());
+        assert!(broken.join(".osc").exists());
+        assert!(!broken.join(".git").exists());
+        let _ = tree;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_obs_executable_file_stays_clean() {
+        use std::os::unix::fs::PermissionsExt;
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-exec");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        let mut perms = std::fs::metadata(dir.path.join("foo.spec"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(dir.path.join("foo.spec"), perms).unwrap();
+        let report = do_adopt(&dir.path, &http);
+        assert!(report.status.is_empty());
+        // The adopted tree carries the worktree's mode, so the
+        // index matches the worktree.
+        let tree = git(&report.working_copy.root, "ls-tree", &["HEAD"], &[]).unwrap();
+        assert!(tree.contains("100755 blob"), "tree: {tree}");
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_obs_symlink_base_file_stays_clean() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-symlink");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        let target_md5 = format!("{:x}", md5::compute("foo.spec"));
+        add_osc_files_entry(&dir.path, "link", &target_md5, 8, Some("foo.spec"));
+        std::os::unix::fs::symlink("foo.spec", dir.path.join("link")).unwrap();
+        let report = do_adopt(&dir.path, &http);
+        assert!(report.status.is_empty());
+        let tree = git(&report.working_copy.root, "ls-tree", &["HEAD"], &[]).unwrap();
+        assert!(tree.contains("120000 blob"), "tree: {tree}");
+        assert_eq!(
+            std::fs::read_link(report.working_copy.root.join("link")).unwrap(),
+            PathBuf::from("foo.spec")
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_obs_retargeted_symlink_shows_as_modified() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-symlink-retarget");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("other.spec", "Name: other\n")],
+        );
+        let target_md5 = format!("{:x}", md5::compute("foo.spec"));
+        add_osc_files_entry(&dir.path, "link", &target_md5, 8, Some("foo.spec"));
+        std::os::unix::fs::symlink("other.spec", dir.path.join("link")).unwrap();
+        let report = do_adopt(&dir.path, &http);
+        assert_eq!(
+            report.status,
+            vec![StatusEntry {
+                path: "link".to_string(),
+                code: StatusCode::Modified,
+            }]
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_obs_file_replaced_by_dir_shows_as_missing() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-file-dir");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        std::fs::remove_file(dir.path.join("foo.spec")).unwrap();
+        std::fs::create_dir(dir.path.join("foo.spec")).unwrap();
+        write_file(&dir.path.join("foo.spec"), "inner.txt", "inner\n");
+        let report = do_adopt(&dir.path, &http);
+        assert_eq!(
+            report.status,
+            vec![
+                StatusEntry {
+                    path: "foo.spec".to_string(),
+                    code: StatusCode::Missing,
+                },
+                StatusEntry {
+                    path: "foo.spec/inner.txt".to_string(),
+                    code: StatusCode::Unknown,
+                },
+            ]
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_refuses_a_fifo_marked_for_addition() {
+        let http = checkout_http();
+        let dir = TempDirGuard::new("adopt-fifo");
+        osc_checkout(&dir.path, &[("foo.spec", "Name: foo\n")]);
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path.join("fifo"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.path.join(".osc").join("_to_be_added"), "fifo\n").unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &dir.path, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("neither a regular file nor a symlink"),
+            "err: {err}"
+        );
+        assert!(!dir.path.join(".git").exists());
+        assert!(dir.path.join(".osc").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_git_backed_symlink_head_file_stays_clean() {
+        let dir = TempDirGuard::new("adopt-git-symlink");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        std::os::unix::fs::symlink("foo.spec", work.join("link")).unwrap();
+        git_ok(&work, &["add", "link"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "link"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let target_md5 = format!("{:x}", md5::compute("foo.spec"));
+        add_osc_files_entry(&pkg, "link", &target_md5, 8, Some("foo.spec"));
+        std::os::unix::fs::symlink("foo.spec", pkg.join("link")).unwrap();
+        let report = do_adopt(&pkg, &http);
+        assert!(report.status.is_empty());
+        assert_eq!(
+            std::fs::read_link(report.working_copy.root.join("link")).unwrap(),
+            PathBuf::from("foo.spec")
+        );
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_git_backed_executable_bit_mismatch_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("adopt-git-exec");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        let mut perms = std::fs::metadata(work.join("foo.spec"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(work.join("foo.spec"), perms).unwrap();
+        git_ok(&work, &["add", "foo.spec"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "executable"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &pkg, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("executable"), "err: {err}");
+        assert!(!pkg.join(".git").exists());
+        assert!(pkg.join(".osc").exists());
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_submodule_head_entry_refuses_as_invalid_input() {
+        let dir = TempDirGuard::new("adopt-git-submodule");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        let cacheinfo = format!("160000,{},submod", origin.head);
+        git_ok(&work, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+        git_ok(&work, &["commit", "--quiet", "-m", "submodule"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &pkg, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a plain file"), "err: {err}");
+        assert!(!pkg.join(".git").exists());
+        assert!(pkg.join(".osc").exists());
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_obscpio_entry_is_skipped() {
+        let dir = TempDirGuard::new("adopt-git-obscpio");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        add_osc_files_entry(
+            &pkg,
+            "build.specials.obscpio",
+            "d41d8cd98f00b204e9800998ecf8427e",
+            0,
+            None,
+        );
+        let report = do_adopt(&pkg, &http);
+        assert!(report.status.is_empty());
+        assert!(!pkg.join(".osc").exists());
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_failed_adopt_removes_materialized_files() {
+        let dir = TempDirGuard::new("adopt-git-rollback");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        write_file(&work, "aaa.txt", "aaa\n");
+        write_file(&work, "extra.txt", "extra\n");
+        git_ok(&work, &["add", "aaa.txt", "extra.txt"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "extras"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        // A directory in the place of a head file: the
+        // verification fails, and the adopt rolls back the file
+        // it already materialized.
+        std::fs::create_dir(pkg.join("extra.txt")).unwrap();
+        write_file(&pkg.join("extra.txt"), "inner.txt", "inner\n");
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &pkg, None, &DryRun::new(false)).unwrap_err();
+        // A directory in the place of a head file refuses as
+        // invalid input, naming the state — not an internal error.
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("a directory"), "err: {err}");
+        assert!(!pkg.join("aaa.txt").exists());
+        assert!(!pkg.join(".git").exists());
+        assert!(pkg.join(".osc").exists());
+        assert!(pkg.join("extra.txt").is_dir());
+        assert!(pkg.join("extra.txt").join("inner.txt").exists());
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_to_be_added_name_in_the_sync_head_shows_as_modified() {
+        let dir = TempDirGuard::new("adopt-git-add-head");
+        let origin = git_origin(&dir.path);
+        // The sync HEAD added a file after the checkout's base.
+        let work = dir.path.join("work");
+        write_file(&work, "extra.txt", "extra\n");
+        git_ok(&work, &["add", "extra.txt"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "extra"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        // The checkout osc-added the same name with different
+        // content: against the head it is a staged modification,
+        // never an addition.
+        write_file(&pkg, "extra.txt", "extra\n# local\n");
+        std::fs::write(pkg.join(".osc").join("_to_be_added"), "extra.txt\n").unwrap();
+        let report = do_adopt(&pkg, &http);
+        assert_eq!(report.added, vec!["extra.txt".to_string()]);
+        assert_eq!(
+            report.status,
+            vec![StatusEntry {
+                path: "extra.txt".to_string(),
+                code: StatusCode::Modified,
+            }]
+        );
+        assert_eq!(
+            read_file(&report.working_copy.root, "extra.txt"),
+            "extra\n# local\n"
+        );
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_git_backed_to_be_added_name_matching_the_sync_head_stays_clean() {
+        let dir = TempDirGuard::new("adopt-git-add-head-clean");
+        let origin = git_origin(&dir.path);
+        // The sync HEAD added a file after the checkout's base.
+        let work = dir.path.join("work");
+        write_file(&work, "extra.txt", "extra\n");
+        git_ok(&work, &["add", "extra.txt"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "extra"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        // The checkout osc-added the same name with identical
+        // content: against the head it is clean, never added.
+        write_file(&pkg, "extra.txt", "extra\n");
+        std::fs::write(pkg.join(".osc").join("_to_be_added"), "extra.txt\n").unwrap();
+        let report = do_adopt(&pkg, &http);
+        assert_eq!(report.added, vec!["extra.txt".to_string()]);
+        assert!(report.status.is_empty());
+        let _ = origin;
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn adopt_git_backed_symlink_head_entry_replaced_by_dir_names_the_directory() {
+        let dir = TempDirGuard::new("adopt-git-symlink-dir");
+        let origin = git_origin(&dir.path);
+        let work = dir.path.join("work");
+        std::os::unix::fs::symlink("foo.spec", work.join("link")).unwrap();
+        git_ok(&work, &["add", "link"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "link"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let http = git_checkout_http(&origin.url);
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let target_md5 = format!("{:x}", md5::compute("foo.spec"));
+        add_osc_files_entry(&pkg, "link", &target_md5, 8, Some("foo.spec"));
+        // A directory in the symlink's place: the refusal names
+        // the directory, not a regular file.
+        std::fs::create_dir(pkg.join("link")).unwrap();
+        let client = adopt_client(&http);
+        let err = adopt(&client, &[], &pkg, None, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("but a directory in the checkout"),
+            "err: {err}"
+        );
+        assert!(!pkg.join(".git").exists());
+        assert!(pkg.join(".osc").exists());
+        let _ = origin;
+        let _ = dir;
     }
 }
