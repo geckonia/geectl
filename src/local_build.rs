@@ -10314,7 +10314,7 @@ fn collect_root_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, FakeHttp, GITEA_ENV_LOCK};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -10391,6 +10391,37 @@ mod tests {
         let vertical = LocalBuild::new(&client, dir.path().join("cache"));
         assert_eq!(vertical.cache_cap_bytes(), 20 * 1024 * 1024 * 1024);
         assert_eq!(vertical.cache_dir(), dir.path().join("cache"));
+    }
+
+    #[test]
+    fn from_config_honours_effective_build_cache_settings() {
+        // The effective config dropped the [build] tunables, so
+        // every local-build leaf read the default cache dir. The
+        // vertical built from the effective config must honour the
+        // configured values, and fall back to the defaults when
+        // they are absent.
+        // The resolver tests set a malformed Gitea URL under this
+        // lock; without it this read could fail on their value.
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let dir = TempDir::new();
+        let cache = dir.path().join("configured-cache");
+        let file_config = crate::config::Config {
+            build_cache_dir: Some(cache.to_string_lossy().into_owned()),
+            build_cache_cap_gib: Some(40),
+            ..Default::default()
+        };
+        let effective = crate::config::effective_config(&file_config).unwrap();
+        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        assert_eq!(vertical.cache_dir(), cache.as_path());
+        assert_eq!(vertical.cache_cap_bytes(), 40 * 1024 * 1024 * 1024);
+        // Unset: the default cache dir and the 20 GiB cap.
+        let effective = crate::config::effective_config(&crate::config::Config::default()).unwrap();
+        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        let expected = std::path::absolute(default_cache_dir().unwrap()).unwrap();
+        assert_eq!(vertical.cache_dir(), expected.as_path());
+        assert_eq!(vertical.cache_cap_bytes(), 20 * 1024 * 1024 * 1024);
     }
 
     #[test]

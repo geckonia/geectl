@@ -268,13 +268,16 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
     Ok(text.to_string())
 }
 
-/// The effective endpoints and output format: env vars
-/// (`GEECTL_OBS_URL` / `GEECTL_GITEA_URL` / `GEECTL_FORMAT`) win
-/// over the config file, which wins over the built-in defaults.
+/// The effective endpoints, output format, and local-build
+/// cache settings: env vars (`GEECTL_OBS_URL` /
+/// `GEECTL_GITEA_URL` / `GEECTL_FORMAT`) win over the config file,
+/// which wins over the built-in defaults.
 /// URLs only — never a secret. An env value is validated like a
 /// file value (see [`validate_endpoint_url`]); a bad one is a
 /// `ConfigError` naming the variable. The format value is validated
-/// the same way (see [`validate_format`]).
+/// the same way (see [`validate_format`]). The `[build]`
+/// values are validated the same way: an empty cache dir or a zero
+/// cap is a `ConfigError`.
 pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError> {
     // One snapshot for the URLs and the format: the resolutions see
     // the same environment.
@@ -306,6 +309,33 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
             None => ("json".to_string(), "default"),
         },
     };
+    // The [build] tunables carry through like the identity: the
+    // parse path validates them too, but effective_config takes any
+    // Config, and a value built without the parse path must not
+    // slip through — an empty dir or a zero cap would reach the
+    // local-build vertical unvalidated.
+    let build_cache_dir = match &config.build_cache_dir {
+        Some(dir) => {
+            let dir = dir.trim();
+            if dir.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "config file: 'build.cache_dir' must not be empty",
+                ));
+            }
+            Some(dir.to_string())
+        }
+        None => None,
+    };
+    let build_cache_cap_gib = match config.build_cache_cap_gib {
+        Some(0) => {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "config file: 'build.cache_cap_gib' must be a positive integer",
+            ));
+        }
+        cap => cap,
+    };
     Ok(EffectiveConfig {
         config: Config {
             obs_url: Some(obs_url),
@@ -313,8 +343,8 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
             format: Some(format),
             instances: config.instances.clone(),
             identity: config.identity.clone(),
-            build_cache_dir: None,
-            build_cache_cap_gib: None,
+            build_cache_dir,
+            build_cache_cap_gib,
         },
         obs_url_source,
         gitea_url_source,
@@ -2323,6 +2353,72 @@ mod tests {
                 name: "Jane Packager".to_string(),
                 email: "jane@example.com".to_string(),
             })
+        );
+    }
+
+    #[test]
+    fn effective_config_carries_build_cache_settings() {
+        // The resolver tests set a malformed Gitea URL under this
+        // lock; without it this read could fail on their value.
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config = parse_config(
+            "[build]\ncache_dir = \"/srv/geectl-cache\"\ncache_cap_gib = 40\n",
+            &config_path(),
+        )
+        .unwrap();
+        let effective = effective_config(&config).unwrap();
+        assert_eq!(
+            effective.config.build_cache_dir.as_deref(),
+            Some("/srv/geectl-cache")
+        );
+        assert_eq!(effective.config.build_cache_cap_gib, Some(40));
+    }
+
+    #[test]
+    fn effective_config_leaves_build_cache_settings_unset() {
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config = parse_config("", &config_path()).unwrap();
+        let effective = effective_config(&config).unwrap();
+        assert_eq!(effective.config.build_cache_dir, None);
+        assert_eq!(effective.config.build_cache_cap_gib, None);
+    }
+
+    #[test]
+    fn effective_config_revalidates_build_cache_settings() {
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A Config built without going through parse_config must
+        // not smuggle an empty cache dir or a zero cap past
+        // effective_config: the former resolves nowhere, the
+        // latter would evict everything at every build.
+        for dir in ["", "   "] {
+            let config = Config {
+                obs_url: None,
+                gitea_url: None,
+                format: None,
+                instances: vec![],
+                identity: None,
+                build_cache_dir: Some(dir.to_string()),
+                build_cache_cap_gib: None,
+            };
+            let err = effective_config(&config).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("build.cache_dir"), "{}", err.context);
+        }
+        let config = Config {
+            obs_url: None,
+            gitea_url: None,
+            format: None,
+            instances: vec![],
+            identity: None,
+            build_cache_dir: None,
+            build_cache_cap_gib: Some(0),
+        };
+        let err = effective_config(&config).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("build.cache_cap_gib"),
+            "{}",
+            err.context
         );
     }
 
