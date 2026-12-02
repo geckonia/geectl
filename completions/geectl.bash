@@ -22,6 +22,9 @@ _geectl() {
             geectl,addremove)
                 cmd="geectl__subcmd__addremove"
                 ;;
+            geectl,adopt)
+                cmd="geectl__subcmd__adopt"
+                ;;
             geectl,branch)
                 cmd="geectl__subcmd__branch"
                 ;;
@@ -507,6 +510,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help,addremove)
                 cmd="geectl__subcmd__help__subcmd__addremove"
+                ;;
+            geectl__subcmd__help,adopt)
+                cmd="geectl__subcmd__help__subcmd__adopt"
                 ;;
             geectl__subcmd__help,branch)
                 cmd="geectl__subcmd__help__subcmd__branch"
@@ -1850,7 +1856,7 @@ _geectl() {
 
     case "${cmd}" in
         geectl)
-            opts="-h -V --format --debug --debug-body --live --instance --help --version version config remote request branch build check local-build maintenance service gitea pull-request person meta changelog checkout checkout-pr update status diff add rm addremove commit pull resolve push prjconf help"
+            opts="-h -V --format --debug --debug-body --live --instance --help --version version config remote request branch build check local-build maintenance service gitea pull-request person meta changelog checkout checkout-pr adopt update status diff add rm addremove commit pull resolve push prjconf help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1895,6 +1901,28 @@ _geectl() {
             ;;
         geectl__subcmd__addremove)
             opts="-h --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__adopt)
+            opts="-h --recursive --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4896,7 +4924,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help)
-            opts="version config remote request branch build check local-build maintenance service gitea pull-request person meta changelog checkout checkout-pr update status diff add rm addremove commit pull resolve push prjconf help"
+            opts="version config remote request branch build check local-build maintenance service gitea pull-request person meta changelog checkout checkout-pr adopt update status diff add rm addremove commit pull resolve push prjconf help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4924,6 +4952,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__addremove)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__adopt)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

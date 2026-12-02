@@ -123,6 +123,9 @@ fn run(
         Some(Command::CheckoutPr { reference }) => {
             geectl::cli_working_copy::checkout_pr(&reference, debug, cli.live, instance)?
         }
+        Some(Command::Adopt { dir, recursive }) => {
+            geectl::cli_working_copy::adopt(dir.as_deref(), recursive, debug, cli.live, instance)?
+        }
         Some(Command::Update {
             rev,
             continue_,

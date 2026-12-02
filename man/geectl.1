@@ -92,6 +92,9 @@ Check out a package into a git working copy, under the current directory. Withou
 geectl\-checkout\-pr(1)
 Check out a Gitea pull request into a git working copy, under the current directory: the pull request\*(Aqs head repo at its head branch, into `<owner>/<repo>/`
 .TP
+geectl\-adopt(1)
+Adopt an existing osc working copy (`.osc/`) as a geectl working copy, in place, at the same base revision. With `\-\-recursive`, report over the tree of osc checkouts under the directory instead, converting only with `\-\-live`
+.TP
 geectl\-update(1)
 Update the working copy in the current directory to the latest base
 .TP
