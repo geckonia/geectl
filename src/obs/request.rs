@@ -5885,7 +5885,7 @@ mod tests {
 
     #[test]
     fn forward_request_dry_run_resolves_the_hop_without_filing() {
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -5923,7 +5923,7 @@ mod tests {
 
     #[test]
     fn forward_request_message_override_replaces_the_changes_entry() {
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6040,7 +6040,7 @@ mod tests {
         // credential-requiring search is issued for it (#445).
         // No maintenance-search or hop-scoped search stub is
         // registered: an unexpected GET fails the test loudly.
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -6327,7 +6327,7 @@ mod tests {
 
     #[test]
     fn forward_request_linkinfo_without_package_defaults_to_the_target_package() {
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -6515,7 +6515,7 @@ mod tests {
 
     #[test]
     fn forward_package_dry_run_resolves_the_hop_without_filing() {
-        let http = FakeHttp::new()
+        let http = factory_specs(FakeHttp::new())
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
@@ -6553,6 +6553,58 @@ mod tests {
             plan.iter()
                 .any(|line| line.contains("changes entry: Update systemd to 257")),
             "plan: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn forward_package_dry_run_refuses_a_new_dep_missing_from_factory() {
+        // The same hop as the resolving dry-run, but the source
+        // spec adds `Requires: baz`, missing from Factory: the
+        // dry-run forward refuses before the plan prints, so the
+        // Gitea merge preflight — which runs this forward in
+        // dry-run — catches the refusal before the merge lands.
+        let http = FakeHttp::new()
+            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+            .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+            .with_get(
+                FORWARD_FACTORY_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            )
+            .with_get(
+                &spec_url("openSUSE:Factory", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let err = client
+            .forward_package(
+                "devel:languages:python",
+                "foo",
+                FORWARD_PACKAGE_DESCRIPTION,
+                FORWARD_PACKAGE_CHANGES_ENTRY,
+                &[],
+                &dry_run,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("`baz`"), "{err}");
+        assert!(
+            err.to_string().contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry_run.plan().is_empty(),
+            "a refused dry-run records no would-do line: {:?}",
+            dry_run.plan()
         );
     }
 

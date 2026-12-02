@@ -7546,11 +7546,27 @@ fn request_file_factory_target_dry_run_with_absent_instance_alias_fails_closed()
 
 #[test]
 fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
-    // A filing to any other target makes no requests in dry-run, so
-    // it plans with none instead of failing on a credential it
-    // would throw away.
+    // A filing to any other target plans without credentials: the
+    // dry-run reads the source and target specs over the public
+    // route, so no credential is needed — and none is demanded.
+    // The specs carry no hard dep, so no Factory read follows.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/public/source/science/gsl/gsl.spec",
+                &[(200, "Name: gsl\n")],
+            ),
+            (
+                "GET",
+                "/public/source/devel:languages:python/gsl/gsl.spec",
+                &[(200, "Name: gsl\n")],
+            ),
+        ],
+    );
     let dir = TempDir::new();
-    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
     // A non-home source opts out of cleanup: the alias
     // planning, not the source-update value, is what this test
     // exercises.
@@ -7585,6 +7601,22 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_plans() {
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The spec reads really hit the fixture over the public route:
+    // a 404 would fall back to the directory listing and skip the
+    // check silently.
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/public/source/science/gsl/gsl.spec"),
+        "source spec read: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/public/source/devel:languages:python/gsl/gsl.spec"),
+        "target spec read: {requests:?}"
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
@@ -10513,10 +10545,33 @@ fn stopped_rebase_checkout_with_stash(
 #[test]
 fn pull_request_submit_obs_dry_run_prints_plan() {
     let dir = TempDir::new();
-    let addr = serve_once(
-        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
-        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
-        </directory>",
+    // The dry-run reads the base revision plus the source and
+    // target specs for the new-dependency check; the specs carry
+    // no hard dep, so no Factory read follows.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/public/source/home:alice/foo",
+                &[(
+                    200,
+                    "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+                    <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+                    </directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/source/home:alice/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+            (
+                "GET",
+                "/source/home:devel/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+        ],
     );
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -10537,12 +10592,29 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
         .output()
         .unwrap();
     // A dry-run submit on OBS prints the plan with credentials
-    // configured: the plan names no acting user, and the only
-    // network read is the base revision for the freshness check.
+    // configured: the plan names no acting user; the network reads
+    // are the base revision for the freshness check plus the source
+    // and target specs for the new-dependency check.
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The spec reads really hit the fixture:
+    // a 404 would fall back to the directory listing and skip the
+    // check silently.
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/source/home:alice/foo/foo.spec"),
+        "source spec read: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/source/home:devel/foo/foo.spec"),
+        "target spec read: {requests:?}"
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
@@ -10558,10 +10630,34 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
 #[test]
 fn pull_request_submit_obs_dry_run_without_credentials_plans() {
     let dir = TempDir::new();
-    let addr = serve_once(
-        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
-        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
-        </directory>",
+    // The dry-run reads the public base revision plus the source
+    // and target specs over the public route; the specs carry no
+    // hard dep, so no Factory read follows — and no credential is
+    // needed for any of it.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/public/source/home:alice/foo",
+                &[(
+                    200,
+                    "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+                    <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+                    </directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/public/source/home:alice/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+            (
+                "GET",
+                "/public/source/home:devel/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+        ],
     );
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -10580,12 +10676,29 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
         .output()
         .unwrap();
     // A dry-run submit on OBS prints the plan without credentials:
-    // the plan names no acting user, and the only network read is
-    // the public base revision.
+    // the plan names no acting user; the network reads are the
+    // public base revision plus the source and target specs over
+    // the public route.
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The spec reads really hit the fixture over the public route:
+    // a 404 would fall back to the directory listing and skip the
+    // check silently.
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/public/source/home:alice/foo/foo.spec"),
+        "source spec read: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/public/source/home:devel/foo/foo.spec"),
+        "target spec read: {requests:?}"
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
@@ -10601,10 +10714,33 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
 #[test]
 fn pull_request_submit_obs_title_and_body_file_the_description() {
     let dir = TempDir::new();
-    let addr = serve_once(
-        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
-        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />
-        </directory>",
+    // The dry-run reads the base revision plus the source and
+    // target specs for the new-dependency check; the specs carry
+    // no hard dep, so no Factory read follows.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/public/source/home:alice/foo",
+                &[(
+                    200,
+                    "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+                    <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />
+                    </directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/source/home:alice/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+            (
+                "GET",
+                "/source/home:devel/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+        ],
     );
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -10637,6 +10773,22 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // The spec reads really hit the fixture:
+    // a 404 would fall back to the directory listing and skip the
+    // check silently.
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/source/home:alice/foo/foo.spec"),
+        "source spec read: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/source/home:devel/foo/foo.spec"),
+        "target spec read: {requests:?}"
+    );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(value["reference"], serde_json::Value::Null);
@@ -10650,10 +10802,33 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
 #[test]
 fn pull_request_submit_obs_text_dry_run_prints_plan() {
     let dir = TempDir::new();
-    let addr = serve_once(
-        "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
-        <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
-        </directory>",
+    // The dry-run reads the base revision plus the source and
+    // target specs for the new-dependency check; the specs carry
+    // no hard dep, so no Factory read follows.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/public/source/home:alice/foo",
+                &[(
+                    200,
+                    "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+                    <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
+                    </directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/source/home:alice/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+            (
+                "GET",
+                "/source/home:devel/foo/foo.spec",
+                &[(200, "Name: foo\n")],
+            ),
+        ],
     );
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -10679,6 +10854,22 @@ fn pull_request_submit_obs_text_dry_run_prints_plan() {
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The spec reads really hit the fixture:
+    // a 404 would fall back to the directory listing and skip the
+    // check silently.
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/source/home:alice/foo/foo.spec"),
+        "source spec read: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|(_, target, _)| target == "/source/home:devel/foo/foo.spec"),
+        "target spec read: {requests:?}"
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),

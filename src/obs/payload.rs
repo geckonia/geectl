@@ -2342,7 +2342,11 @@ impl<'a> SrFiling<'a> {
     /// as `dry_run_supersede` lines against the package, not as ids.
     /// A Factory target's devel record is verified on the dry-run
     /// path too: the authenticated read runs before the plan prints,
-    /// a refusal errors out, and the plan records the outcome.
+    /// a refusal errors out, and the plan records the outcome. The
+    /// new-dependency check is verified on the dry-run path too,
+    /// the same way: the Gitea merge preflight runs the forward in
+    /// dry-run, so a missing-dependency refusal must surface before
+    /// the merge lands.
     /// In live mode the order is the guarantee: the new
     /// request is filed FIRST, and only then is each open one
     /// superseded pointing at it, so `superseded_by` always names a
@@ -2399,6 +2403,15 @@ impl<'a> SrFiling<'a> {
                 )
             });
         *self.no_recorded_devel.borrow_mut() = no_recorded_devel.clone();
+        // The new-dependency check runs on the dry-run path too,
+        // before the plan prints: the Gitea merge preflight runs
+        // the forward in dry-run, and a refusal must surface
+        // before the merge lands, not after it. Live, the check
+        // stays the last gate before the filing POST (see below):
+        // a filing refused elsewhere never pays for the spec reads.
+        if self.dry_run.enabled() {
+            self.check_new_factory_dependencies(payload)?;
+        }
         if !self.dry_run.allow(&format!(
             "file submit request for {} to {}",
             payload.target_package, payload.target_project
@@ -2486,12 +2499,13 @@ impl<'a> SrFiling<'a> {
         // A version bump can introduce a new mandatory dep that is
         // not in Factory yet: refuse the filing until the dep lands
         // (or the filer names it allowed), so the submit never
-        // commits to an update Factory cannot install. The last
-        // gate before the filing POST, after every other refusal:
-        // a filing refused elsewhere never pays for the spec reads.
-        // Live-only, like the freshness check: a dry-run plan
-        // prints "would file" for a filing the live check would
-        // refuse.
+        // commits to an update Factory cannot install. Live, the
+        // last gate before the filing POST, after every other
+        // refusal: a filing refused elsewhere never pays for the
+        // spec reads. The dry-run path runs the same check before
+        // the plan prints (see above), so the Gitea merge preflight
+        // — a dry-run forward — catches the refusal before the
+        // merge lands.
         self.check_new_factory_dependencies(payload)?;
         let id = self.obs.create_request(payload)?;
         let superseded = self.supersede_all(&supersede, &id)?;
@@ -2702,8 +2716,13 @@ impl<'a> SrFiling<'a> {
     /// skipped, as are macro names that do not resolve. A source
     /// with no spec skips the check — there is nothing to diff —
     /// and a missing target package reads as no target deps, so a
-    /// first submission checks every hard dep. Live-only: see the
-    /// call site in [`SrFiling::file_with_supersede`].
+    /// first submission checks every hard dep. The check runs on
+    /// the dry-run path too, before the plan prints, so a dry-run
+    /// plan never prints "would file" for a filing it refuses —
+    /// which is what lets the Gitea merge preflight, a dry-run
+    /// forward, catch the refusal before the merge. Live, it stays
+    /// the last gate before the filing POST: see the call site in
+    /// [`SrFiling::file_with_supersede`].
     fn check_new_factory_dependencies(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
@@ -4092,15 +4111,32 @@ mod tests {
     }
 
     #[test]
-    fn file_dry_run_returns_none_and_makes_no_requests() {
-        let http = FakeHttp::new();
+    fn file_dry_run_returns_none_and_reads_only_specs() {
+        // The dry-run files nothing, but it reads the source and
+        // target specs for the new-dependency check: like the
+        // Factory-target check, a dry-run plan never prints "would
+        // file" for a filing the check refuses.
+        let http = payload_specs(FakeHttp::new());
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         let payload = payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
-        // Nothing was read or filed: no GET (open-request search) and no POST.
-        assert!(http.get_calls().is_empty());
+        // Only the two spec reads: no open-request search, no POST.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
         // The would-do line plus the full would-be request, recorded
         // in the plan (not just printed).
@@ -4127,13 +4163,37 @@ mod tests {
         // Both filing methods carry the home case end to end: the
         // guard refuses a non-home cleanup at filing, so a home
         // cleanup payload is what reaches filing here.
-        let http = FakeHttp::new();
+        let http = payload_specs(FakeHttp::new());
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file(&payload()).unwrap(), None);
         assert_eq!(filing.refile(&payload(), "42").unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        // Each filing reads the two specs for the new-dependency
+        // check; nothing else is read, and nothing is filed.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -4412,6 +4472,128 @@ mod tests {
         );
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn new_deps_missing_from_factory_refuse_in_dry_run() {
+        // The same refusal as the live one, but in dry-run: the
+        // check runs before the plan prints, so the plan never
+        // prints "would file" for a filing it refuses — which is
+        // what lets the Gitea merge preflight, a dry-run forward,
+        // catch the refusal before the merge lands.
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\nRequires: qux\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry.plan().is_empty(),
+            "a refused dry-run records no would-do line: {:?}",
+            dry.plan()
+        );
+        // The two spec reads, then the two Factory meta reads; the
+        // open-request search never runs in dry-run.
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn new_dep_in_dry_run_without_credentials_fails_config_error() {
+        // A credential-free dry-run with a new dep: the spec reads
+        // run on the public route, but the Factory check reads
+        // package meta authenticated, which fails closed without
+        // credentials — so a dry-run that used to be a zero-read
+        // plan now errors, naming the credential remedy, and
+        // records no would-do line.
+        // The spec reads run on the public route without
+        // credentials, so the stubs use the public spec URLs.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:scarabeus_iv/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            );
+        let obs = ObsClient::new(&http);
+        let dry = DryRun::new(true);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("GEECTL_OBS_USERNAME"),
+            "error names the credential remedy: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(
+            dry.plan().is_empty(),
+            "a refused dry-run records no would-do line: {:?}",
+            dry.plan()
+        );
+        // The two spec reads only: the Factory meta read never
+        // runs — the authenticated read fails before any request.
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn missing_dep_allowed_by_flag_plans_in_dry_run() {
+        // The same missing dep as the refusal, but named on the
+        // filing: the check passes it and the dry-run plans the
+        // filing like any other.
+        let http = FakeHttp::new()
+            .with_get(
+                &spec_url("home:scarabeus_iv", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_allowed_missing_factory_deps(&["baz".to_string()]);
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(http.post_calls().is_empty());
+        let plan = dry.plan();
+        assert!(
+            plan.iter().any(|line| line
+                .contains("would: file submit request for foo to devel:languages:python")),
+            "plan: {plan:?}"
+        );
+        // The two spec reads, then the Factory meta read for the
+        // allowed dep; the open-request search never runs in dry-run.
+        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
@@ -5163,7 +5345,7 @@ mod tests {
     fn file_dry_run_factory_target_without_recorded_devel_records_the_outcome() {
         // No devel recorded: the dry-run proceeds and the plan
         // records the outcome; the CLI renders the command.
-        let http = FakeHttp::new().with_get(
+        let http = factory_specs(FakeHttp::new()).with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
         );
@@ -5297,7 +5479,12 @@ mod tests {
             &[],
         )
         .unwrap();
-        let http = FakeHttp::new().with_get(
+        let http = with_specs(
+            FakeHttp::new(),
+            ("home:scarabeus_iv:branches:openSUSE:Factory", "foo"),
+            ("openSUSE:Factory", "foo"),
+        )
+        .with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
         );
@@ -5328,7 +5515,7 @@ mod tests {
         // The dry-run verifies the Factory devel record before
         // printing the plan: the authenticated meta read runs, and
         // the plan records the verification.
-        let http = FakeHttp::new().with_get(
+        let http = factory_specs(FakeHttp::new()).with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         );
@@ -5337,13 +5524,25 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry);
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
-        // Only the authenticated meta read ran: no search, no POST.
+        // The authenticated meta read ran first, then the two spec
+        // reads for the new-dependency check: no search, no POST.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
+                ),
+            ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
@@ -5399,22 +5598,65 @@ mod tests {
     fn file_dry_run_factory_target_without_target_package_proceeds() {
         // No target package yet: the authenticated read 404s and
         // the dry-run proceeds, recording that the first submission
-        // has no recorded devel to check against.
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            ErrorKind::NotFound,
-        );
+        // has no recorded devel to check against. The target spec
+        // 404s too, so the first submission checks every hard dep
+        // against Factory — `shared-dep` exists there, so the
+        // check passes.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &spec_url("devel:languages:python", "foo"),
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\n",
+            )
+            .with_get_error(
+                &spec_url("openSUSE:Factory", "foo"),
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/shared-dep/_meta",
+                "<package name=\"shared-dep\" project=\"openSUSE:Factory\"><title>Shared dep</title></package>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
+        // The meta read 404s first, then the source spec, the
+        // 404ing target spec, the empty directory listing the
+        // spec fallback reads, and the Factory meta read for the
+        // one hard dep: no search, no POST.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/shared-dep/_meta".to_string(),
+                    true
+                ),
+            ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
@@ -5575,7 +5817,7 @@ mod tests {
     fn refile_dry_run_factory_target_verifies_recorded_devel() {
         // The refile dry-run verifies the Factory devel record
         // before printing the plan, like the file dry-run.
-        let http = FakeHttp::new().with_get(
+        let http = factory_specs(FakeHttp::new()).with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         );
@@ -5584,12 +5826,25 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry);
         let payload = factory_payload();
         assert_eq!(filing.refile(&payload, "1398492").unwrap(), None);
+        // The authenticated meta read ran first, then the two spec
+        // reads for the new-dependency check: no search, no POST.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
+                ),
+            ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
@@ -6322,12 +6577,26 @@ mod tests {
 
     #[test]
     fn file_forward_dry_run_scopes_the_supersede_note() {
-        let http = FakeHttp::new();
+        let http = payload_specs(FakeHttp::new());
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        // Only the two spec reads for the new-dependency check.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line.contains(
@@ -6820,13 +7089,27 @@ mod tests {
 
     #[test]
     fn refile_dry_run_returns_none_and_records_both_steps() {
-        let http = FakeHttp::new();
+        let http = payload_specs(FakeHttp::new());
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         let payload = payload();
         assert_eq!(filing.refile(&payload, "1397357").unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        // Only the two spec reads for the new-dependency check.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -7856,12 +8139,26 @@ mod tests {
     fn file_forward_dry_run_ignores_a_foreign_open_forward() {
         // The guard runs live-only: a dry-run plan still prints
         // "would file" for a filing the live guard would refuse.
-        let http = FakeHttp::new();
+        let http = payload_specs(FakeHttp::new());
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        // Only the two spec reads for the new-dependency check.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line.contains(

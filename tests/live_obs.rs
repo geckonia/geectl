@@ -4712,11 +4712,59 @@ mod tests {
     #[test]
     fn live_filing_path_is_wired_but_not_filed() {
         // The filing path is wired end to end (payload → SrFiling →
-        // dry-run) without a live server: dry-run files nothing and
-        // returns None. The live path against the instance is the
-        // live tests above.
+        // dry-run) against a loopback fixture, not a live server:
+        // dry-run files nothing and returns None. The fixture
+        // serves the two spec reads the new-dependency check makes
+        // over the public route; the specs carry no hard dep, so no
+        // Factory read follows. The live path against the instance
+        // is the live tests above.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                let target = text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                let (status, body) = match target {
+                    "/public/source/home:geectl-live/foo/foo.spec"
+                    | "/public/source/devel:languages:python/foo/foo.spec" => {
+                        (200, "Name: foo\n".to_string())
+                    }
+                    _ => (404, String::new()),
+                };
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
         let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
-        let client = ObsClient::with_base(&http, "http://127.0.0.1:3000").unwrap();
+        let client = ObsClient::with_base(&http, &format!("http://{addr}")).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&client, &dry);
         let payload = SrPayload::new(

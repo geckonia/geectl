@@ -7386,13 +7386,27 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn submit_obs_dry_run_files_nothing() {
-        let http = FakeHttp::new();
+        let http = payload_specs(FakeHttp::new());
         let obs = obs_client(&http);
         let submitted = act_client(Some(&obs), None)
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(true))
             .unwrap();
         assert!(submitted.is_none());
-        assert!(http.get_calls().is_empty());
+        // Only the two spec reads for the new-dependency check.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+            ]
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -8161,6 +8175,81 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
+    fn merge_with_forward_gitea_preflight_refuses_a_new_dep_missing_from_factory() {
+        // One OBS package syncs the base repo and branch, and its
+        // forward hop resolves to Factory — but the source spec adds
+        // `Requires: baz`, missing from Factory. The preflight runs
+        // the forward in dry-run, and the dry-run path now runs the
+        // new-dependency check before the plan prints, so the
+        // refusal surfaces before the merge lands: the pull request
+        // stays open and nothing is posted.
+        use crate::url::build_url;
+        let match_expr = "starts-with(scmsync,'https://src.opensuse.org/openSUSE/geectl')";
+        let search_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr)],
+        );
+        let search_xml = "<collection matches=\"1\"><package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description></package></collection>";
+        let meta_xml = "<package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description><scmsync>https://src.opensuse.org/openSUSE/geectl#main</scmsync></package>";
+        let factory_meta_xml = "<package name=\"geectl\" project=\"openSUSE:Factory\"><devel project=\"home:foo\" package=\"geectl\"/></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+                REPO_JSON,
+            )
+            .with_get(&search_url, search_xml)
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:foo/geectl/_meta",
+                meta_xml,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:foo/geectl?rev=latest",
+                "<directory></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/geectl/_meta",
+                factory_meta_xml,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/geectl/_meta",
+                factory_meta_xml,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:foo/geectl/geectl.spec",
+                "Name: geectl\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/geectl/geectl.spec",
+                "Name: geectl\nVersion: 2.0\nRequires: shared-dep\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .merge_with_forward(&gitea_ref(), &merge_options(), &DryRun::new(false))
+            .expect_err("a missing Factory dep must fail the preflight");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("`baz`"), "{err}");
+        assert!(
+            err.to_string().contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn commit_pin_supported_is_gitea_only() {
         assert!(!PullRequestClient::commit_pin_supported(&obs_ref()));
         assert!(PullRequestClient::commit_pin_supported(&gitea_ref()));
@@ -8602,7 +8691,12 @@ please fix this</comment></comments>"#,
     #[test]
     fn submit_from_checkout_obs_dry_run_plans_without_filing() {
         let (_dir, wc) = obs_submit_checkout();
-        let http = FakeHttp::new().with_get(
+        let http = with_specs(
+            FakeHttp::new(),
+            ("home:alice", "foo"),
+            ("home:devel", "foo"),
+        )
+        .with_get(
             "https://api.opensuse.org/public/source/home:alice/foo",
             OBS_LISTING_REV1,
         );
@@ -8619,7 +8713,9 @@ please fix this</comment></comments>"#,
         assert_eq!(payload.target_project(), "home:devel");
         assert_eq!(payload.target_package(), "foo");
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 1);
+        // The listing read plus the two spec reads for the
+        // new-dependency check; no open-request search, no POST.
+        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
