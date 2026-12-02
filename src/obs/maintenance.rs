@@ -2,6 +2,7 @@ use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
 use super::tag_attr;
+use super::DevelGuardBypass;
 use super::DryRun;
 use super::MaintainedInstance;
 use super::MaintenanceBranchOptions;
@@ -90,7 +91,8 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// the home project first and iterate there. A package with no
 /// devel mapping in Factory has nothing to protect, so it is
 /// allowed; a failed lookup is an error, never a silent allow.
-/// `force` is the `--force` bypass. The refusal runs before the
+/// `bypass` is the `--force` bypass
+/// ([`DevelGuardBypass::Bypass`]). The refusal runs before the
 /// dry-run plan, like the maintained-product refusal, so the plan
 /// refuses a write the live path would refuse. `operation` names
 /// the refused leaf (`commit`, `upload-file`, `copy-package`,
@@ -103,9 +105,9 @@ pub(crate) fn refuse_devel_project_target(
     package: &str,
     operation: &str,
     enabled: bool,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<(), GeectlError> {
-    if !enabled || force || is_home_project(project) {
+    if !enabled || bypass.bypasses() || is_home_project(project) {
         return Ok(());
     }
     match client.devel_project(FACTORY_PROJECT, package)? {
@@ -785,7 +787,7 @@ mod tests {
                 "foo",
                 operation,
                 true,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
@@ -805,7 +807,7 @@ mod tests {
             "foo",
             "commit",
             false,
-            false
+            DevelGuardBypass::Enforce
         )
         .is_ok());
         assert!(http.get_calls().is_empty());
@@ -824,7 +826,7 @@ mod tests {
             "foo",
             "commit",
             true,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
@@ -843,7 +845,7 @@ mod tests {
             "foo",
             "upload-file",
             true,
-            true
+            DevelGuardBypass::Bypass
         )
         .is_ok());
         assert!(http.get_calls().is_empty());
@@ -856,10 +858,15 @@ mod tests {
         // never runs.
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
-        assert!(
-            refuse_devel_project_target(&client, "home:alice", "foo", "commit", true, false)
-                .is_ok()
-        );
+        assert!(refuse_devel_project_target(
+            &client,
+            "home:alice",
+            "foo",
+            "commit",
+            true,
+            DevelGuardBypass::Enforce
+        )
+        .is_ok());
         assert!(http.get_calls().is_empty());
     }
 
@@ -870,10 +877,15 @@ mod tests {
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
         let client = ObsClient::new(&http);
-        assert!(
-            refuse_devel_project_target(&client, "devel:tools", "foo", "commit", true, false)
-                .is_ok()
-        );
+        assert!(refuse_devel_project_target(
+            &client,
+            "devel:tools",
+            "foo",
+            "commit",
+            true,
+            DevelGuardBypass::Enforce
+        )
+        .is_ok());
     }
 
     #[test]
@@ -891,7 +903,7 @@ mod tests {
             "foo",
             "commit",
             true,
-            false
+            DevelGuardBypass::Enforce
         )
         .is_ok());
     }
@@ -911,7 +923,7 @@ mod tests {
             "foo",
             "commit",
             true,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);

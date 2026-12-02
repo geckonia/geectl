@@ -94,12 +94,12 @@ use crate::obs::maintenance::{devel_write_guard_enabled, refuse_devel_project_ta
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
     AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
-    CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DownloadMaster,
-    DryRun, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner, PackageDiff,
-    PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch,
-    ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, RevisionPatch,
-    RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest,
-    StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
+    CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass,
+    DownloadMaster, DryRun, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
+    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
+    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
+    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
+    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use clap::Subcommand;
@@ -1328,11 +1328,12 @@ pub fn run_remote(
             from_file,
             force,
         } => {
+            let bypass = DevelGuardBypass::from_flag(force);
             if let Some(path) = from_file {
                 let meta = read_package_meta_file(&path)?;
                 let fields = vec![format!("from-file: {}", path.display())];
                 let dry_run = DryRun::new(!live).with_debug(debug.clone());
-                client.set_package_meta(&project, &package, &meta, &dry_run, force)?;
+                client.set_package_meta(&project, &package, &meta, &dry_run, bypass)?;
                 let plan = if dry_run.enabled() {
                     Some(dry_run.plan())
                 } else {
@@ -1377,10 +1378,10 @@ pub fn run_remote(
             };
             let mut merged = merge_package_meta(&current, &flags)?;
             if flags.has_fields() {
-                client.set_package_meta(&project, &package, &merged, &dry_run, force)?;
+                client.set_package_meta(&project, &package, &merged, &dry_run, bypass)?;
             }
             apply_package_person_changes(
-                &client, &project, &package, &removals, &flags, &dry_run, force,
+                &client, &project, &package, &removals, &flags, &dry_run, bypass,
             )?;
             let result_meta = if flags.has_person_changes() {
                 if live {
@@ -1410,13 +1411,14 @@ pub fn run_remote(
             spec,
             force,
         } => {
+            let bypass = DevelGuardBypass::from_flag(force);
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             client.update_package_meta_from_spec(
                 &project,
                 &package,
                 spec.as_deref(),
                 &dry_run,
-                force,
+                bypass,
             )?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -1779,13 +1781,14 @@ pub fn run_remote(
             binary,
             force,
         } => {
+            let bypass = DevelGuardBypass::from_flag(force);
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let rev = if binary {
                 let bytes = read_local_file_bytes(&from)?;
-                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run, force)?
+                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run, bypass)?
             } else {
                 let content = read_local_file_text(&from)?;
-                client.upload_file(&project, &package, &file, &content, &dry_run, force)?
+                client.upload_file(&project, &package, &file, &content, &dry_run, bypass)?
             };
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -1957,8 +1960,9 @@ pub fn run_remote(
             file,
             force,
         } => {
+            let bypass = DevelGuardBypass::from_flag(force);
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.delete_file(&project, &package, &file, &dry_run, force)?;
+            client.delete_file(&project, &package, &file, &dry_run, bypass)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -2002,8 +2006,9 @@ pub fn run_remote(
             package,
             force,
         } => {
+            let bypass = DevelGuardBypass::from_flag(force);
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.undelete_package(&project, &package, &dry_run, force)?;
+            client.undelete_package(&project, &package, &dry_run, bypass)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -4690,7 +4695,7 @@ fn apply_package_person_changes(
     removals: &[(String, Vec<String>)],
     flags: &PackageMetaFlags,
     dry_run: &DryRun,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<(), GeectlError> {
     // The opt-in devel-project guard: off by default,
     // `--force` bypasses it. Person changes write the package
@@ -4707,7 +4712,7 @@ fn apply_package_person_changes(
             package,
             "set-package-meta",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
     }
     if dry_run.enabled() {
@@ -7272,7 +7277,7 @@ mod tests {
             &removals,
             &flags,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
@@ -7337,7 +7342,7 @@ mod tests {
             &removals,
             &flags,
             &DryRun::new(false),
-            true,
+            DevelGuardBypass::Bypass,
         )
         .is_ok());
         // One PUT per person change: the removal, then the add.

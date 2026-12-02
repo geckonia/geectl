@@ -1215,6 +1215,40 @@ pub struct CreatePackageOptions {
     pub force: bool,
 }
 
+/// Whether a write may bypass the opt-in devel-project write guard
+/// (`GEECTL_GUARD_DEVEL_WRITES=1`): a named value instead of a bare
+/// `force: bool`, so a call site cannot mistake the guard bypass for
+/// another force (overwriting an existing package, replacing a link,
+/// overriding open reviews). `Enforce` is the default: the guard
+/// refuses a write into the package's devel project while it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevelGuardBypass {
+    /// Enforce the guard: refuse the write when the guard is on and
+    /// the target is the package's devel project.
+    #[default]
+    Enforce,
+    /// Bypass the guard: write into the devel project directly.
+    Bypass,
+}
+
+impl DevelGuardBypass {
+    /// From a `--force` flag: set means bypass, unset means enforce.
+    /// The single conversion point from the CLI bool to the named
+    /// value; library code never converts a bool itself.
+    pub fn from_flag(force: bool) -> Self {
+        if force {
+            Self::Bypass
+        } else {
+            Self::Enforce
+        }
+    }
+
+    /// True when the guard is bypassed.
+    pub fn bypasses(self) -> bool {
+        matches!(self, Self::Bypass)
+    }
+}
+
 /// Options for [`ObsClient::copy_package`]. All fields are optional:
 /// an unset revision means the latest, an unset flag means off.
 #[derive(Debug, Clone, Default)]
@@ -1244,7 +1278,7 @@ pub struct CopyOptions {
     /// devel project directly. Without it, an opted-in guard
     /// refuses the copy. Not a server option: the guard reads it
     /// client-side, so it never reaches the copy query.
-    pub force: bool,
+    pub force: DevelGuardBypass,
 }
 
 /// Options for [`ObsClient::copy_project`]. All fields are optional:

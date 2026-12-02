@@ -16,6 +16,7 @@ use super::BranchResult;
 use super::CopyOptions;
 use super::CopyProjectOptions;
 use super::CrossInstanceCopyResult;
+use super::DevelGuardBypass;
 use super::DirectoryListing;
 use super::DryRun;
 use super::LinkOptions;
@@ -2311,7 +2312,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<Option<u64>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -2338,7 +2339,7 @@ impl<'a> ObsClient<'a> {
             package,
             "detach-branch",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         // The dry-run guard: in dry-run the detach is recorded in
         // the plan and nothing is detached — not even the credentials
@@ -2356,7 +2357,7 @@ impl<'a> ObsClient<'a> {
         }
         let options = CopyOptions {
             expand: true,
-            force,
+            force: bypass,
             ..CopyOptions::default()
         };
         match self.copy_package(project, package, project, package, &options, dry_run) {
@@ -3521,7 +3522,7 @@ mod tests {
             noservice: true,
             dont_update_source: true,
             with_vrev: true,
-            force: false,
+            force: DevelGuardBypass::Enforce,
         };
         let result = client
             .copy_package(
@@ -6428,7 +6429,12 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
-                .detach_branch("osctest", "simple", &DryRun::new(false), false)
+                .detach_branch(
+                    "osctest",
+                    "simple",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
                 .unwrap(),
             Some(2)
         );
@@ -6456,7 +6462,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false), false)
+            .detach_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
@@ -6476,7 +6487,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false), false)
+            .detach_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         // The link expands, so the copy failed for another reason:
         // the original copy error propagates.
@@ -6503,7 +6519,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false), false)
+            .detach_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         // The target still exists, so the broken link is not the
         // target-gone case: the original copy error propagates.
@@ -6536,7 +6557,12 @@ mod tests {
         // reports no revision for the dropped link.
         assert_eq!(
             client
-                .detach_branch("osctest", "simple", &DryRun::new(false), false)
+                .detach_branch(
+                    "osctest",
+                    "simple",
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
                 .unwrap(),
             None
         );
@@ -6562,7 +6588,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false), false)
+            .detach_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(http.delete_calls().is_empty());
@@ -6575,7 +6606,7 @@ mod tests {
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
-                .detach_branch("osctest", "simple", &dry_run, false)
+                .detach_branch("osctest", "simple", &dry_run, DevelGuardBypass::Enforce)
                 .unwrap(),
             None
         );
@@ -6601,13 +6632,18 @@ mod tests {
                 "openSUSE:Leap:15.6:Update",
                 "foo",
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         let dry = DryRun::new(true);
         let err = client
-            .detach_branch("openSUSE:Leap:15.6:Update", "foo", &dry, false)
+            .detach_branch(
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         assert!(http.post_calls().is_empty());
@@ -6624,7 +6660,12 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .detach_branch("osctest", "simple", &DryRun::new(false), false)
+            .detach_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -6634,7 +6675,12 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .detach_branch("osctest", "simple/pkg", &DryRun::new(false), false)
+            .detach_branch(
+                "osctest",
+                "simple/pkg",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
     }

@@ -45,8 +45,8 @@ use crate::gitea::{
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
-    valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DirectoryListing, DryRun,
-    ObsClient, RevisionSpec, ServiceCode,
+    valid_obs_filename, CommitFileEntry, CommitFilelistOptions, DevelGuardBypass, DirectoryListing,
+    DryRun, ObsClient, RevisionSpec, ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::pull_request::{
@@ -5140,7 +5140,7 @@ pub fn commit(
     sync_meta: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<Option<CommitReport>, GeectlError> {
     // An empty message aborts `git commit` on the git path and
     // sends an empty comment on the OBS path: refuse it up front,
@@ -5168,22 +5168,22 @@ pub fn commit(
         &wc.package,
         "commit",
         crate::obs::maintenance::devel_write_guard_enabled()?,
-        force,
+        bypass,
     )?;
     if !dry_run.allow(&format!(
         "commit working copy {}/{}: {message}",
         wc.project, wc.package
     )) {
-        record_commit_plan(wc, client, sync_meta, dry_run, force)?;
+        record_commit_plan(wc, client, sync_meta, dry_run, bypass)?;
         return Ok(None);
     }
     match wc.backend {
         Backend::Obs => commit_obs(
-            wc, client, config, message, skips, sync_meta, dry_run, force,
+            wc, client, config, message, skips, sync_meta, dry_run, bypass,
         )
         .map(Some),
         Backend::Git => commit_git(
-            wc, client, config, message, skips, sync_meta, gitea_auth, dry_run, force,
+            wc, client, config, message, skips, sync_meta, gitea_auth, dry_run, bypass,
         )
         .map(Some),
     }
@@ -5202,12 +5202,12 @@ fn sync_meta_after_commit(
     wc: &WorkingCopy,
     sync_meta: bool,
     dry_run: &DryRun,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> MetaSync {
     if !sync_meta {
         return MetaSync::Skipped("disabled with --no-meta-sync".to_string());
     }
-    match client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, force) {
+    match client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, bypass) {
         Ok(()) => MetaSync::Synced,
         Err(e) if e.kind() == ErrorKind::InvalidInput => MetaSync::Skipped(e.to_string()),
         Err(e) => MetaSync::Failed(e.to_string()),
@@ -5279,7 +5279,7 @@ fn record_commit_plan(
     client: &ObsClient,
     sync_meta: bool,
     dry_run: &DryRun,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<(), GeectlError> {
     match wc.backend {
         Backend::Obs => {
@@ -5376,7 +5376,7 @@ fn record_commit_plan(
     // side holding the committed spec — so the plan names no step
     // for it either, instead of promising a step that will not run.
     if sync_meta && !is_pull_request_checkout(wc) {
-        client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, force)?;
+        client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, bypass)?;
     }
     Ok(())
 }
@@ -5406,7 +5406,7 @@ fn commit_obs(
     skips: ServiceSkips,
     sync_meta: bool,
     dry_run: &DryRun,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<CommitReport, GeectlError> {
     // The client must be the checkout's own instance before any
     // other check reads the server.
@@ -5663,7 +5663,7 @@ fn commit_obs(
     // The meta sync runs after the commit landed and the services
     // settled: the leaf reads the spec from the server, so only
     // now does it see the committed spec.
-    let meta_sync = sync_meta_after_commit(client, wc, sync_meta, dry_run, force);
+    let meta_sync = sync_meta_after_commit(client, wc, sync_meta, dry_run, bypass);
     Ok(CommitReport {
         landed: Base::Obs {
             rev: new_rev.to_string(),
@@ -6132,7 +6132,7 @@ fn commit_git(
     sync_meta: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<CommitReport, GeectlError> {
     // The client must be the checkout's own instance before any
     // other check reads the server.
@@ -6374,7 +6374,7 @@ fn commit_git(
     let meta_sync = if !synced && sync_meta {
         MetaSync::Skipped("pull-request checkout: no OBS side to sync".to_string())
     } else {
-        sync_meta_after_commit(client, wc, sync_meta, dry_run, force)
+        sync_meta_after_commit(client, wc, sync_meta, dry_run, bypass)
     };
     Ok(CommitReport {
         landed: Base::Git { head },
@@ -10631,7 +10631,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -10658,7 +10658,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -10688,7 +10688,7 @@ mod tests {
             true,
             None,
             &dry,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -11317,7 +11317,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -11413,7 +11413,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -11458,7 +11458,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -11489,7 +11489,7 @@ mod tests {
             false,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -11529,7 +11529,7 @@ mod tests {
             true,
             None,
             &dry,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap();
         assert!(report.is_none());
@@ -11561,7 +11561,7 @@ mod tests {
             false,
             None,
             &dry,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap();
         assert!(report.is_none());
@@ -11605,7 +11605,7 @@ mod tests {
             true,
             Some(&auth),
             &dry,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap();
         assert!(report.is_none());
@@ -11646,7 +11646,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -11679,7 +11679,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -11951,7 +11951,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -11993,7 +11993,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -12051,7 +12051,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -12117,7 +12117,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -12220,7 +12220,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServiceFailed);
@@ -12299,7 +12299,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -12382,7 +12382,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
@@ -12442,7 +12442,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -12463,7 +12463,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NothingToCommit);
@@ -13193,7 +13193,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -13245,7 +13245,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13299,7 +13299,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13362,7 +13362,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13391,7 +13391,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -13450,7 +13450,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13497,7 +13497,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13537,7 +13537,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13584,7 +13584,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13625,7 +13625,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13662,7 +13662,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13712,7 +13712,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13739,7 +13739,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13790,7 +13790,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -13823,7 +13823,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -15987,7 +15987,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16127,7 +16127,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16411,7 +16411,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16487,7 +16487,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(true),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16536,7 +16536,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16629,7 +16629,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16694,7 +16694,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16769,7 +16769,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16840,7 +16840,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -16890,7 +16890,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -16977,7 +16977,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -17058,7 +17058,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -17113,7 +17113,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -17150,7 +17150,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -17201,7 +17201,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -17264,7 +17264,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -17322,7 +17322,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -17366,7 +17366,7 @@ mod tests {
             true,
             Some(&auth),
             &dry_run,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap();
         assert!(report.is_none());
@@ -18517,7 +18517,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -18868,7 +18868,7 @@ mod tests {
             true,
             None,
             &dry_run,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap();
         assert!(out.is_none());
@@ -18915,7 +18915,7 @@ mod tests {
             true,
             None,
             &dry_run,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -18952,7 +18952,7 @@ mod tests {
             true,
             None,
             &dry_run,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -19374,7 +19374,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -19857,7 +19857,7 @@ mod tests {
                 true,
                 None,
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19912,7 +19912,7 @@ mod tests {
                 true,
                 None,
                 &DryRun::new(dry),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "dry: {dry}");
@@ -20109,7 +20109,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -20153,7 +20153,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20201,7 +20201,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20265,7 +20265,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20324,7 +20324,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20394,7 +20394,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20473,7 +20473,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -20535,7 +20535,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -20601,7 +20601,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20656,7 +20656,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20734,7 +20734,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap()
         .unwrap();
@@ -20806,7 +20806,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20867,7 +20867,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         let message = err.to_string();

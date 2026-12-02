@@ -33,7 +33,7 @@
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, RepoEditOptions};
-use crate::obs::{DryRun, ObsClient, PackageMeta, ProjectMeta};
+use crate::obs::{DevelGuardBypass, DryRun, ObsClient, PackageMeta, ProjectMeta};
 
 /// The backend a meta write targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +260,7 @@ impl<'a> MetaClient<'a> {
     /// arm runs, so an empty write fails as InvalidInput whether
     /// or not the arm's credentials are configured.
     ///
-    /// `force` bypasses the opt-in devel-project write guard on
+    /// `bypass` bypasses the opt-in devel-project write guard on
     /// the OBS package arm (`GEECTL_GUARD_DEVEL_WRITES=1`): the
     /// OBS project and Gitea arms carry no devel mapping, so they
     /// ignore it.
@@ -269,7 +269,7 @@ impl<'a> MetaClient<'a> {
         target: &MetaTarget,
         fields: &MetaFields,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<SetMeta, GeectlError> {
         fields.validate()?;
         match target {
@@ -315,7 +315,7 @@ impl<'a> MetaClient<'a> {
                     obs.package_meta_authenticated(project, package)?
                 };
                 let merged = merge_package_meta(&current, fields);
-                obs.set_package_meta(project, package, &merged, dry_run, force)?;
+                obs.set_package_meta(project, package, &merged, dry_run, bypass)?;
                 Ok(SetMeta {
                     backend: MetaBackend::Obs,
                     target: target.clone(),
@@ -363,7 +363,7 @@ impl<'a> MetaClient<'a> {
     /// different project/package, fails as InvalidInput before any
     /// write (the OBS leaf's own name check).
     ///
-    /// `force` bypasses the opt-in devel-project write guard on
+    /// `bypass` bypasses the opt-in devel-project write guard on
     /// the OBS package arm, like `set_meta`: the OBS project arm
     /// carries no devel mapping, so it ignores it.
     pub fn set_whole_meta(
@@ -371,7 +371,7 @@ impl<'a> MetaClient<'a> {
         target: &MetaTarget,
         whole: WholeMeta,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<SetMeta, GeectlError> {
         match (target, whole) {
             (MetaTarget::ObsProject { project }, WholeMeta::Project(meta)) => {
@@ -386,7 +386,7 @@ impl<'a> MetaClient<'a> {
             }
             (MetaTarget::ObsPackage { project, package }, WholeMeta::Package(meta)) => {
                 let obs = self.obs.ok_or_else(|| missing_obs_arm(target))?;
-                obs.set_package_meta(project, package, &meta, dry_run, force)?;
+                obs.set_package_meta(project, package, &meta, dry_run, bypass)?;
                 Ok(SetMeta {
                     backend: MetaBackend::Obs,
                     target: target.clone(),
@@ -618,7 +618,7 @@ mod tests {
                 &target,
                 &fields(Some("New description"), None),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
@@ -675,7 +675,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description, None);
@@ -717,7 +717,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -761,7 +761,7 @@ mod tests {
                 &target,
                 &fields(None, Some("https://example.com/new")),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -819,7 +819,7 @@ mod tests {
                 },
                 &fields(None, Some("https://example.com/new")),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -869,7 +869,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
@@ -934,7 +934,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &DryRun::new(false),
-                true,
+                DevelGuardBypass::Bypass,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -977,7 +977,7 @@ mod tests {
                 },
                 WholeMeta::Package(meta),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
@@ -1018,7 +1018,7 @@ mod tests {
                     &target,
                     &fields(Some("New description"), None),
                     &DryRun::new(false),
-                    false,
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -1052,7 +1052,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &dry_run,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -1076,7 +1076,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &dry_run,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -1116,7 +1116,7 @@ mod tests {
                 },
                 whole_project_meta(),
                 &dry_run,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
@@ -1144,7 +1144,7 @@ mod tests {
                 },
                 whole_package_meta(),
                 &dry_run,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
@@ -1170,7 +1170,7 @@ mod tests {
                 },
                 whole_project_meta(),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1193,7 +1193,7 @@ mod tests {
                 },
                 whole_package_meta(),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1216,7 +1216,7 @@ mod tests {
                 },
                 &fields(Some("Old description"), None),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -1245,7 +1245,7 @@ mod tests {
                 },
                 &fields(Some("Old description"), Some("https://example.com/old")),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -1268,7 +1268,7 @@ mod tests {
                 },
                 &fields(None, Some("https://example.com/new")),
                 &dry_run,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description, None);
@@ -1298,7 +1298,7 @@ mod tests {
                 &target,
                 &fields(Some("New description"), Some("https://example.com/systemd")),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Gitea);
@@ -1330,7 +1330,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &dry_run,
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -1359,7 +1359,7 @@ mod tests {
                 &target,
                 &fields(None, Some("https://example.com/systemd")),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Gitea);
@@ -1396,7 +1396,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Gitea);
@@ -1435,7 +1435,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -1453,7 +1453,7 @@ mod tests {
                 },
                 &MetaFields::default(),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1473,7 +1473,7 @@ mod tests {
                 },
                 &fields(Some(""), None),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1492,7 +1492,7 @@ mod tests {
                 },
                 &fields(None, Some("")),
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1520,7 +1520,7 @@ mod tests {
                     &target,
                     &fields(Some("New description"), None),
                     &DryRun::new(false),
-                    false,
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -1556,7 +1556,12 @@ mod tests {
             // arm there is no call to make.
             for write in [MetaFields::default(), fields(Some(""), None)] {
                 let err = client
-                    .set_meta(&target, &write, &DryRun::new(false), false)
+                    .set_meta(
+                        &target,
+                        &write,
+                        &DryRun::new(false),
+                        DevelGuardBypass::Enforce,
+                    )
                     .unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::InvalidInput);
             }
