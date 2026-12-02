@@ -1241,6 +1241,16 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
         }
         None => osc_shim::resolve_incident_target(&debug, None),
     };
+    // The login for the `mr` auto-cleanup match, resolved the
+    // same way: it runs only for live filings from a
+    // home-branches source, never on a dry-run plan.
+    let login = || match apiurl.as_deref() {
+        Some(url) => {
+            let alias = osc_shim::alias_for_apiurl(url, instances_ref)?;
+            osc_shim::resolve_authenticated_login(Some(&alias))
+        }
+        None => osc_shim::resolve_authenticated_login(None),
+    };
     let ctx = osc_shim::OscContext {
         instances: &instances,
         working_copy: &|| osc_shim::working_copy_identity(Path::new(".")),
@@ -1248,6 +1258,7 @@ fn real_main_osc(argv_os: Vec<OsString>) -> ExitCode {
         message_file: file_opt.map(str::to_string),
         read_file: &osc_shim::read_message_file,
         maintenance_project: Some(&lookup),
+        authenticated_login: Some(&login),
     };
     let plan = match osc_shim::translate(&osc, &ctx) {
         Ok(plan) => plan,

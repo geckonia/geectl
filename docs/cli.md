@@ -588,9 +588,9 @@ passed, matching osc, which sends no sourceupdate by default;
 ARCH` (newest-last inference is not shimmed); `osc mr`
 without `--incident-project` resolves the maintenance project
 over the network, so dry-run plans require the explicit flag.
-The `mr` home-branches auto-cleanup matches any
-`home:<user>:branches:` source; osc limits it to the current
-user's own tree (a user-aware match is a follow-up).
+The `mr` home-branches auto-cleanup matches only the current
+user's own `home:<login>:branches:` tree, like osc; a dry-run
+plan never shows it (the login is only known live).
 `mbranch -c` branches and then checks out the new coordinates
 (`mbranch PACKAGE [TARGET]`; `--target-project` is the same
 target by flag — pass one or the other, not both).
