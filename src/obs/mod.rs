@@ -218,7 +218,7 @@ pub use self::payload::ScmHead;
 pub use self::payload::ScmHeadResolver;
 pub use self::payload::SourceUpdate;
 pub use self::payload::SrFiling;
-pub use self::payload::SrPayload;
+pub use self::payload::{ForwardLine, ForwardedDescription, SrPayload};
 pub use self::prjconf::format_prjconf_report;
 pub use self::prjconf::prjconf_finding_line;
 pub use self::prjconf::prjconf_skipped_line;
