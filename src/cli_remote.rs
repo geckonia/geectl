@@ -5911,7 +5911,8 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::obs::remote::parse_spec_version;
     use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, GITEA_ENV_LOCK,
+        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
+        GITEA_ENV_LOCK, HOME_ENV_LOCK,
     };
     use crate::obs::BuildFlag;
     use crate::obs::DirectoryListing;
@@ -10769,6 +10770,79 @@ mod tests {
         assert_eq!(git.repo, None);
         assert_eq!(git.status, "no-scmsync");
         assert!(git.names.is_empty());
+    }
+
+    #[test]
+    fn gitea_client_for_scmsync_uses_the_configured_instance_token_without_flags() {
+        // The no-flag path resolves the token for the host the
+        // scmsync URL names: the alias matching that host wins
+        // over the plain variables, and the client is built for
+        // that host. The fake home keeps the developer's real
+        // config out of the read; both locks serialize the
+        // process-wide variables this path reads.
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = TestTempDir::new("scmsync-noflag");
+        let xdg = home.0.join("xdg");
+        let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
+        let _xdg = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+        let _url = RestoreVar::remove(config::GITEA_URL_VAR);
+        let _token = RestoreVar::set(GITEA_TOKEN_VAR, "plain-token");
+        let _token_file = RestoreVar::remove(GITEA_TOKEN_FILE_VAR);
+        let _alias_token = RestoreVar::set("GEECTL_GITEA_TOKEN_TEST", "alias-token");
+        let _alias_token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_TEST");
+        let debug = Debug::new(false, false);
+        let instances = vec![("test".to_string(), "https://src.opensuse.org".to_string())];
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd",
+            r#"{"owner": {"login": "pool"}, "name": "systemd", "full_name": "pool/systemd", "default_branch": "factory", "private": false, "clone_url": "https://src.opensuse.org/pool/systemd.git", "ssh_url": "gitea@src.opensuse.org:pool/systemd.git"}"#,
+        );
+        let (client, parsed) = gitea_client_for_scmsync(
+            &http,
+            &debug,
+            "https://src.opensuse.org/pool/systemd#abc",
+            None,
+            &instances,
+        )
+        .unwrap();
+        assert_eq!(client.base_url(), "https://src.opensuse.org");
+        assert_eq!(parsed.owner, "pool");
+        assert_eq!(parsed.repo, "systemd");
+        assert!(client.has_auth());
+        let repo = client.repo_get("pool", "systemd").unwrap();
+        assert_eq!(repo.full_name, "pool/systemd");
+        // The recorded bearer proves the alias token — the
+        // configured instance's token for this host — went to
+        // the request, not the plain token.
+        assert_eq!(
+            http.get_bearer_tokens(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd".to_string(),
+                Some("alias-token".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn gitea_client_for_scmsync_rejects_a_malformed_source() {
+        // A malformed scmsync source stays an error at this seam:
+        // the parse refuses it before any token is resolved or
+        // any request is sent.
+        let http = FakeHttp::new();
+        let debug = Debug::new(false, false);
+        let instances: Vec<(String, String)> = vec![];
+        for source in [
+            "not-a-scmsync-url",
+            "https://src.opensuse.org/only-an-owner",
+        ] {
+            match gitea_client_for_scmsync(&http, &debug, source, None, &instances) {
+                Ok(_) => panic!("a malformed scmsync source must fail: {source}"),
+                Err(err) => {
+                    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                    assert!(err.context.contains(source));
+                }
+            }
+        }
     }
 
     #[test]
