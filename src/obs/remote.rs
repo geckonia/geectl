@@ -7634,6 +7634,13 @@ mod tests {
             parse_spec_version("Version: 1.2.3 # trailing comment\n"),
             Some("1.2.3".to_string())
         );
+        // A macro Version: is reported literally: the leaf reads
+        // the spec text without expanding macros, so `%{version}`
+        // stays `%{version}` instead of resolving to a version.
+        assert_eq!(
+            parse_spec_version("Version: %{version}\n"),
+            Some("%{version}".to_string())
+        );
         assert_eq!(
             parse_spec_version("Version:\t1.2.3\n"),
             Some("1.2.3".to_string())
