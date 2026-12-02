@@ -21,8 +21,8 @@ use crate::obs::request::{
     ReviewState, ReviewTarget,
 };
 use crate::obs::{
-    CveId, DryRun, FreshnessOutcome, InstanceBuildResults, ObsClient, ScmHead, ScmHeadResolver,
-    SrFiling, SrPayload,
+    CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults, ObsClient, ScmHead,
+    ScmHeadResolver, SrFiling, SrPayload,
 };
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
@@ -2165,9 +2165,11 @@ impl<'a> PullRequestClient<'a> {
         // and the pull request's text. An explicit `-m` override
         // replaces the `.changes` entry only: the description still
         // carries the pull request's text.
-        let forward_line = format!(
-            "Forwarded Gitea pull request {base_owner}/{base_repo_name}#{number} from {}",
-            pr.user.login
+        let forward_line = ForwardLine::for_gitea_pull_request(
+            &base_owner,
+            &base_repo_name,
+            number,
+            &pr.user.login,
         );
         let body = pr.body.as_deref().unwrap_or("").trim();
         let title = pr.title.trim();
@@ -2182,7 +2184,7 @@ impl<'a> PullRequestClient<'a> {
             Some(entry) => entry.to_string(),
             None if !body.is_empty() => body.to_string(),
             None if !title.is_empty() => title.to_string(),
-            None => forward_line.clone(),
+            None => forward_line.as_str().to_string(),
         };
         Ok(GiteaForwardInputs {
             base_owner,
@@ -2773,7 +2775,7 @@ struct GiteaForwardInputs {
     base_branch: String,
     default_branch: String,
     repo_url: String,
-    forward_line: String,
+    forward_line: ForwardLine,
     description: String,
     changes_entry: String,
 }
