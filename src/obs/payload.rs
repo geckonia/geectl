@@ -4042,6 +4042,67 @@ mod tests {
     }
 
     #[test]
+    fn scmsync_target_check_off_without_credentials_live() {
+        // The live twin of the dry-run check-off test: the guard is
+        // off without credentials, so the live filing skips the
+        // target-meta read entirely and fails closed later, on the
+        // open-request search that needs a username — never on the
+        // guard, and never with a filing POST. A dry-run test cannot
+        // reach the guard at all: the dry-run branch returns first.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "devel:tools",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        // The spec versions are stubbed so the version guard passes:
+        // the filing must reach the open-request search — the step
+        // that fails closed without credentials — instead of dying
+        // on an unstubbed spec read. Without credentials the spec
+        // read routes through the public endpoint, so the public
+        // URLs are the stubbed ones.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice:branches:devel:tools/foo/foo.spec",
+                "Name: foo
+Version: 2.0
+Release: 1
+",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/devel:tools/foo/foo.spec",
+                "Name: foo
+Version: 1.0
+Release: 1
+",
+            );
+        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context
+                .contains("checking for open submit requests requires an OBS username"),
+            "{}",
+            err.context
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.ends_with("/source/devel:tools/_meta")),
+            "the guard's target-meta read is skipped: {:?}",
+            http.get_calls()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn scmsync_blank_value_is_no_scmsync() {
         // A blank <scmsync> value counts as none, like the
         // branch-side rule: the filing proceeds.
