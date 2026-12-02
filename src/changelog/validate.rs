@@ -1241,7 +1241,18 @@ fn check_target_rules(
             // stays so the comparison does not depend on that.)
             let local = normalize_changes_content(old_entry.raw(&file.lines).as_bytes());
             let target = normalize_changes_content(target_entry.raw(&target_file.lines).as_bytes());
-            if local != target {
+            // The file's last entry also carries the end of the
+            // file: `generate --write` drops trailing blank lines,
+            // so trimming the target's trailing blank line is the
+            // sanctioned repair, not an altered entry — the last
+            // entry compares with the trailing newlines stripped
+            // on both sides.
+            let same = if i + 1 == target_count {
+                local.trim_end_matches('\n') == target.trim_end_matches('\n')
+            } else {
+                local == target
+            };
+            if !same {
                 report.findings.push(Finding {
                     rule: Rule::V11,
                     file: name.clone(),
@@ -1767,7 +1778,8 @@ fn is_unfilled_slot(line: &str) -> bool {
 
 /// V11 (file-global): the file ends with exactly one newline — the
 /// skill's `--all` end-of-file checks, in the gate. A missing final
-/// newline and trailing blank lines are findings. An empty file is
+/// newline and trailing blank lines are findings; a trailing line
+/// holding only whitespace counts as a blank line. An empty file is
 /// already a V11 finding in `check_entry_format`, so it is skipped
 /// here. `lines()` cannot see the ending, so this reads the raw
 /// snapshot text (the load normalization keeps the trailing-newline
@@ -1788,7 +1800,12 @@ fn check_file_ending(
             line: file.lines.len(),
             message: "missing newline at end of file".to_string(),
         });
-    } else if text.ends_with("\n\n") {
+    } else if text.ends_with("\n\n")
+        || text
+            .lines()
+            .last()
+            .is_some_and(|line| !line.is_empty() && line.trim().is_empty())
+    {
         report.findings.push(Finding {
             rule: Rule::V11,
             file: changes_name.to_string(),
@@ -3970,6 +3987,168 @@ mod tests {
     }
 
     #[test]
+    fn target_rules_old_entries_match_when_only_the_trailing_blank_line_is_trimmed() {
+        // The target's .changes ends in a blank line, the form the
+        // previous client wrote. Trimming that blank line — exactly
+        // what `generate --write` does — is the sanctioned repair,
+        // not an altered entry: V11 stays silent over the older
+        // entries, and the file-ending check passes on the trimmed
+        // file.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!("{}\n", changes_file("- Update to 1.0", "- Initial package")),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+    }
+
+    #[test]
+    fn target_rules_trailing_blank_line_still_flags_when_the_target_ends_the_same_way() {
+        // Keeping the target's trailing blank line does not hide
+        // the file-ending finding: the file as submitted still ends
+        // in a blank line, and the trim is the repair. The older
+        // entries themselves match — only the ending fires.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!("{}\n", changes_file("- Update to 1.0", "- Initial package")),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!(
+                    "{}\n",
+                    changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)")
+                ),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+    }
+
+    #[test]
+    fn target_rules_old_entries_still_differ_when_the_last_entry_is_edited() {
+        // Trimming the blank line forgives only the blank line: an
+        // edited bullet in the last entry still flags, even on a
+        // file whose trailing blank line was trimmed.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!("{}\n", changes_file("- Update to 1.0", "- Initial package")),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)")
+                    .replace("- Initial package", "- Initial package (edited)"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+    }
+
+    #[test]
+    fn target_rules_old_entries_match_when_the_target_ends_in_a_whitespace_only_line() {
+        // A trailing whitespace-only line is a blank line once the
+        // whole-file normalization trims each line, so it forgives
+        // like a trailing blank line: V11 stays silent over the
+        // older entries, and the local file ends clean.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!(
+                    "{}   \n",
+                    changes_file("- Update to 1.0", "- Initial package")
+                ),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+    }
+
+    #[test]
+    fn target_rules_old_entries_match_when_the_local_ends_in_a_whitespace_only_line() {
+        // Symmetric: the local file's trailing whitespace-only line
+        // is the same blank line after normalization, so the older
+        // entries match — while the file-ending check still fires on
+        // the submitted file.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!(
+                    "{}   \n",
+                    changes_file_with_newest("- Update to 2.0\n  * Fix a crash (boo#123456)")
+                ),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+    }
+
+    #[test]
     fn target_rules_old_entries_match_across_legacy_encodings() {
         // PROBE3: the local older entry is Latin-1 (`- Fix the
         // thé` with a 0xE9 byte) and the target's is UTF-8. The
@@ -4658,6 +4837,25 @@ mod tests {
             .collect();
         assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
         assert_eq!(eof[0].line, 11);
+    }
+
+    #[test]
+    fn v11_flags_a_trailing_whitespace_only_line_at_end_of_file() {
+        // A last line holding only whitespace is a trailing blank
+        // line even before the load normalization collapses it: the
+        // file-ending check fires on the raw snapshot text.
+        let text = format!(
+            "{}   \n",
+            changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        let eof: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line"))
+            .collect();
+        assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
     }
 
     #[test]
