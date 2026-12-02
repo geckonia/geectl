@@ -2121,20 +2121,34 @@ pub(crate) fn change_devel_remediation(data: &NoRecordedDevel, lead: &str) -> St
     format!("{lead} {}", change_devel_command(data))
 }
 
-/// The outcome of the Factory devel-record check: the target
+/// The outcome of the target devel-record check: the target
 /// package records the source as its devel, the target package
-/// does not exist yet and the first submission proceeds, or the
+/// does not exist yet and the first submission proceeds, the
 /// target package records no devel project at all and the submit
-/// proceeds with the change-devel command named.
-enum FactoryDevelCheck {
+/// proceeds — a Factory target with the change-devel command
+/// named — or the check was skipped: a home/branch source filing
+/// to a non-Factory target is never the recorded devel, and a
+/// non-Factory dry-run without credentials has no authenticated
+/// read to verify with. A skip is recorded in the dry-run plan,
+/// not only on the debug channel.
+enum TargetDevelCheck {
     /// The target package records the source as its devel project and package.
     RecordedDevelMatches,
     /// The target package does not exist yet.
     NoTargetPackage,
     /// The target package exists but records no devel project: the
-    /// submit is allowed and the output names the change-devel
-    /// command that records the source as the devel.
+    /// submit is allowed. A Factory target names the change-devel
+    /// command that records the source as the devel; any other
+    /// target proceeds with nothing recorded to verify against.
     NoRecordedDevel,
+    /// The source is a home/branch project, not a devel project:
+    /// it can never equal a recorded devel, so a non-Factory
+    /// target is filed without verification.
+    SkippedNonDevelSource,
+    /// A non-Factory dry-run without credentials: the check needs
+    /// an authenticated read, so the plan records the skip and the
+    /// live filing verifies first.
+    SkippedDryRunWithoutCredentials,
 }
 
 impl<'a> SrFiling<'a> {
@@ -2437,9 +2451,12 @@ impl<'a> SrFiling<'a> {
     /// Returns the filed request in live mode, or None in dry-run.
     /// In dry-run nothing is filed: the plan records the supersede
     /// as `dry_run_supersede` lines against the package, not as ids.
-    /// A Factory target's devel record is verified on the dry-run
-    /// path too: the authenticated read runs before the plan prints,
-    /// a refusal errors out, and the plan records the outcome.
+    /// Every target's devel record is verified on the dry-run
+    /// path too, when the check applies: the authenticated read
+    /// runs before the plan prints, a refusal errors out, and the
+    /// plan records the outcome — or the skip, for a home/branch
+    /// source to a non-Factory target and for a non-Factory
+    /// dry-run without credentials.
     /// A scmsync-fed target is refused on the live path only:
     /// after the dry-run branch, the target project meta is read
     /// authenticated, and a `<scmsync>` on it refuses the filing,
@@ -2476,30 +2493,34 @@ impl<'a> SrFiling<'a> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
         payload.check_cleanup_scope()?;
-        // A Factory target files from the recorded devel
-        // project and package when one is recorded; with no devel
-        // recorded the filing proceeds and the output names the
-        // change-devel command. The check runs here, before
-        // the dry-run branch, so a dry-run plan never prints "would
-        // file" for a submission the check refuses; the outcome is
+        // A target files from the recorded devel project and
+        // package when one is recorded; with no devel recorded a
+        // Factory filing proceeds and the output names the
+        // change-devel command, any other target proceeds with
+        // nothing to verify against. A home/branch source files
+        // to a non-Factory target without verification — it can
+        // never equal a recorded devel — and a non-Factory
+        // dry-run without credentials plans with a note instead
+        // of verifying. The check runs here, before the dry-run
+        // branch, so a dry-run plan never prints "would file"
+        // for a submission the check refuses; the outcome is
         // recorded in the plan.
-        let factory_check = if payload.target_project == FACTORY_PROJECT {
-            Some(self.check_factory_target(payload)?)
-        } else {
-            None
-        };
+        let target_check = self.check_target(payload)?;
         // The no-recorded-devel outcome, recorded for the caller:
         // the live path carries it in `FiledRequest`, the dry-run
-        // path returns none, so the CLI reads it here.
-        let no_recorded_devel = matches!(factory_check, Some(FactoryDevelCheck::NoRecordedDevel))
-            .then(|| {
-                NoRecordedDevel::new(
-                    &payload.source_project,
-                    &payload.source_package,
-                    &payload.target_project,
-                    &payload.target_package,
-                )
-            });
+        // path returns none, so the CLI reads it here. Only a
+        // Factory target names the command: any other target with
+        // no recorded devel proceeds with nothing to record.
+        let no_recorded_devel = (payload.target_project == FACTORY_PROJECT
+            && matches!(target_check, TargetDevelCheck::NoRecordedDevel))
+        .then(|| {
+            NoRecordedDevel::new(
+                &payload.source_project,
+                &payload.source_package,
+                &payload.target_project,
+                &payload.target_package,
+            )
+        });
         *self.no_recorded_devel.borrow_mut() = no_recorded_devel.clone();
         if !self.dry_run.allow(&format!(
             "file submit request for {} to {}",
@@ -2511,8 +2532,8 @@ impl<'a> SrFiling<'a> {
             // line in the plan.) The detail lines go through `note`,
             // not `eprintln`, so the plan carries them too.
             self.log_would_be_submit_request(payload);
-            match factory_check {
-                Some(FactoryDevelCheck::RecordedDevelMatches) => {
+            match target_check {
+                TargetDevelCheck::RecordedDevelMatches => {
                     self.dry_run.note(&format!(
                         "verified {}/{} is the recorded devel project and package of {}/{}",
                         payload.source_project,
@@ -2521,7 +2542,7 @@ impl<'a> SrFiling<'a> {
                         payload.target_package
                     ));
                 }
-                Some(FactoryDevelCheck::NoTargetPackage) => {
+                TargetDevelCheck::NoTargetPackage => {
                     self.dry_run.note(&format!(
                         "{}/{} has no package yet: first submission from {}/{} proceeds",
                         payload.target_project,
@@ -2530,19 +2551,36 @@ impl<'a> SrFiling<'a> {
                         payload.source_package
                     ));
                 }
-                Some(FactoryDevelCheck::NoRecordedDevel) => {
-                    // The plan records the outcome, not the command:
-                    // the CLI renders the command from the recorded
-                    // coordinates into the filing output and the plan.
+                TargetDevelCheck::NoRecordedDevel => {
+                    // Only a Factory target names the missing
+                    // record: the plan records the outcome, not
+                    // the command — the CLI renders the command
+                    // from the recorded coordinates into the
+                    // filing output and the plan. Any other target
+                    // proceeds with nothing recorded to verify
+                    // against, so the plan stays silent on it.
+                    if payload.target_project == FACTORY_PROJECT {
+                        self.dry_run.note(&format!(
+                            "{}/{} records no devel project for {}/{}",
+                            payload.target_project,
+                            payload.target_package,
+                            payload.source_project,
+                            payload.source_package
+                        ));
+                    }
+                }
+                TargetDevelCheck::SkippedNonDevelSource => {
                     self.dry_run.note(&format!(
-                        "{}/{} records no devel project for {}/{}",
-                        payload.target_project,
-                        payload.target_package,
-                        payload.source_project,
-                        payload.source_package
+                        "target devel verification skipped: {}/{} is a home/branch project, not a devel project",
+                        payload.source_project, payload.source_package
                     ));
                 }
-                None => {}
+                TargetDevelCheck::SkippedDryRunWithoutCredentials => {
+                    self.dry_run.note(&format!(
+                        "target devel verification skipped: no OBS credentials in dry-run; the live filing verifies {}/{} first",
+                        payload.target_project, payload.target_package
+                    ));
+                }
             }
             for note in dry_run_supersede {
                 self.dry_run.note(note);
@@ -2562,7 +2600,7 @@ impl<'a> SrFiling<'a> {
         // on the live path only -- after the dry-run branch, so a
         // dry-run plan still prints "would file" for a filing the
         // live check would refuse -- where both clients are
-        // available. The Factory check already ran above, on both
+        // available. The target check already ran above, on both
         // paths.
         let freshness = self.check_source_freshness(payload)?;
         for old_id in extra {
@@ -2632,7 +2670,7 @@ impl<'a> SrFiling<'a> {
     /// would file a git-backed source unverified, and trusting it
     /// on the obsinfo read as "not synced" would refuse a
     /// hidden-but-current source — the same hidden-404 trap the
-    /// Factory check's authenticated meta read closes.
+    /// target check's authenticated meta read closes.
     ///
     /// The check runs on the live path only: dry-run reads nothing,
     /// so a dry-run plan prints "would file" for a filing the live
@@ -2738,35 +2776,69 @@ impl<'a> SrFiling<'a> {
         }
     }
 
-    /// Verify a Factory target: the source must be the recorded
+    /// Verify the target: the source must be the recorded
     /// devel project and package of the target package, as the
     /// target package meta records them. The read is the
-    /// authenticated package-meta read: the public endpoint answers
-    /// 404 for a target that exists but is hidden, and a caller
-    /// that trusted that 404 as "no record yet" would file without
-    /// verifying the recorded devel — exactly what this rule exists
-    /// to prevent. A 404 on the authenticated read means the package
+    /// authenticated package-meta read of that one package — no
+    /// project listing — so a wrong target is refused without
+    /// downloading a full project list: the public endpoint
+    /// answers 404 for a target that exists but is hidden, and a
+    /// caller that trusted that 404 as "no record yet" would file
+    /// without verifying the recorded devel — exactly what this
+    /// rule exists to prevent. A 404 on the authenticated read
+    /// probes the target project: an unknown project refuses with
+    /// the target named, a present project means the package
     /// really is missing for this caller, so the first submission
-    /// from devel proceeds. A recorded devel that names another
-    /// project or package refuses the filing with the rule named.
-    /// No devel at all allows the filing instead: with nothing
-    /// recorded there is nothing to contradict the source, so the
-    /// submit proceeds and the output names the change-devel
-    /// command that records the source as the devel. A
-    /// home/branch source proposes no devel — the command names a
-    /// placeholder and leaves the choice to the submitter.
+    /// proceeds. A recorded devel that names another project or
+    /// package refuses the filing with the rule named. No devel
+    /// at all allows the filing instead: with nothing recorded
+    /// there is nothing to contradict the source, so the submit
+    /// proceeds — a Factory target names the change-devel command
+    /// that records the source as the devel, any other target
+    /// proceeds with nothing to record. A home/branch source
+    /// proposes no devel — the command names a placeholder and
+    /// leaves the choice to the submitter.
     ///
-    /// The check runs on the filing path, live and dry-run alike:
-    /// a dry-run plan never prints "would file" for a submission
-    /// the check refuses, and the plan records the check outcome.
-    /// Without OBS credentials the check fails closed with a
-    /// ConfigError before any request: the read is only meaningful
-    /// authenticated, and an anonymous 404 reads as "no record yet".
-    fn check_factory_target(&self, payload: &SrPayload) -> Result<FactoryDevelCheck, GeectlError> {
+    /// The check is scoped: a Factory target is always verified,
+    /// and so is any other target filed from a devel project — but
+    /// a home/branch source filing to a non-Factory target is
+    /// never the recorded devel, so the check is skipped and the
+    /// filing proceeds, with the skip recorded in the dry-run
+    /// plan. The check runs on the filing path, live and dry-run
+    /// alike: a dry-run plan never prints "would file" for a
+    /// submission the check refuses, and the plan records the
+    /// check outcome. Without OBS credentials the check fails
+    /// closed with a ConfigError before any request — except a
+    /// non-Factory dry-run, which plans with a note instead: the
+    /// read is only meaningful authenticated, and an anonymous
+    /// 404 reads as "no record yet".
+    fn check_target(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
+        let is_factory = payload.target_project == FACTORY_PROJECT;
+        // A home/branch source is not a devel project: it can never
+        // equal a recorded devel, so for a non-Factory target the
+        // check is skipped — a branch submission to its devel, a
+        // Leap or Backports target, or a staging project files as
+        // before. A Factory target keeps the exact-match rule: the
+        // recorded devel is what authorizes a Factory submission.
+        if !is_factory
+            && (payload.source_project.starts_with("home:")
+                || payload.source_project.starts_with("branches:"))
+        {
+            return Ok(TargetDevelCheck::SkippedNonDevelSource);
+        }
         if !self.obs.has_auth() {
+            // A Factory filing fails closed without credentials,
+            // live and dry-run alike; so does a live non-Factory
+            // filing, which could not file without them anyway. A
+            // non-Factory dry-run plans without credentials
+            // instead: the check is skipped and the plan records
+            // the skip.
+            if !is_factory && self.dry_run.enabled() {
+                return Ok(TargetDevelCheck::SkippedDryRunWithoutCredentials);
+            }
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
-                "verifying the Factory devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
@@ -2776,7 +2848,26 @@ impl<'a> SrFiling<'a> {
             .package_meta_authenticated(&payload.target_project, &payload.target_package)
         {
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                Ok(FactoryDevelCheck::NoTargetPackage)
+                // A 404 on the authenticated read means the package
+                // is missing — or the project is. A typo'd target
+                // project must fail fast instead of proceeding to
+                // search+POST, so probe the project: a missing
+                // project refuses with the target named, a present
+                // one means the package really is missing and the
+                // first submission proceeds.
+                match self.obs.project_meta_authenticated(&payload.target_project) {
+                    Ok(_) => Ok(TargetDevelCheck::NoTargetPackage),
+                    Err(probe) if probe.kind() == ErrorKind::NotFound => Err(
+                        GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to submit {source} to {}: target project {} does not exist",
+                                payload.target_project, payload.target_project
+                            ),
+                        ),
+                    ),
+                    Err(probe) => Err(probe),
+                }
             }
             Err(err) => Err(err),
             Ok(meta) => match meta.devel {
@@ -2784,15 +2875,16 @@ impl<'a> SrFiling<'a> {
                     if recorded_project == payload.source_project
                         && recorded_package == payload.source_package =>
                 {
-                    Ok(FactoryDevelCheck::RecordedDevelMatches)
+                    Ok(TargetDevelCheck::RecordedDevelMatches)
                 }
                 Some((recorded_project, recorded_package)) => Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!(
-                        "refusing to submit {source} to openSUSE:Factory: {target} records devel {recorded_project}/{recorded_package}, not {source}"
+                        "refusing to submit {source} to {}: {target} records devel {recorded_project}/{recorded_package}, not {source}",
+                        payload.target_project
                     ),
                 )),
-                None => Ok(FactoryDevelCheck::NoRecordedDevel),
+                None => Ok(TargetDevelCheck::NoRecordedDevel),
             },
         }
     }
@@ -5086,6 +5178,8 @@ mod tests {
         let payload = payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         // Nothing was read or filed: no GET (open-request search) and no POST.
+        // The plan records the skipped verification: a home source
+        // is never the recorded devel of its target.
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
         // The would-do line plus the full would-be request, recorded
@@ -5102,6 +5196,7 @@ mod tests {
                 format!("[dry-run] changes entry: {}", payload.changes_entry()),
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
+                "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
             ]
@@ -5960,12 +6055,17 @@ mod tests {
     #[test]
     fn file_live_factory_target_new_package_files() {
         // No Factory record yet: the first submission from devel
-        // proceeds — and the version guard finds no target package
-        // either, so there is no version to compare against.
+        // proceeds — the 404 probes the Factory project first, and
+        // the version guard finds no target package either, so there
+        // is no version to compare against.
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>Factory</title></project>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
@@ -6382,13 +6482,19 @@ mod tests {
 
     #[test]
     fn file_dry_run_factory_target_without_target_package_proceeds() {
-        // No target package yet: the authenticated read 404s and
-        // the dry-run proceeds, recording that the first submission
-        // has no recorded devel to check against.
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            ErrorKind::NotFound,
-        );
+        // No target package yet: the authenticated read 404s — the
+        // probe finds the Factory project, so the dry-run proceeds,
+        // recording that the first submission has no recorded devel
+        // to check against.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>Factory</title></project>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -6396,10 +6502,16 @@ mod tests {
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/_meta".to_string(),
+                    true
+                ),
+            ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
@@ -6433,7 +6545,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
             err.context.contains(
-                "verifying the Factory devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
             ),
             "{}",
             err.context
@@ -6455,7 +6567,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
             err.context.contains(
-                "verifying the Factory devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
             ),
             "{}",
             err.context
@@ -6603,6 +6715,652 @@ mod tests {
         );
     }
 
+    fn devel_payload() -> SrPayload {
+        // A devel -> other-devel filing keeps the devel package:
+        // cleanup from a non-home source is refused, so the helper
+        // opts out.
+        SrPayload::new(
+            "devel:languages:python",
+            "foo",
+            "devel:other",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup()
+    }
+
+    fn devel_search_url() -> String {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        obs.search_url_for_target("devel:languages:python", "foo", "devel:other", "foo")
+            .unwrap()
+    }
+
+    fn home_branch_payload() -> SrPayload {
+        SrPayload::new(
+            "home:scarabeus_iv:branches:devel:other",
+            "foo",
+            "devel:other",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn home_branch_search_url() -> String {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        obs.search_url_for_target(
+            "home:scarabeus_iv:branches:devel:other",
+            "foo",
+            "devel:other",
+            "foo",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn file_live_devel_target_from_recorded_devel_files() {
+        // The source is the recorded devel project and package of
+        // the target: the filing proceeds, like a Factory filing
+        // from its recorded devel.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "devel:other",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        )
+        .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&devel_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The target check read the target package meta first,
+        // then the scmsync guard read the target project meta,
+        // then the version guard read both specs, then the
+        // open-request search ran, then the filing POST.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/foo/foo.spec".to_string(),
+                    true
+                ),
+                (devel_search_url(), true),
+            ]
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_devel_target_from_other_project_refuses() {
+        // The recorded devel names another project: the filing is
+        // refused before anything is filed, like a Factory filing
+        // from a non-devel source.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&devel_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit devel:languages:python/foo to devel:other: devel:other/foo records devel devel:something/foo, not devel:languages:python/foo"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_devel_target_rename_refuses() {
+        // The recorded devel project matches but the package does
+        // not: a rename case must fail the 100% match.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&devel_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit devel:languages:python/foo to devel:other: devel:other/foo records devel devel:languages:python/bar, not devel:languages:python/foo"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_devel_target_without_recorded_devel_files() {
+        // The target package records no devel, so the check
+        // proceeds with nothing to verify against — and no
+        // change-devel command is named for a non-Factory target.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "devel:other",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"></package>",
+        )
+        .with_get(
+            &devel_search_url(),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&devel_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_devel_target_without_target_package_files() {
+        // No target package yet: the 404 probes the target project,
+        // which exists, so the first submission proceeds. The
+        // version guard finds no target package either, so there is
+        // no version to compare against.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/_meta",
+                "<project name=\"devel:other\"><title>Other</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo?expand=1",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &devel_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&devel_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // Target meta, project probe, scmsync guard's project-meta
+        // read, version-guard spec reads, open-request search —
+        // then the filing POST.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/foo?expand=1".to_string(),
+                    true
+                ),
+                (devel_search_url(), true),
+            ]
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_devel_target_unknown_project_refuses() {
+        // The target package 404s and the project probe 404s too:
+        // a typo'd target project fails fast instead of proceeding
+        // to search+POST as a first submission.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&devel_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit devel:languages:python/foo to devel:other: target project devel:other does not exist"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_devel_target_verifies_recorded_devel() {
+        // The dry-run verifies the target devel record before
+        // printing the plan: the authenticated meta read runs, and
+        // the plan records the verification.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = devel_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        // Only the authenticated meta read ran: no search, no POST.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
+                true
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
+                "[dry-run] source: devel:languages:python/foo".to_string(),
+                "[dry-run] target: devel:other/foo".to_string(),
+                "[dry-run] description: Update foo to 2.0".to_string(),
+                format!("[dry-run] changes entry: {}", payload.changes_entry()),
+                format!("[dry-run] {}", payload.to_xml()),
+                "[dry-run] --- end of would-be submit request ---".to_string(),
+                "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of devel:other/foo".to_string(),
+                "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_dry_run_devel_target_from_other_project_refuses() {
+        // A dry-run refuses a filing from a non-devel source like
+        // the live path: the error surfaces before the plan prints
+        // "would file", so the plan stays empty.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&devel_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit devel:languages:python/foo to devel:other: devel:other/foo records devel devel:something/foo, not devel:languages:python/foo"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
+                true
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_devel_target_without_target_package_proceeds() {
+        // No target package yet: the authenticated read 404s, the
+        // probe finds the target project, and the dry-run proceeds,
+        // recording that the first submission has no recorded devel
+        // to check against.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/_meta",
+                "<project name=\"devel:other\"><title>Other</title></project>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = devel_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/devel:other/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/_meta".to_string(),
+                    true
+                ),
+            ]
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
+                "[dry-run] source: devel:languages:python/foo".to_string(),
+                "[dry-run] target: devel:other/foo".to_string(),
+                "[dry-run] description: Update foo to 2.0".to_string(),
+                format!("[dry-run] changes entry: {}", payload.changes_entry()),
+                format!("[dry-run] {}", payload.to_xml()),
+                "[dry-run] --- end of would-be submit request ---".to_string(),
+                "[dry-run] devel:other/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
+                "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_dry_run_devel_target_unknown_project_refuses() {
+        // The target package 404s and the project probe 404s too:
+        // the dry-run refuses the typo'd target before the plan
+        // prints "would file", so the plan stays empty.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&devel_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit devel:languages:python/foo to devel:other: target project devel:other does not exist"
+            ),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_devel_target_without_credentials_skips_verification() {
+        // No OBS credentials: a non-Factory dry-run plans without
+        // verifying — the check needs an authenticated read — and
+        // the plan records the skip. A Factory dry-run still fails
+        // closed (see the Factory tests).
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = devel_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
+                "[dry-run] source: devel:languages:python/foo".to_string(),
+                "[dry-run] target: devel:other/foo".to_string(),
+                "[dry-run] description: Update foo to 2.0".to_string(),
+                format!("[dry-run] changes entry: {}", payload.changes_entry()),
+                format!("[dry-run] {}", payload.to_xml()),
+                "[dry-run] --- end of would-be submit request ---".to_string(),
+                "[dry-run] target devel verification skipped: no OBS credentials in dry-run; the live filing verifies devel:other/foo first".to_string(),
+                "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_live_devel_target_without_credentials_fails_closed() {
+        // The same guard covers the live path: a live filing could
+        // not file without credentials anyway, so it fails closed
+        // with a ConfigError naming the credential env vars.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&devel_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains(
+                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+            ),
+            "{}",
+            err.context
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn refile_live_devel_target_from_other_project_refuses() {
+        // The refile path shares the filing path, so a refile from
+        // a non-devel source is refused before anything is filed
+        // or superseded — and before the old request is read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.refile(&devel_payload(), "1398492").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("records devel devel:something/foo, not devel:languages:python/foo"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_home_branch_to_devel_target_with_other_recorded_devel_files() {
+        // A home/branch source can never equal a recorded devel, so
+        // the check is skipped for a non-Factory target: the target
+        // records another devel and the filing still proceeds — and
+        // the target meta is never read. The stubbed record proves
+        // the read would have refused.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv:branches:devel:other",
+            "foo",
+            "2.0",
+            "devel:other",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
+        )
+        .with_get(&home_branch_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&home_branch_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The scmsync guard read the target project meta first,
+        // then the version guard read both specs, then the
+        // open-request search ran, then the filing POST — the
+        // target package meta was never read.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/devel:other/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv:branches:devel:other/foo/foo.spec"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:other/foo/foo.spec".to_string(),
+                    true
+                ),
+                (home_branch_search_url(), true),
+            ]
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_dry_run_home_branch_to_devel_target_skips_verification() {
+        // The dry-run plans a home/branch filing to a non-Factory
+        // target without reading the target meta: the plan records
+        // the skipped verification instead of a refusal.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = home_branch_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
+                "[dry-run] source: home:scarabeus_iv:branches:devel:other/foo".to_string(),
+                "[dry-run] target: devel:other/foo".to_string(),
+                "[dry-run] description: Update foo to 2.0".to_string(),
+                format!("[dry-run] changes entry: {}", payload.changes_entry()),
+                format!("[dry-run] {}", payload.to_xml()),
+                "[dry-run] --- end of would-be submit request ---".to_string(),
+                "[dry-run] target devel verification skipped: home:scarabeus_iv:branches:devel:other/foo is a home/branch project, not a devel project".to_string(),
+                "[dry-run] would: supersede the open submit request from home:scarabeus_iv:branches:devel:other/foo to devel:other/foo with the new request".to_string(),
+            ]
+        );
+    }
+
     /// A canned SCM head reader for the freshness tests: the
     /// expected head is fixed, so no Gitea read happens — the
     /// filing path reads only OBS.
@@ -6673,11 +7431,15 @@ mod tests {
     fn file_live_stale_git_backed_source_refuses() {
         // The OBS side lags the git head: the filing is refused
         // before anything is filed, naming both SHAs and the
-        // remedy. The reads run in order: target project meta,
-        // source meta, obsinfo (the
-        // synced commit) — the expected head is the fake's, so no
-        // Gitea read happens.
+        // remedy. The reads run in order: target package meta,
+        // target project meta, source meta, obsinfo (the synced
+        // commit) — the expected head is the fake's, so no Gitea
+        // read happens.
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+                "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/_meta",
                 "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
@@ -6709,6 +7471,10 @@ mod tests {
             http.get_calls(),
             vec![
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/_meta".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
@@ -6736,6 +7502,10 @@ mod tests {
             "devel:languages:python",
             "gsl",
             "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+            "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
         )
         .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
@@ -6767,7 +7537,7 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -6786,6 +7556,10 @@ mod tests {
             "devel:languages:python",
             "gsl",
             "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+            "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
         )
         .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
@@ -6821,6 +7595,10 @@ mod tests {
             http.get_calls(),
             vec![
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/_meta".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
@@ -6850,9 +7628,11 @@ mod tests {
     #[test]
     fn file_live_obs_native_source_files_with_the_meta_and_obsinfo_reads() {
         // No `<scmsync>` on the source and no `_scmsync.obsinfo`:
-        // not git-backed, so the filing costs the target-meta
-        // read plus the version-guard spec reads plus the
-        // source-meta read plus the obsinfo read.
+        // not git-backed, so the freshness check costs the
+        // source-meta read plus the obsinfo read, after the target
+        // check read the target package meta and the scmsync guard
+        // read the target project meta — plus the version-guard
+        // spec reads — and the filing proceeds.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "science",
@@ -6861,6 +7641,10 @@ mod tests {
             "devel:languages:python",
             "gsl",
             "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+            "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
         )
         .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
@@ -6892,17 +7676,18 @@ mod tests {
                 freshness: FreshnessOutcome::NotGitBacked,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
     fn file_live_without_scm_head_files_as_before() {
         // No SCM head reader wired in: the freshness check is off
-        // and reads nothing extra — the canned source meta is never
-        // requested, so a git-backed source files exactly as before.
-        // The guard reads the target project meta first, and the
-        // version guard still reads both specs.
+        // and reads nothing extra for it — the canned source meta is
+        // never requested, so a git-backed source files exactly as
+        // before, after the target check read the target package meta
+        // and the scmsync guard read the target project meta.
+        // The version guard still reads both specs.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "science",
@@ -6911,6 +7696,10 @@ mod tests {
             "devel:languages:python",
             "gsl",
             "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+            "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
         )
         .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
@@ -6937,7 +7726,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -6956,6 +7745,10 @@ mod tests {
             "devel:languages:python",
             "gsl",
             "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+            "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
         )
         .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
@@ -6992,7 +7785,7 @@ mod tests {
             })
         );
         assert!(!resolved.get());
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -7003,6 +7796,10 @@ mod tests {
         // refuses — the resolver ran, and the filing read only OBS
         // plus the resolver's head.
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+                "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
@@ -7034,10 +7831,11 @@ mod tests {
 
     #[test]
     fn file_live_scm_head_resolver_without_head_files_as_before() {
-        // The resolver resolves to no head: the check is off and
-        // the filing reads nothing extra — a git-backed source files
-        // exactly as before, apart from the guard's target-project
-        // meta read and the version guard's spec reads.
+        // The resolver resolves to no head: the freshness check is
+        // off and the filing reads nothing extra for it — a git-backed
+        // source files exactly as before, after the target check read
+        // the target package meta and the scmsync guard read the
+        // target project meta. The version guard still reads both specs.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "science",
@@ -7046,6 +7844,10 @@ mod tests {
             "devel:languages:python",
             "gsl",
             "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+            "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
         )
         .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
@@ -7073,7 +7875,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -7084,6 +7886,10 @@ mod tests {
         // the malformed-config rule — before any obsinfo read and
         // before anything is filed.
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+                "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/_meta",
                 "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
@@ -7111,6 +7917,10 @@ mod tests {
             http.get_calls(),
             vec![
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/gsl/_meta".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
                 ),
@@ -7130,6 +7940,10 @@ mod tests {
         // expected head resolves first, before the missing obsinfo
         // refuses.
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+                "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
@@ -7160,6 +7974,10 @@ mod tests {
         // commit: refuse, do not file blind. The expected head
         // resolves first, before the commit-less obsinfo refuses.
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/gsl/_meta",
+                "<package name=\"gsl\" project=\"devel:languages:python\"></package>",
+            )
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
@@ -7227,6 +8045,10 @@ mod tests {
             "1.0",
         )
         .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/dino/_meta",
+            "<package name=\"dino\" project=\"devel:languages:python\"></package>",
+        )
+        .with_get(
             "https://api.opensuse.org/source/devel:languages:python/_meta",
             "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
         )
@@ -7258,10 +8080,10 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        // Target project meta, source meta, obsinfo,
-        // version-guard spec reads, open-request search — no branch
-        // read: the pin is the expected head.
-        assert_eq!(http.get_calls().len(), 6);
+        // Target package meta, target project meta, source meta,
+        // obsinfo, version-guard spec reads, open-request search —
+        // no branch read: the pin is the expected head.
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8115,6 +8937,7 @@ mod tests {
                 format!("[dry-run] changes entry: {}", payload.changes_entry()),
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
+                "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] would: supersede submit request 1397357 with the new request"
                     .to_string(),
                 "[dry-run] would: supersede all other open submit requests from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"

@@ -902,6 +902,10 @@ fn request_file_live_stale_git_backed_source_refuses() {
             gsl_obsinfo(CLI_GSL_HEAD),
         ),
         (
+            "/source/devel:languages:python/_meta".to_string(),
+            "<project name=\"devel:languages:python\"><title>Python</title></project>".to_string(),
+        ),
+        (
             "/search/request".to_string(),
             "<collection matches=\"0\"></collection>".to_string(),
         ),
@@ -984,6 +988,10 @@ fn request_file_live_current_git_backed_source_files() {
             gsl_obsinfo(CLI_GSL_HEAD),
         ),
         (
+            "/source/devel:languages:python/_meta".to_string(),
+            "<project name=\"devel:languages:python\"><title>Python</title></project>".to_string(),
+        ),
+        (
             "/source/science/gsl/gsl.spec".to_string(),
             "Name: gsl\nVersion: 2.0\n".to_string(),
         ),
@@ -1051,6 +1059,10 @@ fn request_file_live_version_downgrade_refuses() {
         (
             "/source/science/gsl/_scmsync.obsinfo".to_string(),
             gsl_obsinfo(CLI_GSL_HEAD),
+        ),
+        (
+            "/source/devel:languages:python/_meta".to_string(),
+            "<project name=\"devel:languages:python\"><title>Python</title></project>".to_string(),
         ),
         (
             "/source/science/gsl/gsl.spec".to_string(),
@@ -1126,6 +1138,10 @@ fn request_file_live_without_gitea_token_files_with_skip_recorded() {
         (
             "/source/science/gsl/_scmsync.obsinfo".to_string(),
             gsl_obsinfo(CLI_GSL_HEAD),
+        ),
+        (
+            "/source/devel:languages:python/_meta".to_string(),
+            "<project name=\"devel:languages:python\"><title>Python</title></project>".to_string(),
         ),
         (
             "/source/science/gsl/gsl.spec".to_string(),

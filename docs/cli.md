@@ -113,8 +113,11 @@ mutation always resolves strictly. An operation that needs
 credentials fails closed without them — a read, a live
 mutation, `try-change-state` (which reads the request first),
 `request accept`'s cleanup leg (which reads the request
-first), a Factory filing (which verifies the recorded devel
-first). What needs credentials is a property of the
+first), a filing (which verifies the target's recorded devel
+first — except a non-Factory dry-run without credentials,
+which plans with a note instead, and a home/branch source
+to a non-Factory target, which files without verification).
+What needs credentials is a property of the
 operation, not of the mode: the public reads (see
 Credentials in `docs/architecture.md`) run credential-free,
 and a dry-run plan step that needs credentials and has none
