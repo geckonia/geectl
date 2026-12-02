@@ -8,7 +8,7 @@ use super::parse_submit_request_ids;
 use super::parse_submit_request_ids_for_forward_hop;
 use super::payload::{
     change_devel_remediation, shell_quote, validate_description_lengths,
-    validate_forwarded_description_lengths, NoRecordedDevel,
+    validate_forwarded_description_lengths, ForwardLine, NoRecordedDevel,
 };
 use super::remote::is_md5;
 use super::remote::parse_linkinfo;
@@ -3904,10 +3904,8 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let forwarded_description = format!(
-            "Forwarded request #{} from {}\n\n{}",
-            request.id, request.creator, request.description
-        );
+        let forward_line = ForwardLine::for_request(request.id, &request.creator);
+        let forwarded_description = forward_line.with_body(&request.description);
         // An explicit override is authoritative: it is used as
         // given, and the payload validation rejects it when it is
         // empty. Otherwise the original description, falling back
@@ -3915,7 +3913,7 @@ impl<'a> ObsClient<'a> {
         let changes_entry = match changes_entry {
             Some(entry) => entry.to_string(),
             None if !request.description.trim().is_empty() => request.description.clone(),
-            None => format!("Forwarded request #{} from {}", request.id, request.creator),
+            None => forward_line.as_str().to_string(),
         };
         // Resolve every hop before filing anything: a broken link
         // refuses the whole forward, and must not leave earlier
@@ -3956,12 +3954,15 @@ impl<'a> ObsClient<'a> {
                     let outcome: Result<ForwardActionResult, GeectlError> = match maintenance {
                         Some(maintenance_project) => {
                             (|| -> Result<ForwardActionResult, GeectlError> {
-                                validate_forwarded_description_lengths(&forwarded_description)?;
+                                validate_forwarded_description_lengths(
+                                    forwarded_description.as_str(),
+                                    "maintenance incident description",
+                                )?;
                                 let incident = MaintenanceIncidentPayload::new(
                                     &source_project,
                                     &[source_package.as_str()],
                                     &maintenance_project,
-                                    &forwarded_description,
+                                    forwarded_description.as_str(),
                                 )?
                                 .with_release_project(&target_project)?;
                                 let filed = filing.file_maintenance_incident(&incident)?;
@@ -4255,10 +4256,10 @@ impl<'a> ObsClient<'a> {
     /// message lengths, on the incident arm as on the submit arm.
     /// The description is the merged pull request's text, and
     /// `forward_line` is geectl's own forwarding line for it
-    /// (`Some` for a forward, `None` for a plain filing): the
-    /// function assembles the forwarded description from the two,
-    /// so the length exemption covers only the line geectl built,
-    /// never text embedded in the description. The `.changes`
+    /// ([`ForwardLine`], `Some` for a forward, `None` for a plain
+    /// filing): the function assembles the forwarded description
+    /// from the two, so the length exemption covers only the line
+    /// geectl built, never text embedded in the description. The `.changes`
     /// entry is the caller's, and the filed request carries no
     /// cleanup, like the accept-coupled forward:
     /// accept must not delete the devel package. A single hop
@@ -4272,7 +4273,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         description: &str,
-        forward_line: Option<&str>,
+        forward_line: Option<&ForwardLine>,
         changes_entry: &str,
         dry_run: &DryRun,
     ) -> Result<ForwardActionResult, GeectlError> {
@@ -4315,25 +4316,31 @@ impl<'a> ObsClient<'a> {
                 // same build-then-validate shape as
                 // [`ObsClient::forward_request`]. A plain filing
                 // carries no line and is validated as given.
-                let forwarded_description = match forward_line {
-                    Some(line) if !description.trim().is_empty() => {
-                        format!("{line}\n\n{description}")
-                    }
-                    Some(line) => line.to_string(),
-                    None => description.to_string(),
-                };
                 match maintenance {
                     Some(maintenance_project) => {
-                        if forward_line.is_some() {
-                            validate_forwarded_description_lengths(&forwarded_description)?;
-                        } else {
-                            validate_description_lengths(&forwarded_description)?;
-                        }
+                        let forwarded;
+                        let text = match forward_line {
+                            Some(line) => {
+                                forwarded = line.with_body(description);
+                                validate_forwarded_description_lengths(
+                                    forwarded.as_str(),
+                                    "maintenance incident description",
+                                )?;
+                                forwarded.as_str()
+                            }
+                            None => {
+                                validate_description_lengths(
+                                    description,
+                                    "maintenance incident description",
+                                )?;
+                                description
+                            }
+                        };
                         let incident = MaintenanceIncidentPayload::new(
                             &source_project,
                             &[source_package.as_str()],
                             &maintenance_project,
-                            &forwarded_description,
+                            text,
                         )?
                         .with_release_project(&target_project)?;
                         let filed = filing.file_maintenance_incident(&incident)?;
@@ -4345,28 +4352,31 @@ impl<'a> ObsClient<'a> {
                         })
                     }
                     None => {
-                        let payload = if forward_line.is_some() {
-                            SrPayload::new_forward(
+                        let forwarded;
+                        let payload = match forward_line {
+                            Some(line) => {
+                                forwarded = line.with_body(description);
+                                SrPayload::new_forward(
+                                    &source_project,
+                                    &source_package,
+                                    &target_project,
+                                    &target_package,
+                                    &forwarded,
+                                    changes_entry,
+                                    &[],
+                                )?
+                                .without_cleanup()
+                            }
+                            None => SrPayload::new(
                                 &source_project,
                                 &source_package,
                                 &target_project,
                                 &target_package,
-                                &forwarded_description,
+                                description,
                                 changes_entry,
                                 &[],
                             )?
-                            .without_cleanup()
-                        } else {
-                            SrPayload::new(
-                                &source_project,
-                                &source_package,
-                                &target_project,
-                                &target_package,
-                                &forwarded_description,
-                                changes_entry,
-                                &[],
-                            )?
-                            .without_cleanup()
+                            .without_cleanup(),
                         };
                         let filed = filing.file_forward(&payload)?;
                         Ok(ForwardActionResult::Forwarded {
@@ -6268,6 +6278,10 @@ mod tests {
             err.to_string().contains("headline has 200 characters"),
             "error: {err}"
         );
+        assert!(
+            err.to_string().contains("maintenance incident description"),
+            "error names the incident text: {err}"
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -6487,8 +6501,9 @@ mod tests {
         assert!(http.post_calls().is_empty());
     }
 
-    const FORWARD_PACKAGE_LINE: &str =
-        "Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv";
+    fn forward_package_line() -> ForwardLine {
+        ForwardLine::for_gitea_pull_request("pool", "systemd", 7, "scarabeus_iv")
+    }
     const FORWARD_PACKAGE_BODY: &str = "Update systemd to 257";
     const FORWARD_PACKAGE_CHANGES_ENTRY: &str = "Update systemd to 257";
 
@@ -6526,7 +6541,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6577,7 +6592,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6622,7 +6637,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6663,7 +6678,7 @@ mod tests {
                 "home:alice:branches:openSUSE:Factory",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6722,7 +6737,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6751,7 +6766,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6776,7 +6791,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6819,7 +6834,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6877,7 +6892,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 &description,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -6886,6 +6901,10 @@ mod tests {
         assert!(
             err.to_string().contains("headline has 200 characters"),
             "error: {err}"
+        );
+        assert!(
+            err.to_string().contains("maintenance incident description"),
+            "error names the incident text: {err}"
         );
         assert!(http.post_calls().is_empty());
     }
@@ -6974,7 +6993,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 "",
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -7018,7 +7037,7 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 &description,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )
@@ -7146,7 +7165,7 @@ mod tests {
                 "home:alice:branches:openSUSE:Factory",
                 "foo",
                 FORWARD_PACKAGE_BODY,
-                Some(FORWARD_PACKAGE_LINE),
+                Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &dry_run,
             )

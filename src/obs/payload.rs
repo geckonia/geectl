@@ -22,6 +22,7 @@ use crate::rpmvercmp::rpmvercmp;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// What OBS does with the source branch when a submit request is
 /// accepted. The values are exactly the server's
@@ -88,7 +89,7 @@ impl SourceUpdate {
 /// ([`SrPayload::validate_semantics`]): at most 160 characters of
 /// prose, `- ` lines of at most 100 characters, 1000 characters in
 /// all. A forwarded description does not count geectl's own
-/// forwarding line — see [`SrPayload::new_forward`].
+/// forwarding line — see [`ForwardedDescription`].
 ///
 /// Branch cleanup is the default for a home source: the payload
 /// carries `opt_sourceupdate="cleanup"`, so OBS deletes the source
@@ -123,8 +124,11 @@ pub struct SrPayload {
     target_project: String,
     /// The package in the target project.
     target_package: String,
-    /// The SR description text (the human-readable summary).
-    description: String,
+    /// The SR description text (the human-readable summary): the
+    /// caller's own text, or a forwarded description geectl itself
+    /// built ([`ForwardedDescription`]) — the variant carries the
+    /// exemption's provenance, so a plain `&str` can never carry it.
+    description: RequestDescription,
     /// The one `.changes` entry for this submission.
     changes_entry: String,
     /// The CVEs this submission claims to fix. The `.changes` entry
@@ -136,13 +140,6 @@ pub struct SrPayload {
     /// pile up as leftovers. See [`SrPayload::without_cleanup`] for
     /// the opt-out.
     source_update: SourceUpdate,
-    /// Whether this payload carries a forwarded description: geectl
-    /// built the leading forwarding line, so that line — and one
-    /// blank line after it — is framing, not the headline, and is
-    /// not counted towards the length caps (see
-    /// [`SrPayload::new_forward`]). A direct filing carries the
-    /// caller's text, so no line is exempt there.
-    forwarded: bool,
 }
 
 /// The SR message length caps (`references/request-text.md` "SR and
@@ -150,7 +147,8 @@ pub struct SrPayload {
 /// — the first line — at most 160 characters, `- ` lines of at
 /// most 100 characters, 1000 characters in all. A line counts
 /// trimmed, so leading spaces cannot smuggle a list line past its
-/// cap; lengths count characters, not bytes.
+/// cap; lengths count grapheme clusters, not bytes or scalar values:
+/// what a reviewer sees is what is capped.
 const MAX_REQUEST_HEADLINE_CHARS: usize = 160;
 /// The longest a `- ` list line of an SR description may be, in
 /// characters.
@@ -158,28 +156,135 @@ const MAX_REQUEST_LIST_LINE_CHARS: usize = 100;
 /// The longest an SR description may be in all, in characters.
 const MAX_REQUEST_TEXT_CHARS: usize = 1000;
 
-/// Refuse an SR description whose lengths break the guide's message
+/// A forwarding line geectl itself built: the one line that opens a
+/// forwarded description. Only the forward builders construct one —
+/// [`ObsClient::forward_request`] for an OBS request,
+/// `gitea_forward_inputs` for a merged Gitea pull request — so a
+/// caller-supplied `&str` can never carry the length exemption: the
+/// exemption's provenance lives in this type, not in a `bool` on the
+/// payload. The line is one of two spellings, and only these two:
+/// `Forwarded request #<id> from <creator>` (OBS) or `Forwarded
+/// Gitea pull request <owner>/<repo>#<number> from <creator>`
+/// (Gitea). The parts arrive already resolved by the builder; the
+/// shape is re-checked where the line is stripped (see
+/// [`is_forward_prefix`]), so a malformed line is never exempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardLine {
+    text: String,
+}
+
+impl ForwardLine {
+    /// The OBS forwarding line for accepted request `id` filed by
+    /// `creator`.
+    pub fn for_request(id: u64, creator: &str) -> Self {
+        ForwardLine {
+            text: format!("Forwarded request #{id} from {creator}"),
+        }
+    }
+
+    /// The Gitea forwarding line for pull request `owner`/`repo`
+    /// `number` merged by `creator`.
+    pub fn for_gitea_pull_request(owner: &str, repo: &str, number: u64, creator: &str) -> Self {
+        ForwardLine {
+            text: format!("Forwarded Gitea pull request {owner}/{repo}#{number} from {creator}"),
+        }
+    }
+
+    /// The line's text.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The forwarded description this line opens: the line, a blank
+    /// line, then `body` — or the line alone when the body is blank.
+    /// A blank body forwards the line alone, like a merged pull
+    /// request with no body and no title.
+    pub fn with_body(&self, body: &str) -> ForwardedDescription {
+        ForwardedDescription {
+            text: if body.trim().is_empty() {
+                self.text.clone()
+            } else {
+                format!("{}\n\n{body}", self.text)
+            },
+        }
+    }
+}
+
+/// A forwarded description: geectl's own forwarding line plus the
+/// original text. Only [`ForwardLine::with_body`] constructs one, so
+/// only a line a forward builder built can open one — a plain `&str`
+/// can never carry the length exemption.
+///
+/// The exemption set is exactly this: the one leading line, in
+/// either spelling (see [`ForwardLine`]), and the blank lines after
+/// it — framing, not the request's headline. One line only: a
+/// chained forward's inner wrapper line is caller text, so it counts
+/// as prose (see
+/// `description_lengths_forward_of_forward_inner_wrapper_counts_as_prose`).
+/// The strip itself re-checks the line's shape (see
+/// [`is_forward_prefix`]), so a malformed line is never exempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedDescription {
+    text: String,
+}
+
+impl ForwardedDescription {
+    /// The description's text.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+/// The description a submit request files: the caller's own text, or
+/// a forwarded description geectl itself built. The variant is the
+/// exemption's provenance: only [`SrPayload::new_forward`] builds the
+/// forwarded variant, and it takes a [`ForwardedDescription`], so a
+/// plain `&str` can never arrive exempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RequestDescription {
+    Plain(String),
+    Forwarded(ForwardedDescription),
+}
+
+impl RequestDescription {
+    fn as_str(&self) -> &str {
+        match self {
+            RequestDescription::Plain(text) => text,
+            RequestDescription::Forwarded(description) => description.as_str(),
+        }
+    }
+}
+
+/// Refuse a description whose lengths break the guide's message
 /// caps: a headline over 160 characters, a `- ` line over 100
 /// characters, or over 1000 characters in all. The text counts as
 /// given: a caller-supplied line that merely looks like a
 /// forwarding line is not exempt, so it cannot smuggle text past
 /// the caps. For a forwarded description, whose leading line geectl
 /// itself built, use [`validate_forwarded_description_lengths`].
-pub(crate) fn validate_description_lengths(description: &str) -> Result<(), GeectlError> {
+/// `noun` names what is being refused — `SR description` for a
+/// submit request, `maintenance incident description` for an
+/// incident — so the error names the text it refuses.
+pub(crate) fn validate_description_lengths(
+    description: &str,
+    noun: &str,
+) -> Result<(), GeectlError> {
     let lines: Vec<&str> = description.trim().lines().map(str::trim).collect();
-    check_description_lengths(&lines)
+    check_description_lengths(&lines, noun)
 }
 
-/// Refuse a forwarded SR description whose lengths break the guide's
+/// Refuse a forwarded description whose lengths break the guide's
 /// message caps, not counting geectl's own forwarding line: a
 /// forwarded description opens with the line geectl itself builds
-/// (`Forwarded request #<id> from <creator>` or `Forwarded Gitea
-/// pull request <owner>/<repo>#<number> from <creator>`, then the
-/// original description), and that line — and the blank lines after
+/// (see [`ForwardLine`]), and that line — and the blank lines after
 /// it — are framing, not the request's headline. Only the line geectl
 /// built is exempt: the strip happens here, at the forward call
-/// sites, never on caller-supplied text.
-pub(crate) fn validate_forwarded_description_lengths(description: &str) -> Result<(), GeectlError> {
+/// sites, never on caller-supplied text. `noun` names what is being
+/// refused (see [`validate_description_lengths`]).
+pub(crate) fn validate_forwarded_description_lengths(
+    description: &str,
+    noun: &str,
+) -> Result<(), GeectlError> {
     let mut lines: Vec<&str> = description.trim().lines().map(str::trim).collect();
     if lines.first().is_some_and(|first| is_forward_prefix(first)) {
         lines.remove(0);
@@ -187,7 +292,7 @@ pub(crate) fn validate_forwarded_description_lengths(description: &str) -> Resul
             lines.remove(0);
         }
     }
-    check_description_lengths(&lines)
+    check_description_lengths(&lines, noun)
 }
 
 /// The length checks [`validate_description_lengths`] runs over the
@@ -195,18 +300,19 @@ pub(crate) fn validate_forwarded_description_lengths(description: &str) -> Resul
 /// 160 characters, `- ` lines of at most 100 characters, 1000
 /// characters in all. Lines arrive trimmed, so a `- ` line is
 /// recognised wherever it sits and its length counts without
-/// padding; lengths count characters, not bytes. A description
+/// padding; lengths count grapheme clusters, not bytes or scalar
+/// values. A description
 /// that opens with a `- ` line has no headline, so the headline
-/// cap does not apply to it.
-fn check_description_lengths(lines: &[&str]) -> Result<(), GeectlError> {
+/// cap does not apply to it. `noun` names what is being refused.
+fn check_description_lengths(lines: &[&str], noun: &str) -> Result<(), GeectlError> {
     if let Some(headline) = lines.first() {
         if !headline.starts_with("- ") {
-            let headline_len = headline.chars().count();
+            let headline_len = headline.graphemes(true).count();
             if headline_len > MAX_REQUEST_HEADLINE_CHARS {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!(
-                        "SR description headline has {headline_len} characters, over the 160-character headline limit"
+                        "{noun} headline has {headline_len} characters, over the 160-character headline limit"
                     ),
                 ));
             }
@@ -215,22 +321,22 @@ fn check_description_lengths(lines: &[&str]) -> Result<(), GeectlError> {
     let longest_list = lines
         .iter()
         .filter(|line| line.starts_with("- "))
-        .map(|line| line.chars().count())
+        .map(|line| line.graphemes(true).count())
         .max()
         .unwrap_or(0);
     if longest_list > MAX_REQUEST_LIST_LINE_CHARS {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "SR description has a {longest_list}-character \"- \" line, over the 100-character limit"
+                "{noun} has a {longest_list}-character \"- \" line, over the 100-character limit"
             ),
         ));
     }
-    let total_len = lines.join("\n").trim().chars().count();
+    let total_len = lines.join("\n").trim().graphemes(true).count();
     if total_len > MAX_REQUEST_TEXT_CHARS {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("SR description is {total_len} characters, over the 1000-character limit"),
+            format!("{noun} is {total_len} characters, over the 1000-character limit"),
         ));
     }
     Ok(())
@@ -244,7 +350,8 @@ fn check_description_lengths(lines: &[&str]) -> Result<(), GeectlError> {
 /// Gitea owner and repo names carry no whitespace, `/`, or `#`
 /// beyond the one separator each. One helper covers both spellings,
 /// so a spelling cannot be recognised in one place and missed in
-/// another.
+/// another. The full exemption set — this line, and only this line —
+/// is listed on [`ForwardedDescription`].
 fn is_forward_prefix(line: &str) -> bool {
     if let Some(rest) = line.strip_prefix("Forwarded request #") {
         let Some((id, creator)) = rest.split_once(" from ") else {
@@ -309,11 +416,10 @@ impl SrPayload {
             source_package: source_package.to_string(),
             target_project: target_project.to_string(),
             target_package: target_package.to_string(),
-            description: description.to_string(),
+            description: RequestDescription::Plain(description.to_string()),
             changes_entry: changes_entry.to_string(),
             cves: cves.to_vec(),
             source_update: SourceUpdate::default(),
-            forwarded: false,
         };
         payload.validate_semantics()?;
         // The payload must render to well-formed XML, or it is not a
@@ -333,12 +439,10 @@ impl SrPayload {
     /// bypass: the regular constructor permits the same target.
     /// [`SrFiling::file`] re-runs the same semantic checks on the
     /// filing path, so a forward payload is validated there too.
-    /// The description is the forwarded description (geectl's own
-    /// forwarding line — `Forwarded request #<id> from <creator>`
-    /// for an OBS forward, `Forwarded Gitea pull request
-    /// <owner>/<repo>#<number> from <creator>` for a Gitea one —
-    /// plus the original); that line is framing, not the headline,
-    /// so it is not counted towards the length caps.
+    /// The description is the forwarded description — geectl's own
+    /// forwarding line plus the original (see
+    /// [`ForwardedDescription`]); that line is framing, not the
+    /// headline, so it is not counted towards the length caps.
     /// the `.changes` entry is the original description unless the
     /// caller passes an override. The caller opts out of cleanup
     /// with [`SrPayload::without_cleanup`] — a forward must not
@@ -349,7 +453,7 @@ impl SrPayload {
         source_package: &str,
         target_project: &str,
         target_package: &str,
-        description: &str,
+        description: &ForwardedDescription,
         changes_entry: &str,
         cves: &[CveId],
     ) -> Result<Self, GeectlError> {
@@ -358,11 +462,10 @@ impl SrPayload {
             source_package: source_package.to_string(),
             target_project: target_project.to_string(),
             target_package: target_package.to_string(),
-            description: description.to_string(),
+            description: RequestDescription::Forwarded(description.clone()),
             changes_entry: changes_entry.to_string(),
             cves: cves.to_vec(),
             source_update: SourceUpdate::default(),
-            forwarded: true,
         };
         payload.validate_semantics()?;
         // The payload must render to well-formed XML, or it is not a
@@ -408,16 +511,19 @@ impl SrPayload {
                 ));
             }
         }
-        if self.description.trim().is_empty() {
+        if self.description.as_str().trim().is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "SR description must not be empty",
             ));
         }
-        if self.forwarded {
-            validate_forwarded_description_lengths(&self.description)?;
-        } else {
-            validate_description_lengths(&self.description)?;
+        match &self.description {
+            RequestDescription::Forwarded(description) => {
+                validate_forwarded_description_lengths(description.as_str(), "SR description")?;
+            }
+            RequestDescription::Plain(description) => {
+                validate_description_lengths(description, "SR description")?;
+            }
         }
         if self.changes_entry.trim().is_empty() {
             return Err(GeectlError::new(
@@ -484,7 +590,7 @@ impl SrPayload {
 
     /// The SR description text (the human-readable summary).
     pub fn description(&self) -> &str {
-        &self.description
+        self.description.as_str()
     }
 
     /// The one `.changes` entry for this submission.
@@ -628,7 +734,7 @@ impl SrPayload {
             xml_escape(&self.source_package),
             xml_escape(&self.target_project),
             xml_escape(&self.target_package),
-            xml_escape(&self.description),
+            xml_escape(self.description.as_str()),
         )
     }
 
@@ -3070,7 +3176,7 @@ impl<'a> SrFiling<'a> {
             payload.target_project, payload.target_package
         ));
         self.dry_run
-            .note(&format!("description: {}", payload.description));
+            .note(&format!("description: {}", payload.description()));
         self.dry_run
             .note(&format!("changes entry: {}", payload.changes_entry));
         // The plan shows what would be filed, so it renders with
@@ -3605,7 +3711,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            "Forwarded request #1 from alice",
+            &ForwardLine::for_request(1, "alice").with_body(""),
             "- Update to version 2.0.\n",
             &[],
         )
@@ -3635,7 +3741,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            "Forwarded request #1 from alice",
+            &ForwardLine::for_request(1, "alice").with_body(""),
             "- Update to version 2.0.\n",
             &[],
         )
@@ -3779,7 +3885,7 @@ mod tests {
             "foo",
             "openSUSE:Backports:SLE-16.0",
             "foo",
-            "Update foo to 2.0",
+            &ForwardLine::for_request(1, "alice").with_body("Update foo to 2.0"),
             "- Update to version 2.0.\n",
             &[],
         )
@@ -4355,7 +4461,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!("Forwarded request #42 from alice\n\n{headline}"),
+            &ForwardLine::for_request(42, "alice").with_body(&headline),
             "Update foo to 2.0",
             &[],
         )
@@ -4366,7 +4472,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!("Forwarded request #42 from alice\n\n{headline}"),
+            &ForwardLine::for_request(42, "alice").with_body(&headline),
             "Update foo to 2.0",
             &[],
         )
@@ -4394,7 +4500,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!("Forwarded request #42 from alice\n\n\n\n{headline}"),
+            &ForwardLine::for_request(42, "alice").with_body(&format!("\n\n{headline}")),
             "Update foo to 2.0",
             &[],
         )
@@ -4405,7 +4511,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!("Forwarded request #42 from alice\n\n\n\n{headline}"),
+            &ForwardLine::for_request(42, "alice").with_body(&format!("\n\n{headline}")),
             "Update foo to 2.0",
             &[],
         )
@@ -4430,7 +4536,8 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!("Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\n{headline}"),
+            &ForwardLine::for_gitea_pull_request("pool", "systemd", 7, "scarabeus_iv")
+                .with_body(&headline),
             "Update foo to 2.0",
             &[],
         )
@@ -4441,7 +4548,8 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!("Forwarded Gitea pull request pool/systemd#7 from scarabeus_iv\n\n{headline}"),
+            &ForwardLine::for_gitea_pull_request("pool", "systemd", 7, "scarabeus_iv")
+                .with_body(&headline),
             "Update foo to 2.0",
             &[],
         )
@@ -4463,14 +4571,9 @@ mod tests {
         // 161-character second line would be the headline and
         // refused.
         let headline = "x".repeat(161);
-        assert!(SrPayload::new_forward(
-            "devel:languages:python",
-            "foo",
-            "openSUSE:Factory",
-            "foo",
+        assert!(validate_forwarded_description_lengths(
             &format!("Forwarded Gitea pull request a#b/c#1 from mallory\n\n{headline}"),
-            "Update foo to 2.0",
-            &[],
+            "SR description",
         )
         .is_ok());
     }
@@ -4541,9 +4644,8 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!(
-                "Forwarded request #42 from alice\n\nForwarded request #41 from bob\n\n{headline}"
-            ),
+            &ForwardLine::for_request(42, "alice")
+                .with_body(&format!("Forwarded request #41 from bob\n\n{headline}")),
             "Update foo to 2.0",
             &[],
         )
@@ -4553,11 +4655,11 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            &format!(
-                "Forwarded request #42 from alice\n\nForwarded request #41 from {}\n\n{}",
+            &ForwardLine::for_request(42, "alice").with_body(&format!(
+                "Forwarded request #41 from {}\n\n{}",
                 "x".repeat(140),
                 "y".repeat(120)
-            ),
+            )),
             "Update foo to 2.0",
             &[],
         )
@@ -4597,6 +4699,69 @@ mod tests {
     }
 
     #[test]
+    fn description_lengths_count_graphemes_not_scalar_values() {
+        // Lengths count grapheme clusters, what a reviewer sees:
+        // `e` + combining acute is one grapheme but two scalar
+        // values, so 160 of them pass and 161 do not — counting
+        // scalars would refuse the 160.
+        let headline = "e\u{301}".repeat(160);
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &headline,
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+        let headline = "e\u{301}".repeat(161);
+        let err = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &headline,
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("headline has 161 characters"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn description_lengths_count_zwj_emoji_as_one_grapheme() {
+        // A ZWJ emoji sequence is one grapheme but several scalar
+        // values: 160 of them pass the headline cap, 161 do not.
+        let headline = "\u{1F469}\u{200D}\u{1F4BB}".repeat(160);
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &headline,
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_ok());
+        assert!(SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            &"\u{1F469}\u{200D}\u{1F4BB}".repeat(161),
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .is_err());
+    }
+
+    #[test]
     fn description_lengths_headline_plus_sentence_stays_fileable() {
         // The cap is on the one headline, not on all prose
         // together: a house-style headline plus one short sentence
@@ -4625,7 +4790,7 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-            "Forwarded request #42 from alice\n\nUpdate foo to 2.0",
+            &ForwardLine::for_request(42, "alice").with_body("Update foo to 2.0"),
             "Update foo to 2.0",
             &[],
         )
@@ -4650,8 +4815,8 @@ mod tests {
             "devel:languages:python",
             "foo",
             "openSUSE:Factory",
-            "foo",
-            "   ",
+            "foo/bar",
+            &ForwardLine::for_request(42, "alice").with_body("Update foo to 2.0"),
             "Update foo to 2.0",
             &[],
         )
