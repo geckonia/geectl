@@ -2277,6 +2277,25 @@ fn expand_spec_name(name: &str, spec_name: Option<&str>) -> String {
     }
 }
 
+/// Pin a spec's own name-macros: expand `%{name}` / `%name`
+/// in its `Requires:`, `Provides:` and subpackage names with
+/// its own `Name:`, so the values stay correct when the spec
+/// is merged with specs carrying another name (see
+/// [`SpecInfo::merge`]).
+fn pin_own_name_macros(info: &mut SpecInfo) {
+    let name = info.name.clone();
+    let name = name.as_deref();
+    for value in &mut info.requires {
+        *value = expand_spec_name(value, name);
+    }
+    for value in &mut info.provides {
+        *value = expand_spec_name(value, name);
+    }
+    for sub in &mut info.subpackages {
+        *sub = expand_spec_name(sub, name);
+    }
+}
+
 /// A bare soname (`libfoo.so.1`, `libfoo.so`, `libfoo.so.1.2.3`):
 /// a capability, not a package — no Factory package carries that
 /// name, so it is exempt like any other capability.
@@ -2464,15 +2483,21 @@ struct NewHardDep {
 /// `Requires:` values (any qualifier), split into their dep
 /// expressions and parsed to package names, minus the names the
 /// target already carries and the names the submitted package itself
-/// provides (its own name, its subpackages, and what its spec
-/// `Provides:` — a new subpackage is not in Factory until this
-/// submission lands). Sorted by name, deduplicated; a dep named by
-/// both a guarded and an unguarded line counts as unguarded.
+/// provides (its own name, the main names of its other specs,
+/// its subpackages, and what its specs `Provides:` — a new
+/// subpackage is not in Factory until this submission lands).
+/// Sorted by name, deduplicated; a dep named by both a guarded
+/// and an unguarded line counts as unguarded.
 fn new_hard_dep_names(source: &SpecInfo, target: &SpecInfo) -> Vec<NewHardDep> {
     let source_name = source.name.as_deref();
     let mut provided: HashSet<String> = HashSet::new();
     if let Some(name) = source_name {
         provided.insert(name.to_string());
+    }
+    // A second spec builds its own main package: its name is
+    // provided by this submission too (see [`SpecInfo::merge`]).
+    for name in &source.other_names {
+        provided.insert(name.clone());
     }
     // A `%package -n %{name}-lang` name is stored verbatim by the
     // parser while `Requires:` expands it: expand with the same
@@ -3823,20 +3848,36 @@ impl<'a> SrFiling<'a> {
 
     /// The hard deps (`Requires:`, any qualifier) of a package's
     /// spec: `None` when the package has no spec file — or no
-    /// package at all. The spec is `<package>.spec` when it
-    /// exists, else the first readable `*.spec` in the package
-    /// listing. Reads ride the route the credentials allow
-    /// (authenticated when held, public otherwise), so a hidden
-    /// package reads with credentials and a public one without.
-    /// Any read failure other than a missing file or package
-    /// propagates: a failed read must not silently skip the check.
-    /// A spec the listing advertised that fails to read is tried
-    /// against the next listed spec first — only when none reads
-    /// does the failure propagate, never as no spec.
+    /// package at all. A package shipping several specs has
+    /// their facts unioned (see [`SpecInfo::merge`]): the first
+    /// readable spec's `Name:` stands, and every spec's
+    /// `Requires:` is checked — a dep carried only by a second
+    /// spec is a new dep like any other, and a second spec's own
+    /// main package is a package the submission provides. The
+    /// spec is `<package>.spec` when it exists, else the first
+    /// readable `*.spec` in the package listing. Reads ride the
+    /// route the credentials allow (authenticated when held,
+    /// public otherwise), so a hidden package reads with
+    /// credentials and a public one without. Any read failure
+    /// other than a missing file or package propagates: a failed
+    /// read must not silently skip the check. A spec the listing
+    /// advertised that fails to read is tried against the next
+    /// listed spec first — only when none reads does the failure
+    /// propagate, never as no spec. The listing itself is
+    /// best-effort once the package-named spec reads and the
+    /// package is gone: a listing that 404s leaves the check
+    /// on that spec, recorded on the debug channel, instead of
+    /// failing a filing the single spec already answers; any
+    /// other listing failure propagates, like the primary read.
     fn spec_requires(&self, project: &str, package: &str) -> Result<Option<SpecInfo>, GeectlError> {
         let spec = format!("{package}.spec");
         match self.spec_text(project, package, &spec) {
-            Ok(text) => Ok(Some(parse_spec(&text))),
+            Ok(text) => {
+                let mut info = parse_spec(&text);
+                pin_own_name_macros(&mut info);
+                self.merge_listed_specs(project, package, &mut info, &[spec.as_str()])?;
+                Ok(Some(info))
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let listing = match self.spec_listing(project, package) {
                     Ok(listing) => listing,
@@ -3854,23 +3895,87 @@ impl<'a> SrFiling<'a> {
                 // 404s tries the next one, and when none reads the
                 // failure propagates — a listed spec that cannot be
                 // read must not silently skip the check.
+                let mut merged: Option<SpecInfo> = None;
                 let mut last_not_found: Option<GeectlError> = None;
                 for spec in specs {
                     match self.spec_text(project, package, spec) {
-                        Ok(text) => return Ok(Some(parse_spec(&text))),
+                        Ok(text) => {
+                            let mut info = parse_spec(&text);
+                            pin_own_name_macros(&mut info);
+                            match merged.as_mut() {
+                                Some(base) => base.merge(info),
+                                None => merged = Some(info),
+                            }
+                        }
                         Err(err) if err.kind() == ErrorKind::NotFound => {
                             last_not_found = Some(err);
                         }
                         Err(err) => return Err(err),
                     }
                 }
-                match last_not_found {
-                    Some(err) => Err(err),
-                    None => Ok(None),
+                match merged {
+                    Some(info) => Ok(Some(info)),
+                    None => match last_not_found {
+                        Some(err) => Err(err),
+                        None => Ok(None),
+                    },
                 }
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Union the package's other listed specs into `info`:
+    /// every `*.spec` in the listing except the ones already
+    /// read. A listed spec that 404s is skipped — the listing
+    /// advertised it, but it is gone — and a read failure other
+    /// than a missing file propagates, like the primary read.
+    /// A listing that 404s leaves `info` as it is, recorded on
+    /// the debug channel: the package is gone between reads,
+    /// and the spec already read answers the check on its own.
+    /// Any other listing failure propagates — a transient
+    /// failure must not silently skip the second spec's
+    /// `Requires:`.
+    fn merge_listed_specs(
+        &self,
+        project: &str,
+        package: &str,
+        info: &mut SpecInfo,
+        read: &[&str],
+    ) -> Result<(), GeectlError> {
+        let listing = match self.spec_listing(project, package) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.debug.emit(&format!(
+                    "decision: cannot list the specs of {project}/{package} to union them ({err}); checking the already-read spec alone"
+                ));
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let mut specs: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| name.ends_with(".spec") && !read.contains(name))
+            .collect();
+        specs.sort_unstable();
+        for spec in specs {
+            match self.spec_text(project, package, spec) {
+                Ok(text) => {
+                    let mut other = parse_spec(&text);
+                    pin_own_name_macros(&mut other);
+                    info.merge(other);
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.debug.emit(&format!(
+                        "decision: listed spec {project}/{package}/{spec} is gone; skipping it"
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
     }
 
     /// Read one spec file of a package, on the route the
@@ -7272,9 +7377,9 @@ mod tests {
         // The devel check read the target meta first, then the
         // guard read the target project meta, then the version
         // guard read both specs, then the open-request search
-        // ran, then the new-dependency check read both specs
-        // again, then the filing POST.
-        assert_eq!(http.get_calls().len(), 7);
+        // ran, then the new-dependency check read both specs and
+        // listed both packages again, then the filing POST.
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -7299,6 +7404,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>Factory</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
@@ -7350,8 +7459,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz >= 1.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7390,9 +7507,9 @@ mod tests {
         // The devel check read the target meta, the scmsync check
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
-        // check read both specs, then the Factory meta read for
-        // the new dep ran.
-        assert_eq!(http.get_calls().len(), 8);
+        // check read both specs and listed both packages, then
+        // the Factory meta read for the new dep ran.
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -7408,8 +7525,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7463,9 +7588,254 @@ mod tests {
         // The devel check read the target meta, the scmsync check
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
-        // check read both specs, then the two Factory meta reads
-        // ran.
-        assert_eq!(http.get_calls().len(), 9);
+        // check read both specs and listed both packages, then
+        // the two Factory meta reads ran.
+        assert_eq!(http.get_calls().len(), 11);
+    }
+
+    #[test]
+    fn new_dep_in_second_spec_refuses() {
+        // The source ships two specs: foo.spec carries only the
+        // old dep, bar.spec adds `Requires: baz` — the union
+        // reads the second spec, so the filing is refused for
+        // the dep the first spec never names.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
+                "Name: bar\nVersion: 2.0\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(
+            err.context.contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 11);
+    }
+
+    #[test]
+    fn doc_subpackage_in_second_spec_is_self_provided() {
+        // The doc subpackage lives in its own spec file
+        // (foo-doc.spec, Name: foo-doc) outside the main spec's
+        // `%package` lines: the union still counts it as a
+        // package this submission provides, so a `Requires:`
+        // on it is not refused.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: foo-doc\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo-doc.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo-doc.spec",
+                "Name: foo-doc\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&factory_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 10);
+        // The doc dep costs no Factory read: it is provided by
+        // the submission itself, so no meta read for it runs.
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.ends_with("openSUSE:Factory/foo-doc/_meta")),
+            "{:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn spec_requires_unions_listed_specs_when_the_package_spec_is_absent() {
+        // No foo.spec: the listing names bar.spec and baz.spec;
+        // both are read and unioned, not just the first.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
+                "Name: bar\nVersion: 2.0\nRequires: one\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/baz.spec",
+                "Name: baz\nVersion: 2.0\nRequires: two\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let info = filing
+            .spec_requires("devel:languages:python", "foo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.name.as_deref(), Some("bar"));
+        assert_eq!(info.requires, ["one", "two"]);
+        assert_eq!(info.other_names, ["baz"]);
+    }
+
+    #[test]
+    fn spec_requires_propagates_a_transient_listing_failure_when_unioning() {
+        // The package-named spec reads, but the listing for the
+        // union fails with a 5xx: the check must fail, not
+        // silently check the single spec — a second spec could
+        // carry a new dep the filing would then skip.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                ErrorKind::ServerError,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .spec_requires("devel:languages:python", "foo")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn spec_requires_skips_the_union_when_the_listing_404s_after_the_spec_read() {
+        // The package-named spec reads, but the package is gone
+        // by the time the listing runs: the check stays on the
+        // spec already read instead of failing the filing.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let info = filing
+            .spec_requires("devel:languages:python", "foo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.requires, ["bar"]);
+    }
+
+    #[test]
+    fn spec_requires_pins_the_second_specs_own_name_macros_in_the_union() {
+        // The second spec has a differing Name: and its own
+        // `%{name}` / `%name` deps: each spec's macros pin to
+        // its own name first, so the union carries bar-extra
+        // and bar-tools — not foo-extra and foo-tools.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: one\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
+                "Name: bar\nVersion: 2.0\nRequires: %{name}-extra\nRequires: %name-tools\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let info = filing
+            .spec_requires("devel:languages:python", "foo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.requires, ["one", "bar-extra", "bar-tools"]);
+        assert_eq!(info.other_names, ["bar"]);
     }
 
     #[test]
@@ -7479,8 +7849,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7513,7 +7891,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 9);
         // The allowed dep costs no Factory read: it is filtered
         // before probing, so no meta read for it ever runs.
         assert!(
@@ -7541,8 +7919,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar, baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7572,10 +7958,10 @@ mod tests {
         // The devel check read the target meta, the scmsync check
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
-        // check read both specs, then the Factory meta read for the
-        // new dep on the line ran — `bar` is already in the target,
-        // so it is never read.
-        assert_eq!(http.get_calls().len(), 8);
+        // check read both specs and listed both packages, then
+        // the Factory meta read for the new dep on the line ran —
+        // `bar` is already in the target, so it is never read.
+        assert_eq!(http.get_calls().len(), 10);
         assert!(
             !http
                 .get_calls()
@@ -7604,8 +7990,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar baz >= 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7638,9 +8032,9 @@ mod tests {
         // The devel check read the target meta, the scmsync check
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
-        // check read both specs, then the Factory meta read for
-        // the new dep ran.
-        assert_eq!(http.get_calls().len(), 8);
+        // check read both specs and listed both packages, then
+        // the Factory meta read for the new dep ran.
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -7656,8 +8050,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: libfoo.so.1\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7689,7 +8091,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 9);
         assert!(
             !http
                 .get_calls()
@@ -7712,8 +8114,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\n%if %{defined sle_version}\nRequires: baz\n%endif\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7766,8 +8176,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: shared-dep\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7799,7 +8217,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 9);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -7828,8 +8246,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: %{name}-lang\n%package -n %{name}-lang\nSummary: lang\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7861,7 +8287,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 9);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for the own subpackage.
@@ -7888,8 +8314,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: pkgconfig(libfoo)\nRequires: /usr/bin/foo\nRequires: (a or b)\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -7921,7 +8355,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 9);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -8002,6 +8436,10 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
             )
@@ -8048,9 +8486,9 @@ mod tests {
         // target project meta, the version guard read the source
         // spec, the missing target spec and the expanded listing,
         // the open-request search ran, the new-dependency check read
-        // the source spec, the missing target spec and listing, then
-        // the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 12);
+        // the source spec and its listing, the missing target spec
+        // and listing, then the two Factory meta reads ran.
+        assert_eq!(http.get_calls().len(), 13);
     }
 
     #[test]
@@ -8115,8 +8553,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8179,8 +8625,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar>= 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8221,8 +8675,16 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: foo-devel\n%package -f foo.lang devel\nSummary: devel\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8290,6 +8752,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/other.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8720,8 +9186,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8874,8 +9348,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo",
+                "<directory name=\"home:scarabeus_iv:branches:openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8918,8 +9400,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -8930,8 +9420,8 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry);
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
-        // The authenticated meta read and both spec reads ran: no
-        // search, no POST.
+        // The authenticated meta read, both spec reads and both
+        // package listings ran: no search, no POST.
         assert_eq!(
             http.get_calls(),
             vec![
@@ -8945,7 +9435,15 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
             ]
@@ -8981,8 +9479,16 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -9025,7 +9531,15 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
                 (
@@ -9046,8 +9560,16 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -9080,8 +9602,16 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -9127,8 +9657,16 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -9157,8 +9695,16 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: libfoo.so.1\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -9228,6 +9774,10 @@ mod tests {
             // nothing is new) and the target spec reads as missing
             // - the package does not exist yet - so the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             )
@@ -9258,6 +9808,10 @@ mod tests {
                 (
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
                         .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (
@@ -9447,8 +10001,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -9472,7 +10034,15 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
             ]
