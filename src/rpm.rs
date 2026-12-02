@@ -537,7 +537,7 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     // An open failure is the local disk, not the input: a missing
     // or unreadable file is an internal error, so a caller that
     // rewraps parse defects as server errors passes it through
-    // instead of reporting a local failure as "retry later" (#744).
+    // instead of reporting a local failure as "retry later".
     let mut file =
         File::open(path).map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
     let mut lead = [0u8; 96];
@@ -1725,7 +1725,7 @@ mod tests {
 
     #[test]
     fn read_rpm_open_failure_is_an_internal_error() {
-        // #744: a file that cannot be opened is the local disk, not
+        // A file that cannot be opened is the local disk, not
         // the input — a missing file must not read as an invalid
         // RPM, or the caller rewraps it as a server error ("retry
         // later") for a failure no retry fixes.

@@ -2652,7 +2652,7 @@ fn render_build_log_summary(header: &str, summary: &BuildLogSummary) -> String {
     // Quoted log lines are third-party text: sanitize each one
     // with a marker per removed run, like the job details — the
     // payload keeps the raw lines, the text never hands the
-    // reader's terminal a raw control character (#704).
+    // reader's terminal a raw control character.
     if let Some(line) = &summary.verdict_line {
         lines.push(strip_terminal_controls_marked(line));
     }
@@ -6046,7 +6046,7 @@ mod tests {
 
     #[test]
     fn render_build_log_summary_sanitizes_quoted_log_lines() {
-        // #704: quoted log lines are third-party text — a control
+        // Quoted log lines are third-party text — a control
         // character in one must not reach the reader's terminal raw.
         // The text render marks each removed run; the payload keeps
         // the raw lines. Every quoted site is poisoned here: the
