@@ -28,7 +28,8 @@ pub const MAX_OSCRC_BYTES: usize = 64 * 1024;
 /// `aliases` is the section's first `aliases` alias, when it names
 /// one: osc's host option, a space-separated list (`aliases = foo,
 /// bar` in the template spelling) naming the instance. The import
-/// uses it as the geectl alias, falling back to the apiurl host.
+/// uses it as the geectl alias, sanitized like
+/// [`crate::config::alias_from_url`], falling back to the apiurl host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OscrcSection {
     /// The instance API URL: the section name, or the `apiurl` key of
@@ -60,7 +61,9 @@ pub fn default_oscrc_path() -> Result<PathBuf, GeectlError> {
 }
 
 /// The legacy oscrc path, `~/.oscrc` — osc's older location, still
-/// read by osc. `None` when no home is known.
+/// read by osc. `None` when no home is known. Only an absolute home
+/// counts, like [`resolve_oscrc_path`]: a relative HOME would make
+/// the lookup CWD-relative.
 fn legacy_oscrc_path() -> Result<Option<PathBuf>, GeectlError> {
     let env = snapshot_env(&[
         "HOME",
@@ -71,20 +74,43 @@ fn legacy_oscrc_path() -> Result<Option<PathBuf>, GeectlError> {
         env.get("HOME").map(String::as_str),
         env.get("USERPROFILE").map(String::as_str),
     )
+    .filter(|home| Path::new(home).is_absolute())
     .map(|home| PathBuf::from(home).join(".oscrc")))
 }
 
+/// Whether the oscrc at `path` can be read: `Ok(true)` when it
+/// opens, `Ok(false)` when nothing is there, an error when
+/// something is there but unreadable — a permission failure, a
+/// broken symlink, or a transient I/O error must never read as
+/// "no oscrc file found" or silently fall back to the legacy path.
+fn oscrc_readable(path: &Path) -> Result<bool, GeectlError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{}: cannot stat oscrc: {e}", path.display()),
+        )),
+        Ok(_) => match open_file_nonblocking(path) {
+            Ok(_) => Ok(true),
+            Err(e) => Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("{}: cannot read oscrc: {e}", path.display()),
+            )),
+        },
+    }
+}
+
 /// The oscrc to read when no `--oscrc` is passed: the default path
-/// when it exists, else the legacy `~/.oscrc` when that exists. When
+/// when it reads, else the legacy `~/.oscrc` when that reads. When
 /// neither exists the error names both paths and the `--oscrc`
 /// option, so the run does not just report the default as missing.
 pub fn locate_oscrc_path() -> Result<PathBuf, GeectlError> {
     let default = default_oscrc_path()?;
-    if default.exists() {
+    if oscrc_readable(&default)? {
         return Ok(default);
     }
     if let Some(legacy) = legacy_oscrc_path()? {
-        if legacy.exists() {
+        if oscrc_readable(&legacy)? {
             return Ok(legacy);
         }
         return Err(GeectlError::new(
@@ -106,7 +132,9 @@ pub fn locate_oscrc_path() -> Result<PathBuf, GeectlError> {
 }
 
 /// Pure path resolution, for tests: the XDG path wins when set and
-/// absolute, else the home default.
+/// absolute, else the home default — also only when absolute, like
+/// the config path resolution: a relative HOME would make the
+/// lookup CWD-relative.
 pub fn resolve_oscrc_path(
     xdg_config_home: Option<&str>,
     home: Option<&str>,
@@ -114,7 +142,7 @@ pub fn resolve_oscrc_path(
     if let Some(xdg) = xdg_config_home.filter(|p| Path::new(p).is_absolute()) {
         return Ok(PathBuf::from(xdg).join("osc").join("oscrc"));
     }
-    if let Some(home) = home {
+    if let Some(home) = home.filter(|p| Path::new(p).is_absolute()) {
         return Ok(PathBuf::from(home)
             .join(".config")
             .join("osc")
@@ -311,13 +339,17 @@ pub fn parse_oscrc(text: &str, path: &Path) -> Result<Vec<OscrcSection>, GeectlE
 /// The first alias of an oscrc `aliases` value: osc spells the list
 /// space-separated, the shipped template comma-separated, so both
 /// separators split — the first token wins, and an empty or
-/// separator-only value names none.
+/// separator-only value names none. The token is sanitized like
+/// [`crate::config::alias_from_url`], so a raw `my-obs` becomes
+/// the valid geectl alias `my_obs`; a token that sanitizes to
+/// nothing names none, and the alias is derived from the apiurl.
 fn first_alias(value: &str) -> Option<String> {
     value
         .split(|c: char| c == ',' || c.is_whitespace())
         .map(str::trim)
         .find(|token| !token.is_empty())
-        .map(str::to_string)
+        .map(crate::config::sanitize_alias)
+        .filter(|alias| !alias.is_empty())
 }
 
 /// Strip an inline comment: a `#` or `;` at the start, or preceded by
@@ -588,6 +620,58 @@ pass = fake-password-9ZQ4
                 .join("oscrc")
         );
         assert!(resolve_oscrc_path(None, None).is_err());
+    }
+
+    #[test]
+    fn resolve_oscrc_path_refuses_a_relative_home() {
+        // A relative HOME must not yield a CWD-relative lookup.
+        assert!(resolve_oscrc_path(None, Some("relative/home")).is_err());
+        assert!(resolve_oscrc_path(None, Some("")).is_err());
+        assert!(resolve_oscrc_path(Some("relative/xdg"), Some("relative/home")).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn locate_oscrc_path_broken_default_symlink_is_an_error() {
+        use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = TestTempDir::new("broken-default");
+        let xdg = home.0.join("xdg");
+        let default = xdg.join("osc").join("oscrc");
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(home.0.join(".oscrc"), "[general]\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.0.join("no-such-target"), &default).unwrap();
+        let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
+        let _xdg = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+        // A broken symlink at the default path must surface, never
+        // silently fall back to the legacy file.
+        let err = locate_oscrc_path().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context
+                .contains(&default.to_string_lossy().into_owned()),
+            "error names the default path: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn parse_aliases_sanitizes_like_alias_from_url() {
+        // A raw `my-obs` becomes the valid geectl alias `my_obs`;
+        // a token that sanitizes to nothing names none.
+        let sections = parse_oscrc(
+            "[https://api.opensuse.org]\nuser = fakeuser\naliases = my-obs\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(sections[0].aliases, Some("my_obs".to_string()));
+        let sections = parse_oscrc(
+            "[https://api.opensuse.org]\nuser = fakeuser\naliases = ---\n",
+            &oscrc_path(),
+        )
+        .unwrap();
+        assert_eq!(sections[0].aliases, None);
     }
 
     #[test]

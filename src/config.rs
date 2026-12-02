@@ -1363,6 +1363,23 @@ pub fn check_add_instance(
                 ),
             ));
         }
+        // A forced replace still cannot take a URL another alias
+        // already names: the spliced file would carry two aliases
+        // for one URL, and the loader refuses that — so the plan
+        // fails here, before any write in the run lands.
+        if let Some((other, _)) = current
+            .instances
+            .iter()
+            .find(|(a, u)| !a.eq_ignore_ascii_case(alias) && same_api_url(u, &url).unwrap_or(false))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "{}: instance alias {other:?} already names {url}; use that alias instead of replacing {alias:?}",
+                    path.display()
+                ),
+            ));
+        }
         return Ok(AddInstance::Replaced);
     }
     if let Some((other, _)) = current
@@ -1414,11 +1431,24 @@ pub fn add_instance(
     Ok(outcome)
 }
 
+/// Sanitize a raw alias into the form [`validate_alias`]
+/// accepts: lowercased, every character outside ASCII
+/// alphanumerics as `_`, edge underscores trimmed. A value that
+/// sanitizes to nothing (only separators) names no alias.
+pub(crate) fn sanitize_alias(value: &str) -> String {
+    let alias: String = value
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    alias.trim_matches('_').to_string()
+}
+
 /// Derive an instance alias from an endpoint URL: the host,
-/// lowercased, with every character outside ASCII alphanumerics
-/// replaced by `_`, so the alias is valid under [`validate_alias`]
-/// and names the env-var segment (`GEECTL_OBS_USERNAME_<ALIAS>`).
-/// A URL with no host is an error naming the URL.
+/// sanitized like [`sanitize_alias`], so the alias is valid under
+/// [`validate_alias`] and names the env-var segment
+/// (`GEECTL_OBS_USERNAME_<ALIAS>`). A URL with no host is an error
+/// naming the URL.
 pub fn alias_from_url(url: &str) -> Result<String, GeectlError> {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
@@ -1438,12 +1468,7 @@ pub fn alias_from_url(url: &str) -> Result<String, GeectlError> {
             _ => authority,
         }
     };
-    let alias: String = host
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let alias = alias.trim_matches('_').to_string();
+    let alias = sanitize_alias(host);
     if alias.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
@@ -2751,6 +2776,25 @@ mod tests {
         let err = add_instance(&path, "other", "https://api.opensuse.org", false).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("example"), "{}", err.context);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn add_instance_force_replace_refuses_url_named_by_another_alias() {
+        let dir = TempDir::new();
+        let path = dir.0.join("config.toml");
+        fs::write(
+            &path,
+            "[instances]\na = \"https://api.one.example\"\nb = \"https://api.two.example\"\n",
+        )
+        .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        // A forced replace of `a` onto `b`'s URL would splice two
+        // aliases for one URL, which the loader refuses — so the
+        // plan fails here, before any write.
+        let err = add_instance(&path, "a", "https://api.two.example", true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("\"b\""), "{}", err.context);
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 

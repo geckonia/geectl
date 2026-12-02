@@ -8629,7 +8629,7 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
 mod tests {
     use super::*;
     use crate::auth::Credentials;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar};
+    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, HOME_ENV_LOCK};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -8701,7 +8701,7 @@ mod tests {
         TempDirGuard,
         (RestoreVar, RestoreVar),
     ) {
-        let lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-identity-fake-home");
         let guard = guard_home(&home);
         (lock, home, guard)
@@ -16912,12 +16912,6 @@ mod tests {
     /// the other and change its SHA.
     static GIT_DATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Serializes the tests that redirect `HOME` (and
-    /// `XDG_CONFIG_HOME`): the variables are process-wide, so a
-    /// guard drop in one test would point another test's git
-    /// reads at the wrong home mid-test.
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn commit_git_synthesizes_a_commit_for_staged_changes() {
         // Fixed author and committer dates: the synthesized
@@ -19465,7 +19459,7 @@ mod tests {
         // downloaded file matching the user's global excludes
         // (here `*.patch`) is committed, not dropped by the
         // excludes.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("fake-home");
         std::fs::write(home.path.join("excludes"), "*.patch\n").unwrap();
         // Gitconfig values treat `\` as an escape, so a Windows
@@ -20052,7 +20046,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-hook");
@@ -20127,7 +20121,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-empty-msg");
@@ -20179,7 +20173,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-empty-commit");
@@ -20232,7 +20226,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hook");
@@ -20292,7 +20286,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-no-url");
@@ -20351,7 +20345,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-unresolved");
@@ -20421,7 +20415,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-ok");
@@ -20496,7 +20490,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hook-nonexec");
@@ -20558,7 +20552,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hooks-path");
@@ -20627,7 +20621,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-older-bad-commit");
@@ -20685,7 +20679,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-inherited");
@@ -20758,7 +20752,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-submodule-moved");
@@ -20833,7 +20827,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the gate's global config read
         // sees an empty home, never the developer's real one.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-prepush-fake-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-prepush-hooks-path-file");
@@ -21006,7 +21000,7 @@ mod tests {
         let home = TempDirGuard::new("git-hooks-fake-home");
         // HOME is process-wide: hold the lock for the whole
         // test so no other HOME-redirecting test runs mid-test.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_home_var, _xdg_var) = guard_home(&home);
         // The global value is a rooted path with no drive, so
         // on Windows it resolves against the checkout drive
@@ -21139,7 +21133,7 @@ mod tests {
         // HOME is process-wide: hold the lock and redirect it
         // for the whole test, so the expansion is pinned to the
         // fake home.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-hooks-tilde-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-hooks-tilde");
@@ -21212,7 +21206,7 @@ mod tests {
         // cannot be expanded by git at all: the gate refuses the
         // push as a gate failure, never surfacing git's failure
         // as an infrastructure error.
-        let _home_lock = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new("git-hooks-tilde-nouser-home");
         let (_home_var, _xdg_var) = guard_home(&home);
         let dir = TempDirGuard::new("git-hooks-tilde-nouser");

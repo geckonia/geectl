@@ -1839,6 +1839,37 @@ pass = fake-password-9ZQ4
     }
 
     #[test]
+    fn config_import_oscrc_payload_force_replace_colliding_with_another_alias_fails_before_writing()
+    {
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("force-collide");
+        let _config = guard_import_config(&dir);
+        std::fs::create_dir_all(dir.0.join("geectl")).unwrap();
+        std::fs::write(
+            dir.0.join("geectl").join("config.toml"),
+            "[instances]\na = \"https://api.one.example\"\nb = \"https://api.two.example\"\n",
+        )
+        .unwrap();
+        let oscrc = write_import_oscrc(
+            &dir,
+            "[https://api.three.example]\nuser = u3\naliases = c\n\n[https://api.two.example]\nuser = u2\naliases = a\n",
+        );
+        // The second import is a forced replace of `a` onto `b`'s
+        // URL: the plan must fail before the first import (`c`)
+        // writes anything.
+        let err = config_import_oscrc_payload(Some(&oscrc), None, None, true, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("\"b\""), "{}", err.context);
+        let config_text =
+            std::fs::read_to_string(dir.0.join("geectl").join("config.toml")).unwrap();
+        assert_eq!(
+            config_text,
+            "[instances]\na = \"https://api.one.example\"\nb = \"https://api.two.example\"\n",
+            "{config_text}"
+        );
+    }
+
+    #[test]
     fn config_import_oscrc_payload_duplicate_derived_alias_fails_before_writing() {
         let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = ImportTempDir::new("dup-alias");

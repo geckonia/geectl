@@ -70,6 +70,23 @@ pub fn resolve_obs_for_plan(
     Ok((base, credentials))
 }
 
+/// The absent-vs-misconfigured credential gate over an
+/// already-resolved endpoint: the same gate as
+/// [`resolve_obs_for_plan`], but the base and instances come from
+/// the caller instead of a fresh config read — a caller that
+/// already resolved its endpoints must not re-read the config
+/// for the gate, or the gate's base and the client's base become
+/// two sources of truth for one URL.
+pub fn gate_obs_credentials_for_endpoint(
+    discards: bool,
+    base: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+) -> Result<Credentials, GeectlError> {
+    let resolve = EnvObsAuth::credentials_for_call(base, instance, instances);
+    gate_obs_credentials(discards, instances, resolve)
+}
+
 /// Pure gate core, for tests: the absent-vs-misconfigured resolve
 /// over an already-computed strict resolution. The strict
 /// resolution is computed before the gate runs (see
@@ -186,6 +203,34 @@ mod tests {
             ErrorKind::ConfigError,
             "strict resolution failed".to_string(),
         ))
+    }
+
+    #[test]
+    fn gate_for_endpoint_resolves_from_the_given_base() {
+        // The endpoint gate takes the base and instances as given:
+        // a half-set pair for the flagged alias fails here, and
+        // nothing configured anywhere resolves none when the call
+        // discards its credentials.
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clear = clear_obs_env();
+        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
+        let resolved = gate_obs_credentials_for_endpoint(
+            true,
+            "https://api.example.org",
+            Some("example"),
+            &instances,
+        )
+        .unwrap();
+        assert!(matches!(resolved, Credentials::None));
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let err = gate_obs_credentials_for_endpoint(
+            true,
+            "https://api.example.org",
+            Some("example"),
+            &instances,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
 
     #[test]

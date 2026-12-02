@@ -114,15 +114,20 @@ fn obs_client<'a>(
     // of failing the call on a credential it would throw away.
     // Anything set anywhere means the alias's absence is a
     // misconfiguration, and the strict resolve fails closed
-    // naming the alias's variables. The gate itself lives in
-    // `cli_arms::resolve_obs_for_plan`; the endpoint's base is
-    // the same URL the gate resolves, so only the credentials
-    // are taken from it. A half-configured, conflicting, or
-    // malformed set still fails fast here, in dry-run too.
+    // naming the alias's variables. The gate runs on the
+    // endpoint's own base and instances (see
+    // `cli_arms::gate_obs_credentials_for_endpoint`), never on a
+    // second config read — the gate's base and the client's base
+    // are one URL. A half-configured, conflicting, or malformed
+    // set still fails fast here, in dry-run too.
     let discards = endpoints.instance.is_some()
         && (!needs_obs_credentials(leaf, live) || ((leaf == "push" || leaf == "update") && live));
-    let (_, resolved) =
-        crate::cli_arms::resolve_obs_for_plan(discards, endpoints.instance.as_deref())?;
+    let resolved = crate::cli_arms::gate_obs_credentials_for_endpoint(
+        discards,
+        &endpoints.obs_base,
+        endpoints.instance.as_deref(),
+        &endpoints.instances,
+    )?;
     let credentials = if needs_obs_credentials(leaf, live) {
         resolved
     } else {
