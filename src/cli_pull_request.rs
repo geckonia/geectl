@@ -250,10 +250,10 @@ pub struct SubmitArgs {
     /// The submission body. On Gitea the pull request body; on
     /// OBS the text after the headline in the request
     /// description, in place of `--description` together with
-    /// `--title`: `- ` lines of at most 100 characters, 1000
-    /// characters in all with the headline. Values starting with
-    /// `-` are taken literally: the body may open with a `- `
-    /// bullet.
+    /// `--title`: the headline at most 160 characters, `- ` lines
+    /// of at most 100 characters, 1000 characters in all. Values
+    /// starting with `-` are taken literally: the body may open
+    /// with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     body: Option<String>,
     /// Open the pull request as a draft. Gitea only.
