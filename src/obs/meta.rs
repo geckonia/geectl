@@ -8,6 +8,7 @@ use super::tag_attr;
 use super::tag_attr_names;
 use super::valid_obs_filename;
 use super::validate_repository_settings;
+use super::DevelGuardBypass;
 use super::DryRun;
 use super::NamedRole;
 use super::ObsClient;
@@ -794,7 +795,7 @@ impl<'a> ObsClient<'a> {
     /// devel package keeps this package's name, like
     /// `set_devel_project`.
     ///
-    /// `force` bypasses the opt-in devel-project write guard
+    /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses a meta write into the package's devel project.
     pub fn set_package_meta(
@@ -803,7 +804,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         meta: &PackageMeta,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -832,7 +833,7 @@ impl<'a> ObsClient<'a> {
             package,
             "set-package-meta",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         if !dry_run.allow(&format!("set package meta of {project}/{package}")) {
             return Ok(());
@@ -959,7 +960,7 @@ impl<'a> ObsClient<'a> {
     /// spec, so the meta shown on the server matches the package
     /// without hand-editing XML.
     ///
-    /// `force` bypasses the opt-in devel-project write guard
+    /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses a meta update into the package's devel project.
     pub fn update_package_meta_from_spec(
@@ -968,7 +969,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         spec: Option<&str>,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -995,7 +996,7 @@ impl<'a> ObsClient<'a> {
             package,
             "update-package-meta-from-spec",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         if !dry_run.allow(&format!(
             "update package meta of {project}/{package} from spec"
@@ -2539,7 +2540,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2584,7 +2585,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2619,7 +2620,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2656,7 +2657,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2691,7 +2692,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert!(http.put_calls().is_empty());
@@ -2717,7 +2718,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2746,7 +2747,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2766,7 +2767,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert!(http.put_calls().is_empty());
@@ -2786,7 +2787,7 @@ mod tests {
                 "foo",
                 &meta,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert!(http.put_calls().is_empty());
@@ -2866,7 +2867,7 @@ mod tests {
                 "foo",
                 None,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let puts = http.put_calls();
@@ -2905,7 +2906,7 @@ mod tests {
                 "foo",
                 Some("other.spec"),
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
@@ -2924,7 +2925,7 @@ mod tests {
                 "foo",
                 None,
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert!(http.put_calls().is_empty());
@@ -2943,7 +2944,7 @@ mod tests {
                 "foo",
                 None,
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -2959,7 +2960,7 @@ mod tests {
                 "foo",
                 None,
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -2972,7 +2973,13 @@ mod tests {
         let client = update_client(&http);
         let dry = DryRun::new(true);
         assert!(client
-            .update_package_meta_from_spec("home:scarabeus_iv", "foo", None, &dry, false)
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &dry,
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
@@ -2996,7 +3003,7 @@ mod tests {
                 "foo",
                 None,
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -3019,7 +3026,13 @@ mod tests {
         );
         let client = update_client(&http);
         let err = client
-            .update_package_meta_from_spec("devel:tools", "foo", None, &DryRun::new(false), false)
+            .update_package_meta_from_spec(
+                "devel:tools",
+                "foo",
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         // The guard's Factory lookup is the only request: the
@@ -3077,7 +3090,13 @@ mod tests {
             );
         let client = update_client(&http);
         assert!(client
-            .update_package_meta_from_spec("devel:tools", "foo", None, &DryRun::new(false), true)
+            .update_package_meta_from_spec(
+                "devel:tools",
+                "foo",
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Bypass
+            )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
     }

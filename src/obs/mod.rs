@@ -290,6 +290,7 @@ pub use self::types::CrossInstanceCopyResult;
 pub use self::types::CveId;
 pub use self::types::DeletePackageOptions;
 pub use self::types::DeleteProjectOptions;
+pub use self::types::DevelGuardBypass;
 pub use self::types::DirectoryListing;
 pub use self::types::DownloadMaster;
 pub use self::types::DryRun;

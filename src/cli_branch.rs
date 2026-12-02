@@ -37,8 +37,8 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{FirstBuild, ForkOptions, ForkResult};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
-    BranchOptions, BranchResult, CopyOptions, CopyProjectOptions, DryRun, LinkOptions,
-    LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
+    BranchOptions, BranchResult, CopyOptions, CopyProjectOptions, DevelGuardBypass, DryRun,
+    LinkOptions, LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -875,7 +875,7 @@ fn copy_package(
         noservice: args.noservice,
         dont_update_source: args.dont_update_source,
         with_vrev: args.with_vrev,
-        force: args.force,
+        force: DevelGuardBypass::from_flag(args.force),
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -1250,7 +1250,12 @@ fn detach_branch(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    let detached = client.detach_branch(&args.project, &args.package, &dry_run, args.force)?;
+    let detached = client.detach_branch(
+        &args.project,
+        &args.package,
+        &dry_run,
+        DevelGuardBypass::from_flag(args.force),
+    )?;
     // None is dry-run (the guard) or a live detach that dropped the
     // link instead of copying: the handler tells them apart by `live`.
     let payload = json!({

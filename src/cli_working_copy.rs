@@ -25,7 +25,7 @@ use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::{DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
+use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
 use crate::pull_request::PullRequestRef;
 use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
@@ -1113,7 +1113,7 @@ pub fn commit(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-    force: bool,
+    bypass: DevelGuardBypass,
 ) -> Result<(Value, String), GeectlError> {
     // Refused before anything is resolved: an empty message
     // aborts the git commit and sends an empty comment on the
@@ -1148,7 +1148,7 @@ pub fn commit(
         !no_meta_sync,
         auth.as_ref(),
         &dry_run,
-        force,
+        bypass,
     )?;
     Ok(commit_result(
         &wc,
@@ -2126,7 +2126,7 @@ mod tests {
             &Debug::disabled(),
             false,
             None,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -2139,7 +2139,7 @@ mod tests {
             &Debug::disabled(),
             false,
             None,
-            false,
+            DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);

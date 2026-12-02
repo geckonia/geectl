@@ -157,7 +157,7 @@ fn run(
             debug,
             cli.live,
             instance,
-            force,
+            geectl::obs::DevelGuardBypass::from_flag(force),
         )?,
         Some(Command::Pull) => geectl::cli_working_copy::pull(debug, cli.live, instance)?,
         Some(Command::Resolve) => geectl::cli_working_copy::resolve(debug, cli.live)?,

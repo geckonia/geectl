@@ -48,7 +48,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_gitea_repo, GiteaClient};
 use crate::http::{Timeout, UreqClient};
 use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
-use crate::obs::{DryRun, ObsClient};
+use crate::obs::{DevelGuardBypass, DryRun, ObsClient};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -163,7 +163,12 @@ pub fn run_meta(
                 };
                 let set = with_obs(debug, live, instance, |obs| {
                     let client = MetaClient::new(Some(obs), None);
-                    client.set_whole_meta(&target, whole, &dry_run, args.force)
+                    client.set_whole_meta(
+                        &target,
+                        whole,
+                        &dry_run,
+                        DevelGuardBypass::from_flag(args.force),
+                    )
                 })?;
                 (set, vec![format!("from-file: {}", path.display())])
             } else {
@@ -179,12 +184,22 @@ pub fn run_meta(
                     MetaTarget::ObsProject { .. } | MetaTarget::ObsPackage { .. } => {
                         with_obs(debug, live, instance, |obs| {
                             let client = MetaClient::new(Some(obs), None);
-                            client.set_meta(&target, &fields, &dry_run, args.force)
+                            client.set_meta(
+                                &target,
+                                &fields,
+                                &dry_run,
+                                DevelGuardBypass::from_flag(args.force),
+                            )
                         })?
                     }
                     MetaTarget::GiteaRepo { .. } => with_gitea(debug, live, instance, |gitea| {
                         let client = MetaClient::new(None, Some(gitea));
-                        client.set_meta(&target, &fields, &dry_run, args.force)
+                        client.set_meta(
+                            &target,
+                            &fields,
+                            &dry_run,
+                            DevelGuardBypass::from_flag(args.force),
+                        )
                     })?,
                 };
                 (set, field_list)

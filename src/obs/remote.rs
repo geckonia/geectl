@@ -30,6 +30,7 @@ use super::CreateTokenOptions;
 use super::CreatedToken;
 use super::DeletePackageOptions;
 use super::DeleteProjectOptions;
+use super::DevelGuardBypass;
 use super::DirectoryListing;
 use super::DownloadMaster;
 use super::DryRun;
@@ -3001,7 +3002,7 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         content: &str,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<Option<u64>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -3030,7 +3031,7 @@ impl<'a> ObsClient<'a> {
             package,
             "upload-file",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
@@ -3073,7 +3074,7 @@ impl<'a> ObsClient<'a> {
         filename: &str,
         content: &[u8],
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<Option<u64>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -3102,7 +3103,7 @@ impl<'a> ObsClient<'a> {
             package,
             "upload-file",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         // The dry-run guard: in dry-run the upload is recorded in the
         // plan and nothing is uploaded — not even the credentials
@@ -5543,7 +5544,7 @@ impl<'a> ObsClient<'a> {
     /// unlike `delete-package` — the asymmetry is intentional.
     /// The delete is not idempotent: deleting a file that is
     /// already gone is refused by the server ([`ErrorKind::NotFound`]).
-    /// `force` bypasses the opt-in devel-project write guard
+    /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses a delete from the package's devel project.
     pub fn delete_file(
@@ -5552,7 +5553,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         filename: &str,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -5578,7 +5579,7 @@ impl<'a> ObsClient<'a> {
             package,
             "delete-file",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         // The dry-run guard: in dry-run the delete is recorded in the
         // plan and nothing is deleted — not even the credentials
@@ -5755,7 +5756,7 @@ impl<'a> ObsClient<'a> {
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success.
     ///
-    /// `force` bypasses the opt-in devel-project write guard
+    /// `bypass` bypasses the opt-in devel-project write guard
     /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
     /// guard refuses restoring a package into the package's devel
     /// project.
@@ -5764,7 +5765,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         dry_run: &DryRun,
-        force: bool,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -5783,7 +5784,7 @@ impl<'a> ObsClient<'a> {
             package,
             "undelete-package",
             devel_write_guard_enabled()?,
-            force,
+            bypass,
         )?;
         // The dry-run guard: in dry-run the restore is recorded in
         // the plan and nothing is restored — not even the credentials
@@ -8489,7 +8490,7 @@ mod tests {
                 "pkg",
                 "foo.spec",
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         let deletes = http.delete_calls();
@@ -8514,7 +8515,7 @@ mod tests {
                 "pkg",
                 "foo.spec",
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -8526,7 +8527,13 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(client
-            .delete_file("test:factory", "pkg", "foo.spec", &dry_run, false)
+            .delete_file(
+                "test:factory",
+                "pkg",
+                "foo.spec",
+                &dry_run,
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(
             dry_run.plan(),
@@ -8548,7 +8555,7 @@ mod tests {
                 "pkg",
                 "foo.spec",
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -8565,7 +8572,7 @@ mod tests {
                 "pkg",
                 "foo.spec",
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(client
@@ -8574,17 +8581,35 @@ mod tests {
                 "pkg",
                 "../foo.spec",
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(client
-            .delete_file("test:factory", "pkg", "", &DryRun::new(false), false)
+            .delete_file(
+                "test:factory",
+                "pkg",
+                "",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(client
-            .delete_file("test:factory", "pkg", ".", &DryRun::new(false), false)
+            .delete_file(
+                "test:factory",
+                "pkg",
+                ".",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(client
-            .delete_file("test:factory", "pkg", "..", &DryRun::new(false), false)
+            .delete_file(
+                "test:factory",
+                "pkg",
+                "..",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.delete_calls().is_empty());
     }
@@ -8602,7 +8627,13 @@ mod tests {
             );
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             assert!(client
-                .delete_file("test:factory", "pkg", filename, &DryRun::new(false), false)
+                .delete_file(
+                    "test:factory",
+                    "pkg",
+                    filename,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce
+                )
                 .is_ok());
         }
     }
@@ -8620,7 +8651,7 @@ mod tests {
                 "pkg",
                 "missing.spec",
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -8634,7 +8665,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .undelete_package("test:factory", "test-pkgA", &DryRun::new(false), false)
+            .undelete_package(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
@@ -8650,7 +8686,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .undelete_package("test:factory", "test-pkgA", &DryRun::new(false), false)
+            .undelete_package(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -8661,7 +8702,12 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(client
-            .undelete_package("test:factory", "test-pkgA", &dry_run, false)
+            .undelete_package(
+                "test:factory",
+                "test-pkgA",
+                &dry_run,
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(
             dry_run.plan(),
@@ -8678,7 +8724,12 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .undelete_package("test:factory", "test-pkgA", &DryRun::new(false), false)
+            .undelete_package(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -8688,7 +8739,12 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .undelete_package("test:factory", "test-pkgA/pkg", &DryRun::new(false), false)
+            .undelete_package(
+                "test:factory",
+                "test-pkgA/pkg",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -11244,7 +11300,7 @@ mod tests {
                     "foo.spec",
                     "Name: foo\n",
                     &DryRun::new(false),
-                    false
+                    DevelGuardBypass::Enforce
                 )
                 .unwrap(),
             Some(1)
@@ -11840,7 +11896,7 @@ mod tests {
                 "foo.spec",
                 "Name: foo\n",
                 &DryRun::new(false),
-                false
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(http.put_calls().is_empty());
@@ -11855,17 +11911,38 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let live = DryRun::new(false);
         assert!(client
-            .upload_file("home/alice", "foo", "foo.spec", "x", &live, false)
+            .upload_file(
+                "home/alice",
+                "foo",
+                "foo.spec",
+                "x",
+                &live,
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(client
-            .upload_file("home:alice", "foo/bar", "foo.spec", "x", &live, false)
+            .upload_file(
+                "home:alice",
+                "foo/bar",
+                "foo.spec",
+                "x",
+                &live,
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         // The server's filename rule (^[^./][^/]+$): a slash anywhere,
         // a leading dot, and a one-character name are all invalid.
         for bad in ["foo/bar.spec", ".hidden", "x", "", "_meta", "_attribute"] {
             assert!(
                 client
-                    .upload_file("home:alice", "foo", bad, "x", &live, false)
+                    .upload_file(
+                        "home:alice",
+                        "foo",
+                        bad,
+                        "x",
+                        &live,
+                        DevelGuardBypass::Enforce
+                    )
                     .is_err(),
                 "filename {bad:?} must be rejected"
             );
@@ -11890,7 +11967,7 @@ mod tests {
                 "foo.spec",
                 "Name: foo\n",
                 &DryRun::new(false),
-                false,
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -11905,7 +11982,14 @@ mod tests {
         let dry = DryRun::default();
         assert_eq!(
             client
-                .upload_file("home:alice", "foo", "foo.spec", "Name: foo\n", &dry, false)
+                .upload_file(
+                    "home:alice",
+                    "foo",
+                    "foo.spec",
+                    "Name: foo\n",
+                    &dry,
+                    DevelGuardBypass::Enforce
+                )
                 .unwrap(),
             None
         );
@@ -11927,19 +12011,47 @@ mod tests {
         let dry = DryRun::default();
         for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance:1234"] {
             let err = client
-                .upload_file(project, "foo", "foo.spec", "x", &live, false)
+                .upload_file(
+                    project,
+                    "foo",
+                    "foo.spec",
+                    "x",
+                    &live,
+                    DevelGuardBypass::Enforce,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
             let err = client
-                .upload_file_bytes(project, "foo", "foo.spec", b"x", &live, false)
+                .upload_file_bytes(
+                    project,
+                    "foo",
+                    "foo.spec",
+                    b"x",
+                    &live,
+                    DevelGuardBypass::Enforce,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
             let err = client
-                .upload_file(project, "foo", "foo.spec", "x", &dry, false)
+                .upload_file(
+                    project,
+                    "foo",
+                    "foo.spec",
+                    "x",
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
             let err = client
-                .upload_file_bytes(project, "foo", "foo.spec", b"x", &dry, false)
+                .upload_file_bytes(
+                    project,
+                    "foo",
+                    "foo.spec",
+                    b"x",
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         }

@@ -38,7 +38,8 @@ use geectl::auth::Credentials;
 use geectl::error::ErrorKind;
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
-    results_across_instances, CopyOptions, DryRun, LinkOptions, ObsClient, ResultsQuery, SourceFile,
+    results_across_instances, CopyOptions, DevelGuardBypass, DryRun, LinkOptions, ObsClient,
+    ResultsQuery, SourceFile,
 };
 
 /// Whether `url` points at a loopback host.
@@ -392,13 +393,27 @@ fn live_cross_instance_copy() {
         .expect("create the source package on instance A");
     let spec = "#\n# spec file for the geectl cross-instance copy proof\n#\n\nName:           foo\nVersion:        1\nRelease:        0\nSummary:        Cross-instance copy proof package\nLicense:        MIT\nBuildArch:      noarch\n\n%description\nA package that exists only to prove the cross-instance copy.\n\n%files\n";
     source
-        .upload_file(&src_project, "foo", "hello.spec", spec, &live, false)
+        .upload_file(
+            &src_project,
+            "foo",
+            "hello.spec",
+            spec,
+            &live,
+            DevelGuardBypass::Enforce,
+        )
         .expect("upload the text file to instance A");
     // NUL plus non-UTF-8 bytes: the copy must move them verbatim,
     // never through a text round-trip.
     let binary: &[u8] = b"PK\x03\x04\x00\xed\xab\xee\xdb\x00PKhello";
     source
-        .upload_file_bytes(&src_project, "foo", "data.bin", binary, &live, false)
+        .upload_file_bytes(
+            &src_project,
+            "foo",
+            "data.bin",
+            binary,
+            &live,
+            DevelGuardBypass::Enforce,
+        )
         .expect("upload the binary file to instance A");
     // A link package on A, so the second copy proves the link is
     // expanded rather than copied as a link.
@@ -428,7 +443,7 @@ fn live_cross_instance_copy() {
         noservice: false,
         dont_update_source: false,
         with_vrev: false,
-        force: false,
+        force: DevelGuardBypass::Enforce,
     };
     let result = source
         .copy_package_to_instance(
