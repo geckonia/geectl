@@ -5167,7 +5167,6 @@ pub fn commit(
         &wc.project,
         &wc.package,
         "commit",
-        crate::obs::maintenance::devel_write_guard_enabled()?,
         bypass,
     )?;
     if !dry_run.allow(&format!(

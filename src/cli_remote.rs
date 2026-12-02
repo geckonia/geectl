@@ -90,7 +90,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_scmsync_url, GiteaClient, ScmsyncUrl};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::parse_obsinfo_project_scmsync;
-use crate::obs::maintenance::{devel_write_guard_enabled, refuse_devel_project_target};
+use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
     AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
@@ -4706,14 +4706,7 @@ fn apply_package_person_changes(
     // refuses a write the live path would refuse; it runs only
     // when there is a person change to apply.
     if flags.has_person_changes() {
-        refuse_devel_project_target(
-            client,
-            project,
-            package,
-            "set-package-meta",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(client, project, package, "set-package-meta", bypass)?;
     }
     if dry_run.enabled() {
         for login in &flags.remove_person {

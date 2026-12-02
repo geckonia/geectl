@@ -12,7 +12,7 @@ use super::FACTORY_PROJECT;
 use crate::auth::snapshot_env;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{is_home_project, is_maintained_product, valid_obs_name};
+use crate::obs_name::{is_maintained_product, is_plausible_devel_target, valid_obs_name};
 use crate::url::build_url;
 
 /// Refuse a write into a maintained product: the target project
@@ -86,12 +86,12 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 
 /// Refuse a write into a devel project while the opt-in guard is
 /// on: the target project is the devel project of the package
-/// being written (`devel_project` in Factory names it), and it is
-/// not a home project — the rule is to branch the package into
-/// the home project first and iterate there. A package with no
-/// devel mapping in Factory has nothing to protect, so it is
-/// allowed; a failed lookup is an error, never a silent allow.
-/// `bypass` is the `--force` bypass
+/// being written (`devel_project` in Factory names it), and the
+/// target is a plausible devel target — the rule is to branch the
+/// package into the home project first and iterate there. A
+/// package with no devel mapping in Factory has nothing to
+/// protect, so it is allowed; a failed lookup is an error, never
+/// a silent allow. `bypass` is the `--force` bypass
 /// ([`DevelGuardBypass::Bypass`]). The refusal runs before the
 /// dry-run plan, like the maintained-product refusal, so the plan
 /// refuses a write the live path would refuse. `operation` names
@@ -99,15 +99,26 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// `delete-file`, `set-package-meta`,
 /// `update-package-meta-from-spec`, `undelete-package`,
 /// `detach-branch`).
+///
+/// The cheap checks run first: a bypassed write, and a target
+/// that cannot be a devel project, never read the environment
+/// ([`snapshot_env`]) or the Factory record — the per-call
+/// environment snapshot and the devel lookup run only where the
+/// target can be a devel project.
 pub(crate) fn refuse_devel_project_target(
     client: &ObsClient,
     project: &str,
     package: &str,
     operation: &str,
-    enabled: bool,
     bypass: DevelGuardBypass,
 ) -> Result<(), GeectlError> {
-    if !enabled || bypass.bypasses() || is_home_project(project) {
+    // A bypassed write, and a target that cannot be a devel
+    // project, never reach the environment or the network: the
+    // guard opt-in is resolved only for a plausible devel target.
+    if bypass.bypasses() || !is_plausible_devel_target(project) {
+        return Ok(());
+    }
+    if !devel_write_guard_enabled()? {
         return Ok(());
     }
     match client.devel_project(FACTORY_PROJECT, package)? {
@@ -374,7 +385,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
 
     fn dry_run_report() -> &'static str {
         "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><devel project=\"devel:languages:python\" package=\"foo\" /><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\" /></package><package project=\"openSUSE:Leap:15.5:Update\" package=\"foo\"><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.5:Update\" /></package></collection>"
@@ -764,6 +775,24 @@ mod tests {
 
     #[test]
     fn devel_project_target_refusal_names_each_guarded_operation() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_refusal_names_each_guarded_operation_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_refusal_names_each_guarded_operation`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_refusal_names_each_guarded_operation_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         // The refusal names the leaf it refused, so the caller
         // knows which operation to retry with `--force`.
         for operation in [
@@ -786,7 +815,6 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 operation,
-                true,
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
@@ -797,6 +825,24 @@ mod tests {
 
     #[test]
     fn devel_project_target_guard_off_by_default() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_guard_off_by_default_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "0"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_guard_off_by_default`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_guard_off_by_default_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         // Guard off: a devel-project target writes, with no HTTP
         // at all — the lookup never runs.
         let http = FakeHttp::new();
@@ -806,8 +852,7 @@ mod tests {
             "devel:languages:python",
             "foo",
             "commit",
-            false,
-            DevelGuardBypass::Enforce
+            DevelGuardBypass::Enforce,
         )
         .is_ok());
         assert!(http.get_calls().is_empty());
@@ -815,6 +860,24 @@ mod tests {
 
     #[test]
     fn devel_project_target_refused_when_guard_on() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_refused_when_guard_on_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_refused_when_guard_on`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_refused_when_guard_on_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
@@ -825,7 +888,6 @@ mod tests {
             "devel:languages:python",
             "foo",
             "commit",
-            true,
             DevelGuardBypass::Enforce,
         )
         .unwrap_err();
@@ -837,6 +899,24 @@ mod tests {
 
     #[test]
     fn devel_project_target_force_bypasses() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_force_bypasses_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_force_bypasses`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_force_bypasses_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         assert!(refuse_devel_project_target(
@@ -844,8 +924,7 @@ mod tests {
             "devel:languages:python",
             "foo",
             "upload-file",
-            true,
-            DevelGuardBypass::Bypass
+            DevelGuardBypass::Bypass,
         )
         .is_ok());
         assert!(http.get_calls().is_empty());
@@ -853,6 +932,24 @@ mod tests {
 
     #[test]
     fn devel_project_target_home_target_allowed() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_home_target_allowed_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_home_target_allowed`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_home_target_allowed_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         // A home project is never a guard target, even when it is
         // recorded as the package's devel project — the lookup
         // never runs.
@@ -863,8 +960,7 @@ mod tests {
             "home:alice",
             "foo",
             "commit",
-            true,
-            DevelGuardBypass::Enforce
+            DevelGuardBypass::Enforce,
         )
         .is_ok());
         assert!(http.get_calls().is_empty());
@@ -872,6 +968,24 @@ mod tests {
 
     #[test]
     fn devel_project_target_other_project_allowed() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_other_project_allowed_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_other_project_allowed`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_other_project_allowed_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
@@ -882,14 +996,31 @@ mod tests {
             "devel:tools",
             "foo",
             "commit",
-            true,
-            DevelGuardBypass::Enforce
+            DevelGuardBypass::Enforce,
         )
         .is_ok());
     }
 
     #[test]
     fn devel_project_target_no_devel_mapping_allowed() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_no_devel_mapping_allowed_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_no_devel_mapping_allowed`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_no_devel_mapping_allowed_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         // A package with no devel mapping in Factory (or not in
         // Factory at all) has nothing to protect.
         let http = FakeHttp::new().with_get(
@@ -902,14 +1033,31 @@ mod tests {
             "devel:languages:python",
             "foo",
             "commit",
-            true,
-            DevelGuardBypass::Enforce
+            DevelGuardBypass::Enforce,
         )
         .is_ok());
     }
 
     #[test]
     fn devel_project_target_lookup_failure_is_error() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_lookup_failure_is_error_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_lookup_failure_is_error`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_lookup_failure_is_error_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         // Any failed lookup other than a 404 stays an error, never
         // a silent allow.
         let http = FakeHttp::new().with_get_error(
@@ -922,10 +1070,60 @@ mod tests {
             "devel:languages:python",
             "foo",
             "commit",
-            true,
             DevelGuardBypass::Enforce,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn devel_project_target_implausible_target_skips_the_guard() {
+        run_test_in_subprocess(
+            "obs::maintenance::tests::devel_project_target_implausible_target_skips_the_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `devel_project_target_implausible_target_skips_the_guard`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn devel_project_target_implausible_target_skips_the_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // A target that cannot be a devel project never reaches
+        // the guard: no Factory lookup runs even with the guard on,
+        // so the fake answers nothing and any lookup would fail the
+        // test as a transport error.
+        for project in [
+            "home:alice",
+            "branches:openSUSE:Factory",
+            "openSUSE:Factory:Staging",
+            "openSUSE:Factory:Staging:A",
+            "openSUSE:Leap:15.6",
+            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Backports:SLE-15-SP6",
+            "openSUSE:Maintenance:1234",
+        ] {
+            let http = FakeHttp::new();
+            let client = ObsClient::new(&http);
+            assert!(
+                refuse_devel_project_target(
+                    &client,
+                    project,
+                    "foo",
+                    "commit",
+                    DevelGuardBypass::Enforce,
+                )
+                .is_ok(),
+                "implausible target {project} must skip the guard"
+            );
+            assert!(http.get_calls().is_empty());
+        }
     }
 }

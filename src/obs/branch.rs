@@ -1,8 +1,6 @@
 use super::common::map_maintenance_permission_denied;
 use super::element_text;
-use super::maintenance::{
-    devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
-};
+use super::maintenance::{refuse_devel_project_target, refuse_maintained_product_target};
 use super::parse_directory;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
@@ -791,7 +789,6 @@ impl<'a> ObsClient<'a> {
             target_project,
             target_package,
             "copy-package",
-            devel_write_guard_enabled()?,
             options.force,
         )?;
         // A self-copy with nothing to copy from: the server dies
@@ -959,7 +956,6 @@ impl<'a> ObsClient<'a> {
             target_project,
             target_package,
             "copy-package",
-            devel_write_guard_enabled()?,
             options.force,
         )?;
         // The server-side copy options have no meaning for a
@@ -2333,14 +2329,7 @@ impl<'a> ObsClient<'a> {
         // project. It runs before the dry-run plan, and the copy
         // below guards again with the same force, like the
         // maintained-product refusal it mirrors.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "detach-branch",
-            devel_write_guard_enabled()?,
-            bypass,
-        )?;
+        refuse_devel_project_target(self, project, package, "detach-branch", bypass)?;
         // The dry-run guard: in dry-run the detach is recorded in
         // the plan and nothing is detached — not even the credentials
         // check runs.
