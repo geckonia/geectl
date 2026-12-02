@@ -32,6 +32,11 @@ pub struct SpecInfo {
     pub provides: Vec<String>,
     /// `BuildRequires:` values, in order.
     pub build_requires: Vec<String>,
+    /// The `Name:` values of the other spec files merged into
+    /// this one (see [`SpecInfo::merge`]): each merged spec
+    /// builds its own main package, so its name is a package
+    /// this submission provides.
+    pub other_names: Vec<String>,
 }
 
 fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
@@ -134,6 +139,59 @@ pub fn parse_spec(text: &str) -> SpecInfo {
         }
     }
     info
+}
+
+impl SpecInfo {
+    /// Merge another spec's facts into this one: the union of
+    /// every spec file one package ships, for the check that
+    /// reads a package's hard deps. Tags are first-wins (the
+    /// first spec's `Name:` / `Version:` / `License:` stand);
+    /// the lists concatenate, `Requires:` with its
+    /// `requires_conditional` flags, subpackages deduplicated;
+    /// the other spec's own `Name:` joins `other_names`, since
+    /// it builds its own main package. Name-macros in the
+    /// merged values are NOT re-expanded here: a caller merging
+    /// specs with different names pins each spec's `%{name}` /
+    /// `%name` with its own name first.
+    pub fn merge(&mut self, other: SpecInfo) {
+        if self.name.is_none() {
+            self.name = other.name.clone();
+        }
+        if self.version.is_none() {
+            self.version = other.version.clone();
+        }
+        if self.license.is_none() {
+            self.license = other.license.clone();
+        }
+        self.has_changelog |= other.has_changelog;
+        self.has_check |= other.has_check;
+        for sub in other.subpackages {
+            if !self.subpackages.contains(&sub) {
+                self.subpackages.push(sub);
+            }
+        }
+        self.sources.extend(other.sources);
+        self.patches.extend(other.patches);
+        self.requires.extend(other.requires);
+        self.requires_conditional.extend(other.requires_conditional);
+        self.provides.extend(other.provides);
+        self.build_requires.extend(other.build_requires);
+        let mut extra: Vec<String> = Vec::new();
+        if let Some(name) = other.name {
+            if self.name.as_deref() != Some(name.as_str()) && !self.other_names.contains(&name) {
+                extra.push(name);
+            }
+        }
+        for name in other.other_names {
+            if self.name.as_deref() != Some(name.as_str())
+                && !self.other_names.contains(&name)
+                && !extra.contains(&name)
+            {
+                extra.push(name);
+            }
+        }
+        self.other_names.extend(extra);
+    }
 }
 
 /// A `%if` / `%ifarch` / `%ifnarch` line: it opens a conditional
@@ -482,6 +540,35 @@ mod tests {
         assert_eq!(info.sources, ["new.tar.gz", "old.tar.gz"]);
         assert_eq!(info.patches, ["x86.patch"]);
         assert_eq!(info.requires, ["ppc-only"]);
+    }
+
+    #[test]
+    fn spec_info_merge_unions_specs() {
+        // Two specs of one package: the first spec's tags stand,
+        // the lists concatenate, and the second spec's own name
+        // joins other_names — it builds its own main package.
+        let mut base = parse_spec(
+            "Name: foo\nVersion: 2.0\nRequires: bar\n%package -n foo-lang\nSummary: lang\n",
+        );
+        let other = parse_spec(
+            "Name: foo-doc\nVersion: 2.0\nRequires: baz\nRequires: bar\n%package -n foo-doc-data\nSummary: data\n",
+        );
+        base.merge(other);
+        assert_eq!(base.name.as_deref(), Some("foo"));
+        assert_eq!(base.version.as_deref(), Some("2.0"));
+        assert_eq!(base.requires, ["bar", "baz", "bar"]);
+        assert_eq!(base.requires_conditional, [false, false, false]);
+        assert_eq!(base.subpackages, ["foo-lang", "foo-doc-data"]);
+        assert_eq!(base.other_names, ["foo-doc"]);
+        // Merging a spec with the same name adds no other name,
+        // and the first spec's version stands.
+        let mut same = parse_spec("Name: foo\nVersion: 2.0\nRequires: qux\n");
+        let other_same = parse_spec("Name: foo\nVersion: 3.0\nRequires: quux\n");
+        same.merge(other_same);
+        assert_eq!(same.name.as_deref(), Some("foo"));
+        assert_eq!(same.version.as_deref(), Some("2.0"));
+        assert_eq!(same.requires, ["qux", "quux"]);
+        assert!(same.other_names.is_empty());
     }
 
     #[test]

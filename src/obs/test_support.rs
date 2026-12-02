@@ -1394,7 +1394,11 @@ pub(crate) fn with_factory_meta_recording_target(
 /// package's devel: every filing to a plausible devel target
 /// verifies the Factory record first, and a record naming the
 /// target lets the filing proceed. Tests that need another
-/// Factory record register their own read instead.
+/// Factory record register their own read instead. Both packages'
+/// directory listings are registered too, each naming only its
+/// own spec: the new-dependency check unions the listed specs,
+/// and a listing failure other than a 404 fails the filing, so
+/// a filing that reaches the check needs both listings to answer.
 pub(crate) fn with_filing_spec_versions(
     http: FakeHttp,
     source_project: &str,
@@ -1411,10 +1415,22 @@ pub(crate) fn with_filing_spec_versions(
         &format!("Name: {source_package}\nVersion: {source_version}\nRelease: 1\n"),
     )
     .with_get(
+        &format!("https://api.opensuse.org/source/{source_project}/{source_package}"),
+        &format!(
+            "<directory name=\"{source_project}/{source_package}\"><entry name=\"{source_package}.spec\"/></directory>"
+        ),
+    )
+    .with_get(
         &format!(
             "https://api.opensuse.org/source/{target_project}/{target_package}/{target_package}.spec"
         ),
         &format!("Name: {target_package}\nVersion: {target_version}\nRelease: 1\n"),
+    )
+    .with_get(
+        &format!("https://api.opensuse.org/source/{target_project}/{target_package}"),
+        &format!(
+            "<directory name=\"{target_project}/{target_package}\"><entry name=\"{target_package}.spec\"/></directory>"
+        ),
     )
 }
 

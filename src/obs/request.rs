@@ -5936,8 +5936,16 @@ mod tests {
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -5982,8 +5990,16 @@ mod tests {
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -6047,8 +6063,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -6096,8 +6120,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -6234,8 +6266,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -6592,8 +6632,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
@@ -6800,8 +6848,16 @@ mod tests {
             // plan prints: both specs read (no Requires on either
             // side, so nothing is new) and the check passes.
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
