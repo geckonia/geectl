@@ -6786,11 +6786,7 @@ mod tests {
         let client = ObsClient::new(&http);
         assert_eq!(
             client
-                .default_submit_target(
-                    "home:alice:branches:devel:languages:python",
-                    "foo",
-                    "foo",
-                )
+                .default_submit_target("home:alice:branches:devel:languages:python", "foo", "foo",)
                 .unwrap(),
             Some((
                 "devel:languages:python".to_string(),
