@@ -1,6 +1,8 @@
 use super::common::map_maintenance_permission_denied;
 use super::element_text;
-use super::maintenance::refuse_maintained_product_target;
+use super::maintenance::{
+    devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
+};
 use super::parse_directory;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
@@ -778,6 +780,19 @@ impl<'a> ObsClient<'a> {
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request.
         refuse_maintained_product_target(target_project, "copy-package")?;
+        // The opt-in devel-project guard, like the refusal above:
+        // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
+        // `--force` bypasses it. It runs before the dry-run plan
+        // in `copy_to`, so the plan refuses a copy the live path
+        // would refuse.
+        refuse_devel_project_target(
+            self,
+            target_project,
+            target_package,
+            "copy-package",
+            devel_write_guard_enabled()?,
+            options.force,
+        )?;
         // A self-copy with nothing to copy from: the server dies
         // with "need a revision to copy", so refuse it here with the
         // reason instead of failing on the server.
@@ -929,6 +944,23 @@ impl<'a> ObsClient<'a> {
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request.
         refuse_maintained_product_target(target_project, "copy-package")?;
+        // The opt-in devel-project guard, like the refusal above:
+        // it runs before the target package is created, so a
+        // refused copy leaves nothing behind. The mapping is
+        // resolved on the target client: the write lands on the
+        // target instance, so the target's devel mapping decides
+        // — the source instance's mapping may name a different
+        // devel project. The per-file uploads below are guarded
+        // again with the same force, so a bypassed copy does not
+        // trip its own uploads.
+        refuse_devel_project_target(
+            target,
+            target_project,
+            target_package,
+            "copy-package",
+            devel_write_guard_enabled()?,
+            options.force,
+        )?;
         // The server-side copy options have no meaning for a
         // client-side copy: refuse them with the reason instead of
         // silently dropping a flag the caller explicitly set.
@@ -1084,6 +1116,7 @@ impl<'a> ObsClient<'a> {
                 &entry.name,
                 &bytes,
                 dry_run,
+                options.force,
             )?;
             if let Some(revision) = revision {
                 last_revision = Some(revision);
@@ -2278,6 +2311,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<Option<u64>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -2292,6 +2326,20 @@ impl<'a> ObsClient<'a> {
         // copy-failure triage must never run for it — one of its
         // arms deletes a file.
         refuse_maintained_product_target(project, "detach-branch")?;
+        // The opt-in devel-project guard, like the refusal above:
+        // the detach copies the package inside its own project,
+        // so a devel-project branch detaches into its devel
+        // project. It runs before the dry-run plan, and the copy
+        // below guards again with the same force, like the
+        // maintained-product refusal it mirrors.
+        refuse_devel_project_target(
+            self,
+            project,
+            package,
+            "detach-branch",
+            devel_write_guard_enabled()?,
+            force,
+        )?;
         // The dry-run guard: in dry-run the detach is recorded in
         // the plan and nothing is detached — not even the credentials
         // check runs.
@@ -2308,6 +2356,7 @@ impl<'a> ObsClient<'a> {
         }
         let options = CopyOptions {
             expand: true,
+            force,
             ..CopyOptions::default()
         };
         match self.copy_package(project, package, project, package, &options, dry_run) {
@@ -2374,7 +2423,7 @@ impl<'a> ObsClient<'a> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
     use crate::xml::XmlDoc;
 
     #[test]
@@ -3472,6 +3521,7 @@ mod tests {
             noservice: true,
             dont_update_source: true,
             with_vrev: true,
+            force: false,
         };
         let result = client
             .copy_package(
@@ -4221,6 +4271,114 @@ mod tests {
                     .to_string(),
                 false
             )]
+        );
+    }
+
+    /// Helper run only as a subprocess by `copy_package_to_instance_guard_reads_the_devel_mapping_from_the_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn copy_package_to_instance_guard_reads_the_devel_mapping_from_the_target_subprocess_helper() {
+        // The target's Factory mapping names the target project
+        // as the package's devel; the source's names another
+        // project. The copy is refused: the target's mapping
+        // decides, not the source's.
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = cross_instance_source_http()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+            )
+            .with_get(
+                "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:target\" package=\"test-pkgA\"/></package>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let err = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("copy-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so no file is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+        assert!(http.put_bytes_calls().is_empty());
+    }
+    #[test]
+    fn copy_package_to_instance_guard_reads_the_devel_mapping_from_the_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::copy_package_to_instance_guard_reads_the_devel_mapping_from_the_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `copy_package_to_instance_guard_ignores_the_source_devel_mapping`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn copy_package_to_instance_guard_ignores_the_source_devel_mapping_subprocess_helper() {
+        // The source's Factory mapping names the target project
+        // as the package's devel; the target's names another
+        // project. The copy proceeds: the source's mapping is
+        // never consulted.
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = cross_instance_target_missing(cross_instance_source_http())
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:target\" package=\"test-pkgA\"/></package>",
+            )
+            .with_get(
+                "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+            );
+        let (source, target) = cross_instance_clients(&http);
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &CopyOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result.copied_files, 2);
+    }
+    #[test]
+    fn copy_package_to_instance_guard_ignores_the_source_devel_mapping() {
+        run_test_in_subprocess(
+            "obs::branch::tests::copy_package_to_instance_guard_ignores_the_source_devel_mapping_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
         );
     }
 
@@ -6270,7 +6428,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
-                .detach_branch("osctest", "simple", &DryRun::new(false))
+                .detach_branch("osctest", "simple", &DryRun::new(false), false)
                 .unwrap(),
             Some(2)
         );
@@ -6298,7 +6456,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false))
+            .detach_branch("osctest", "simple", &DryRun::new(false), false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
@@ -6318,7 +6476,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false))
+            .detach_branch("osctest", "simple", &DryRun::new(false), false)
             .unwrap_err();
         // The link expands, so the copy failed for another reason:
         // the original copy error propagates.
@@ -6345,7 +6503,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false))
+            .detach_branch("osctest", "simple", &DryRun::new(false), false)
             .unwrap_err();
         // The target still exists, so the broken link is not the
         // target-gone case: the original copy error propagates.
@@ -6378,7 +6536,7 @@ mod tests {
         // reports no revision for the dropped link.
         assert_eq!(
             client
-                .detach_branch("osctest", "simple", &DryRun::new(false))
+                .detach_branch("osctest", "simple", &DryRun::new(false), false)
                 .unwrap(),
             None
         );
@@ -6404,7 +6562,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("osctest", "simple", &DryRun::new(false))
+            .detach_branch("osctest", "simple", &DryRun::new(false), false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(http.delete_calls().is_empty());
@@ -6416,7 +6574,9 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert_eq!(
-            client.detach_branch("osctest", "simple", &dry_run).unwrap(),
+            client
+                .detach_branch("osctest", "simple", &dry_run, false)
+                .unwrap(),
             None
         );
         assert_eq!(
@@ -6437,12 +6597,17 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .detach_branch("openSUSE:Leap:15.6:Update", "foo", &DryRun::new(false))
+            .detach_branch(
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                &DryRun::new(false),
+                false,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         let dry = DryRun::new(true);
         let err = client
-            .detach_branch("openSUSE:Leap:15.6:Update", "foo", &dry)
+            .detach_branch("openSUSE:Leap:15.6:Update", "foo", &dry, false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         assert!(http.post_calls().is_empty());
@@ -6459,7 +6624,7 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .detach_branch("osctest", "simple", &DryRun::new(false))
+            .detach_branch("osctest", "simple", &DryRun::new(false), false)
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -6469,7 +6634,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .detach_branch("osctest", "simple/pkg", &DryRun::new(false))
+            .detach_branch("osctest", "simple/pkg", &DryRun::new(false), false)
             .is_err());
         assert!(http.post_calls().is_empty());
     }

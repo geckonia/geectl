@@ -1227,6 +1227,12 @@ pub struct CopyOptions {
     /// Carry the source revision's vrev over to the copy. The
     /// server's `withvrev`.
     pub with_vrev: bool,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): copy into the package's
+    /// devel project directly. Without it, an opted-in guard
+    /// refuses the copy. Not a server option: the guard reads it
+    /// client-side, so it never reaches the copy query.
+    pub force: bool,
 }
 
 /// Options for [`ObsClient::copy_project`]. All fields are optional:

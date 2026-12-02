@@ -5140,6 +5140,7 @@ pub fn commit(
     sync_meta: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
+    force: bool,
 ) -> Result<Option<CommitReport>, GeectlError> {
     // An empty message aborts `git commit` on the git path and
     // sends an empty comment on the OBS path: refuse it up front,
@@ -5155,19 +5156,34 @@ pub fn commit(
     // incident request. The refusal runs before the dry-run plan,
     // so the plan refuses a commit the live path would refuse.
     crate::obs::maintenance::refuse_maintained_product_target(&wc.project, "commit")?;
+    // The opt-in devel-project guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
+    // a direct write into the package's own devel project is refused
+    // unless `--force` bypasses it. Off by default, so the hotfix
+    // loop (committing straight to devel) is unaffected. The
+    // refusal runs before the dry-run plan, like the
+    // maintained-product refusal above.
+    crate::obs::maintenance::refuse_devel_project_target(
+        client,
+        &wc.project,
+        &wc.package,
+        "commit",
+        crate::obs::maintenance::devel_write_guard_enabled()?,
+        force,
+    )?;
     if !dry_run.allow(&format!(
         "commit working copy {}/{}: {message}",
         wc.project, wc.package
     )) {
-        record_commit_plan(wc, client, sync_meta, dry_run)?;
+        record_commit_plan(wc, client, sync_meta, dry_run, force)?;
         return Ok(None);
     }
     match wc.backend {
-        Backend::Obs => {
-            commit_obs(wc, client, config, message, skips, sync_meta, dry_run).map(Some)
-        }
+        Backend::Obs => commit_obs(
+            wc, client, config, message, skips, sync_meta, dry_run, force,
+        )
+        .map(Some),
         Backend::Git => commit_git(
-            wc, client, config, message, skips, sync_meta, gitea_auth, dry_run,
+            wc, client, config, message, skips, sync_meta, gitea_auth, dry_run, force,
         )
         .map(Some),
     }
@@ -5186,11 +5202,12 @@ fn sync_meta_after_commit(
     wc: &WorkingCopy,
     sync_meta: bool,
     dry_run: &DryRun,
+    force: bool,
 ) -> MetaSync {
     if !sync_meta {
         return MetaSync::Skipped("disabled with --no-meta-sync".to_string());
     }
-    match client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run) {
+    match client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, force) {
         Ok(()) => MetaSync::Synced,
         Err(e) if e.kind() == ErrorKind::InvalidInput => MetaSync::Skipped(e.to_string()),
         Err(e) => MetaSync::Failed(e.to_string()),
@@ -5262,6 +5279,7 @@ fn record_commit_plan(
     client: &ObsClient,
     sync_meta: bool,
     dry_run: &DryRun,
+    force: bool,
 ) -> Result<(), GeectlError> {
     match wc.backend {
         Backend::Obs => {
@@ -5358,7 +5376,7 @@ fn record_commit_plan(
     // side holding the committed spec — so the plan names no step
     // for it either, instead of promising a step that will not run.
     if sync_meta && !is_pull_request_checkout(wc) {
-        client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run)?;
+        client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, force)?;
     }
     Ok(())
 }
@@ -5379,6 +5397,7 @@ fn attach_sha256(entries: &mut [CommitFileEntry], name: &str, content: &[u8]) {
 /// outputs are staged into the index, so the commit sends them.
 /// The changelog gate runs after the service gate's outputs are
 /// staged, on the final staged state, before anything is filed.
+#[allow(clippy::too_many_arguments)]
 fn commit_obs(
     wc: &mut WorkingCopy,
     client: &ObsClient,
@@ -5387,6 +5406,7 @@ fn commit_obs(
     skips: ServiceSkips,
     sync_meta: bool,
     dry_run: &DryRun,
+    force: bool,
 ) -> Result<CommitReport, GeectlError> {
     // The client must be the checkout's own instance before any
     // other check reads the server.
@@ -5643,7 +5663,7 @@ fn commit_obs(
     // The meta sync runs after the commit landed and the services
     // settled: the leaf reads the spec from the server, so only
     // now does it see the committed spec.
-    let meta_sync = sync_meta_after_commit(client, wc, sync_meta, dry_run);
+    let meta_sync = sync_meta_after_commit(client, wc, sync_meta, dry_run, force);
     Ok(CommitReport {
         landed: Base::Obs {
             rev: new_rev.to_string(),
@@ -6112,6 +6132,7 @@ fn commit_git(
     sync_meta: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
+    force: bool,
 ) -> Result<CommitReport, GeectlError> {
     // The client must be the checkout's own instance before any
     // other check reads the server.
@@ -6353,7 +6374,7 @@ fn commit_git(
     let meta_sync = if !synced && sync_meta {
         MetaSync::Skipped("pull-request checkout: no OBS side to sync".to_string())
     } else {
-        sync_meta_after_commit(client, wc, sync_meta, dry_run)
+        sync_meta_after_commit(client, wc, sync_meta, dry_run, force)
     };
     Ok(CommitReport {
         landed: Base::Git { head },
@@ -10610,6 +10631,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -10636,6 +10658,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -10665,6 +10688,7 @@ mod tests {
             true,
             None,
             &dry,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
@@ -11293,6 +11317,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11388,6 +11413,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11432,6 +11458,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11462,6 +11489,7 @@ mod tests {
             false,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11501,6 +11529,7 @@ mod tests {
             true,
             None,
             &dry,
+            false,
         )
         .unwrap();
         assert!(report.is_none());
@@ -11532,6 +11561,7 @@ mod tests {
             false,
             None,
             &dry,
+            false,
         )
         .unwrap();
         assert!(report.is_none());
@@ -11575,6 +11605,7 @@ mod tests {
             true,
             Some(&auth),
             &dry,
+            false,
         )
         .unwrap();
         assert!(report.is_none());
@@ -11615,6 +11646,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11647,6 +11679,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -11918,6 +11951,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -11959,6 +11993,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -12016,6 +12051,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -12081,6 +12117,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -12183,6 +12220,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServiceFailed);
@@ -12261,6 +12299,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -12343,6 +12382,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
@@ -12402,6 +12442,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -12422,6 +12463,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NothingToCommit);
@@ -13151,6 +13193,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -13202,6 +13245,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13255,6 +13299,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13317,6 +13362,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13345,6 +13391,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -13403,6 +13450,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13449,6 +13497,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13488,6 +13537,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13534,6 +13584,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13574,6 +13625,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13610,6 +13662,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13659,6 +13712,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13685,6 +13739,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -13735,6 +13790,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -13767,6 +13823,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -15930,6 +15987,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16069,6 +16127,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16352,6 +16411,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16427,6 +16487,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(true),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -16475,6 +16536,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16567,6 +16629,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16631,6 +16694,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16705,6 +16769,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16775,6 +16840,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16824,6 +16890,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -16910,6 +16977,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -16990,6 +17058,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -17044,6 +17113,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -17080,6 +17150,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -17130,6 +17201,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -17192,6 +17264,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -17249,6 +17322,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -17292,6 +17366,7 @@ mod tests {
             true,
             Some(&auth),
             &dry_run,
+            false,
         )
         .unwrap();
         assert!(report.is_none());
@@ -18442,6 +18517,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -18792,6 +18868,7 @@ mod tests {
             true,
             None,
             &dry_run,
+            false,
         )
         .unwrap();
         assert!(out.is_none());
@@ -18838,6 +18915,7 @@ mod tests {
             true,
             None,
             &dry_run,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -18874,6 +18952,7 @@ mod tests {
             true,
             None,
             &dry_run,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
@@ -19295,6 +19374,7 @@ mod tests {
             true,
             None,
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -19777,6 +19857,7 @@ mod tests {
                 true,
                 None,
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19831,6 +19912,7 @@ mod tests {
                 true,
                 None,
                 &DryRun::new(dry),
+                false,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "dry: {dry}");
@@ -20027,6 +20109,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -20070,6 +20153,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20117,6 +20201,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20180,6 +20265,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20238,6 +20324,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20307,6 +20394,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20385,6 +20473,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -20446,6 +20535,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -20511,6 +20601,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20565,6 +20656,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20642,6 +20734,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -20713,6 +20806,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();
@@ -20773,6 +20867,7 @@ mod tests {
             true,
             Some(&auth),
             &DryRun::new(false),
+            false,
         )
         .unwrap_err();
         let message = err.to_string();

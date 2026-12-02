@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-branch\-detach\-branch \- Detach a branch: replace the branch link with a copy of the branched files. A mutation: dry\-run is the default
 .SH SYNOPSIS
-\fBgeectl branch detach\-branch\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
+\fBgeectl branch detach\-branch\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
 .SH DESCRIPTION
 Detach a branch: replace the branch link with a copy of the branched files. A mutation: dry\-run is the default
 .SH OPTIONS
@@ -14,6 +14,9 @@ The project holding the package
 .TP
 \fB\-\-package\fR \fI<PACKAGE>\fR
 The branch package to detach
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): detach into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the detach
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

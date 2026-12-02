@@ -89,6 +89,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_scmsync_url, GiteaClient, ScmsyncUrl};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::parse_obsinfo_project_scmsync;
+use crate::obs::maintenance::{devel_write_guard_enabled, refuse_devel_project_target};
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
     AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
@@ -379,6 +380,12 @@ pub enum RemoteCommand {
         /// Remove a person: every role the login holds, repeatable.
         #[arg(long, conflicts_with = "from_file")]
         remove_person: Vec<String>,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): write the meta into
+        /// the package's devel project directly. Without it, an
+        /// opted-in guard refuses the write.
+        #[arg(long)]
+        force: bool,
     },
     /// Update a package's meta from its spec file. A mutation:
     /// dry-run is the default (only the plan is printed); `--live`
@@ -393,6 +400,12 @@ pub enum RemoteCommand {
         /// The spec file to read the meta from.
         #[arg(long)]
         spec: Option<String>,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): update the meta
+        /// into the package's devel project directly. Without
+        /// it, an opted-in guard refuses the update.
+        #[arg(long)]
+        force: bool,
     },
     /// Search packages by name. Substring matches on name, title, and
     /// description by default; `--exact` keeps only exact-name matches
@@ -627,6 +640,12 @@ pub enum RemoteCommand {
         /// instead of failing the UTF-8 check a text upload would hit.
         #[arg(long)]
         binary: bool,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): upload into the
+        /// package's devel project directly. Without it, an
+        /// opted-in guard refuses the upload.
+        #[arg(long)]
+        force: bool,
     },
     /// Create a project. A mutation: dry-run is the default (only
     /// the plan is printed); `--live` performs the creation.
@@ -745,6 +764,12 @@ pub enum RemoteCommand {
         package: String,
         /// The file to delete.
         file: String,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): delete from the
+        /// package's devel project directly. Without it, an
+        /// opted-in guard refuses the delete.
+        #[arg(long)]
+        force: bool,
     },
     /// Delete a project. A mutation: dry-run is the default (only
     /// the plan is printed); `--live` performs the deletion.
@@ -770,6 +795,12 @@ pub enum RemoteCommand {
         project: String,
         /// The package to restore.
         package: String,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): restore into the
+        /// package's devel project directly. Without it, an
+        /// opted-in guard refuses the restore.
+        #[arg(long)]
+        force: bool,
     },
     /// Restore a deleted project. A mutation: dry-run is the
     /// default (only the plan is printed); `--live` performs the
@@ -1285,12 +1316,13 @@ pub fn run_remote(
             add_person,
             remove_person,
             from_file,
+            force,
         } => {
             if let Some(path) = from_file {
                 let meta = read_package_meta_file(&path)?;
                 let fields = vec![format!("from-file: {}", path.display())];
                 let dry_run = DryRun::new(!live).with_debug(debug.clone());
-                client.set_package_meta(&project, &package, &meta, &dry_run)?;
+                client.set_package_meta(&project, &package, &meta, &dry_run, force)?;
                 let plan = if dry_run.enabled() {
                     Some(dry_run.plan())
                 } else {
@@ -1335,9 +1367,11 @@ pub fn run_remote(
             };
             let mut merged = merge_package_meta(&current, &flags)?;
             if flags.has_fields() {
-                client.set_package_meta(&project, &package, &merged, &dry_run)?;
+                client.set_package_meta(&project, &package, &merged, &dry_run, force)?;
             }
-            apply_package_person_changes(&client, &project, &package, &removals, &flags, &dry_run)?;
+            apply_package_person_changes(
+                &client, &project, &package, &removals, &flags, &dry_run, force,
+            )?;
             let result_meta = if flags.has_person_changes() {
                 if live {
                     client.package_meta_authenticated(&project, &package)?
@@ -1364,9 +1398,16 @@ pub fn run_remote(
             project,
             package,
             spec,
+            force,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.update_package_meta_from_spec(&project, &package, spec.as_deref(), &dry_run)?;
+            client.update_package_meta_from_spec(
+                &project,
+                &package,
+                spec.as_deref(),
+                &dry_run,
+                force,
+            )?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -1722,14 +1763,15 @@ pub fn run_remote(
             file,
             from,
             binary,
+            force,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let rev = if binary {
                 let bytes = read_local_file_bytes(&from)?;
-                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run)?
+                client.upload_file_bytes(&project, &package, &file, &bytes, &dry_run, force)?
             } else {
                 let content = read_local_file_text(&from)?;
-                client.upload_file(&project, &package, &file, &content, &dry_run)?
+                client.upload_file(&project, &package, &file, &content, &dry_run, force)?
             };
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -1899,9 +1941,10 @@ pub fn run_remote(
             project,
             package,
             file,
+            force,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.delete_file(&project, &package, &file, &dry_run)?;
+            client.delete_file(&project, &package, &file, &dry_run, force)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -1940,9 +1983,13 @@ pub fn run_remote(
                 plan,
             ))
         }
-        RemoteCommand::UndeletePackage { project, package } => {
+        RemoteCommand::UndeletePackage {
+            project,
+            package,
+            force,
+        } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.undelete_package(&project, &package, &dry_run)?;
+            client.undelete_package(&project, &package, &dry_run, force)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -4629,7 +4676,26 @@ fn apply_package_person_changes(
     removals: &[(String, Vec<String>)],
     flags: &PackageMetaFlags,
     dry_run: &DryRun,
+    force: bool,
 ) -> Result<(), GeectlError> {
+    // The opt-in devel-project guard: off by default,
+    // `--force` bypasses it. Person changes write the package
+    // meta through the role calls, so they need the same guard
+    // as the field write in `set_package_meta` — without it a
+    // person-only change into a devel project would proceed
+    // unguarded. It runs before the dry-run plan, so the plan
+    // refuses a write the live path would refuse; it runs only
+    // when there is a person change to apply.
+    if flags.has_person_changes() {
+        refuse_devel_project_target(
+            client,
+            project,
+            package,
+            "set-package-meta",
+            devel_write_guard_enabled()?,
+            force,
+        )?;
+    }
     if dry_run.enabled() {
         for login in &flags.remove_person {
             dry_run.note(&format!(
@@ -5781,7 +5847,9 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
-    use crate::obs::test_support::{FakeHttp, RestoreVar, GITEA_ENV_LOCK};
+    use crate::obs::test_support::{
+        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, GITEA_ENV_LOCK,
+    };
     use crate::obs::BuildFlag;
     use crate::obs::DirectoryListing;
     use clap::Parser;
@@ -6307,6 +6375,39 @@ mod tests {
         assert!(
             Cli::try_parse_from(["geectl", "remote", "upload-file", "P", "K", "vim.spec"]).is_err()
         );
+    }
+
+    #[test]
+    fn upload_file_accepts_force() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "upload-file",
+            "P",
+            "K",
+            "vim.spec",
+            "--from",
+            "vim.spec",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::UploadFile { force: false, .. }
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "upload-file",
+            "P",
+            "K",
+            "vim.spec",
+            "--from",
+            "vim.spec",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::UploadFile { force: true, .. }
+        ));
     }
 
     #[test]
@@ -6866,8 +6967,23 @@ mod tests {
             RemoteCommand::DeleteFile {
                 project,
                 package,
-                file
+                file,
+                force: false,
+                ..
             } if project == "P" && package == "K" && file == "foo.spec"
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "delete-file",
+            "P",
+            "K",
+            "foo.spec",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::DeleteFile { force: true, .. }
         ));
     }
 
@@ -7000,6 +7116,7 @@ mod tests {
             "vim",
             "--devel-project",
             "devel:languages:vim",
+            "--force",
         ]);
         assert!(matches!(
             parsed,
@@ -7008,6 +7125,7 @@ mod tests {
                 package,
                 releasename: Some(releasename),
                 devel_project: Some(devel),
+                force: true,
                 ..
             } if project == "P" && package == "K" && releasename == "vim" && devel == "devel:languages:vim"
         ));
@@ -7056,6 +7174,122 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
     }
 
+    /// Helper run only as a subprocess by `set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on_subprocess_helper(
+    ) {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: None,
+            devel_package: None,
+            add_person: vec![RoleGrant::person("bob", "maintainer")],
+            remove_person: vec!["alice".to_string()],
+        };
+        let removals = vec![("alice".to_string(), vec!["maintainer".to_string()])];
+        let err = apply_package_person_changes(
+            &client,
+            "devel:tools",
+            "foo",
+            &removals,
+            &flags,
+            &DryRun::new(false),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        // The guard's Factory lookup is the only request: the
+        // refusal runs before any person change, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on() {
+        run_test_in_subprocess(
+            "cli_remote::tests::set_package_meta_person_changes_refuse_a_devel_project_target_when_the_guard_is_on_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `set_package_meta_person_changes_force_bypasses_the_devel_project_guard`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_package_meta_person_changes_force_bypasses_the_devel_project_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<package name=\"foo\" project=\"devel:tools\"><title>Old title</title><person userid=\"alice\" role=\"maintainer\"/></package>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: None,
+            devel_package: None,
+            add_person: vec![RoleGrant::person("bob", "maintainer")],
+            remove_person: vec!["alice".to_string()],
+        };
+        let removals = vec![("alice".to_string(), vec!["maintainer".to_string()])];
+        assert!(apply_package_person_changes(
+            &client,
+            "devel:tools",
+            "foo",
+            &removals,
+            &flags,
+            &DryRun::new(false),
+            true,
+        )
+        .is_ok());
+        // One PUT per person change: the removal, then the add.
+        assert_eq!(http.put_calls().len(), 2);
+    }
+    #[test]
+    fn set_package_meta_person_changes_force_bypasses_the_devel_project_guard() {
+        run_test_in_subprocess(
+            "cli_remote::tests::set_package_meta_person_changes_force_bypasses_the_devel_project_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
     #[test]
     fn update_package_meta_from_spec_parses_optional_spec() {
         let parsed = parse(&[
@@ -7073,7 +7307,8 @@ mod tests {
                 project,
                 package,
                 spec: Some(spec),
-            } if project == "P" && package == "K" && spec == "vim.spec"
+                force,
+            } if project == "P" && package == "K" && spec == "vim.spec" && !force
         ));
         let parsed = parse(&[
             "geectl",
@@ -7085,6 +7320,18 @@ mod tests {
         assert!(matches!(
             parsed,
             RemoteCommand::UpdatePackageMetaFromSpec { spec: None, .. }
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "update-package-meta-from-spec",
+            "P",
+            "K",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::UpdatePackageMetaFromSpec { force: true, .. }
         ));
     }
 
@@ -8468,7 +8715,11 @@ mod tests {
     fn undelete_package_parses_positionals() {
         assert!(matches!(
             parse(&["geectl", "remote", "undelete-package", "P", "K"]),
-            RemoteCommand::UndeletePackage { .. }
+            RemoteCommand::UndeletePackage { force: false, .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "undelete-package", "P", "K", "--force"]),
+            RemoteCommand::UndeletePackage { force: true, .. }
         ));
     }
 

@@ -223,6 +223,12 @@ pub struct CopyPackageArgs {
     /// Carry the source revision's vrev over to the copy.
     #[arg(long)]
     with_vrev: bool,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): copy into the package's
+    /// devel project directly. Without it, an opted-in guard
+    /// refuses the copy.
+    #[arg(long)]
+    force: bool,
     /// Copy to another OBS instance at this API URL instead of the
     /// configured one. The target's credentials come from the
     /// instance alias matching that URL in the config file's
@@ -388,6 +394,12 @@ pub struct DetachBranchArgs {
     /// The branch package to detach.
     #[arg(long)]
     package: String,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): detach into the package's
+    /// devel project directly. Without it, an opted-in guard
+    /// refuses the detach.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Run a `branch` subcommand: returns `(payload, text)` — the JSON
@@ -863,6 +875,7 @@ fn copy_package(
         noservice: args.noservice,
         dont_update_source: args.dont_update_source,
         with_vrev: args.with_vrev,
+        force: args.force,
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -1237,7 +1250,7 @@ fn detach_branch(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    let detached = client.detach_branch(&args.project, &args.package, &dry_run)?;
+    let detached = client.detach_branch(&args.project, &args.package, &dry_run, args.force)?;
     // None is dry-run (the guard) or a live detach that dropped the
     // link instead of copying: the handler tells them apart by `live`.
     let payload = json!({
@@ -1463,6 +1476,7 @@ mod tests {
             "--no-service",
             "--dont-update-source",
             "--with-vrev",
+            "--force",
             "--to-api-url",
             "https://api.example.org",
         ]) else {
@@ -1473,6 +1487,7 @@ mod tests {
         assert!(args.keep_link);
         assert!(args.expand);
         assert_eq!(args.comment.as_deref(), Some("copy"));
+        assert!(args.force);
         assert_eq!(args.to_apiurl.as_deref(), Some("https://api.example.org"));
     }
 
@@ -1716,6 +1731,35 @@ mod tests {
             BranchCommand::DetachBranch(_)
         ));
         parse_fails(&["geectl", "branch", "repair-link", "--project", "p"]);
+    }
+
+    #[test]
+    fn detach_branch_parses_force() {
+        let BranchCommand::DetachBranch(args) = parse(&[
+            "geectl",
+            "branch",
+            "detach-branch",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        let BranchCommand::DetachBranch(args) = parse(&[
+            "geectl",
+            "branch",
+            "detach-branch",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
     }
 
     #[test]

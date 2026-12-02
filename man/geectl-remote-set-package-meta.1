@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-remote\-set\-package\-meta \- Set a package\*(Aqs meta, field by field or whole from a file. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with `\-\-from\-file`: fields the file omits are cleared
 .SH SYNOPSIS
-\fBgeectl remote set\-package\-meta\fR [\fB\-\-from\-file\fR] [\fB\-\-title\fR] [\fB\-\-description\fR] [\fB\-\-url\fR] [\fB\-\-scmsync\fR] [\fB\-\-releasename\fR] [\fB\-\-devel\-project\fR] [\fB\-\-devel\-package\fR] [\fB\-\-add\-person\fR] [\fB\-\-remove\-person\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+\fBgeectl remote set\-package\-meta\fR [\fB\-\-from\-file\fR] [\fB\-\-title\fR] [\fB\-\-description\fR] [\fB\-\-url\fR] [\fB\-\-scmsync\fR] [\fB\-\-releasename\fR] [\fB\-\-devel\-project\fR] [\fB\-\-devel\-package\fR] [\fB\-\-add\-person\fR] [\fB\-\-remove\-person\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
 Set a package\*(Aqs meta, field by field or whole from a file. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with `\-\-from\-file`: fields the file omits are cleared.
 .PP
@@ -44,6 +44,9 @@ Grant a role to a person: `LOGIN:ROLE`, repeatable
 .TP
 \fB\-\-remove\-person\fR \fI<REMOVE_PERSON>\fR
 Remove a person: every role the login holds, repeatable
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): write the meta into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the write
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

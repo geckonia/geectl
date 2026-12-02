@@ -147,6 +147,7 @@ fn run(
             no_local_services,
             no_server_services,
             no_meta_sync,
+            force,
         }) => geectl::cli_working_copy::commit(
             &message,
             noservice,
@@ -156,6 +157,7 @@ fn run(
             debug,
             cli.live,
             instance,
+            force,
         )?,
         Some(Command::Pull) => geectl::cli_working_copy::pull(debug, cli.live, instance)?,
         Some(Command::Resolve) => geectl::cli_working_copy::resolve(debug, cli.live)?,

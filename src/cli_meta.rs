@@ -115,6 +115,13 @@ pub struct SetMetaArgs {
     /// --clear.
     #[arg(long, conflicts_with_all = ["description", "url", "clear"])]
     from_file: Option<PathBuf>,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): write the meta into
+    /// the package's devel project directly. Without it, an
+    /// opted-in guard refuses the write. OBS package arm only:
+    /// the project and Gitea arms carry no devel mapping.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Run a `meta` command, returning the JSON payload and its text
@@ -156,7 +163,7 @@ pub fn run_meta(
                 };
                 let set = with_obs(debug, live, instance, |obs| {
                     let client = MetaClient::new(Some(obs), None);
-                    client.set_whole_meta(&target, whole, &dry_run)
+                    client.set_whole_meta(&target, whole, &dry_run, args.force)
                 })?;
                 (set, vec![format!("from-file: {}", path.display())])
             } else {
@@ -172,12 +179,12 @@ pub fn run_meta(
                     MetaTarget::ObsProject { .. } | MetaTarget::ObsPackage { .. } => {
                         with_obs(debug, live, instance, |obs| {
                             let client = MetaClient::new(Some(obs), None);
-                            client.set_meta(&target, &fields, &dry_run)
+                            client.set_meta(&target, &fields, &dry_run, args.force)
                         })?
                     }
                     MetaTarget::GiteaRepo { .. } => with_gitea(debug, live, instance, |gitea| {
                         let client = MetaClient::new(None, Some(gitea));
-                        client.set_meta(&target, &fields, &dry_run)
+                        client.set_meta(&target, &fields, &dry_run, args.force)
                     })?,
                 };
                 (set, field_list)
@@ -389,6 +396,18 @@ mod tests {
         ]);
         assert_eq!(args.package.as_deref(), Some("foo"));
         assert_eq!(args.url.as_deref(), Some("https://example.com/foo"));
+        assert!(!args.force);
+        let MetaCommand::Set(args) = parse(&[
+            "set",
+            "--project",
+            "home:scarabeus_iv",
+            "--package",
+            "foo",
+            "--description",
+            "New description",
+            "--force",
+        ]);
+        assert!(args.force);
     }
 
     #[test]
@@ -522,6 +541,7 @@ mod tests {
             url: None,
             clear: vec![],
             from_file: None,
+            force: false,
         };
         let err = set_meta_target(&args).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -540,6 +560,7 @@ mod tests {
             url: None,
             clear: vec![],
             from_file: None,
+            force: false,
         };
         let err = set_meta_target(&args).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);

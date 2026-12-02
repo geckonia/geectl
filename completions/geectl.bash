@@ -1978,7 +1978,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__copy__subcmd__package)
-            opts="-h --source-project --source-package --target-project --target-package --revision --keep-link --expand --comment --no-service --dont-update-source --with-vrev --to-api-url --format --debug --debug-body --live --instance --help"
+            opts="-h --source-project --source-package --target-project --target-package --revision --keep-link --expand --comment --no-service --dont-update-source --with-vrev --force --to-api-url --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2116,7 +2116,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__detach__subcmd__branch)
-            opts="-h --project --package --format --debug --debug-body --live --instance --help"
+            opts="-h --project --package --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3838,7 +3838,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__commit)
-            opts="-m -h --message --no-service --no-local-services --no-server-services --no-meta-sync --format --debug --debug-body --live --instance --help"
+            opts="-m -h --message --no-service --no-local-services --no-server-services --no-meta-sync --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8432,7 +8432,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__meta__subcmd__set)
-            opts="-h --project --package --repo --description --url --clear --from-file --format --debug --debug-body --live --instance --help"
+            opts="-h --project --package --repo --description --url --clear --from-file --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9766,7 +9766,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__delete__subcmd__file)
-            opts="-h --format --debug --debug-body --live --instance --help"
+            opts="-h --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -11432,7 +11432,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__set__subcmd__package__subcmd__meta)
-            opts="-h --from-file --title --description --url --scmsync --releasename --devel-project --devel-package --add-person --remove-person --format --debug --debug-body --live --instance --help"
+            opts="-h --from-file --title --description --url --scmsync --releasename --devel-project --devel-package --add-person --remove-person --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -11570,7 +11570,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__undelete__subcmd__package)
-            opts="-h --format --debug --debug-body --live --instance --help"
+            opts="-h --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -11640,7 +11640,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__update__subcmd__package__subcmd__meta__subcmd__from__subcmd__spec)
-            opts="-h --spec --format --debug --debug-body --live --instance --help"
+            opts="-h --spec --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -11666,7 +11666,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__upload__subcmd__file)
-            opts="-h --from --binary --format --debug --debug-body --live --instance --help"
+            opts="-h --from --binary --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

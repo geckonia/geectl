@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-remote\-upload\-file \- Upload a file into a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the upload. The local file is read from `\-\-from`; `\-\-binary` uploads bytes instead of text
 .SH SYNOPSIS
-\fBgeectl remote upload\-file\fR [\fB\-\-binary\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-from\fR> <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fIFILE\fR> 
+\fBgeectl remote upload\-file\fR [\fB\-\-binary\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-from\fR> <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fIFILE\fR> 
 .SH DESCRIPTION
 Upload a file into a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the upload. The local file is read from `\-\-from`; `\-\-binary` uploads bytes instead of text
 .SH OPTIONS
@@ -14,6 +14,9 @@ The local file to read the content from
 .TP
 \fB\-\-binary\fR
 Upload bytes instead of text: a binary file uploads instead of failing the UTF\-8 check a text upload would hit
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): upload into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the upload
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

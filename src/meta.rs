@@ -259,11 +259,17 @@ impl<'a> MetaClient<'a> {
     /// fields that are set. The fields are validated before any
     /// arm runs, so an empty write fails as InvalidInput whether
     /// or not the arm's credentials are configured.
+    ///
+    /// `force` bypasses the opt-in devel-project write guard on
+    /// the OBS package arm (`GEECTL_GUARD_DEVEL_WRITES=1`): the
+    /// OBS project and Gitea arms carry no devel mapping, so they
+    /// ignore it.
     pub fn set_meta(
         &self,
         target: &MetaTarget,
         fields: &MetaFields,
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<SetMeta, GeectlError> {
         fields.validate()?;
         match target {
@@ -309,7 +315,7 @@ impl<'a> MetaClient<'a> {
                     obs.package_meta_authenticated(project, package)?
                 };
                 let merged = merge_package_meta(&current, fields);
-                obs.set_package_meta(project, package, &merged, dry_run)?;
+                obs.set_package_meta(project, package, &merged, dry_run, force)?;
                 Ok(SetMeta {
                     backend: MetaBackend::Obs,
                     target: target.clone(),
@@ -356,11 +362,16 @@ impl<'a> MetaClient<'a> {
     /// meta for a different project, or a package meta for a
     /// different project/package, fails as InvalidInput before any
     /// write (the OBS leaf's own name check).
+    ///
+    /// `force` bypasses the opt-in devel-project write guard on
+    /// the OBS package arm, like `set_meta`: the OBS project arm
+    /// carries no devel mapping, so it ignores it.
     pub fn set_whole_meta(
         &self,
         target: &MetaTarget,
         whole: WholeMeta,
         dry_run: &DryRun,
+        force: bool,
     ) -> Result<SetMeta, GeectlError> {
         match (target, whole) {
             (MetaTarget::ObsProject { project }, WholeMeta::Project(meta)) => {
@@ -375,7 +386,7 @@ impl<'a> MetaClient<'a> {
             }
             (MetaTarget::ObsPackage { project, package }, WholeMeta::Package(meta)) => {
                 let obs = self.obs.ok_or_else(|| missing_obs_arm(target))?;
-                obs.set_package_meta(project, package, &meta, dry_run)?;
+                obs.set_package_meta(project, package, &meta, dry_run, force)?;
                 Ok(SetMeta {
                     backend: MetaBackend::Obs,
                     target: target.clone(),
@@ -500,7 +511,7 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::gitea::GiteaClient;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
 
     const PROJECT_META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build></project>";
 
@@ -607,6 +618,7 @@ mod tests {
                 &target,
                 &fields(Some("New description"), None),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
@@ -663,6 +675,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.description, None);
@@ -704,6 +717,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -747,6 +761,7 @@ mod tests {
                 &target,
                 &fields(None, Some("https://example.com/new")),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -804,6 +819,7 @@ mod tests {
                 },
                 &fields(None, Some("https://example.com/new")),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -823,6 +839,159 @@ mod tests {
         assert!(rendered.contains("<title>Old title</title>"));
         assert!(rendered.contains("devel:languages:python"));
         assert!(rendered.contains("<person userid=\"alice\" role=\"maintainer\"/>"));
+    }
+
+    /// Helper run only as a subprocess by `obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<package name=\"foo\" project=\"devel:tools\"><title>Old title</title><description>Old description</description><url>https://example.com/old</url><devel project=\"devel:languages:python\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+            );
+        let obs = obs_client(&http);
+        let client = MetaClient::new(Some(&obs), None);
+        let err = client
+            .set_meta(
+                &MetaTarget::ObsPackage {
+                    project: "devel:tools".to_string(),
+                    package: "foo".to_string(),
+                },
+                &fields(Some("New description"), None),
+                &DryRun::new(false),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        // The merge-base read goes out before the guard, like the
+        // `remote` leaf's own read; the guard's Factory lookup
+        // follows it, and nothing is PUT past the refusal.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/devel:tools/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
+                    false
+                ),
+            ]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on() {
+        run_test_in_subprocess(
+            "meta::tests::obs_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `obs_package_arm_force_bypasses_the_devel_project_guard`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn obs_package_arm_force_bypasses_the_devel_project_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<package name=\"foo\" project=\"devel:tools\"><title>Old title</title><description>Old description</description><url>https://example.com/old</url><devel project=\"devel:languages:python\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/devel:tools/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let obs = obs_client(&http);
+        let client = MetaClient::new(Some(&obs), None);
+        let set = client
+            .set_meta(
+                &MetaTarget::ObsPackage {
+                    project: "devel:tools".to_string(),
+                    package: "foo".to_string(),
+                },
+                &fields(Some("New description"), None),
+                &DryRun::new(false),
+                true,
+            )
+            .unwrap();
+        assert_eq!(set.description.as_deref(), Some("New description"));
+        assert_eq!(http.put_calls().len(), 1);
+    }
+    #[test]
+    fn obs_package_arm_force_bypasses_the_devel_project_guard() {
+        run_test_in_subprocess(
+            "meta::tests::obs_package_arm_force_bypasses_the_devel_project_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper(
+    ) {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
+        );
+        let obs = obs_client(&http);
+        let client = MetaClient::new(Some(&obs), None);
+        let mut meta = empty_package_meta("devel:tools", "foo");
+        meta.description = Some("Whole description".to_string());
+        let err = client
+            .set_whole_meta(
+                &MetaTarget::ObsPackage {
+                    project: "devel:tools".to_string(),
+                    package: "foo".to_string(),
+                },
+                WholeMeta::Package(meta),
+                &DryRun::new(false),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on() {
+        run_test_in_subprocess(
+            "meta::tests::set_whole_meta_package_arm_refuses_a_devel_project_target_when_the_guard_is_on_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
     }
 
     #[test]
@@ -849,6 +1018,7 @@ mod tests {
                     &target,
                     &fields(Some("New description"), None),
                     &DryRun::new(false),
+                    false,
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -882,6 +1052,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &dry_run,
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -905,6 +1076,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &dry_run,
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -944,6 +1116,7 @@ mod tests {
                 },
                 whole_project_meta(),
                 &dry_run,
+                false,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
@@ -971,6 +1144,7 @@ mod tests {
                 },
                 whole_package_meta(),
                 &dry_run,
+                false,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
@@ -996,6 +1170,7 @@ mod tests {
                 },
                 whole_project_meta(),
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1018,6 +1193,7 @@ mod tests {
                 },
                 whole_package_meta(),
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1040,6 +1216,7 @@ mod tests {
                 },
                 &fields(Some("Old description"), None),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -1068,6 +1245,7 @@ mod tests {
                 },
                 &fields(Some("Old description"), Some("https://example.com/old")),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("Old description"));
@@ -1090,6 +1268,7 @@ mod tests {
                 },
                 &fields(None, Some("https://example.com/new")),
                 &dry_run,
+                false,
             )
             .unwrap();
         assert_eq!(set.description, None);
@@ -1119,6 +1298,7 @@ mod tests {
                 &target,
                 &fields(Some("New description"), Some("https://example.com/systemd")),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Gitea);
@@ -1150,6 +1330,7 @@ mod tests {
                 },
                 &fields(Some("New description"), None),
                 &dry_run,
+                false,
             )
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
@@ -1178,6 +1359,7 @@ mod tests {
                 &target,
                 &fields(None, Some("https://example.com/systemd")),
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Gitea);
@@ -1214,6 +1396,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
+                false,
             )
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Gitea);
@@ -1252,6 +1435,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -1269,6 +1453,7 @@ mod tests {
                 },
                 &MetaFields::default(),
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1288,6 +1473,7 @@ mod tests {
                 },
                 &fields(Some(""), None),
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1306,6 +1492,7 @@ mod tests {
                 },
                 &fields(None, Some("")),
                 &DryRun::new(false),
+                false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -1333,6 +1520,7 @@ mod tests {
                     &target,
                     &fields(Some("New description"), None),
                     &DryRun::new(false),
+                    false,
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -1368,7 +1556,7 @@ mod tests {
             // arm there is no call to make.
             for write in [MetaFields::default(), fields(Some(""), None)] {
                 let err = client
-                    .set_meta(&target, &write, &DryRun::new(false))
+                    .set_meta(&target, &write, &DryRun::new(false), false)
                     .unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::InvalidInput);
             }
