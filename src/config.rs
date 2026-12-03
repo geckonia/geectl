@@ -1998,6 +1998,13 @@ mod tests {
         .unwrap();
         assert_eq!(config.build_cache_dir.as_deref(), Some("/srv/geectl-cache"));
         assert_eq!(config.build_cache_cap_gib, Some(40));
+        // A padded dir is stored trimmed, not rejected.
+        let config = parse_config(
+            "[build]\ncache_dir = \"  /srv/geectl-cache  \"\n",
+            &config_path(),
+        )
+        .unwrap();
+        assert_eq!(config.build_cache_dir.as_deref(), Some("/srv/geectl-cache"));
         // Absent table reads as defaults, like the endpoints.
         let config = parse_config("", &config_path()).unwrap();
         assert_eq!(config.build_cache_dir, None);
