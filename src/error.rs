@@ -78,6 +78,9 @@ pub enum ErrorKind {
     UnsupportedOs,
     /// The build image could not be pulled or resolved.
     ImageUnavailable,
+    /// The container runtime could not apply the cgroup limits:
+    /// the memory controller is not delegated to this cgroup tree.
+    CgroupUnavailable,
     /// A cached package failed its hdrmd5 check after re-download.
     CacheCorrupt,
     /// A destructive operation was refused: the build root is in use.
@@ -179,6 +182,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedArch => "unsupported_arch",
             ErrorKind::UnsupportedOs => "unsupported_os",
             ErrorKind::ImageUnavailable => "image_unavailable",
+            ErrorKind::CgroupUnavailable => "cgroup_unavailable",
             ErrorKind::CacheCorrupt => "cache_corrupt",
             ErrorKind::BuildRootInUse => "build_root_in_use",
             ErrorKind::NotAGeectlBuildRoot => "not_a_geectl_build_root",
@@ -232,6 +236,9 @@ impl ErrorKind {
             ErrorKind::UnsupportedArch => "the requested architecture is not the host architecture",
             ErrorKind::UnsupportedOs => "the host operating system is not supported",
             ErrorKind::ImageUnavailable => "the build image could not be pulled or resolved",
+            ErrorKind::CgroupUnavailable => {
+                "the container runtime could not apply the cgroup limits"
+            }
             ErrorKind::CacheCorrupt => "a cached package failed its hdrmd5 check",
             ErrorKind::BuildRootInUse => "the build root is in use",
             ErrorKind::NotAGeectlBuildRoot => "the directory is not a geectl build root",
@@ -312,6 +319,9 @@ impl ErrorKind {
             }
             ErrorKind::ImageUnavailable => {
                 "check the network and the image name, then retry"
+            }
+            ErrorKind::CgroupUnavailable => {
+                "enable the memory controller for the user slice (systemctl set-property user.slice MemoryAccounting=yes), then retry; the memory limit is skipped when the controller is not delegated"
             }
             ErrorKind::CacheCorrupt => {
                 "the file is re-downloaded once, then refused; delete the cache file and retry"
@@ -396,6 +406,7 @@ impl ErrorKind {
             // Exit 17 is unused: it belonged to a removed kind and
             // is never reused.
             ErrorKind::ImageUnavailable => 18,
+            ErrorKind::CgroupUnavailable => 44,
             ErrorKind::CacheCorrupt => 19,
             ErrorKind::BuildRootInUse => 20,
             ErrorKind::NotAGeectlBuildRoot => 21,
@@ -445,6 +456,7 @@ impl ErrorKind {
             ErrorKind::MultibuildFlavorRequired,
             ErrorKind::UnsupportedArch,
             ErrorKind::ImageUnavailable,
+            ErrorKind::CgroupUnavailable,
             ErrorKind::CacheCorrupt,
             ErrorKind::BuildRootInUse,
             ErrorKind::NotAGeectlBuildRoot,
@@ -695,7 +707,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 41);
+        assert_eq!(ErrorKind::all().len(), 42);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
