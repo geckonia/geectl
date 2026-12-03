@@ -4874,8 +4874,25 @@ static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// requested packages is known. Only this failure retries
 /// against the fallback mirror — a package-not-found or other
 /// install failure reports as-is.
+///
+/// The match is robust to the two ways the live text varies:
+/// zypper wraps long lines, so the English phrase is matched on
+/// whitespace-normalized text; and zypper translates its messages,
+/// so the failing file name — `repodata/<hash>-appdata.xml.gz`,
+/// never translated — matches the observed failure in any locale.
+/// The file-name match is anchored: the `./repodata/` prefix and
+/// the `-appdata.xml.gz` suffix must sit in the same token, so a
+/// bare mention of the file name — a listing note, a warning
+/// line, an unrelated repodata path — does not trigger the retry.
+/// A metadata file other than appdata in a non-default locale
+/// still relies on the English phrase.
 fn is_repo_metadata_failure(stderr: &str) -> bool {
-    stderr.contains("Failed to retrieve new repository metadata")
+    let flat: String = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.contains("Failed to retrieve new repository metadata") {
+        return true;
+    }
+    flat.split_whitespace()
+        .any(|token| token.contains("./repodata/") && token.contains("-appdata.xml.gz"))
 }
 
 /// The argv that re-points the container's `repo-oss` at the
@@ -18698,7 +18715,40 @@ exit 0
             assert!(is_repo_metadata_failure(
                 "Repository 'openSUSE-Tumbleweed-Oss' is invalid.\n[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata.\nHistory:\n - File './repodata/a00e5cdb-appdata.xml.gz' not found on medium 'http://download.opensuse.org/tumbleweed/repo/oss/'"
             ));
+            // zypper wraps long lines: the phrase split across a
+            // line break still matches.
+            assert!(is_repo_metadata_failure(
+                "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository\nmetadata."
+            ));
+            // zypper translates its messages: with no English
+            // phrase at all, the failing file name — never
+            // translated — still identifies the observed appdata
+            // failure.
+            assert!(is_repo_metadata_failure(
+                "Datei './repodata/a00e5cdb-appdata.xml.gz' nicht gefunden"
+            ));
+            // A bare mention of the file name is not a metadata
+            // failure: a listing note, a warning line, or an
+            // unrelated repodata path must not consume the one
+            // fallback attempt.
+            assert!(!is_repo_metadata_failure(
+                "Warning: appdata.xml.gz is stale, refreshing on next run"
+            ));
+            assert!(!is_repo_metadata_failure(
+                "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] appdata.xml.gz (1234 KiB) retrieved"
+            ));
+            assert!(!is_repo_metadata_failure(
+                "Loading repository data from 'repodata/appdata.xml.gz'..."
+            ));
+            // The anchor is the shape, not the hash: another
+            // failing file with a different hash still matches.
+            assert!(is_repo_metadata_failure(
+                "Datei './repodata/9f3c1a2b-appdata.xml.gz' nicht gefunden"
+            ));
             assert!(!is_repo_metadata_failure("No provider of 'build' found."));
+            assert!(!is_repo_metadata_failure(
+                "Repository 'openSUSE-Tumbleweed-Oss' is invalid."
+            ));
             assert!(!is_repo_metadata_failure(""));
         }
 
