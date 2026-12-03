@@ -965,6 +965,11 @@ pub struct LocalBuild<'a> {
     /// wall-clock: a held group probes once however many files
     /// it holds.
     pkg_lock_probes: AtomicU32,
+    /// Pinned outcome of the memory-controller probe: `None`
+    /// probes the live host, `Some(available)` pins the
+    /// outcome so a test can assert the memory flags in
+    /// either direction on any host.
+    memory_controller_available: Option<bool>,
 }
 
 impl<'a> LocalBuild<'a> {
@@ -984,6 +989,7 @@ impl<'a> LocalBuild<'a> {
             warm_retry_budget: WARM_RETRY_BUDGET,
             warm_retries_used: AtomicU32::new(0),
             pkg_lock_probes: AtomicU32::new(0),
+            memory_controller_available: None,
         }
     }
 
@@ -1011,6 +1017,14 @@ impl<'a> LocalBuild<'a> {
     /// stub script.
     pub fn with_podman(mut self, podman: PathBuf) -> Self {
         self.podman = podman;
+        self
+    }
+
+    /// Pin the memory-controller probe outcome (default: probe
+    /// the live host). Tests pin it so the memory flags assert
+    /// in either direction on any host.
+    pub fn with_memory_controller_available(mut self, available: bool) -> Self {
+        self.memory_controller_available = Some(available);
         self
     }
 
@@ -10072,6 +10086,39 @@ fn source_tree_diff(before: &[SourceTreeEntry], after: &[SourceTreeEntry]) -> Ve
 /// capability is dropped.
 const SERVICE_CONTAINER_CAPS: &str = "DAC_OVERRIDE,SETGID,SETUID";
 
+/// Whether the memory controller is available to a container
+/// started from this process: on Linux cgroup v2, the process's own
+/// cgroup must carry `memory.max`. A host that does not delegate
+/// the memory controller to the user slice has no `memory.max`
+/// anywhere in the user's subtree, and a `--memory` limit makes the
+/// container fail before it starts. Anything unreadable, or a host
+/// without cgroup v2, keeps the limit: the probe only ever drops a
+/// limit it can prove unusable.
+fn memory_controller_available() -> bool {
+    let Ok(cgroup) = fs::read_to_string("/proc/self/cgroup") else {
+        return true;
+    };
+    memory_max_present(&cgroup, Path::new("/sys/fs/cgroup"))
+}
+
+/// The testable half of `memory_controller_available`: the v2 line
+/// of `/proc/self/cgroup` names the process's cgroup, and the
+/// controller is available when that cgroup carries `memory.max`.
+fn memory_max_present(cgroup: &str, sysfs: &Path) -> bool {
+    let Some(path) = cgroup.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return true;
+    };
+    let path = path.strip_prefix('/').unwrap_or(path);
+    // A missing file proves the controller is not delegated; any
+    // other I/O error (e.g. permission-denied) keeps the limit:
+    // the probe only ever drops a limit it can prove unusable.
+    match fs::metadata(sysfs.join(path).join("memory.max")) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 /// Memory cap for the service container, for RAM and for RAM
 /// plus swap together.
 const SERVICE_CONTAINER_MEMORY: &str = "4g";
@@ -10348,8 +10395,30 @@ impl ServiceContainer {
             .collect(),
             None => Vec::new(),
         };
+        // The memory limit rides only where the host delegates
+        // the memory controller: a `--memory` limit makes the
+        // container fail before it starts on a host that does not.
+        // The pids limit stays: the pids controller is delegated
+        // wherever a user slice runs.
+        let memory_available = match vertical.memory_controller_available {
+            Some(available) => available,
+            None => memory_controller_available(),
+        };
+        if !memory_available {
+            vertical.debug.emit(
+                "local-build: memory controller is not delegated to this cgroup tree; starting the service container without --memory",
+            );
+        }
         let mut cmd = Command::new(&podman);
         cmd.arg("run");
+        if memory_available {
+            cmd.args([
+                "--memory",
+                SERVICE_CONTAINER_MEMORY,
+                "--memory-swap",
+                SERVICE_CONTAINER_MEMORY,
+            ]);
+        }
         for var in &service_env {
             cmd.arg("-e").arg(var);
         }
@@ -10366,10 +10435,6 @@ impl ServiceContainer {
             SERVICE_CONTAINER_CAPS,
             "--security-opt",
             "no-new-privileges",
-            "--memory",
-            SERVICE_CONTAINER_MEMORY,
-            "--memory-swap",
-            SERVICE_CONTAINER_MEMORY,
             "--pids-limit",
             SERVICE_CONTAINER_PIDS_LIMIT,
             "-e",
@@ -24167,7 +24232,7 @@ exit 0
             // The install ran once, for both services.
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains("setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends obs-service-alpha obs-service-beta"));
-            assert!(calls.contains("run -d --rm --name geectl-service-"));
+            assert!(calls.contains("--rm --name geectl-service-"));
         }
 
         #[test]
@@ -25155,8 +25220,10 @@ exit 0
         fn service_container_run_carries_hardening_flags() {
             // The container runs hardened: as the invoking user
             // (`--userns=keep-id`), capabilities dropped except
-            // the install set, no new privileges, memory and
-            // process counts capped.
+            // the install set, no new privileges, and the memory
+            // and process counts capped. The probe outcome is
+            // pinned delegated here; the non-delegated direction
+            // has its own test below.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
@@ -25168,7 +25235,8 @@ exit 0
             let (podman, call_log) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
             let client = client_with(&http);
-            let vertical = vertical(&client, dir.path(), podman);
+            let vertical =
+                vertical(&client, dir.path(), podman).with_memory_controller_available(true);
             let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
             let record = vertical.service_run(&req).unwrap();
             assert_eq!(record.ran.len(), 1);
@@ -25180,21 +25248,95 @@ exit 0
             let image_pos = run_line
                 .find(DEFAULT_IMAGE)
                 .expect("run line carries no image");
-            for flag in [
+            // The memory flags ride on the pinned delegated
+            // outcome, so they assert on any host.
+            let flags = [
                 "--userns keep-id",
                 "--cap-drop ALL",
                 "--cap-add DAC_OVERRIDE,SETGID,SETUID",
                 "--security-opt no-new-privileges",
+                "--pids-limit 1024",
                 "--memory 4g",
                 "--memory-swap 4g",
-                "--pids-limit 1024",
-            ] {
+            ];
+            for flag in flags {
                 assert!(run_line.contains(flag), "run line lacks {flag}: {run_line}");
                 assert!(
                     run_line.find(flag).unwrap() < image_pos,
                     "flag {flag} follows the image name: {run_line}"
                 );
             }
+        }
+
+        #[test]
+        fn memory_max_present_reads_the_own_cgroup() {
+            // The v2 line names the process's cgroup; the controller
+            // is available when that cgroup carries memory.max.
+            let dir = TempDir::new();
+            let sysfs = dir.path().join("sys");
+            fs::create_dir_all(sysfs.join("user.slice")).unwrap();
+            fs::write(sysfs.join("user.slice").join("memory.max"), b"max\n").unwrap();
+            assert!(memory_max_present("0::/user.slice\n", &sysfs));
+            assert!(!memory_max_present(
+                "0::/user.slice/user-1000.slice\n",
+                &sysfs
+            ));
+            // The root cgroup: memory.max at the hierarchy root.
+            assert!(!memory_max_present("0::/\n", &sysfs));
+            fs::write(sysfs.join("memory.max"), b"max\n").unwrap();
+            assert!(memory_max_present("0::/\n", &sysfs));
+            // A permission-denied read keeps the limit: only a
+            // missing file proves the controller is not delegated.
+            let denied = sysfs.join("user.slice");
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(memory_max_present("0::/user.slice\n", &sysfs));
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o755)).unwrap();
+            // No v2 line, or an empty cgroup file, keeps the limit:
+            // the probe only drops a limit it proves unusable.
+            assert!(memory_max_present("2:memory:/user.slice\n", &sysfs));
+            assert!(memory_max_present("", &sysfs));
+        }
+
+        #[test]
+        fn service_container_run_omits_memory_flags_without_delegation() {
+            // Without delegation the container starts without
+            // --memory: the pids limit stays, the memory flags go.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical =
+                vertical(&client, dir.path(), podman).with_memory_controller_available(false);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            let log = fs::read_to_string(&call_log).unwrap_or_default();
+            let run_line = log.lines().find(|l| l.starts_with("run "));
+            let Some(run_line) = run_line else {
+                panic!("no run call in log: {log}");
+            };
+            let image_pos = run_line
+                .find(DEFAULT_IMAGE)
+                .expect("run line carries no image");
+            for flag in ["--memory", "--memory-swap"] {
+                assert!(
+                    !run_line.contains(flag),
+                    "run line carries {flag} without delegation: {run_line}"
+                );
+            }
+            let flag = "--pids-limit 1024";
+            assert!(run_line.contains(flag), "run line lacks {flag}: {run_line}");
+            assert!(
+                run_line.find(flag).unwrap() < image_pos,
+                "flag {flag} follows the image name: {run_line}"
+            );
         }
 
         #[test]
