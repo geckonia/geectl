@@ -426,7 +426,13 @@ pub fn validate(
     // V6: every `.changes` file matches a subpackage or is referenced
     // as a `Source:` in the spec. The Source: comparison is the V7
     // glob (`%{...}` is a wildcard), over the value's basename, so a
-    // macro or URL source exempts its `.changes` file too.
+    // macro or URL source exempts its `.changes` file too. The
+    // package-name comparison is the same glob: a `Name:` built from
+    // macros (a `_multibuild` flavor suffix, `%{origname}%{psuffix}`)
+    // matches the `.changes` stem its macros expand to, and is never
+    // failed over a macro the leaf cannot resolve — a macro-built
+    // name wildcards, so V6 cannot judge a stray `.changes` file for
+    // such a package, and does not try.
     for changes_name in local.changes_names() {
         let name = stem(changes_name, ".changes");
         let named_as_source = source_values.iter().any(|value| {
@@ -434,7 +440,10 @@ pub fn validate(
             source_value_matches(base, &format!("{name}.changes"))
                 || source_value_matches(base, name)
         });
-        if !package_names.contains(name) && !named_as_source {
+        let matches_package = package_names
+            .iter()
+            .any(|package| source_value_matches(package, name));
+        if !matches_package && !named_as_source {
             report.findings.push(Finding {
                 rule: Rule::V6,
                 file: changes_name.to_string(),
@@ -6263,6 +6272,32 @@ mod tests {
             ("foo.spec", &spec),
             (
                 "foo-2.0.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(!report.findings.iter().any(|f| f.rule == Rule::V6));
+    }
+
+    #[test]
+    fn v6_macro_built_name_exempts_the_flavor_changes_files() {
+        // A `_multibuild` spec whose `Name:` is built from a flavor
+        // macro, as in python-uv: `%{origname}%{psuffix}` with
+        // `origname` defined and `psuffix` set by the flavor. For the
+        // default flavor the package is `python-uv`; for the `test`
+        // flavor it is `python-uv-test`. Both `.changes` files match
+        // the macro-built name through the V6 glob, so neither is
+        // flagged — an unresolved macro in `Name:` is never a V6
+        // finding.
+        let spec = "%global flavor @BUILD_FLAVOR@%{nil}\n%if \"%{flavor}\" == \"test\"\n%define psuffix -test\n%else\n%define psuffix %{nil}\n%endif\n%define origname python-uv\nName:           %{origname}%{psuffix}\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        python-uv-2.0.tar.gz\n%changelog\n";
+        let local = snapshot(&[
+            ("python-uv.spec", spec),
+            (
+                "python-uv.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            (
+                "python-uv-test.changes",
                 &changes_file("- Update to 2.0", "- Initial package"),
             ),
         ]);
