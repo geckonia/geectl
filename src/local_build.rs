@@ -1761,14 +1761,18 @@ impl<'a> LocalBuild<'a> {
         // The sccache store is per root: repeat builds of the same
         // root share compiled objects; different roots never do —
         // two concurrent builds of the same package in different
-        // roots must not share a tar.
+        // roots must not share a tar. The store is created only
+        // when sccache was resolved: a build without sccache leaves
+        // no empty store behind.
         let sccache_dir = self.sccache_dir_for_req(req, &package, &root);
-        fs::create_dir_all(&sccache_dir).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot create sccache store {}: {e}", sccache_dir.display()),
-            )
-        })?;
+        if sccache {
+            fs::create_dir_all(&sccache_dir).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot create sccache store {}: {e}", sccache_dir.display()),
+                )
+            })?;
+        }
         // The store the engine reads: under the engine root for a
         // custom root, under the cache dir for the derived root —
         // the cache dir is bind-mounted, so the host path resolves
@@ -1791,24 +1795,26 @@ impl<'a> LocalBuild<'a> {
         if !req.privileged {
             container.copy_into(&rpmlist_path, &engine_root.join(RPMLIST), deadline)?;
             container.copy_into(&buildconfig_path, &engine_root.join(BUILDCONFIG), deadline)?;
-            let engine_sccache_dir = self.sccache_dir_for_req(req, &package, sccache_root);
-            let output = container.exec(
-                &[
-                    "mkdir".to_string(),
-                    "-p".to_string(),
-                    engine_sccache_dir.to_string_lossy().to_string(),
-                ],
-                deadline,
-            )?;
-            if !output.status.success() {
-                return Err(GeectlError::new(
-                    ErrorKind::ImageUnavailable,
-                    format!(
-                        "cannot create the in-container sccache store {}: {}",
-                        engine_sccache_dir.display(),
-                        last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
-                    ),
-                ));
+            if sccache {
+                let engine_sccache_dir = self.sccache_dir_for_req(req, &package, sccache_root);
+                let output = container.exec(
+                    &[
+                        "mkdir".to_string(),
+                        "-p".to_string(),
+                        engine_sccache_dir.to_string_lossy().to_string(),
+                    ],
+                    deadline,
+                )?;
+                if !output.status.success() {
+                    return Err(GeectlError::new(
+                        ErrorKind::ImageUnavailable,
+                        format!(
+                            "cannot create the in-container sccache store {}: {}",
+                            engine_sccache_dir.display(),
+                            last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
+                        ),
+                    ));
+                }
             }
         }
         let argv = self.engine_argv(
@@ -4706,11 +4712,13 @@ impl<'a> LocalBuild<'a> {
             }
         }
         // Touch the sccache store: eviction orders stores by last
-        // use. This runs before the timeout/failure returns below:
-        // the store is used on every build, and a package that
-        // fails repeatedly must not lose its warm cache to eviction
-        // for aging while it is still being built.
-        touch(&self.sccache_dir_for_req(req, package, root));
+        // use. This runs before the timeout/failure returns below,
+        // and only when this build resolved sccache: a build without
+        // sccache must not keep a dead store warm — a prior store
+        // for a now-sccache-less package would never evict.
+        if sccache {
+            touch(&self.sccache_dir_for_req(req, package, root));
+        }
         if outcome.timed_out {
             // The timeout kills the build container by name, so
             // nothing the engine started keeps running after it.
@@ -14835,6 +14843,136 @@ exit 0
             assert!(rpmlist.contains("noinstall: helper"));
             assert!(rpmlist.contains("installonly: syspkg"));
             assert!(rpmlist.contains("sysroot: sysdep "));
+        }
+
+        #[test]
+        fn build_without_sccache_creates_no_store() {
+            // A repo with no sccache package builds without it — and
+            // leaves no empty sccache store behind: the store is
+            // created only when sccache was resolved.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let arch = host_arch();
+            let http = FakeHttp::new()
+                .with_get(
+                    &buildinfo_url(),
+                    &format!(
+                        "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\
+                        <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\"/>\
+                        <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" binary=\"helper-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\
+                        <bdep name=\"syspkg\" project=\"testproject\" repository=\"standard\" binary=\"syspkg-1.0-1.{arch}.rpm\" installonly=\"1\"/>\
+                        <bdep name=\"sysdep\" project=\"testproject\" repository=\"standard\" binary=\"sysdep-1.0-1.{arch}.rpm\" sysroot=\"1\"/>\
+                        </buildinfo>",
+                    ),
+                )
+                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
+                    ),
+                    b"fake glibc rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/helper-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake helper rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/syspkg-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake syspkg rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/sysdep-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake sysdep rpm",
+                );
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            // No binary-versions stub: sccache is not resolved and
+            // the build runs without it.
+            assert_eq!(record.sccache, Some(false));
+            assert!(
+                !vertical
+                    .sccache_dir_for_req(&req, "foo", &record.root_path)
+                    .exists(),
+                "sccache store exists for a build without sccache"
+            );
+        }
+
+        #[test]
+        fn build_without_sccache_leaves_a_prior_store_untouched() {
+            // A build without sccache must not keep a dead store
+            // warm: the finish touch runs only when sccache was
+            // resolved, so a prior store for a now-sccache-less
+            // package keeps its old mtime and evicts on schedule.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let arch = host_arch();
+            let http = FakeHttp::new()
+                .with_get(
+                    &buildinfo_url(),
+                    &format!(
+                        "<buildinfo project=\"testproject\" repository=\"standard\" package=\"foo\" arch=\"{arch}\">\n                        <bdep name=\"glibc\" project=\"testproject\" repository=\"standard\" binary=\"glibc-2.38-1.{arch}.rpm\"/>\n                        <bdep name=\"helper\" project=\"testproject\" repository=\"standard\" binary=\"helper-1.0-1.{arch}.rpm\" noinstall=\"1\"/>\n                        <bdep name=\"syspkg\" project=\"testproject\" repository=\"standard\" binary=\"syspkg-1.0-1.{arch}.rpm\" installonly=\"1\"/>\n                        <bdep name=\"sysdep\" project=\"testproject\" repository=\"standard\" binary=\"sysdep-1.0-1.{arch}.rpm\" sysroot=\"1\"/>\n                        </buildinfo>",
+                    ),
+                )
+                .with_get(&buildconfig_url(), "Macro: test 1\n")
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/glibc-2.38-1.{arch}.rpm"
+                    ),
+                    b"fake glibc rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/helper-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake helper rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/syspkg-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake syspkg rpm",
+                )
+                .with_get_bytes(
+                    &format!(
+                        "https://api.opensuse.org/build/testproject/standard/{arch}/_repository/sysdep-1.0-1.{arch}.rpm"
+                    ),
+                    b"fake sysdep rpm",
+                );
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", arch);
+            // A prior store for a now-sccache-less package: the
+            // derived root is known before the build.
+            let derived = vertical.root_path("testproject", "foo", "standard", arch, &None);
+            let store = vertical.sccache_dir_for_req(&req, "foo", &derived);
+            fs::create_dir_all(&store).unwrap();
+            let past =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            let file = std::fs::File::open(&store).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(past))
+                .unwrap();
+            drop(file);
+            let record = vertical.build(&req).unwrap();
+            assert_eq!(record.verdict, "green");
+            // No binary-versions stub: sccache is not resolved and
+            // the build runs without it.
+            assert_eq!(record.sccache, Some(false));
+            assert_eq!(
+                fs::metadata(&store).unwrap().modified().unwrap(),
+                past,
+                "sccache-less build touched a prior store"
+            );
         }
 
         #[test]
