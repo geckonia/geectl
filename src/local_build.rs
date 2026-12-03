@@ -2799,12 +2799,7 @@ impl<'a> LocalBuild<'a> {
                     // build would inherit a dead build's files.
                     // Anything besides the lock file created above
                     // is stale: wipe it under the held lock.
-                    let stale = fs::read_dir(&root).map(|entries| {
-                        entries
-                            .flatten()
-                            .any(|entry| entry.file_name() != ROOT_LOCK)
-                    });
-                    if stale.unwrap_or(false) {
+                    if root_holds_stale_files(&root) {
                         self.debug.emit(&format!(
                             "local-build: per-invocation root {} holds a dead build's files; wiping",
                             root.display()
@@ -11124,6 +11119,22 @@ fn marker_belongs_to_root(
     None
 }
 
+/// Whether a per-invocation root holds a dead build's files:
+/// anything besides the lock file. A listing error counts as stale:
+/// the wipe must be attempted, not skipped silently — a build must
+/// never inherit a dead build's files it could not list — and an
+/// unreadable entry counts as stale too.
+fn root_holds_stale_files(root: &Path) -> bool {
+    match fs::read_dir(root) {
+        Ok(mut entries) => entries.any(|entry| {
+            entry
+                .map(|entry| entry.file_name() != ROOT_LOCK)
+                .unwrap_or(true)
+        }),
+        Err(_) => true,
+    }
+}
+
 /// Whether `name` is the per-invocation form of the build-root
 /// name `base`: `base-<pid>-<counter>`, both suffixes decimal.
 /// A plain root name never matches: it equals `base` exactly.
@@ -15209,6 +15220,25 @@ exit 0
             let mut noinit = BuildRequest::new(source, "testproject", "standard", host_arch());
             noinit.noinit = true;
             assert!(!noinit.allocates_on_contention());
+        }
+
+        #[test]
+        fn allocation_stale_check_fails_closed_on_listing_error() {
+            // A listing error counts as stale: the wipe is attempted
+            // instead of silently skipped, so a build never inherits
+            // a dead build's files it could not list.
+            let dir = TempDir::new();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            assert!(!root_holds_stale_files(&root));
+            fs::write(root.join("stale-output"), b"stale").unwrap();
+            assert!(root_holds_stale_files(&root));
+            fs::remove_file(root.join("stale-output")).unwrap();
+            assert!(!root_holds_stale_files(&root));
+            // An unreadable directory lists as stale.
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(root_holds_stale_files(&root));
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         #[test]
