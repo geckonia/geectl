@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-maintainers-union 1  "geectl-remote-maintainers-union 0.3.2" 
+.TH geectl-remote-maintainers-union 1  "geectl-remote-maintainers-union 0.3.3" 
 .SH NAME
 geectl\-remote\-maintainers\-union \- Show the maintainers of a package from both indexes at once: the OBS owners filtered to role `maintainer`, and the git `_maintainership.json` entry for the package in the repo holding the package\*(Aqs maintainership: the project repo when the project syncs from one repo, else the package\*(Aqs own repo; read from the repo\*(Aqs default branch, like `gitea maintainers`. The two sources are disjoint, so neither alone answers who maintains the package: a git\-backed package has a bare OBS meta, and an OBS\-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync\-backed package also needs a Gitea token for the repo\*(Aqs host
 .SH SYNOPSIS
@@ -18,4 +18,4 @@ The project the package lives in
 <\fIPACKAGE\fR>
 The package to show the maintainers of
 .SH VERSION
-v0.3.2
+v0.3.3
