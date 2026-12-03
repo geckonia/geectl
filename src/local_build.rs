@@ -12572,6 +12572,11 @@ if [ "$1" = "exec" ]; then
   shift 1
   if [ "$1" = "tar" ]; then shift 1; {tar_line}; fi
   if [ "$1" = "zypper" ]; then
+  case "$3" in
+    removerepo|addrepo)
+      if [ -f "{dir}/fail-repo-swap" ]; then echo "zypper: cannot modify repository 'repo-oss'" >&2; exit 1; fi
+      ;;
+  esac
   if [ "$3" = "install" ] && [ -f "{dir}/fail-install-metadata-once" ] && [ ! -f "{dir}/install-metadata-failed" ]; then
     echo "Repository 'openSUSE-Tumbleweed-Oss' is invalid." >&2
     echo "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata." >&2
@@ -18226,6 +18231,54 @@ exit 0
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(!calls.contains("removerepo"), "calls:\n{calls}");
             assert!(!calls.contains("addrepo"), "calls:\n{calls}");
+        }
+
+        #[test]
+        fn engine_install_reports_the_original_install_output_when_the_repo_swap_fails() {
+            // The engine install hits the repo-oss metadata
+            // failure, but the re-point itself fails: the build
+            // reports the original install's output (the metadata
+            // failure), never retries the install, and the debug
+            // channel names the failed re-point.
+            let dir = TempDir::new();
+            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
+            fs::write(dir.path().join("fail-repo-swap"), "").unwrap();
+            let (podman, call_log, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
+            assert!(err.to_string().contains("cannot install the build engine"));
+            assert!(
+                err.to_string()
+                    .contains("Failed to retrieve new repository metadata"),
+                "error: {err}"
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            let zypper: Vec<&str> = calls
+                .lines()
+                .filter(|line| line.contains(" zypper --non-interactive "))
+                .collect();
+            assert_eq!(zypper.len(), 2, "calls:\n{calls}");
+            assert!(zypper[0].contains(" install build "));
+            assert!(zypper[1].contains(" removerepo repo-oss"));
+            // The build container runs as root, so its re-point
+            // carries no elevation — unlike the service container.
+            assert!(!zypper[1].contains("setpriv"), "calls:\n{calls}");
+            let lines = lines.lock().expect("debug lines readable");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("local-build: re-pointing repo-oss at")
+                        && line.contains("removerepo")
+                        && line.contains("exited 1")),
+                "debug misses the failed re-point:\n{}",
+                lines.join("\n")
+            );
         }
 
         #[test]
