@@ -3413,6 +3413,32 @@ mod tests {
     const SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         fix-crash.patch\n%changelog\n";
 
     #[test]
+    fn validate_flags_cet_old_headers_the_gate_scopes_away() {
+        // The premise behind the gate's frozen-history rule: the
+        // source validator flags a non-UTC old header wherever it
+        // sits — it does not exit clean on pure-ftpd-shaped
+        // content. The gate, not the validator, is what passes
+        // pure-ftpd: it scopes V5 to the entries the commit adds.
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n\n{sep}\nFri Jun  5 13:38:32 CEST 2009 - coolo@novell.com\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        let v5: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V5)
+            .collect();
+        assert_eq!(v5.len(), 2, "findings: {:?}", report.findings);
+        assert!(v5
+            .iter()
+            .all(|f| f.message.starts_with("header does not parse as ")));
+        assert!(v5.iter().any(|f| f.line == 12));
+        assert!(v5.iter().any(|f| f.line == 17));
+    }
+
+    #[test]
     fn clean_package_passes() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -3485,7 +3511,7 @@ mod tests {
         // A canonical entry prepended over a
         // Meego-style old entry (separator, but a header with no
         // ` - ` separator and no time). The prepend succeeds, but
-        // the gate's local-only validate run refuses the file: V5
+        // the local-only validate run flags the file: V5
         // fires on the old header line, and nothing else fires —
         // the new entry is clean. The strictness is correct: the
         // source validator reads the line after every separator
