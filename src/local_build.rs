@@ -25744,6 +25744,59 @@ exit 0
         }
 
         #[test]
+        fn spec_cleaner_install_reports_the_original_install_output_when_the_repo_swap_fails() {
+            // The spec-cleaner install hits the repo-oss metadata
+            // failure, but the re-point itself fails: the run
+            // reports the original install's output (the metadata
+            // failure), never retries the install, and the debug
+            // channel names the failed re-point.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.spec"), "Name: foo\n").unwrap();
+            fs::write(dir.path().join("fail-install-metadata-once"), "").unwrap();
+            fs::write(dir.path().join("fail-repo-swap"), "").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let err = vertical
+                .spec_cleaner(&src, Path::new("foo.spec"), &[], 3600, false)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::SpecCleanerFailed);
+            assert!(
+                err.context.contains("cannot install spec-cleaner"),
+                "error: {err}"
+            );
+            assert!(
+                err.context
+                    .contains("Failed to retrieve new repository metadata"),
+                "error: {err}"
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert_eq!(
+                calls
+                    .matches("zypper --non-interactive install --no-recommends spec-cleaner")
+                    .count(),
+                1,
+                "calls:\n{calls}"
+            );
+            assert!(calls.contains("removerepo repo-oss"), "calls:\n{calls}");
+            assert!(!calls.contains("addrepo"), "calls:\n{calls}");
+            let lines = lines.lock().expect("debug lines readable");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("local-build: re-pointing repo-oss at")
+                        && line.contains("removerepo")
+                        && line.contains("exited 1")),
+                "debug misses the failed re-point:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        #[test]
         fn spec_cleaner_binary_failure_maps_to_spec_cleaner_failed() {
             let dir = TempDir::new();
             let src = dir.path().join("source");
