@@ -10839,6 +10839,7 @@ mod tests {
     const OLD_BODY: &str = "- Initial package";
     /// Real history headers from the pure-ftpd repro (issue #834).
     const UTC_2025: &str = "Tue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>";
+    const UTC_2020: &str = "Tue Jun 16 07:57:50 UTC 2020 - Peter Simons <psimons@suse.com>";
     const CET_2012: &str = "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz";
     const CEST_2009: &str = "Fri Jun  5 13:38:32 CEST 2009 - coolo@novell.com";
     /// Real 2006 headers from the same file (the #813 chrpath class).
@@ -11140,6 +11141,44 @@ mod tests {
         let dir = TempDirGuard::new("changelog-gate-dated-added");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
         let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2025, OLD_BODY)]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        run_changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_misdated_added_entry_when_an_old_entry_is_deleted() {
+        // Combined delete+add: the commit deletes the newest old
+        // entry and adds an entry dated older than the surviving
+        // one. The deletion must not hide the added entry: the
+        // suffix match still scopes the added span to the new
+        // entry, and the pair rule refuses the descending
+        // violation the added entry introduces.
+        const MISDATED_2019: &str =
+            "Mon May 27 16:31:48 UTC 2019 - Jane Packager <jane@example.com>";
+        let dir = TempDirGuard::new("changelog-gate-misdated-deleted");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (UTC_2020, OLD_BODY)]);
+        let staged =
+            changes_file_entries(&[(MISDATED_2019, NEW_BODY), (UTC_2020, OLD_BODY)]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("commit refused"), "message: {message}");
+        assert!(message.contains("foo.changes:8: V5"), "message: {message}");
+        assert!(
+            message.contains("not older than the one at line 2"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn changelog_gate_passes_a_valid_added_entry_when_an_old_entry_is_deleted() {
+        // The boundary: the same combined delete+add shape with
+        // a correctly dated added entry passes — the deletion
+        // widens nothing and refuses nothing.
+        let dir = TempDirGuard::new("changelog-gate-valid-deleted");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (UTC_2020, OLD_BODY)]);
+        let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2020, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
         run_changelog_gate(&wc).unwrap();
     }
