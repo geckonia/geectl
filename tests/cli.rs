@@ -15414,6 +15414,99 @@ fn checked_in_service_points_at_the_org_repo() {
     );
 }
 
+/// The checked-in CLI reference, read from the repo root.
+fn cli_md() -> String {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::read_to_string(repo.join("docs/cli.md")).expect("read docs/cli.md")
+}
+
+/// Every leaf of the clap command tree, as a spaced invocation
+/// (`remote cat`, `request file`, `version`), in definition order.
+/// The same walk `geectl-gen` uses for the man pages.
+fn cli_leaf_commands(cmd: &clap::Command) -> Vec<String> {
+    fn walk(cmd: &clap::Command, path: &mut Vec<String>, out: &mut Vec<String>) {
+        let subs: Vec<&clap::Command> = cmd.get_subcommands().collect();
+        if subs.is_empty() {
+            out.push(path.join(" "));
+            return;
+        }
+        for sub in subs {
+            path.push(sub.get_name().to_string());
+            walk(sub, path, out);
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    walk(cmd, &mut path, &mut out);
+    out
+}
+
+/// `docs/cli.md` must name every leaf command the binary offers:
+/// the reference lists every command with what it does, so a leaf
+/// with no entry is a gap in the reference, not a doc nit. A rebase
+/// truncated the file from 607 to 256 lines (six request entries
+/// and sixteen sections gone) and the full gate stayed green,
+/// because no test asserted the doc's completeness; only the OCR
+/// caught it, after the merge. The guard is derived from the clap
+/// tree, the same source `geectl-gen` uses, so adding a leaf
+/// without documenting it fails the gate, and deleting a section
+/// fails it too. A leaf counts as documented when its backticked
+/// invocation opens a reference bullet: `` `geectl <leaf> `` with
+/// arguments, or `` `geectl <leaf>` `` with none. The boundary
+/// matters: `` `geectl request file `` must not match
+/// `request file-add-role`.
+#[test]
+fn cli_md_covers_every_leaf_command() {
+    let doc = cli_md();
+    let mut missing = Vec::new();
+    for leaf in cli_leaf_commands(&geectl::cli::cli_command()) {
+        let with_args = format!("`geectl {leaf} ");
+        let bare = format!("`geectl {leaf}`");
+        if !doc.contains(&with_args) && !doc.contains(&bare) {
+            missing.push(leaf);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "docs/cli.md is missing {} leaf commands: {missing:?}",
+        missing.len()
+    );
+}
+
+/// `docs/cli.md` must carry one `## <group>` section per command
+/// group, so a rebase that drops a whole section fails the gate
+/// instead of sailing through: the same truncation that took the
+/// request entries also took sixteen sections. `config` has no
+/// section by design: its leaves are listed in `## Top level`.
+/// The working-copy leaves are top-level commands, so they share
+/// the `## Working copy` section instead of one per leaf.
+#[test]
+fn cli_md_has_a_section_for_every_command_group() {
+    let doc = cli_md();
+    let mut missing = Vec::new();
+    for group in geectl::cli::cli_command().get_subcommands() {
+        if group.get_subcommands().next().is_none() {
+            continue;
+        }
+        if group.get_name() == "config" {
+            continue;
+        }
+        let heading = format!("## `{}`", group.get_name());
+        if !doc.contains(&heading) {
+            missing.push(group.get_name().to_string());
+        }
+    }
+    if !doc.contains("## Working copy") {
+        missing.push("Working copy".to_string());
+    }
+    assert!(
+        missing.is_empty(),
+        "docs/cli.md is missing {} sections: {missing:?}",
+        missing.len()
+    );
+}
+
 /// The `_service` verification is per service, not file-wide: a
 /// minified single-line `_service` still verifies (one srcdir per
 /// service), a header comment naming the tarball is never rewritten
