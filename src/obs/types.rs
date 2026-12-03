@@ -410,6 +410,31 @@ pub struct DirectoryListing {
     pub srcmd5: Option<String>,
 }
 
+/// The three-way merged file listing of a link: the files OBS holds
+/// for the package after expanding its `_link` the way OBS merges
+/// it. A branch link (a `<branch/>` patch and a baserev) merges
+/// three ways: a file the branch changed, added or removed against
+/// the target at baserev is the branch's; any other is the target's
+/// as it is now, or at the link's rev. A plain link overlays the
+/// package's own files on the target's. A package that is not a
+/// link carries its own files, no target, and `branch` false.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedLink {
+    /// The merged files, sorted by name. Sizes and mtimes are
+    /// absent: the merge compares md5s only, like the listing it
+    /// is computed from.
+    pub files: Vec<SourceFile>,
+    /// The link target (project, package), when the package is a
+    /// link. None for a package that is not a link.
+    pub target: Option<(String, String)>,
+    /// The baserev the branch was made at, when the link is a
+    /// branch link carrying one. None for a plain link, and for a
+    /// branch link without a baserev.
+    pub baserev: Option<String>,
+    /// Whether the link carries a `<branch/>` patch.
+    pub branch: bool,
+}
+
 /// A service run's state, from `<serviceinfo>` in the directory
 /// listing (`BSXML.pm` `$serviceinfo`): the run's code, the source
 /// md5s, and the failure text, when the server carries them. Read by

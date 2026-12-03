@@ -95,11 +95,12 @@ use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
     AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
     CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass,
-    DownloadMaster, DryRun, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
-    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
-    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
-    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
-    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
+    DownloadMaster, DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
+    ObsClient, Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person,
+    ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository,
+    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
+    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
+    FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use clap::Subcommand;
@@ -553,6 +554,24 @@ pub enum RemoteCommand {
         /// The package to show the link target of.
         package: String,
     },
+    /// Expand a link three ways against its baserev: the merged
+    /// file listing OBS holds for the package. A branch link (a
+    /// `<branch/>` patch and a baserev) merges as OBS does: a file
+    /// the branch changed, added or removed against the target at
+    /// baserev is the branch's; any other is the target's as it is
+    /// now, or at the link's rev. A plain link overlays the
+    /// package's own files on the target's. A package that is not
+    /// a link lists its own files.
+    ExpandLink {
+        /// The project the package lives in.
+        project: String,
+        /// The package to expand.
+        package: String,
+        /// Expand the link as of this revision (default: latest):
+        /// a revision number or a srcmd5 (the source checksum of a revision, as `remote package-log` reports it in JSON).
+        #[arg(long)]
+        rev: Option<String>,
+    },
     /// Diff two projects, package by package. Computed client-side:
     /// the library lists both projects and reads every file of every
     /// differing package, so a large diff issues many requests and a
@@ -979,6 +998,7 @@ fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
         | RemoteCommand::ListPackages { .. }
         | RemoteCommand::ProjectMeta { .. }
         | RemoteCommand::LinkTarget { .. }
+        | RemoteCommand::ExpandLink { .. }
         | RemoteCommand::DevelProject { .. }
         | RemoteCommand::RevisionPatch { .. }
         | RemoteCommand::DiffPackages { .. } => true,
@@ -1648,6 +1668,20 @@ pub fn run_remote(
         RemoteCommand::LinkTarget { project, package } => {
             let target = client.link_target(&project, &package)?;
             Ok(link_target_result(&project, &package, &target))
+        }
+        RemoteCommand::ExpandLink {
+            project,
+            package,
+            rev,
+        } => {
+            let rev = rev.as_deref().map(RevisionSpec::parse).transpose()?;
+            let expanded = client.expand_link(&project, &package, rev.as_ref())?;
+            Ok(expand_link_result(
+                &project,
+                &package,
+                rev.as_ref(),
+                &expanded,
+            ))
         }
         RemoteCommand::ProjectDiff {
             old,
@@ -5017,6 +5051,59 @@ fn link_target_result(
     )
 }
 
+/// The `expand-link` result: the payload carries the package, the
+/// link target and baserev when it is a link, and the merged files
+/// (name + md5); the text carries the package header, the link
+/// line, and the files as the `list-files` table.
+fn expand_link_result(
+    project: &str,
+    package: &str,
+    rev: Option<&RevisionSpec>,
+    expanded: &ExpandedLink,
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "rev": match rev {
+            None => Value::Null,
+            Some(RevisionSpec::Rev(n)) => json!(n),
+            Some(RevisionSpec::Md5(md5)) => json!(md5),
+            Some(RevisionSpec::Sha(sha)) => json!(sha),
+        },
+        "target": expanded.target.as_ref().map(|(project, package)| json!({
+            "project": project,
+            "package": package,
+        })),
+        "baserev": expanded.baserev,
+        "branch": expanded.branch,
+        "files": expanded
+            .files
+            .iter()
+            .map(source_file_json)
+            .collect::<Vec<_>>(),
+    });
+    let link_line = match &expanded.target {
+        Some((target_project, target_package)) => {
+            let mut line = format!("link: {target_project}/{target_package}");
+            if let Some(baserev) = &expanded.baserev {
+                line.push_str(&format!(" baserev: {baserev}"));
+            }
+            if expanded.branch {
+                line.push_str(" (branch)");
+            }
+            line
+        }
+        None => "no link".to_string(),
+    };
+    (
+        payload,
+        with_header(
+            &format!("project: {project} package: {package}"),
+            format!("{link_line}\n{}", render_source_files(&expanded.files)),
+        ),
+    )
+}
+
 fn devel_project_result(
     target: &str,
     package: &str,
@@ -6276,6 +6363,21 @@ mod tests {
             parse(&["geectl", "remote", "devel-project", "vim"]),
             RemoteCommand::DevelProject { .. }
         ));
+    }
+
+    #[test]
+    fn expand_link_parses_optional_rev() {
+        let parsed = parse(&["geectl", "remote", "expand-link", "P", "K"]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::ExpandLink {
+                project,
+                package,
+                rev: None,
+            } if project == "P" && package == "K"
+        ));
+        let parsed = parse(&["geectl", "remote", "expand-link", "P", "K", "--rev", "12"]);
+        assert!(matches!(parsed, RemoteCommand::ExpandLink { rev: Some(ref r), .. } if r == "12"));
     }
 
     #[test]
@@ -10455,6 +10557,56 @@ mod tests {
         let (payload, text) = link_target_result("openSUSE:Factory", "vim", &None);
         assert_eq!(payload["target"], Value::Null);
         assert_eq!(text, "project: openSUSE:Factory package: vim\nno link");
+    }
+
+    #[test]
+    fn expand_link_result_carries_merged_files_in_both_formats() {
+        let expanded = ExpandedLink {
+            files: vec![
+                SourceFile {
+                    name: "foo.spec".to_string(),
+                    size: None,
+                    mtime: None,
+                    md5: Some("11111111111111111111111111111111".to_string()),
+                },
+                SourceFile {
+                    name: "newfile".to_string(),
+                    size: None,
+                    mtime: None,
+                    md5: Some("77777777777777777777777777777777".to_string()),
+                },
+            ],
+            target: Some(("openSUSE:Factory".to_string(), "foo".to_string())),
+            baserev: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            branch: true,
+        };
+        let (payload, text) = expand_link_result("home:alice", "foo", None, &expanded);
+        assert_eq!(payload["target"]["project"], "openSUSE:Factory");
+        assert_eq!(payload["target"]["package"], "foo");
+        assert_eq!(payload["baserev"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(payload["branch"], true);
+        assert_eq!(payload["files"][0]["name"], "foo.spec");
+        assert_eq!(
+            payload["files"][0]["md5"],
+            "11111111111111111111111111111111"
+        );
+        assert_eq!(payload["files"][1]["name"], "newfile");
+        assert!(text.contains(
+            "link: openSUSE:Factory/foo baserev: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (branch)"
+        ));
+        assert!(text.contains("foo.spec"));
+        assert!(text.contains("newfile"));
+        let plain = ExpandedLink {
+            files: vec![],
+            target: None,
+            baserev: None,
+            branch: false,
+        };
+        let (payload, text) = expand_link_result("openSUSE:Factory", "foo", None, &plain);
+        assert_eq!(payload["target"], Value::Null);
+        assert_eq!(payload["branch"], false);
+        assert!(text.contains("no link"));
+        assert!(text.contains("no files"));
     }
 
     #[test]

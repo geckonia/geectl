@@ -209,6 +209,7 @@ directory's `.env` only.
 - `geectl remote whois [LOGIN]` — Show a user's full name, email, and account state (also available as `remote whoami`): any login is accepted, or the authenticated user with no login.
 - `geectl remote group-members <GROUP>` — List the members of a group: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review.
 - `geectl remote link-target <PROJECT> <PACKAGE>` — Show the link target of a package, when it is a link.
+- `geectl remote expand-link <PROJECT> <PACKAGE>` — Expand a link three ways against its baserev: the merged file listing OBS holds for the package; key flags: --rev <REV>
 - `geectl remote project-diff <OLD> <NEW>` — Diff two projects, package by package; key flags: --include <INCLUDE>, --exclude <EXCLUDE>, --annotate-requests
 - `geectl remote diff-packages <OLD_PROJECT> <OLD_PACKAGE> <NEW_PROJECT> <NEW_PACKAGE>` — Diff two packages, file by file.
 - `geectl remote devel-project <PACKAGE>` — Show the devel project and devel package of a package, when it has one; key flags: --target-project <TARGET_PROJECT>

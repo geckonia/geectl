@@ -32,6 +32,7 @@ use super::DevelGuardBypass;
 use super::DirectoryListing;
 use super::DownloadMaster;
 use super::DryRun;
+use super::ExpandedLink;
 use super::FilePatch;
 use super::FilePatchStatus;
 use super::HistoryEntry;
@@ -78,6 +79,7 @@ use crate::xml::xml_unescape;
 use crate::xml::XmlChild;
 use crate::xml::XmlChildren;
 use crate::xml::XmlDoc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Releasing to an explicit target needs one source repository and
@@ -614,6 +616,83 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
         return Ok(Some(info));
     }
     Ok(None)
+}
+
+/// (files, link) of a package at a revision: the files as
+/// `{name: md5}`, and the `_link` coordinates when the listing
+/// carries one.
+type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
+
+/// A `_link`'s coordinates: the target, the revision it pins, the
+/// baserev when it is a branch link carrying one, and whether it
+/// carries a `<branch/>` patch.
+struct LinkRef {
+    /// The project the link points at.
+    project: String,
+    /// The package the link points at.
+    package: String,
+    /// The revision the link pins, when it names one.
+    rev: Option<RevisionSpec>,
+    /// The baserev the branch was made at, when the link is a
+    /// branch link carrying one.
+    baserev: Option<RevisionSpec>,
+    /// Whether the link carries a `<branch/>` patch.
+    branch: bool,
+}
+
+/// Parse a `_link` document: the target coordinates, the pinned
+/// revision, the baserev when it is a branch link carrying one, and
+/// whether it carries a `<branch/>` patch. A project or package the
+/// link does not name defaults to the linking package's own. The
+/// baserev is read only for a branch link: a plain link carrying
+/// one still overlays two ways, as the skill's gate does.
+fn parse_link(
+    text: &str,
+    default_project: &str,
+    default_package: &str,
+) -> Result<LinkRef, GeectlError> {
+    let doc = XmlDoc::parse(text)?;
+    let project = doc
+        .root_attr("project")
+        .unwrap_or_else(|| default_project.to_string());
+    let package = doc
+        .root_attr("package")
+        .unwrap_or_else(|| default_package.to_string());
+    let rev = match doc.root_attr("rev") {
+        Some(rev) => Some(parse_link_rev(&rev, "rev")?),
+        None => None,
+    };
+    let branch = match doc.child("patches") {
+        Some(patches) => XmlDoc::parse(&patches)?.child_names().contains(&"branch"),
+        None => false,
+    };
+    let baserev = if branch {
+        match doc.root_attr("baserev") {
+            Some(baserev) => Some(parse_link_rev(&baserev, "baserev")?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    Ok(LinkRef {
+        project,
+        package,
+        rev,
+        baserev,
+        branch,
+    })
+}
+
+/// Parse a `_link` revision attribute: an OBS revision number or
+/// srcmd5. A git SHA fails here, naming the link, instead of
+/// reaching the server read with a misleading error.
+fn parse_link_rev(value: &str, attr: &str) -> Result<RevisionSpec, GeectlError> {
+    match RevisionSpec::parse(value)? {
+        RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(&format!(
+            "the _link {attr} {value:?} must be an OBS revision number or srcmd5"
+        ))),
+        pin => Ok(pin),
+    }
 }
 
 /// The `rev`, `vrev`, and `srcmd5` attributes of an OBS directory
@@ -5150,6 +5229,178 @@ impl<'a> ObsClient<'a> {
             }
         }
         Ok(self.public_directory(&[project, package], &[])?.linkinfo)
+    }
+
+    /// Expand a link three ways against its baserev: the merged
+    /// file listing OBS holds for the package. A branch link (a
+    /// `<branch/>` patch and a baserev) merges as OBS does: a file
+    /// the branch changed, added or removed against the target at
+    /// baserev is the branch's; any other is the target's as it is
+    /// now, or at the link's rev. A plain link overlays the
+    /// package's own files on the target's. A package that is not
+    /// a link lists its own files. Each level merges against the
+    /// target's expanded listing (and, for a branch link, the
+    /// baserev's expanded listing), so a chained link keeps files
+    /// that live only in a deeper target. The link chain is
+    /// followed at most five levels, like the skill's gate: deeper,
+    /// the links likely form a cycle. A public read: no
+    /// credentials. The `_link` is read at the same revision as the
+    /// listing, so the expansion is the link definition at the
+    /// revision asked for.
+    pub fn expand_link(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<ExpandedLink, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        assert_obs_revision(rev)?;
+        let (listing, link) = self.raw_link_files(project, package, rev)?;
+        let (target, baserev, branch) = match &link {
+            Some(link_ref) => (
+                Some((link_ref.project.clone(), link_ref.package.clone())),
+                link_ref.baserev.as_ref().map(|r| r.to_string()),
+                link_ref.branch,
+            ),
+            None => (None, None, false),
+        };
+        let files = self
+            .expand_link_merged(listing, link, project, package, 0)?
+            .into_iter()
+            .map(|(name, md5)| SourceFile {
+                name,
+                size: None,
+                mtime: None,
+                md5,
+            })
+            .collect();
+        Ok(ExpandedLink {
+            files,
+            target,
+            baserev,
+            branch,
+        })
+    }
+
+    /// The merged file listing of a package from its already-read
+    /// `(listing, link)`: the package's own files, three-way merged
+    /// against the link target's expanded listing (and the baserev's
+    /// expanded listing for a branch link), or overlaid on it for a
+    /// plain link. `depth` counts the link levels followed to reach
+    /// this package; deeper than five, the links likely form a
+    /// cycle.
+    fn expand_link_merged(
+        &self,
+        listing: BTreeMap<String, Option<String>>,
+        link: Option<LinkRef>,
+        project: &str,
+        package: &str,
+        depth: usize,
+    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
+        let Some(link_ref) = link else {
+            return Ok(listing
+                .into_iter()
+                .filter(|(name, _)| name.as_str() != "_link")
+                .collect());
+        };
+        if depth >= 5 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
+                ),
+            ));
+        }
+        let target = self.expand_link_at(
+            &link_ref.project,
+            &link_ref.package,
+            link_ref.rev.as_ref(),
+            depth + 1,
+        )?;
+        let own: BTreeMap<String, Option<String>> = listing
+            .into_iter()
+            .filter(|(name, _)| name.as_str() != "_link")
+            .collect();
+        if let Some(baserev) = &link_ref.baserev {
+            let base = self.expand_link_at(
+                &link_ref.project,
+                &link_ref.package,
+                Some(baserev),
+                depth + 1,
+            )?;
+            // A file the branch changed, added or removed
+            // against the target at baserev is the branch's:
+            // drop it from the target's current listing first,
+            // then add the branch's version back. A removed
+            // file is not in `own`, so it stays dropped.
+            let mut merged = target;
+            let mut names: BTreeSet<&String> = BTreeSet::new();
+            names.extend(base.keys());
+            names.extend(own.keys());
+            for name in names {
+                if own.get(name) != base.get(name) {
+                    merged.remove(name);
+                }
+            }
+            for (name, md5) in &own {
+                if Some(md5) != base.get(name) {
+                    merged.insert(name.clone(), md5.clone());
+                }
+            }
+            Ok(merged)
+        } else {
+            // No baserev (a plain link, or a branch link
+            // without one): the package's own files overlay
+            // the target's.
+            let mut merged = target;
+            merged.extend(own);
+            Ok(merged)
+        }
+    }
+
+    /// The expanded file listing of a package at a revision:
+    /// read its `(listing, link)` and merge it.
+    fn expand_link_at(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+        depth: usize,
+    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
+        let (listing, link) = self.raw_link_files(project, package, rev)?;
+        self.expand_link_merged(listing, link, project, package, depth)
+    }
+
+    /// (files, link) of a package at a revision: the files as
+    /// `{name: md5}`, and the `_link` coordinates when the listing
+    /// carries one. The `_link` is read at the same revision as
+    /// the listing, so the expansion is the link definition at the
+    /// revision asked for.
+    fn raw_link_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<RawLinkFiles, GeectlError> {
+        let listing = self.list_files(project, package, rev, false)?;
+        let mut files = BTreeMap::new();
+        for entry in listing.entries {
+            files.insert(entry.name, entry.md5);
+        }
+        let link = if files.contains_key("_link") {
+            let text = self.cat(project, package, "_link", rev.cloned())?;
+            Some(parse_link(&text, project, package)?)
+        } else {
+            None
+        };
+        Ok((files, link))
     }
 
     /// Whether `name` is an internal scmsync file: the server's
@@ -16596,6 +16847,488 @@ mod tests {
         let client = ObsClient::new(&http);
         assert!(client.link_target("openSUSE:Factory", "foo/bar").is_err());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn expand_link_merges_a_branch_link_three_ways_against_its_baserev() {
+        // The tarball-rename case from the skill's gate: the branch
+        // renamed foo-1.0.tar.gz to foo-2.0.tar.gz and changed
+        // foo.spec; the target changed foo.changes and added
+        // newfile since baserev, and both sides changed foo.conf.
+        // The merged listing keeps the branch's spec, new tarball
+        // and foo.conf, drops the old tarball, and takes the
+        // target's current changes and newfile.
+        const BRANCH_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><patches><branch/></patches></link>";
+        const BRANCH_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"88888888888888888888888888888888\" size=\"150\" mtime=\"1700000003\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"55555555555555555555555555555555\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"66666666666666666666666666666666\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"99999999999999999999999999999999\" size=\"150\" mtime=\"1700000003\"/><entry name=\"newfile\" md5=\"77777777777777777777777777777777\" size=\"400\" mtime=\"1700000003\"/></directory>";
+        const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"55555555555555555555555555555555\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"00000000000000000000000000000000\" size=\"150\" mtime=\"1700000003\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                BRANCH_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                BRANCH_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_CURRENT,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                TARGET_AT_BASEREV,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded.target,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            expanded.baserev.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("foo-2.0.tar.gz", Some("22222222222222222222222222222222")),
+                ("foo.changes", Some("66666666666666666666666666666666")),
+                ("foo.conf", Some("88888888888888888888888888888888")),
+                ("foo.spec", Some("11111111111111111111111111111111")),
+                ("newfile", Some("77777777777777777777777777777777")),
+            ]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_link_overlays_a_plain_link_on_its_target() {
+        // A plain link (no <branch/>): the package's own files
+        // overlay the target's, with no baserev merge.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded.target,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(expanded.baserev, None);
+        assert!(!expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("foo.changes", Some("33333333333333333333333333333333")),
+                ("foo.patch", Some("22222222222222222222222222222222")),
+                ("foo.spec", Some("11111111111111111111111111111111")),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_link_on_a_plain_package_lists_its_own_files() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"567\" mtime=\"1700000001\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("openSUSE:Factory", "foo", None).unwrap();
+        assert_eq!(expanded.target, None);
+        assert_eq!(expanded.baserev, None);
+        assert!(!expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["foo.changes", "foo.spec"]
+        );
+        // Only the listing is read: no _link, so no cat.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn expand_link_refuses_a_link_cycle() {
+        // A link pointing at itself would loop forever; the
+        // depth cap fails it instead.
+        const SELF_LINK: &str = "<link project=\"home:alice\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const SELF_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"foo\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                SELF_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                SELF_LINK,
+            );
+        let client = ObsClient::new(&http);
+        let err = client.expand_link("home:alice", "foo", None).unwrap_err();
+        assert!(
+            err.context.contains("deeper than 5 levels"),
+            "err: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn expand_link_rejects_bad_names() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(client
+            .expand_link("openSUSE:Factory", "foo/bar", None)
+            .is_err());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn expand_link_keeps_a_deeper_targets_untouched_file_through_a_branch_chain() {
+        // Branch-of-branch: home:alice/foo branches home:bob/foo,
+        // which branches openSUSE:Factory/foo. The deepest target
+        // holds `g`, which neither branch touched; each level merges
+        // against the target's expanded listing, so `g` survives.
+        // The listings are complete branch listings, as OBS serves
+        // them: a branch lists the files it inherited too.
+        const P_LINK: &str = "<link project=\"home:bob\" package=\"foo\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><patches><branch/></patches></link>";
+        const P_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"f\" md5=\"22222222222222222222222222222222\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/><entry name=\"h\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"home:bob\" package=\"foo\"/></directory>";
+        const T1_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><patches><branch/></patches></link>";
+        const T1_LISTING: &str = "<directory name=\"foo\" rev=\"7\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"f\" md5=\"22222222222222222222222222222222\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const T1_AT_B1_LISTING: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const T2_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/></directory>";
+        const T2_AT_B2: &str = "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                P_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                P_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:bob/foo",
+                T1_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:bob/foo/_link",
+                T1_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                T2_CURRENT,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                T2_AT_B2,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:bob/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                T1_AT_B1_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:bob/foo/_link?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                T1_LINK,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded.target,
+            Some(("home:bob".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            expanded.baserev.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("f", Some("22222222222222222222222222222222")),
+                ("g", Some("33333333333333333333333333333333")),
+                ("h", Some("44444444444444444444444444444444")),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_link_keeps_a_deeper_targets_untouched_file_through_a_plain_link_to_a_branch() {
+        // A plain link to a branch package: the branch's expanded
+        // listing (which keeps the deepest target's untouched `g`)
+        // is overlaid with the plain link's own files.
+        const P_LINK: &str = "<link project=\"home:bob\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const P_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"><entry name=\"foo.patch\" md5=\"55555555555555555555555555555555\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"home:bob\" package=\"foo\"/></directory>";
+        const T1_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><patches><branch/></patches></link>";
+        const T1_LISTING: &str = "<directory name=\"foo\" rev=\"7\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"f\" md5=\"22222222222222222222222222222222\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const T2_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/></directory>";
+        const T2_AT_B2: &str = "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                P_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                P_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:bob/foo",
+                T1_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:bob/foo/_link",
+                T1_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                T2_CURRENT,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                T2_AT_B2,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded.target,
+            Some(("home:bob".to_string(), "foo".to_string()))
+        );
+        assert_eq!(expanded.baserev, None);
+        assert!(!expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("f", Some("22222222222222222222222222222222")),
+                ("foo.patch", Some("55555555555555555555555555555555")),
+                ("g", Some("33333333333333333333333333333333")),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_link_ignores_a_baserev_on_a_plain_link() {
+        // A plain link carrying a baserev: baserev is read only
+        // for branch links, so the merge is a two-way overlay at
+        // the target's latest, and no baserev read happens.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded.target,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(expanded.baserev, None);
+        assert!(!expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("foo.changes", Some("33333333333333333333333333333333")),
+                ("foo.patch", Some("22222222222222222222222222222222")),
+                ("foo.spec", Some("11111111111111111111111111111111")),
+            ]
+        );
+        // No baserev read: only the listing, the _link, and the
+        // target's latest listing.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_link_overlays_a_branch_link_without_a_baserev() {
+        // A branch link without a baserev has no base to merge
+        // against, so it overlays like a plain link — but it still
+        // reports itself as a branch.
+        const BRANCH_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><branch/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                BRANCH_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded.target,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(expanded.baserev, None);
+        assert!(expanded.branch);
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("foo.changes", Some("33333333333333333333333333333333")),
+                ("foo.spec", Some("11111111111111111111111111111111")),
+            ]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_link_pins_the_target_to_the_links_rev() {
+        // A `_link` with a `rev` pins the target read to it: the
+        // target GET carries `?rev=9`.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" rev=\"9\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_AT_REV: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=9",
+                TARGET_AT_REV,
+            );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("home:alice", "foo", None).unwrap();
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("foo.changes", Some("33333333333333333333333333333333")),
+                ("foo.spec", Some("11111111111111111111111111111111")),
+            ]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=9".to_string(),
+                    false
+                ),
+            ]
+        );
     }
 
     /// The request-search URL `open_requests_for_package` builds,
