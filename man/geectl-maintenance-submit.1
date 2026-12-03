@@ -1,0 +1,54 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-maintenance-submit 1  "geectl-maintenance-submit 0.3.3" 
+.SH NAME
+geectl\-maintenance\-submit \- File a maintenance update on the named forge: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull\-request surface: the caller names the forge with `\-\-backend`, and the returned handle records where it landed. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` files it
+.SH SYNOPSIS
+\fBgeectl maintenance submit\fR [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-release\-project\fR] [\fB\-\-description\fR] [\fB\-\-with\-cleanup\fR] [\fB\-\-repo\fR] [\fB\-\-head\fR] [\fB\-\-base\fR] [\fB\-\-title\fR] [\fB\-\-body\fR] [\fB\-\-draft\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-backend\fR> 
+.SH DESCRIPTION
+File a maintenance update on the named forge: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull\-request surface: the caller names the forge with `\-\-backend`, and the returned handle records where it landed. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` files it
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fI<BACKEND>\fR
+Which forge the maintenance update files on: `obs` for a maintenance incident, `gitea` for a pull request against a maintained branch
+.TP
+\fB\-\-source\-project\fR \fI<SOURCE_PROJECT>\fR
+The project the maintenance update comes from. OBS only; required there
+.TP
+\fB\-\-source\-package\fR \fI<SOURCE_PACKAGE>\fR
+A package in the source project. Repeatable: one action per package; at least one is required. OBS only; required there
+.TP
+\fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
+The maintenance project the incident goes to. OBS only; required there
+.TP
+\fB\-\-release\-project\fR \fI<RELEASE_PROJECT>\fR
+The release project the update releases into. OBS only. When omitted, the server resolves it from the maintenance project
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+The incident description. OBS only; required there. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+.TP
+\fB\-\-with\-cleanup\fR
+Delete the source branch when the incident is accepted. OBS only; by default the branch survives the incident
+.TP
+\fB\-\-repo\fR \fI<REPO>\fR
+The repo to open the pull request in (`owner/repo`). Gitea only; required there
+.TP
+\fB\-\-head\fR \fI<HEAD>\fR
+The branch the change comes from. Gitea only; required there
+.TP
+\fB\-\-base\fR \fI<BASE>\fR
+The branch the pull request targets. Gitea only; required there
+.TP
+\fB\-\-title\fR \fI<TITLE>\fR
+The pull request title. Gitea only; required there. Values starting with `\-` are taken literally
+.TP
+\fB\-\-body\fR \fI<BODY>\fR
+The pull request body. Gitea only
+.TP
+\fB\-\-draft\fR
+Open the pull request as a draft. Gitea only
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.3.3

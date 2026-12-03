@@ -2558,8 +2558,9 @@ fn cancel_text(
 
 /// Insert the recorded dry-run plan into a payload, in dry-run
 /// only: a live run's plan is empty by construction, so the field
-/// is omitted there. Mirrors the request group's `add_plan`.
-fn add_plan(payload: &mut Value, dry_run: &DryRun) {
+/// is omitted there. Mirrors the request group's `add_plan`. The
+/// maintenance group reuses it for its own `submit_payload`.
+pub(crate) fn add_plan(payload: &mut Value, dry_run: &DryRun) {
     if dry_run.enabled() {
         if let Value::Object(map) = payload {
             map.insert(

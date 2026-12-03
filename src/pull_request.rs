@@ -21,8 +21,8 @@ use crate::obs::request::{
     ReviewState, ReviewTarget,
 };
 use crate::obs::{
-    CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults, ObsClient, ScmHead,
-    ScmHeadResolver, SrFiling, SrPayload,
+    CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults, MaintenanceIncidentPayload,
+    ObsClient, ScmHead, ScmHeadResolver, SrFiling, SrPayload,
 };
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
@@ -888,15 +888,39 @@ pub enum SubmitTarget {
     },
 }
 
+/// What to file as a maintenance update: an OBS maintenance
+/// incident or a Gitea pull request against a maintained branch.
+/// The OBS arm carries the whole incident payload; the Gitea arm
+/// carries the repo with the create options — the options alone
+/// name no repo. The caller names the forge explicitly by
+/// constructing the target: there is no silent fallback across
+/// forges, and a target for a forge whose arm is not configured
+/// fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceTarget {
+    /// File an OBS maintenance incident from this payload.
+    Obs(MaintenanceIncidentPayload),
+    /// Create a Gitea pull request in this repo with these options.
+    Gitea {
+        /// The repo owner.
+        owner: String,
+        /// The repo name.
+        repo: String,
+        /// The pull request to create.
+        options: PrCreateOptions,
+    },
+}
+
 /// A filed submission: the handle, plus the handles it superseded.
-/// The OBS arm files through [`SrFiling::file`], so it supersedes
-/// only the open submit requests for the filed payload's hop from
-/// the authenticated user when it files, and the caller learns
-/// which requests died; the named-plus-package-wide scope belongs
-/// to [`SrFiling::refile`], which returns a `FiledRequest`, not a
-/// `Submitted`. The Gitea arm creates without superseding, so its
-/// list is empty. In dry-run there is no submission at all
-/// (`submit` returns `None`).
+/// The OBS arm files through [`SrFiling::file`] (a submit request)
+/// or [`SrFiling::file_maintenance_incident`] (a maintenance
+/// incident), so it supersedes only the open requests for the filed
+/// payload's identity from the authenticated user when it files,
+/// and the caller learns which requests died; the named-plus-
+/// package-wide scope belongs to [`SrFiling::refile`], which
+/// returns a `FiledRequest`, not a `Submitted`. The Gitea arm
+/// creates without superseding, so its list is empty. In dry-run
+/// there is no submission at all (`submit` returns `None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submitted {
     /// The filed submission, by its backend-neutral handle.
@@ -2416,6 +2440,91 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
+    /// File a maintenance update on the named forge: an OBS
+    /// maintenance incident from the payload, or a Gitea pull
+    /// request in the repo from the create options. One operation
+    /// for both forges, mirroring [`Self::submit`]: the caller
+    /// names the forge by constructing the target, and the
+    /// returned handle records where it landed — an OBS request
+    /// id or a `gitea:owner/repo#number` handle. A target for a
+    /// forge whose arm is not configured fails closed naming the
+    /// missing credentials, and the other arm is never touched.
+    /// In dry-run nothing files (`submit_maintenance` returns
+    /// `None`). The OBS arm supersedes the caller's own open
+    /// incident for the same identity, like
+    /// [`SrFiling::file_maintenance_incident`]; the Gitea arm
+    /// verifies the base branch exists on the target repo before
+    /// creating — a maintenance pull request targets a maintained
+    /// branch, so a `--base` the target does not carry is refused
+    /// as `InvalidInput` — and creates without superseding, so its
+    /// list is empty. There
+    /// is no freshness check on either arm: the incident filing
+    /// performs none, and a Gitea pull request has no OBS
+    /// freshness concept.
+    pub fn submit_maintenance(
+        &self,
+        target: &MaintenanceTarget,
+        dry_run: &DryRun,
+    ) -> Result<Option<Submitted>, GeectlError> {
+        match target {
+            MaintenanceTarget::Obs(payload) => {
+                let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                let filing = SrFiling::new(obs, dry_run).with_debug(self.debug.clone());
+                let filed = filing.file_maintenance_incident(payload)?;
+                let Some(filed) = filed else {
+                    return Ok(None);
+                };
+                let id = validate_request_id(&filed.id)?;
+                let mut superseded = Vec::new();
+                for id in &filed.superseded {
+                    superseded.push(PullRequestRef::Obs(validate_request_id(id)?));
+                }
+                Ok(Some(Submitted {
+                    reference: PullRequestRef::Obs(id),
+                    superseded,
+                    provenance: None,
+                    freshness: None,
+                }))
+            }
+            MaintenanceTarget::Gitea {
+                owner,
+                repo,
+                options,
+            } => {
+                let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                verify_maintenance_base(gitea, owner, repo, &options.base)?;
+                let created = gitea.pr_create(owner, repo, options, dry_run)?;
+                let Some(created) = created else {
+                    return Ok(None);
+                };
+                // The create answer pins the filing's provenance,
+                // exactly as on `submit`: the fork and branch the
+                // pull request came from, the repo and branch it
+                // targets, and the instance it was filed on.
+                let provenance = match (&created.head.repo, &created.base.repo) {
+                    (Some(head_repo), Some(base_repo)) => Some(SubmittedProvenance {
+                        source_repo: head_repo.full_name.clone(),
+                        source_branch: created.head.branch.clone(),
+                        base_repo: base_repo.full_name.clone(),
+                        base_branch: created.base.branch.clone(),
+                        instance: gitea.base_url().to_string(),
+                    }),
+                    _ => None,
+                };
+                Ok(Some(Submitted {
+                    reference: PullRequestRef::Gitea {
+                        owner: owner.clone(),
+                        repo: repo.clone(),
+                        number: created.number,
+                    },
+                    superseded: Vec::new(),
+                    provenance,
+                    freshness: None,
+                }))
+            }
+        }
+    }
+
     /// File a submission from the checkout, resolving the arm
     /// from the checkout backend: the OBS arm files a submit
     /// request, the Gitea arm opens a pull request. The caller
@@ -3695,6 +3804,39 @@ fn missing_gitea_arm() -> GeectlError {
         ErrorKind::ConfigError,
         "cannot read a Gitea pull request without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
     )
+}
+
+/// Verify the base of a Gitea maintenance submission before
+/// filing: the base must be a branch the target repo carries — a
+/// maintenance pull request targets a maintained branch, and a
+/// bare create to any `--base` would file against a branch that
+/// does not exist. A missing base is `InvalidInput`: the remedy
+/// is a `--base` the target actually carries. The token error for
+/// a verification read that 404s without a token: an anonymous
+/// read 404s for a private repository too, so the 404 cannot say
+/// the base does not exist — only that the check needs a token.
+fn verify_maintenance_base(
+    gitea: &GiteaClient,
+    owner: &str,
+    repo: &str,
+    base: &str,
+) -> Result<(), GeectlError> {
+    match gitea.branch_get(owner, repo, base) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound && !gitea.has_auth() => {
+            Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot verify the maintenance base without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",
+            ))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the base branch {base} does not exist on {owner}/{repo}: pass --base with a branch that exists on the target"
+            ),
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -7526,6 +7668,271 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .expect_err("an OBS submit without an OBS arm must fail");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    fn incident_payload() -> MaintenanceIncidentPayload {
+        MaintenanceIncidentPayload::new(
+            "home:alice:branches:OBS_Maintained:foo",
+            &["foo"],
+            "openSUSE:Maintenance",
+            "Maintenance incident for foo",
+        )
+        .expect("test incident payload")
+    }
+
+    /// The dedup search URL the incident filing reads, built from
+    /// the same match expression the client builds.
+    fn incident_search_url() -> String {
+        let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance']";
+        crate::url::build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", match_expr)],
+        )
+    }
+
+    #[test]
+    fn submit_maintenance_obs_dry_run_files_nothing() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let submitted = act_client(Some(&obs), None)
+            .submit_maintenance(
+                &MaintenanceTarget::Obs(incident_payload()),
+                &DryRun::new(true),
+            )
+            .unwrap();
+        assert!(submitted.is_none());
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_maintenance_obs_live_returns_the_handle_and_the_superseded() {
+        // An open incident from the authenticated user is superseded
+        // with the new one, like the OBS incident filing: file
+        // first, then supersede.
+        let search_url = incident_search_url();
+        let http = FakeHttp::new()
+            .with_get(
+                &search_url,
+                "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = obs_client(&http);
+        let submitted = act_client(Some(&obs), None)
+            .submit_maintenance(
+                &MaintenanceTarget::Obs(incident_payload()),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(submitted.reference, PullRequestRef::Obs(1400001));
+        assert_eq!(submitted.superseded, vec![PullRequestRef::Obs(1399001)]);
+        assert!(submitted.provenance.is_none());
+        assert!(submitted.freshness.is_none());
+    }
+
+    #[test]
+    fn submit_maintenance_gitea_live_returns_the_handle() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                PR_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let submitted = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options: pr_options(),
+                },
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            submitted.reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "geectl".to_string(),
+                number: 122,
+            }
+        );
+        assert!(submitted.superseded.is_empty());
+        assert!(submitted.freshness.is_none());
+        assert_eq!(
+            submitted.provenance,
+            Some(SubmittedProvenance {
+                source_repo: "scarabeusiv/geectl".to_string(),
+                source_branch: "change-review-state".to_string(),
+                base_repo: "openSUSE/geectl".to_string(),
+                base_branch: "main".to_string(),
+                instance: "https://src.opensuse.org".to_string(),
+            })
+        );
+        assert_eq!(
+            http.post_calls()[0].1,
+            r#"{"head":"feature","base":"main","title":"Add feature","draft":false}"#
+        );
+    }
+
+    #[test]
+    fn submit_maintenance_gitea_dry_run_files_nothing() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                &branch_json(
+                    "main",
+                    "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+                ),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                PR_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let submitted = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options: pr_options(),
+                },
+                &DryRun::new(true),
+            )
+            .unwrap();
+        assert!(submitted.is_none());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_maintenance_gitea_live_refuses_an_unknown_base() {
+        // The maintained-branch check: a `--base` the target repo
+        // does not carry is refused before anything files.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                PR_JSON,
+            );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options: pr_options(),
+                },
+                &DryRun::new(false),
+            )
+            .expect_err("a maintenance submission to an unknown base must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("the base branch main does not exist on openSUSE/geectl"),
+            "err: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_maintenance_gitea_dry_run_refuses_an_unknown_base() {
+        // The check runs in dry-run too: a plan naming a base the
+        // target does not carry is a plan for a filing that can
+        // never land.
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+            ErrorKind::NotFound,
+        );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options: pr_options(),
+                },
+                &DryRun::new(true),
+            )
+            .expect_err("a dry-run maintenance submission to an unknown base must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("the base branch main does not exist on openSUSE/geectl"),
+            "err: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_maintenance_gitea_unknown_base_without_a_token_is_unverifiable() {
+        // An anonymous 404 cannot say the base does not exist —
+        // only that the check needs a token.
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
+            ErrorKind::NotFound,
+        );
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let err = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options: pr_options(),
+                },
+                &DryRun::new(false),
+            )
+            .expect_err("an unverifiable maintenance base must fail");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("cannot verify the maintenance base without a Gitea token"),
+            "err: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_maintenance_without_its_arm_fails_closed() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .submit_maintenance(
+                &MaintenanceTarget::Gitea {
+                    owner: "openSUSE".to_string(),
+                    repo: "geectl".to_string(),
+                    options: pr_options(),
+                },
+                &DryRun::new(false),
+            )
+            .expect_err("a Gitea maintenance submission without a Gitea arm must fail");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .submit_maintenance(
+                &MaintenanceTarget::Obs(incident_payload()),
+                &DryRun::new(false),
+            )
+            .expect_err("an OBS maintenance submission without an OBS arm must fail");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
 

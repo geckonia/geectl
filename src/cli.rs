@@ -132,8 +132,10 @@ pub enum Command {
         #[command(subcommand)]
         command: cli_local_build::LocalBuildCommand,
     },
-    /// OBS only. Maintenance operations: maintained-instances listing and
-    /// maintenance branching.
+    /// Maintenance operations: maintained-instances listing and
+    /// maintenance branching (OBS only), and maintenance submission
+    /// (one operation for both forges: an OBS maintenance incident
+    /// or a Gitea pull request against a maintained branch).
     Maintenance {
         #[command(subcommand)]
         command: maintenance::MaintenanceCommand,

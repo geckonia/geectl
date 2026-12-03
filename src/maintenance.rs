@@ -1,7 +1,12 @@
 //! `maintenance` — the maintenance command group: the maintained-instances
-//! listing and maintenance branching, thin over `ObsClient`.
+//! listing, maintenance branching, and maintenance submission. The
+//! listing and branching are thin over `ObsClient`; submission files
+//! through the unified pull-request surface (`PullRequestClient`),
+//! so one operation files an OBS maintenance incident or a Gitea
+//! pull request against a maintained branch.
 //!
-//! The group is the CLI surface for `src/obs/maintenance.rs`.
+//! The group is the CLI surface for `src/obs/maintenance.rs` and,
+//! for submission, the unified surface in `src/pull_request.rs`.
 //! Every leaf returns `(payload, text)` — the JSON payload and a human
 //! rendering of the same data — per the #51/#52 design: text stays
 //! opt-in via `--format text`, stdout carries only the result payload,
@@ -24,11 +29,14 @@
 //! half-configured pair is stated in `docs/cli.md`.
 
 use crate::debug::Debug;
-use crate::error::GeectlError;
+use crate::error::{ErrorKind, GeectlError};
+use crate::gitea::{parse_gitea_repo, PrCreateOptions};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
-    DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, ObsClient,
+    DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
+    MaintenanceIncidentPayload, ObsClient,
 };
+use crate::pull_request::{MaintenanceTarget, PullRequestBackend, PullRequestClient, Submitted};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -45,6 +53,76 @@ pub enum MaintenanceCommand {
     /// (only the plan is printed); the global `--live` performs the
     /// branch.
     MaintenanceBranch(BranchArgs),
+    /// File a maintenance update on the named forge: an OBS
+    /// maintenance incident or a Gitea pull request against a
+    /// maintained branch. One operation for both forges, through
+    /// the unified pull-request surface: the caller names the
+    /// forge with `--backend`, and the returned handle records
+    /// where it landed. A mutation: dry-run is the default (only
+    /// the plan is printed); the global `--live` files it.
+    Submit(SubmitArgs),
+}
+
+/// Arguments for `maintenance submit`: the OBS arm's flags and
+/// the Gitea arm's flags in one set, each arm taking its own.
+/// `--backend` names the forge explicitly (`obs` or `gitea`);
+/// the other arm's flags are refused when set. Required flags
+/// are enforced per arm, after the backend is known.
+#[derive(Debug, Args)]
+pub struct SubmitArgs {
+    /// Which forge the maintenance update files on: `obs` for a
+    /// maintenance incident, `gitea` for a pull request against a
+    /// maintained branch.
+    #[arg(long)]
+    backend: String,
+    /// The project the maintenance update comes from. OBS only;
+    /// required there.
+    #[arg(long)]
+    source_project: Option<String>,
+    /// A package in the source project. Repeatable: one action per
+    /// package; at least one is required. OBS only; required there.
+    #[arg(long)]
+    source_package: Vec<String>,
+    /// The maintenance project the incident goes to. OBS only;
+    /// required there.
+    #[arg(long)]
+    target_project: Option<String>,
+    /// The release project the update releases into. OBS only.
+    /// When omitted, the server resolves it from the maintenance
+    /// project.
+    #[arg(long)]
+    release_project: Option<String>,
+    /// The incident description. OBS only; required there. Values
+    /// starting with `-` are taken literally: a description may
+    /// open with a `- ` bullet.
+    #[arg(long, allow_hyphen_values = true)]
+    description: Option<String>,
+    /// Delete the source branch when the incident is accepted.
+    /// OBS only; by default the branch survives the incident.
+    #[arg(long)]
+    with_cleanup: bool,
+    /// The repo to open the pull request in (`owner/repo`).
+    /// Gitea only; required there.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The branch the change comes from. Gitea only; required
+    /// there.
+    #[arg(long)]
+    head: Option<String>,
+    /// The branch the pull request targets. Gitea only; required
+    /// there.
+    #[arg(long)]
+    base: Option<String>,
+    /// The pull request title. Gitea only; required there. Values
+    /// starting with `-` are taken literally.
+    #[arg(long, allow_hyphen_values = true)]
+    title: Option<String>,
+    /// The pull request body. Gitea only.
+    #[arg(long, allow_hyphen_values = true)]
+    body: Option<String>,
+    /// Open the pull request as a draft. Gitea only.
+    #[arg(long)]
+    draft: bool,
 }
 
 /// Arguments for `maintenance maintained-instances`.
@@ -100,6 +178,7 @@ pub fn run(
         MaintenanceCommand::MaintenanceBranch(args) => {
             maintenance_branch(args, debug, live, instance)
         }
+        MaintenanceCommand::Submit(args) => submit(args, debug, live, instance),
     }
 }
 
@@ -291,6 +370,269 @@ fn maintenance_branch(
     }
 }
 
+/// Build the maintenance target from the submit flags: the
+/// backend names the forge explicitly, and the required flags are
+/// enforced per arm, after the backend is known. The other arm's
+/// flags are refused when set: a `--backend obs` filing with
+/// `--repo` names no forge, and the refusal names the flag.
+fn submit_target(args: &SubmitArgs) -> Result<MaintenanceTarget, GeectlError> {
+    let backend = args.backend.parse::<PullRequestBackend>()?;
+    match backend {
+        PullRequestBackend::Obs => {
+            refuse_other_arm_flags(args, backend)?;
+            let source_project = required_flag(
+                &args.source_project,
+                "--source-project",
+                "file an OBS maintenance incident",
+            )?;
+            if args.source_package.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "--source-package is required to file an OBS maintenance incident",
+                ));
+            }
+            let source_packages: Vec<&str> =
+                args.source_package.iter().map(String::as_str).collect();
+            let target_project = required_flag(
+                &args.target_project,
+                "--target-project",
+                "file an OBS maintenance incident",
+            )?;
+            let description = required_flag(
+                &args.description,
+                "--description",
+                "file an OBS maintenance incident",
+            )?;
+            let mut payload = MaintenanceIncidentPayload::new(
+                source_project,
+                &source_packages,
+                target_project,
+                description,
+            )?;
+            if let Some(release_project) = &args.release_project {
+                payload = payload.with_release_project(release_project)?;
+            }
+            if args.with_cleanup {
+                payload = payload.with_cleanup()?;
+            }
+            Ok(MaintenanceTarget::Obs(payload))
+        }
+        PullRequestBackend::Gitea => {
+            refuse_other_arm_flags(args, backend)?;
+            let repo = required_flag(&args.repo, "--repo", "open a Gitea pull request")?;
+            let (owner, repo) = parse_gitea_repo(repo)?;
+            let head = required_flag(&args.head, "--head", "open a Gitea pull request")?;
+            let base = required_flag(&args.base, "--base", "open a Gitea pull request")?;
+            let title = required_flag(&args.title, "--title", "open a Gitea pull request")?;
+            let mut options = PrCreateOptions::new(head, base, title)?;
+            options.body = args.body.clone();
+            options.draft = args.draft;
+            Ok(MaintenanceTarget::Gitea {
+                owner,
+                repo,
+                options,
+            })
+        }
+    }
+}
+
+/// A required flag, by name: the value, or an InvalidInput naming
+/// the flag and what it is required for.
+fn required_flag<'a>(
+    value: &'a Option<String>,
+    flag: &str,
+    what: &str,
+) -> Result<&'a str, GeectlError> {
+    value.as_deref().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("{flag} is required to {what}"),
+        )
+    })
+}
+
+/// Refuse the other arm's flags when set: a filing names one
+/// forge, and a flag from the other arm names no forge. The
+/// refusal names the first such flag, in flag order, as
+/// [`ErrorKind::UnsupportedFlagForBackend`]: the flag belongs to
+/// the other backend, so the caller drops it or scopes the call
+/// to that backend — not a malformed value, which stays
+/// [`ErrorKind::InvalidInput`].
+fn refuse_other_arm_flags(
+    args: &SubmitArgs,
+    backend: PullRequestBackend,
+) -> Result<(), GeectlError> {
+    let (set, kind, other) = match backend {
+        PullRequestBackend::Obs => {
+            let mut set = Vec::new();
+            if args.repo.is_some() {
+                set.push("--repo");
+            }
+            if args.head.is_some() {
+                set.push("--head");
+            }
+            if args.base.is_some() {
+                set.push("--base");
+            }
+            if args.title.is_some() {
+                set.push("--title");
+            }
+            if args.body.is_some() {
+                set.push("--body");
+            }
+            if args.draft {
+                set.push("--draft");
+            }
+            (set, "an OBS", "a Gitea pull request")
+        }
+        PullRequestBackend::Gitea => {
+            let mut set = Vec::new();
+            if args.source_project.is_some() {
+                set.push("--source-project");
+            }
+            if !args.source_package.is_empty() {
+                set.push("--source-package");
+            }
+            if args.target_project.is_some() {
+                set.push("--target-project");
+            }
+            if args.release_project.is_some() {
+                set.push("--release-project");
+            }
+            if args.description.is_some() {
+                set.push("--description");
+            }
+            if args.with_cleanup {
+                set.push("--with-cleanup");
+            }
+            (set, "a Gitea", "an OBS maintenance incident")
+        }
+    };
+    if let Some(flag) = set.first() {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            format!(
+                "{flag} does not apply to {kind} maintenance submission: it belongs to {other}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// File a maintenance update on the named forge through the
+/// unified pull-request surface. The target is built and
+/// validated before any credential resolution, so an invalid
+/// flag fails as InvalidInput without credentials and without
+/// a network read. Only the selected arm's client is built:
+/// the other arm's credentials are never resolved. A mutation:
+/// dry-run is the default (only the plan is printed); the
+/// global `--live` files it.
+fn submit(
+    args: SubmitArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let dry_run = dry_run_for(live, debug);
+    let target = submit_target(&args)?;
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let submitted = match target {
+        MaintenanceTarget::Obs(_) => {
+            let client = obs_client(&http, debug, !live, instance)?;
+            let client = PullRequestClient::new(Some(&client), None).with_debug(debug.clone());
+            client.submit_maintenance(&target, &dry_run)?
+        }
+        MaintenanceTarget::Gitea { .. } => {
+            let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
+            let client = PullRequestClient::new(None, Some(&client)).with_debug(debug.clone());
+            client.submit_maintenance(&target, &dry_run)?
+        }
+    };
+    let payload = submit_payload(&submitted, &dry_run)?;
+    let text = submit_text(&target, &submitted, &dry_run);
+    Ok((payload, text))
+}
+
+/// The filed JSON for `maintenance submit`: the filed (or
+/// would-file) handle, what it superseded, the freshness outcome,
+/// and the dry-run plan. The shape mirrors the pull-request
+/// group's `submit_payload`, including the `freshness` key (null
+/// when the arm has no freshness concept).
+fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Value, GeectlError> {
+    let mut payload = json!({
+        "reference": match submitted {
+            Some(submitted) => crate::cli_pull_request::payload_json(&submitted.reference)?,
+            None => Value::Null,
+        },
+        "superseded": match submitted {
+            Some(submitted) => {
+                let mut items = Vec::new();
+                for reference in &submitted.superseded {
+                    items.push(crate::cli_pull_request::payload_json(reference)?);
+                }
+                Value::Array(items)
+            }
+            None => Value::Null,
+        },
+        "dry_run": dry_run.enabled(),
+        "freshness": match submitted {
+            Some(submitted) => match submitted.freshness {
+                Some(freshness) => Value::String(freshness.as_str().to_string()),
+                None => Value::Null,
+            },
+            None => Value::Null,
+        },
+    });
+    crate::cli_pull_request::add_plan(&mut payload, dry_run);
+    Ok(payload)
+}
+
+/// The text for a maintenance submit: in dry-run, what would be
+/// filed and where; live, the filed handle and what it superseded.
+fn submit_text(
+    target: &MaintenanceTarget,
+    submitted: &Option<Submitted>,
+    dry_run: &DryRun,
+) -> String {
+    if dry_run.enabled() {
+        match target {
+            MaintenanceTarget::Obs(payload) => format!(
+                "dry-run: would file a maintenance incident for {}/{} to {}",
+                payload.source_project(),
+                payload.source_packages().join(", "),
+                payload.target_project()
+            ),
+            MaintenanceTarget::Gitea {
+                owner,
+                repo,
+                options,
+            } => format!(
+                "dry-run: would open a pull request for {owner}/{repo} from {} to {}",
+                options.head, options.base
+            ),
+        }
+    } else {
+        match submitted {
+            Some(submitted) => {
+                let mut text = format!("filed {}", submitted.reference);
+                if !submitted.superseded.is_empty() {
+                    let names: Vec<String> = submitted
+                        .superseded
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    text.push_str(&format!(" (supersedes {})", names.join(", ")));
+                }
+                text
+            }
+            // Unreachable: the library returns `Some` live, `None`
+            // only in dry-run — but the type allows it, so name it
+            // rather than panic.
+            None => "filed the maintenance update".to_string(),
+        }
+    }
+}
+
 /// A live branch result as JSON. The absent fields of a
 /// multi-package branch are `null`, never omitted.
 fn branch_result_json(package: &str, result: &MaintenanceBranchResult) -> Value {
@@ -338,6 +680,7 @@ fn render_branch_result_text(package: &str, result: &MaintenanceBranchResult) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pull_request::PullRequestRef;
     use clap::Parser;
 
     /// The binary's CLI shape for parsing tests only: the
@@ -419,6 +762,7 @@ mod tests {
                 );
             }
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -441,7 +785,245 @@ mod tests {
                 );
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
         }
+    }
+
+    #[test]
+    fn submit_parses_backend_and_arm_flags() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "submit",
+            "--backend",
+            "obs",
+            "--source-project",
+            "home:alice:branches:OBS_Maintained:foo",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "openSUSE:Maintenance",
+            "--description",
+            "Maintenance incident for foo",
+        ]) {
+            MaintenanceCommand::Submit(args) => {
+                assert_eq!(args.backend, "obs");
+                assert_eq!(
+                    args.source_project.as_deref(),
+                    Some("home:alice:branches:OBS_Maintained:foo")
+                );
+                assert_eq!(args.source_package, vec!["foo".to_string()]);
+                assert_eq!(args.target_project.as_deref(), Some("openSUSE:Maintenance"));
+                assert_eq!(
+                    args.description.as_deref(),
+                    Some("Maintenance incident for foo")
+                );
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+        }
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "submit",
+            "--backend",
+            "gitea",
+            "--repo",
+            "pool/foo",
+            "--head",
+            "leap-16.0-update",
+            "--base",
+            "leap-16.0",
+            "--title",
+            "Update foo",
+        ]) {
+            MaintenanceCommand::Submit(args) => {
+                assert_eq!(args.backend, "gitea");
+                assert_eq!(args.repo.as_deref(), Some("pool/foo"));
+                assert_eq!(args.head.as_deref(), Some("leap-16.0-update"));
+                assert_eq!(args.base.as_deref(), Some("leap-16.0"));
+                assert_eq!(args.title.as_deref(), Some("Update foo"));
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    /// A `SubmitArgs` naming a valid OBS filing: each error test
+    /// varies one field from it.
+    fn obs_submit_args() -> SubmitArgs {
+        SubmitArgs {
+            backend: "obs".to_string(),
+            source_project: Some("home:alice:branches:OBS_Maintained:foo".to_string()),
+            source_package: vec!["foo".to_string()],
+            target_project: Some("openSUSE:Maintenance".to_string()),
+            release_project: None,
+            description: Some("Maintenance incident for foo".to_string()),
+            with_cleanup: false,
+            repo: None,
+            head: None,
+            base: None,
+            title: None,
+            body: None,
+            draft: false,
+        }
+    }
+
+    /// A `SubmitArgs` naming a valid Gitea filing: each error test
+    /// varies one field from it.
+    fn gitea_submit_args() -> SubmitArgs {
+        SubmitArgs {
+            backend: "gitea".to_string(),
+            source_project: None,
+            source_package: vec![],
+            target_project: None,
+            release_project: None,
+            description: None,
+            with_cleanup: false,
+            repo: Some("pool/foo".to_string()),
+            head: Some("leap-16.0-update".to_string()),
+            base: Some("leap-16.0".to_string()),
+            title: Some("Update foo".to_string()),
+            body: None,
+            draft: false,
+        }
+    }
+
+    #[test]
+    fn submit_target_builds_both_arms() {
+        match submit_target(&obs_submit_args()) {
+            Ok(MaintenanceTarget::Obs(payload)) => {
+                assert_eq!(
+                    payload.source_project(),
+                    "home:alice:branches:OBS_Maintained:foo"
+                );
+                assert_eq!(payload.source_packages().len(), 1);
+                assert_eq!(payload.source_packages()[0], "foo");
+                assert_eq!(payload.target_project(), "openSUSE:Maintenance");
+            }
+            Ok(_) => panic!("wrong target"),
+            Err(err) => panic!("valid OBS args must build: {err}"),
+        }
+        match submit_target(&gitea_submit_args()) {
+            Ok(MaintenanceTarget::Gitea {
+                owner,
+                repo,
+                options,
+            }) => {
+                assert_eq!(owner, "pool");
+                assert_eq!(repo, "foo");
+                assert_eq!(options.head, "leap-16.0-update");
+                assert_eq!(options.base, "leap-16.0");
+                assert_eq!(options.title, "Update foo");
+            }
+            Ok(_) => panic!("wrong target"),
+            Err(err) => panic!("valid Gitea args must build: {err}"),
+        }
+    }
+
+    #[test]
+    fn submit_target_refuses_the_other_arms_flags() {
+        // A Gitea flag on an OBS filing, and an OBS flag on a
+        // Gitea filing: refused as UnsupportedFlagForBackend,
+        // naming the flag. The bool flags are the subtle case: a
+        // set bool is a set flag too.
+        let mut args = obs_submit_args();
+        args.repo = Some("pool/foo".to_string());
+        let err = submit_target(&args).expect_err("a Gitea flag on an OBS filing must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--repo"));
+        let mut args = obs_submit_args();
+        args.draft = true;
+        let err = submit_target(&args).expect_err("a Gitea flag on an OBS filing must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--draft"));
+        let mut args = gitea_submit_args();
+        args.source_project = Some("home:alice:branches:OBS_Maintained:foo".to_string());
+        let err = submit_target(&args).expect_err("an OBS flag on a Gitea filing must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--source-project"));
+        let mut args = gitea_submit_args();
+        args.with_cleanup = true;
+        let err = submit_target(&args).expect_err("an OBS flag on a Gitea filing must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--with-cleanup"));
+    }
+
+    #[test]
+    fn submit_target_requires_each_arms_flags() {
+        // Each arm's required flag, missing in turn: InvalidInput
+        // naming the flag.
+        let mut args = obs_submit_args();
+        args.source_project = None;
+        let err = submit_target(&args).expect_err("a missing --source-project must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--source-project"));
+        let mut args = obs_submit_args();
+        args.source_package = vec![];
+        let err = submit_target(&args).expect_err("a missing --source-package must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--source-package"));
+        let mut args = obs_submit_args();
+        args.target_project = None;
+        let err = submit_target(&args).expect_err("a missing --target-project must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--target-project"));
+        let mut args = obs_submit_args();
+        args.description = None;
+        let err = submit_target(&args).expect_err("a missing --description must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--description"));
+        let mut args = gitea_submit_args();
+        args.repo = None;
+        let err = submit_target(&args).expect_err("a missing --repo must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--repo"));
+        let mut args = gitea_submit_args();
+        args.head = None;
+        let err = submit_target(&args).expect_err("a missing --head must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--head"));
+        let mut args = gitea_submit_args();
+        args.base = None;
+        let err = submit_target(&args).expect_err("a missing --base must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--base"));
+        let mut args = gitea_submit_args();
+        args.title = None;
+        let err = submit_target(&args).expect_err("a missing --title must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--title"));
+    }
+
+    #[test]
+    fn submit_target_rejects_an_unknown_backend() {
+        let mut args = obs_submit_args();
+        args.backend = "bogus".to_string();
+        let err = submit_target(&args).expect_err("an unknown --backend must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("unknown pull-request backend"));
+    }
+
+    #[test]
+    fn submit_payload_carries_freshness_and_plan() {
+        // The payload shape mirrors the pull-request group's:
+        // freshness is present (null here — neither arm sets it)
+        // and the plan appears in dry-run only.
+        let submitted = Submitted {
+            reference: PullRequestRef::Obs(1402881),
+            superseded: vec![PullRequestRef::Obs(1402880)],
+            provenance: None,
+            freshness: None,
+        };
+        let live = submit_payload(&Some(submitted), &dry_run_for(true, &Debug::disabled()))
+            .expect("a filed payload must render");
+        assert_eq!(live["freshness"], Value::Null);
+        assert!(live.get("plan").is_none());
+        let dry = submit_payload(&None, &dry_run_for(false, &Debug::disabled()))
+            .expect("a dry-run payload must render");
+        assert_eq!(dry["reference"], Value::Null);
+        assert_eq!(dry["freshness"], Value::Null);
+        assert_eq!(dry["plan"], Value::Array(vec![]));
     }
 
     #[test]
@@ -457,6 +1039,7 @@ mod tests {
                 assert_eq!(args.package, "foo");
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
         }
         assert!(dry_run_for(false, &Debug::disabled()).enabled());
         assert!(!dry_run_for(true, &Debug::disabled()).enabled());
