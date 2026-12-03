@@ -12015,6 +12015,240 @@ mod tests {
     }
 
     #[test]
+    fn mounted_path_eacces_fires_on_permission_denied_naming_a_mount() {
+        // The direct EACCES: the engine reports `Permission
+        // denied` on a mounted host path.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let log = "ls: cannot open directory '/home/user/.cache/geectl': Permission denied\n";
+        assert!(mounted_path_eacces(log, &[source, cache], true, true));
+    }
+
+    #[test]
+    fn mounted_path_eacces_ignores_permission_denied_off_the_mounts() {
+        // A `Permission denied` that names no mounted path is
+        // another failure, not the SELinux mount one.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let log = "ls: cannot open directory '/var/tmp/other': Permission denied\n";
+        assert!(!mounted_path_eacces(log, &[source, cache], true, true));
+        assert!(!mounted_path_eacces(
+            "something failed: Permission denied\n",
+            &[source, cache],
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn mounted_path_eacces_fires_on_the_spec_empty_line() {
+        // The engine could not read the spec: /usr/bin/build's
+        // `test -s` fails. Only a signal when the spec is
+        // non-empty on the host.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let log = "foo.spec is empty. This should not happen...\n";
+        assert!(mounted_path_eacces(log, &[source, cache], true, true));
+        assert!(!mounted_path_eacces(log, &[source, cache], false, true));
+    }
+
+    #[test]
+    fn mounted_path_eacces_fires_on_binary_not_found() {
+        // The engine could not see a cached rpm: order reports
+        // the first missing binary. The deps were verified into
+        // the cache before the engine ran, so a missing one
+        // means the engine could not see it.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let log = "[1s] binary not found: bash\n";
+        assert!(mounted_path_eacces(log, &[source, cache], true, true));
+    }
+
+    #[test]
+    fn mounted_path_eacces_ignores_binary_not_found_when_deps_unverified() {
+        // `--no-init` reuses the on-disk rpmlist with no
+        // `ensure_cached` re-verification, so a missing binary
+        // may be a genuinely missing dep rather than the engine
+        // being unable to see a verified file: the binary arm
+        // stays off. The gate is scoped to that arm — the
+        // denial and spec-empty signals still fire.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let log = "[1s] binary not found: bash\n";
+        assert!(!mounted_path_eacces(log, &[source, cache], true, false));
+        assert!(mounted_path_eacces(
+            "ls: cannot open directory '/home/user/.cache/geectl': Permission denied\n",
+            &[source, cache],
+            true,
+            false
+        ));
+        assert!(mounted_path_eacces(
+            "foo.spec is empty. This should not happen...\n",
+            &[source, cache],
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn mounted_path_eacces_ignores_a_generic_failure_log() {
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        assert!(!mounted_path_eacces(
+            "build log\nfailed\n",
+            &[source, cache],
+            true,
+            true
+        ));
+        assert!(!mounted_path_eacces("", &[source, cache], true, true));
+    }
+
+    #[test]
+    fn selinux_enforcing_at_reads_the_enforce_file() {
+        let dir = TempDir::new();
+        let path = dir.path().join("enforce");
+        fs::write(&path, "1\n").unwrap();
+        assert!(selinux_enforcing_at(&path));
+        fs::write(&path, "0\n").unwrap();
+        assert!(!selinux_enforcing_at(&path));
+        fs::write(&path, "garbage\n").unwrap();
+        assert!(!selinux_enforcing_at(&path));
+        assert!(!selinux_enforcing_at(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn selinux_relabel_hint_names_the_remedy_and_the_mounts() {
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let hint = selinux_relabel_hint(&[source, cache], true);
+        assert!(hint.contains("SELinux"));
+        assert!(hint.contains("container_file_t"));
+        assert!(hint.contains(
+            "chcon -R -t container_file_t '/home/user/osc/testproject/foo' '/home/user/.cache/geectl'"
+        ));
+        assert!(hint.contains("semanage fcontext"));
+        assert!(hint.contains("restorecon"));
+        assert!(!hint.contains("likely"));
+    }
+
+    #[test]
+    fn selinux_relabel_hint_likely_states_the_diagnosis_as_likely() {
+        // The mount-agnostic branches fire without a denial
+        // line, so the hint must not assert the cause: it says
+        // "likely" and names the check that discriminates.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let hint = selinux_relabel_hint(&[source, cache], false);
+        assert!(hint.contains("likely"));
+        assert!(hint.contains("ls -Zd"));
+        assert!(hint.contains("container_file_t"));
+        assert!(hint.contains(
+            "chcon -R -t container_file_t '/home/user/osc/testproject/foo' '/home/user/.cache/geectl'"
+        ));
+    }
+
+    #[test]
+    fn selinux_relabel_hint_quotes_a_path_with_a_space() {
+        // A source dir with a space relabels as one path: the
+        // bare join relabelled half the intended set.
+        let source = Path::new("/home/my dir/src");
+        let cache = Path::new("/home/user/.cache/geectl");
+        let hint = selinux_relabel_hint(&[source, cache], true);
+        assert!(hint.contains("'/home/my dir/src'"));
+        assert!(!hint.contains("chcon -R -t container_file_t /home/my dir/src"));
+    }
+
+    #[test]
+    fn selinux_relabel_hint_persistent_form_names_each_mount() {
+        // The persistent remedy is copy-paste ready: one
+        // `semanage` line per mounted path with the real path,
+        // and `restorecon -R` over the same paths — no generic
+        // placeholder, no bare `restorecon -R`. Both wordings
+        // carry the same persistent block.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        for certain in [true, false] {
+            let hint = selinux_relabel_hint(&[source, cache], certain);
+            assert!(hint.contains(
+                "semanage fcontext -a -t container_file_t '/home/user/osc/testproject/foo(/.*)?'"
+            ));
+            assert!(hint.contains(
+                "semanage fcontext -a -t container_file_t '/home/user/.cache/geectl(/.*)?'"
+            ));
+            assert!(hint.contains(
+                "restorecon -R '/home/user/osc/testproject/foo' '/home/user/.cache/geectl'"
+            ));
+            assert!(!hint.contains("<path>"));
+        }
+    }
+
+    #[test]
+    fn mount_denial_present_requires_the_denial_on_a_mount() {
+        // The corroborating signal the hint's wording keys on:
+        // a denial naming a mounted path, nothing else.
+        let source = Path::new("/home/user/osc/testproject/foo");
+        let cache = Path::new("/home/user/.cache/geectl");
+        assert!(mount_denial_present(
+            "ls: cannot open directory '/home/user/.cache/geectl': Permission denied\n",
+            &[source, cache],
+        ));
+        assert!(!mount_denial_present(
+            "ls: cannot open directory '/var/tmp/other': Permission denied\n",
+            &[source, cache],
+        ));
+        assert!(!mount_denial_present(
+            "something failed: Permission denied\n",
+            &[source, cache],
+        ));
+        // A longer path that merely starts with a mount is not
+        // a mention of it; a deeper path under the mount is.
+        assert!(!mount_denial_present(
+            "ls: cannot open directory '/home/user/.cache/geectl2': Permission denied\n",
+            &[source, cache],
+        ));
+        assert!(!mount_denial_present(
+            "ls: cannot open directory '/home/user/.cache/geectl-backup': Permission denied\n",
+            &[source, cache],
+        ));
+        assert!(mount_denial_present(
+            "ls: cannot open directory '/home/user/.cache/geectl/sub/file': Permission denied\n",
+            &[source, cache],
+        ));
+    }
+
+    #[test]
+    fn build_container_mount_paths_covers_the_bind_shapes() {
+        // The single builder `start` and the failure path both
+        // consume: rootless and privileged-in-cache mount no
+        // root; privileged with the root outside the cache and
+        // off the workdir mounts it.
+        let cache = Path::new("/home/user/.cache/geectl");
+        let workdir = Path::new("/home/user/osc/testproject/foo");
+        let root = Path::new("/home/user/.cache/geectl/build-root");
+        assert_eq!(
+            BuildContainer::mount_paths(cache, workdir, root, false),
+            vec![cache.to_path_buf(), workdir.to_path_buf()]
+        );
+        let outside = Path::new("/tmp/custom-root");
+        assert_eq!(
+            BuildContainer::mount_paths(cache, workdir, outside, true),
+            vec![
+                cache.to_path_buf(),
+                workdir.to_path_buf(),
+                outside.to_path_buf()
+            ]
+        );
+        assert_eq!(
+            BuildContainer::mount_paths(cache, workdir, root, true),
+            vec![cache.to_path_buf(), workdir.to_path_buf()]
+        );
+        assert_eq!(
+            BuildContainer::mount_paths(cache, workdir, workdir, true),
+            vec![cache.to_path_buf(), workdir.to_path_buf()]
+        );
+    }
+
+    #[test]
     fn rpm_package_name_parses_name_version_release_arch() {
         assert_eq!(
             rpm_package_name("foo-1.0-1.x86_64.rpm").as_deref(),
@@ -12897,6 +13131,11 @@ mod tests {
             engine_sleeps: bool,
             finish_line: bool,
             tar_fails: bool,
+            /// The log the failing engine run writes, when the run
+            /// fails: the default is the plain `build log\nfailed`
+            /// line. A test that pins a failure message sets the
+            /// log the engine would have written.
+            engine_log: Option<String>,
         }
 
         impl PodmanStubOpts {
@@ -12911,6 +13150,7 @@ mod tests {
                     engine_sleeps: false,
                     finish_line: true,
                     tar_fails: false,
+                    engine_log: None,
                 }
             }
         }
@@ -12965,6 +13205,18 @@ mod tests {
                 "sleep 30"
             } else {
                 "true"
+            };
+            let engine_log_line = match &opts.engine_log {
+                Some(text) => {
+                    // The canned engine log for a failing run: a
+                    // file the stub cats into the logfile, so the
+                    // text keeps its real newlines (a printf would
+                    // need escaping).
+                    let path = dir.join("engine-log.txt");
+                    fs::write(&path, text).unwrap();
+                    format!("cat \"{}\" > \"$logfile\"", path.display())
+                }
+                None => "printf 'build log\\nfailed\\n' > \"$logfile\"".to_string(),
             };
             write_script(
                 &script,
@@ -13066,7 +13318,7 @@ fi
       touch "$root/.build/init_buildsystem.data"
       touch "$root/.buildenv"
       if [ "{engine_exit}" != "0" ]; then
-        if [ -n "$logfile" ]; then printf 'build log\\nfailed\\n' > "$logfile"; fi
+        if [ -n "$logfile" ]; then {engine_log_line}; fi
         exit {engine_exit}
       fi
       # The real engine links `.build.packages` to the topdir
@@ -13099,6 +13351,7 @@ exit 0
                     arch = host_arch(),
                     shell_exit = opts.shell_exit,
                     engine_exit = opts.engine_exit,
+                    engine_log_line = engine_log_line,
                 ),
             );
             (script, call_log, argv_log)
@@ -17865,6 +18118,224 @@ exit 0
             let result = chroot.result.unwrap();
             assert_eq!(result.exit_code, 0);
             assert!(result.stdout.contains("shell output: echo CHROOT-OK"));
+        }
+
+        #[test]
+        fn failed_build_names_the_selinux_remedy_on_an_enforcing_host() {
+            // The #781 log: the engine could not see the cached
+            // rpms, and the host enforces SELinux. The build_failed
+            // error names the relabel remedy instead of stopping
+            // at the engine's text. No denial line names a mount
+            // here, so the remedy is stated as likely, with the
+            // check that discriminates.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(
+                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
+                            .to_string(),
+                    ),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(message.contains("SELinux"), "{message}");
+            assert!(message.contains("container_file_t"), "{message}");
+            assert!(
+                message.contains("chcon -R -t container_file_t"),
+                "{message}"
+            );
+            assert!(message.contains("likely"), "{message}");
+            assert!(message.contains("ls -Zd"), "{message}");
+            assert!(
+                message.contains(&dir.path().join("source").display().to_string()),
+                "{message}"
+            );
+            assert!(
+                message.contains(&dir.path().join("cache").display().to_string()),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn failed_build_keeps_the_selinux_remedy_off_a_permissive_host() {
+            // The same #781 log on a host that does not enforce
+            // SELinux: the error stays the plain engine failure —
+            // the remedy names a cause that cannot apply here.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "0\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(
+                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
+                            .to_string(),
+                    ),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(!message.contains("SELinux"), "{message}");
+            assert!(!message.contains("container_file_t"), "{message}");
+        }
+
+        #[test]
+        fn failed_build_names_the_selinux_remedy_on_a_denied_mount() {
+            // The direct EACCES: the engine reports `Permission
+            // denied` on the mounted source dir, and the host
+            // enforces SELinux.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let source = write_source(dir.path(), "foo.spec");
+            let log = format!(
+                "ls: cannot open directory '{}': Permission denied\n",
+                source.display()
+            );
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(log),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("SELinux"), "{message}");
+            assert!(message.contains("container_file_t"), "{message}");
+            assert!(!message.contains("likely"), "{message}");
+        }
+
+        #[test]
+        fn failed_build_keeps_the_selinux_remedy_off_an_empty_spec() {
+            // The spec is empty on the host: the engine's
+            // spec-empty line is the truth, not an access failure,
+            // so no remedy is named even on an enforcing host.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let source = dir.path().join("source");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("foo.spec"), "").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some("foo.spec is empty. This should not happen...\n".to_string()),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(!message.contains("SELinux"), "{message}");
+        }
+
+        #[test]
+        fn failed_build_keeps_the_selinux_remedy_off_a_log_with_no_selinux_signal() {
+            // An enforcing host, but the log carries none of the
+            // three signals — no denial on a mount, no spec-empty
+            // line, no missing binary — so no remedy is named:
+            // the absence case at the same level as the positives.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some("build failed: the engine stopped early\n".to_string()),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(!message.contains("SELinux"), "{message}");
+            assert!(!message.contains("container_file_t"), "{message}");
+        }
+
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn failed_build_keeps_the_selinux_remedy_off_a_noinit_build() {
+            // The same #781 log, on an enforcing host, but with
+            // `--no-init`: the on-disk rpmlist is reused with no
+            // `ensure_cached` re-verification, so the missing
+            // binary may be a genuinely missing dep rather than
+            // the engine being unable to see a verified file —
+            // the binary arm stays off and no remedy is named.
+            // `--no-init` needs a preserved root, so the test
+            // runs privileged, which macOS refuses.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(
+                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
+                            .to_string(),
+                    ),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let source = write_source(dir.path(), "foo.spec");
+            let no_flavor: Option<String> = None;
+            let root =
+                vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(RPMLIST), "bash bash-5.2-1.x86_64.rpm\n").unwrap();
+            fs::write(root.join(BUILDCONFIG), "").unwrap();
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.noinit = true;
+            req.privileged = true;
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(!message.contains("SELinux"), "{message}");
+            assert!(!message.contains("container_file_t"), "{message}");
         }
 
         #[test]
