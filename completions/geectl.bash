@@ -823,6 +823,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__maintenance,maintenance-branch)
                 cmd="geectl__subcmd__help__subcmd__maintenance__subcmd__maintenance__subcmd__branch"
                 ;;
+            geectl__subcmd__help__subcmd__maintenance,submit)
+                cmd="geectl__subcmd__help__subcmd__maintenance__subcmd__submit"
+                ;;
             geectl__subcmd__help__subcmd__meta,set)
                 cmd="geectl__subcmd__help__subcmd__meta__subcmd__set"
                 ;;
@@ -1210,6 +1213,9 @@ _geectl() {
             geectl__subcmd__maintenance,maintenance-branch)
                 cmd="geectl__subcmd__maintenance__subcmd__maintenance__subcmd__branch"
                 ;;
+            geectl__subcmd__maintenance,submit)
+                cmd="geectl__subcmd__maintenance__subcmd__submit"
+                ;;
             geectl__subcmd__maintenance__subcmd__help,help)
                 cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__help"
                 ;;
@@ -1218,6 +1224,9 @@ _geectl() {
                 ;;
             geectl__subcmd__maintenance__subcmd__help,maintenance-branch)
                 cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__maintenance__subcmd__branch"
+                ;;
+            geectl__subcmd__maintenance__subcmd__help,submit)
+                cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__submit"
                 ;;
             geectl__subcmd__meta,help)
                 cmd="geectl__subcmd__meta__subcmd__help"
@@ -6219,7 +6228,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__maintenance)
-            opts="maintained-instances maintenance-branch"
+            opts="maintained-instances maintenance-branch submit"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6247,6 +6256,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__maintenance__subcmd__maintenance__subcmd__branch)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__maintenance__subcmd__submit)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -8459,7 +8482,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance)
-            opts="-h --format --debug --debug-body --live --instance --help maintained-instances maintenance-branch help"
+            opts="-h --format --debug --debug-body --live --instance --help maintained-instances maintenance-branch submit help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8481,7 +8504,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance__subcmd__help)
-            opts="maintained-instances maintenance-branch help"
+            opts="maintained-instances maintenance-branch submit help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8523,6 +8546,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance__subcmd__help__subcmd__maintenance__subcmd__branch)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__maintenance__subcmd__help__subcmd__submit)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -8590,6 +8627,72 @@ _geectl() {
                     return 0
                     ;;
                 --target-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__maintenance__subcmd__submit)
+            opts="-h --backend --source-project --source-package --target-project --release-project --description --with-cleanup --repo --head --base --title --body --draft --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --source-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --source-package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --target-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --release-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --description)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --repo)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --head)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --base)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --title)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --body)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
