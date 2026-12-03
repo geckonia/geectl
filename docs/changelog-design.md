@@ -47,7 +47,7 @@ skipped. Any other fetch failure is a hard error.
   gate applies V5 only to the entries the commit adds, so an old
   entry's V5 finding is frozen history there and never refuses the
   commit, except a descending-order V5 whose pair's upper entry is
-  added (the finding names the upper entry's line); a
+  added (the finding names the upper entry's line), or an unparsable old header whose line carries no timestamp shape (a foreign-style header is repaired, not tolerated); a
   duplicated header (a short `* Day Mon DD YYYY Name` line matching
   the entry's own header, same date and author) is a finding; the
   newest local entry is newer than the target's newest (target
