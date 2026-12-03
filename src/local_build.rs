@@ -85,6 +85,7 @@ use crate::config::Config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::obs::payload::shell_quote;
 use crate::obs::services::parse_services;
 use crate::obs::BuildDep;
 use crate::obs::ObsClient;
@@ -884,6 +885,14 @@ pub struct RootMarker {
     /// any. An image digest is superseded only once a newer digest
     /// has a successful build behind it.
     pub last_success_digest: Option<String>,
+    /// The sha256 of the rpmlist an init build verified into the
+    /// cache and wrote to this root, if any. A `--no-init` build
+    /// reuses the on-disk rpmlist with no re-verification: when its
+    /// digest matches this record, the rpmlist is exactly the one
+    /// the init run verified, so the binary arm of the SELinux
+    /// diagnosis may fire; a mismatch, or no record, keeps it off.
+    #[serde(default)]
+    pub verified_rpmlist_digest: Option<String>,
     /// Whether this root is a per-invocation root minted for one
     /// parallel build. Such roots never hold the newest-root
     /// protection slot for their (project, package) — the canonical
@@ -1774,19 +1783,28 @@ impl<'a> LocalBuild<'a> {
         // use, then the rpmlist names them for the engine.
         // `--no-init` skips that: the engine installs nothing, so
         // the root's existing rpmlist and buildconfig (checked
-        // above) are reused as-is and nothing is downloaded.
+        // above) are reused as-is and nothing is downloaded — the
+        // reused rpmlist counts as verified only when its digest
+        // matches the marker record the init run left and it lists
+        // every dep this build needs (see `rpmlist_verified`).
         // sccache is resolved in prepare_deps (normal path) or read
         // from the reused rpmlist (`--no-init`, where the engine
         // installs nothing and sccache is used only when the root
         // already carries it).
-        let (cache, used_preinstall, sccache) = if req.noinit {
+        let (cache, used_preinstall, sccache, deps_verified) = if req.noinit {
             let rpmlist = fs::read_to_string(root.join(RPMLIST)).map_err(|e| {
                 GeectlError::new(
                     ErrorKind::InternalError,
                     format!("cannot read rpmlist {}: {e}", root.join(RPMLIST).display()),
                 )
             })?;
-            (CacheStats::default(), None, rpmlist_has_sccache(&rpmlist))
+            let dep_names: Vec<String> = info.bdeps.iter().map(|dep| dep.name.clone()).collect();
+            (
+                CacheStats::default(),
+                None,
+                rpmlist_has_sccache(&rpmlist),
+                rpmlist_verified(&root, &rpmlist, &dep_names),
+            )
         } else {
             let (cache, rpmlist, used_preinstall, sccache) =
                 self.prepare_deps(req, &info, &root, &package)?;
@@ -1797,6 +1815,11 @@ impl<'a> LocalBuild<'a> {
                     format!("cannot write rpmlist {}: {e}", rpmlist_path.display()),
                 )
             })?;
+            // The rpmlist this build verified: record its digest
+            // in the marker before the engine runs, so a later
+            // `--no-init` build on this root — even after this build
+            // fails — can tell the rpmlist is verified.
+            self.record_verified_rpmlist(&root, &rpmlist);
             let buildconfig_path = root.join(BUILDCONFIG);
             write_atomic(&buildconfig_path, buildconfig.as_bytes()).map_err(|e| {
                 GeectlError::new(
@@ -1807,7 +1830,7 @@ impl<'a> LocalBuild<'a> {
                     ),
                 )
             })?;
-            (cache, used_preinstall, sccache)
+            (cache, used_preinstall, sccache, true)
         };
         let rpmlist_path = root.join(RPMLIST);
         let buildconfig_path = root.join(BUILDCONFIG);
@@ -1931,6 +1954,7 @@ impl<'a> LocalBuild<'a> {
             eviction,
             used_preinstall,
             sccache,
+            deps_verified,
             trusted_foreign_projects,
             outcome,
             preserved_root_bytes,
@@ -2301,6 +2325,7 @@ impl<'a> LocalBuild<'a> {
                 created_unix: now,
                 last_build_unix: now,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation,
             },
         };
@@ -2321,6 +2346,33 @@ impl<'a> LocalBuild<'a> {
             )
         })?;
         Ok(marker)
+    }
+
+    /// Record the rpmlist this build verified into the cache, so a
+    /// later `--no-init` build on the same root can tell the
+    /// on-disk rpmlist is the verified one. Best-effort: the marker
+    /// is re-read from disk here (it may have been refreshed since
+    /// the build started), and a marker that cannot be read or
+    /// written leaves the next `--no-init` build with the old
+    /// behaviour — the binary arm stays off — never a build failure.
+    /// Every failure is still traced on the debug channel, so a
+    /// corrupt marker disabling later verification leaves a line
+    /// instead of failing silently.
+    fn record_verified_rpmlist(&self, root: &Path, rpmlist: &str) {
+        let marker_path = root.join(ROOT_MARKER);
+        let recorded = (|| -> Result<(), String> {
+            let text = fs::read_to_string(&marker_path).map_err(|e| e.to_string())?;
+            let mut marker: RootMarker = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            marker.verified_rpmlist_digest = Some(rpmlist_digest(rpmlist));
+            let text = serde_json::to_string(&marker).map_err(|e| e.to_string())?;
+            write_atomic(&marker_path, text.as_bytes()).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = recorded {
+            self.debug.emit(&format!(
+                "local-build: cannot record verified rpmlist in {}: {e}",
+                marker_path.display()
+            ));
+        }
     }
 
     /// Canonicalize `path`, falling back to the nearest existing
@@ -4677,6 +4729,12 @@ impl<'a> LocalBuild<'a> {
         eviction: EvictionReport,
         preinstall_image: Option<String>,
         sccache: bool,
+        // Whether the deps were hdrmd5-verified into the cache
+        // before the engine ran — true for an init build, and for
+        // a `--no-init` build only when the on-disk rpmlist is the
+        // one an init run verified (see `rpmlist_verified`). Gates
+        // the binary arm of the SELinux diagnosis.
+        deps_verified: bool,
         trusted_foreign_projects: Vec<String>,
         outcome: EngineOutcome,
         preserved_root_bytes: Option<u64>,
@@ -4818,10 +4876,14 @@ impl<'a> LocalBuild<'a> {
                     .is_some_and(|metadata| metadata.len() > 0);
                 // The binary arm only fires when the deps were
                 // hdrmd5-verified into the cache before the engine
-                // ran: `--no-init` reuses the on-disk rpmlist with
-                // no re-verification, so a missing binary there may
-                // be a genuinely missing dep.
-                if mounted_path_eacces(&log_text, &mounts, spec_nonempty, !req.noinit) {
+                // ran. A plain `--no-init` reuses the on-disk
+                // rpmlist with no re-verification, so a missing
+                // binary there may be a genuinely missing dep —
+                // unless the rpmlist is the one an init run
+                // verified, whose digest the marker records: then
+                // `deps_verified` carries that verification into
+                // this build.
+                if mounted_path_eacces(&log_text, &mounts, spec_nonempty, deps_verified) {
                     // The denial-naming-a-mount line corroborates the
                     // diagnosis; without it the log only carries a
                     // mount-agnostic signal, and the hint says so.
@@ -7028,6 +7090,49 @@ fn rpmlist_has_sccache(rpmlist: &str) -> bool {
     rpmlist.lines().any(|line| line.starts_with("sccache "))
 }
 
+/// The sha256 of rpmlist text, hex-encoded: the identity an init
+/// run records for the rpmlist it verified, and a `--no-init` run
+/// compares against.
+fn rpmlist_digest(rpmlist: &str) -> String {
+    let digest = Sha256::digest(rpmlist.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether the on-disk rpmlist is the one an init build verified
+/// into the cache, for the deps this build needs: its sha256
+/// matches the digest the init run recorded in the root marker,
+/// and every name in `dep_names` is listed in it. The digest
+/// alone cannot bind the dep set — a spec edited since the init
+/// run (a new BuildRequires) leaves the digest untouched while
+/// the new dep is genuinely missing, so the binary arm would
+/// fire the SELinux hint for a dep that was never verified. A
+/// missing marker, a missing record, a digest mismatch, or a
+/// dep name missing from the rpmlist is unverified.
+fn rpmlist_verified(root: &Path, rpmlist: &str, dep_names: &[String]) -> bool {
+    let digest_ok = fs::read_to_string(root.join(ROOT_MARKER))
+        .ok()
+        .and_then(|text| serde_json::from_str::<RootMarker>(&text).ok())
+        .and_then(|marker| marker.verified_rpmlist_digest)
+        .is_some_and(|digest| digest == rpmlist_digest(rpmlist));
+    digest_ok
+        && dep_names
+            .iter()
+            .all(|name| rpmlist_names_dep(rpmlist, name))
+}
+
+/// Whether the rpmlist lists `name` as a dep: a line starting
+/// with `<name> ` — a plain `<name> <file>` line, a
+/// `<name> preinstallimage` line for an image-covered dep, or a
+/// `sysroot: <name> <file>` line for a sysroot dep. A longer
+/// name merely starting with `name` does not count.
+fn rpmlist_names_dep(rpmlist: &str, name: &str) -> bool {
+    rpmlist.lines().any(|line| {
+        let line = line.strip_prefix("sysroot: ").unwrap_or(line);
+        line.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
 /// The RPMs a build produced: `*.rpm` files under the root's
 /// `.mount/.build.packages`, recursing into `RPMS/` and `SRPMS/` —
 /// the engine puts its output there, not at the top level (the
@@ -7309,29 +7414,93 @@ fn mount_denial_present(log: &str, mounts: &[&Path]) -> bool {
 /// prefix of a longer one: the match must sit on a path boundary
 /// on both sides, so `/home/user/.cache/geectl2` does not count
 /// as a mention of `/home/user/.cache/geectl`, while
-/// `/home/user/.cache/geectl/sub` does.
+/// `/home/user/.cache/geectl/sub` does. The boundary test is
+/// `continues_path`: the punctuation a sibling name can carry
+/// (`:`, `,`, `=`, `@`) counts as continuation only when glued
+/// to another path character on both sides, so `geectl:2` is a
+/// longer name but `FOO=/path` and `/path:` are mentions of the
+/// mount itself.
 fn line_mentions_path(line: &str, path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
+    let chars: Vec<char> = line.chars().collect();
+    let path_len = path.chars().count();
     let mut start = 0;
     while let Some(rel) = line[start..].find(path) {
-        let at = start + rel;
-        let before_ok = at == 0 || !is_path_char(line[..at].chars().last().unwrap());
-        let after = at + path.len();
-        let after_ok = after == line.len() || !is_path_char(line[after..].chars().next().unwrap());
+        let at_bytes = start + rel;
+        let at = line[..at_bytes].chars().count();
+        let after = at + path_len;
+        let before_ok = at == 0 || !continues_path(&chars, at, false);
+        let after_ok = after == chars.len() || !continues_path(&chars, after, true);
         if before_ok && after_ok {
             return true;
         }
-        start = after;
+        start = at_bytes + path.len();
     }
     false
 }
 
 /// Whether a character can continue a path component: the set a
-/// longer path can carry on with after a prefix match.
+/// longer path can carry on with — including the punctuation a
+/// sibling name can carry (`:`, `,`, `=`, `@`), so `geectl:2`
+/// does not count as a mention of `geectl`. On its own this set
+/// is only the neighbour test; the boundary test is
+/// `continues_path`, which asks whether the punctuation is
+/// glued to another path character on both sides.
 fn is_path_char(c: char) -> bool {
+    is_path_char_base(c) || is_path_punct(c)
+}
+
+/// Whether a character is a plain path character: letters,
+/// digits, and the punctuation a path component always carries
+/// (`-`, `_`, `.`, `+`, `~`).
+fn is_path_char_base(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '~')
+}
+
+/// Whether a character is one of the punctuation marks a sibling
+/// name can carry (`:`, `,`, `=`, `@`): in log text those are
+/// separators as often as name punctuation, so they count as
+/// continuation only when glued to another path character on
+/// both sides (see `continues_path`).
+fn is_path_punct(c: char) -> bool {
+    matches!(c, ':' | ',' | '=' | '@')
+}
+
+/// Whether the character at char position `boundary` continues
+/// the matched path across the boundary: a plain path character
+/// always does; one of `:`, `,`, `=`, `@` does only when it is
+/// glued to another path character on both sides — the matched
+/// path itself on the near side and another path character on
+/// the far side — so `geectl:2` is a longer name, while
+/// `FOO=/path`, `key:/path`, and `/path:` are mentions of the
+/// mount itself. `after` selects the boundary past the match
+/// (the first character after it); otherwise the boundary is
+/// the match start (the character before it).
+fn continues_path(chars: &[char], boundary: usize, after: bool) -> bool {
+    let c = if after {
+        chars[boundary]
+    } else {
+        chars[boundary - 1]
+    };
+    if is_path_char_base(c) {
+        return true;
+    }
+    if !is_path_punct(c) {
+        return false;
+    }
+    let near = if after {
+        chars[boundary - 1]
+    } else {
+        chars[boundary]
+    };
+    let far = if after {
+        chars.get(boundary + 1).copied()
+    } else {
+        boundary.checked_sub(2).map(|i| chars[i])
+    };
+    is_path_char(near) && far.is_some_and(is_path_char)
 }
 
 /// Whether the engine log shows the container failing to read
@@ -7352,7 +7521,8 @@ fn is_path_char(c: char) -> bool {
 /// there may be a genuinely missing dep (a stale rpmlist, a
 /// spec edited since, a dep the previous build
 /// preinstall-skipped) rather than the engine being unable to
-/// see it.
+/// see it — unless the rpmlist is the one an init run verified,
+/// which the marker's recorded digest proves.
 fn mounted_path_eacces(
     log: &str,
     mounts: &[&Path],
@@ -7386,19 +7556,24 @@ fn mounted_path_eacces(
 fn selinux_relabel_hint(mounts: &[&Path], certain: bool) -> String {
     let paths = mounts
         .iter()
-        .map(|p| format!("'{}'", p.display()))
+        .map(|p| shell_quote(&p.display().to_string()))
         .collect::<Vec<_>>()
         .join(" ");
     // The persistent remedy, copy-paste ready: one `semanage`
     // line per mounted path, then `restorecon -R` over the same
     // paths — a bare `restorecon -R` takes no operand and
     // errors, and a generic placeholder is not a command.
+    // Each line falls back to `-m` when `-a` fails (the
+    // already-exists case); `-a`'s stderr is silenced, because
+    // the already-exists error is expected noise on a rerun,
+    // and a genuine `-a` failure still fails the line through
+    // `-m`'s own error.
     let mut persistent: Vec<String> = mounts
         .iter()
         .map(|p| {
             format!(
-                "semanage fcontext -a -t container_file_t '{path}(/.*)?'",
-                path = p.display()
+                "semanage fcontext -a -t container_file_t {spec} 2>/dev/null || semanage fcontext -m -t container_file_t {spec}",
+                spec = shell_quote(&format!("{}(/.*)?", p.display()))
             )
         })
         .collect();
@@ -12104,6 +12279,78 @@ mod tests {
     }
 
     #[test]
+    fn rpmlist_verified_matches_the_recorded_digest() {
+        // The round-trip the `--no-init` gate relies on: a marker
+        // carrying the rpmlist's digest verifies that rpmlist and
+        // no other. No marker, or no record in it, verifies
+        // nothing — a hand-written rpmlist stays unverified.
+        let dir = TempDir::new();
+        let root = dir.path();
+        let rpmlist = "bash bash-5.2-1.x86_64.rpm\n";
+        let bash = ["bash".to_string()];
+        assert!(!rpmlist_verified(root, rpmlist, &bash));
+        let marker = RootMarker {
+            project: "testproject".to_string(),
+            package: "foo".to_string(),
+            repo: "standard".to_string(),
+            arch: host_arch().to_string(),
+            flavor: None,
+            image_digest: None,
+            engine_version: None,
+            created_unix: 0,
+            last_build_unix: 0,
+            last_success_digest: None,
+            verified_rpmlist_digest: Some(rpmlist_digest(rpmlist)),
+            invocation: false,
+        };
+        fs::write(
+            root.join(ROOT_MARKER),
+            serde_json::to_string(&marker).unwrap(),
+        )
+        .unwrap();
+        assert!(rpmlist_verified(root, rpmlist, &bash));
+        assert!(!rpmlist_verified(
+            root,
+            "bash bash-5.3-1.x86_64.rpm\n",
+            &bash
+        ));
+        assert!(!rpmlist_verified(root, "", &bash));
+        // The digest alone does not bind the dep set: a spec
+        // edited since the init run adds a BuildRequires the
+        // reused rpmlist never listed, so the dep set is
+        // unverified even though the digest still matches.
+        assert!(!rpmlist_verified(
+            root,
+            rpmlist,
+            &["bash".to_string(), "newdep".to_string()]
+        ));
+    }
+
+    #[test]
+    fn rpmlist_names_dep_covers_every_rpmlist_line_shape() {
+        // Every line shape `prepare_deps` emits for a dep names
+        // it: a plain `<name> <file>` line, a `<name>
+        // preinstallimage` line for an image-covered dep, and a
+        // `sysroot: <name> <file>` line for a sysroot dep. A
+        // longer name merely starting with the dep name does not
+        // count — `bash-completion` is not `bash`.
+        let rpmlist = [
+            "bash bash-5.2-1.x86_64.rpm",
+            "sysroot: gcc gcc-13-1.x86_64.rpm",
+            "curl preinstallimage",
+            "bash-completion bash-completion-1.0-1.x86_64.rpm",
+        ]
+        .join("\n");
+        assert!(rpmlist_names_dep(&rpmlist, "bash"));
+        assert!(rpmlist_names_dep(&rpmlist, "gcc"));
+        assert!(rpmlist_names_dep(&rpmlist, "curl"));
+        assert!(!rpmlist_names_dep(&rpmlist, "newdep"));
+        let completion_only = "bash-completion bash-completion-1.0-1.x86_64.rpm\n";
+        assert!(!rpmlist_names_dep(completion_only, "bash"));
+        assert!(rpmlist_names_dep(completion_only, "bash-completion"));
+    }
+
+    #[test]
     fn selinux_enforcing_at_reads_the_enforce_file() {
         let dir = TempDir::new();
         let path = dir.path().join("enforce");
@@ -12170,16 +12417,32 @@ mod tests {
         for certain in [true, false] {
             let hint = selinux_relabel_hint(&[source, cache], certain);
             assert!(hint.contains(
-                "semanage fcontext -a -t container_file_t '/home/user/osc/testproject/foo(/.*)?'"
+                "semanage fcontext -a -t container_file_t '/home/user/osc/testproject/foo(/.*)?' 2>/dev/null || semanage fcontext -m -t container_file_t '/home/user/osc/testproject/foo(/.*)?'"
             ));
             assert!(hint.contains(
-                "semanage fcontext -a -t container_file_t '/home/user/.cache/geectl(/.*)?'"
+                "semanage fcontext -a -t container_file_t '/home/user/.cache/geectl(/.*)?' 2>/dev/null || semanage fcontext -m -t container_file_t '/home/user/.cache/geectl(/.*)?'"
             ));
             assert!(hint.contains(
                 "restorecon -R '/home/user/osc/testproject/foo' '/home/user/.cache/geectl'"
             ));
             assert!(!hint.contains("<path>"));
         }
+    }
+
+    #[test]
+    fn selinux_relabel_hint_quotes_paths_for_the_shell() {
+        // Paths are shell-quoted, not hand-wrapped in single
+        // quotes: a space stays one word and an apostrophe
+        // cannot break out of the quoting — the naive
+        // hand-wrapped form must not appear at all.
+        let spaced = Path::new("/home/user/my dir");
+        let quoted = Path::new("/home/user/o'brien");
+        let hint = selinux_relabel_hint(&[spaced, quoted], true);
+        assert!(hint.contains("'/home/user/my dir'"), "{hint}");
+        assert!(hint.contains("'/home/user/my dir(/.*)?'"), "{hint}");
+        assert!(hint.contains("'/home/user/o'\\''brien'"), "{hint}");
+        assert!(hint.contains("'/home/user/o'\\''brien(/.*)?'"), "{hint}");
+        assert!(!hint.contains("'/home/user/o'brien'"), "{hint}");
     }
 
     #[test]
@@ -12208,6 +12471,41 @@ mod tests {
         ));
         assert!(!mount_denial_present(
             "ls: cannot open directory '/home/user/.cache/geectl-backup': Permission denied\n",
+            &[source, cache],
+        ));
+        // A sibling name carrying `:`, `,`, `=`, or `@` after the
+        // mount is a longer name, not a mention of the mount.
+        for sibling in [
+            "/home/user/.cache/geectl:2",
+            "/home/user/.cache/geectl,2",
+            "/home/user/.cache/geectl=2",
+            "/home/user/.cache/geectl@2",
+        ] {
+            assert!(
+                !mount_denial_present(
+                    &format!("ls: cannot open directory '{sibling}': Permission denied\n"),
+                    &[source, cache],
+                ),
+                "{sibling}"
+            );
+        }
+        // The same punctuation before the mount is a separator
+        // in log text, not path continuation: a denial naming
+        // the mount right after `=` or `:` still mentions it —
+        // and so does one naming it right before a trailing `:`.
+        for prefix in ["FOO=", "VAR=", "key:"] {
+            assert!(
+                mount_denial_present(
+                    &format!(
+                        "ls: cannot open directory '{prefix}/home/user/.cache/geectl': Permission denied\n"
+                    ),
+                    &[source, cache],
+                ),
+                "{prefix}"
+            );
+        }
+        assert!(mount_denial_present(
+            "cat: /home/user/.cache/geectl: Permission denied\n",
             &[source, cache],
         ));
         assert!(mount_denial_present(
@@ -16292,6 +16590,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             }
         }
@@ -16434,6 +16733,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             fs::write(
@@ -17632,6 +17932,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             fs::write(
@@ -18301,6 +18602,10 @@ exit 0
             // binary may be a genuinely missing dep rather than
             // the engine being unable to see a verified file —
             // the binary arm stays off and no remedy is named.
+            // The root here carries no marker record (the rpmlist
+            // was written by hand), so the digest check cannot
+            // verify it — the verified-init-run case is pinned by
+            // `failed_noinit_build_names_the_selinux_remedy_after_a_verified_init_build`.
             // `--no-init` needs a preserved root, so the test
             // runs privileged, which macOS refuses.
             let dir = TempDir::new();
@@ -18331,6 +18636,252 @@ exit 0
             req.noinit = true;
             req.privileged = true;
             let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(!message.contains("SELinux"), "{message}");
+            assert!(!message.contains("container_file_t"), "{message}");
+        }
+
+        #[test]
+        fn record_verified_rpmlist_round_trips_through_the_marker() {
+            // The write side of the `--no-init` verification record:
+            // recording the rpmlist writes its digest into the marker,
+            // and the marker then verifies that rpmlist and no other.
+            // A missing marker records nothing instead of failing —
+            // the next `--no-init` build simply keeps the old
+            // behaviour.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            vertical.record_verified_rpmlist(&root, "bash bash-5.2-1.x86_64.rpm\n");
+            assert!(!root.join(ROOT_MARKER).exists());
+            let marker = RootMarker {
+                project: "testproject".to_string(),
+                package: "foo".to_string(),
+                repo: "standard".to_string(),
+                arch: host_arch().to_string(),
+                flavor: None,
+                image_digest: None,
+                engine_version: None,
+                created_unix: 0,
+                last_build_unix: 0,
+                last_success_digest: None,
+                verified_rpmlist_digest: None,
+                invocation: false,
+            };
+            fs::write(
+                root.join(ROOT_MARKER),
+                serde_json::to_string(&marker).unwrap(),
+            )
+            .unwrap();
+            vertical.record_verified_rpmlist(&root, "bash bash-5.2-1.x86_64.rpm\n");
+            assert!(rpmlist_verified(
+                &root,
+                "bash bash-5.2-1.x86_64.rpm\n",
+                &["bash".to_string()]
+            ));
+            assert!(!rpmlist_verified(
+                &root,
+                "bash bash-5.3-1.x86_64.rpm\n",
+                &["bash".to_string()]
+            ));
+        }
+
+        #[test]
+        fn record_verified_rpmlist_logs_a_corrupt_or_missing_marker() {
+            // A corrupt marker disables every later `--no-init`
+            // verification, so the failure must leave a trace on
+            // the debug channel instead of failing silently — and
+            // so must a marker that cannot be read at all.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let (debug, lines) = Debug::captured(true, false);
+            let vertical = vertical(&client, dir.path(), podman).with_debug(debug);
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            vertical.record_verified_rpmlist(&root, "bash bash-5.2-1.x86_64.rpm\n");
+            fs::write(root.join(ROOT_MARKER), "not json at all\n").unwrap();
+            vertical.record_verified_rpmlist(&root, "bash bash-5.2-1.x86_64.rpm\n");
+            let lines = lines.lock().expect("debug lines readable");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("cannot record verified rpmlist"))
+                    .count(),
+                2,
+                "debug lines:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn failed_noinit_build_names_the_selinux_remedy_after_a_verified_init_build() {
+            // The #838 case: a normal build verifies the deps and
+            // writes the rpmlist, then fails on an engine visibility
+            // failure; the immediate `--no-init` rerun on the same
+            // root names the remedy again, because the on-disk
+            // rpmlist is the one the init run verified — its digest
+            // matches the marker record — so the binary arm is not
+            // lost to the `--no-init` proxy. `--no-init` needs a
+            // preserved root, so the test runs privileged, which
+            // macOS refuses.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(
+                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
+                            .to_string(),
+                    ),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            req.privileged = true;
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(message.contains("SELinux"), "{message}");
+            // The immediate `--no-init` rerun on the same root:
+            // the rpmlist is the verified one, so the remedy fires
+            // again instead of going silent.
+            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            second.noinit = true;
+            second.privileged = true;
+            let err = vertical.build(&second).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(message.contains("SELinux"), "{message}");
+            assert!(message.contains("container_file_t"), "{message}");
+        }
+
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn failed_noinit_build_keeps_the_selinux_remedy_off_a_changed_rpmlist() {
+            // The negative pin for the digest: the rpmlist the init
+            // run verified is rewritten before the `--no-init`
+            // rerun — a dep set the init run never verified — so
+            // the digest no longer matches the marker record and
+            // the binary arm stays off. `--no-init` needs a
+            // preserved root, so the test runs privileged, which
+            // macOS refuses.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(
+                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
+                            .to_string(),
+                    ),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let source = write_source(dir.path(), "foo.spec");
+            let no_flavor: Option<String> = None;
+            let root =
+                vertical.root_path("testproject", "foo", "standard", host_arch(), &no_flavor);
+            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            req.privileged = true;
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(message.contains("SELinux"), "{message}");
+            // The rpmlist is rewritten: a dep set the init run
+            // never verified, so the `--no-init` rerun must not
+            // name the remedy for it.
+            fs::write(root.join(RPMLIST), "bash bash-5.3-1.x86_64.rpm\n").unwrap();
+            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            second.noinit = true;
+            second.privileged = true;
+            let err = vertical.build(&second).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(!message.contains("SELinux"), "{message}");
+            assert!(!message.contains("container_file_t"), "{message}");
+        }
+
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn failed_noinit_build_keeps_the_selinux_remedy_off_an_edited_spec() {
+            // The edited-spec pin for the dep-set binding: the
+            // spec gains a BuildRequires after the init run, so
+            // the second build's fresh buildinfo names a dep the
+            // reused rpmlist never listed — the digest still
+            // matches the marker record, but the dep set is
+            // unverified and the binary arm stays off. `--no-init`
+            // needs a preserved root, so the test runs privileged,
+            // which macOS refuses.
+            let dir = TempDir::new();
+            let enforce = dir.path().join("enforce");
+            fs::write(&enforce, "1\n").unwrap();
+            let (podman, _, _) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    engine_exit: 1,
+                    engine_log: Some(
+                        "[0s] init_buildsystem --configdir /usr/lib/build/configs --cachedir /var/cache/build --clean --rpmlist /tmp/geectl-build-root-x/.rpmlist foo.spec sccache ...\n[1s] /usr/lib/build/init_buildsystem: line 952: hostname: command not found\n[1s] binary not found: bash\n"
+                            .to_string(),
+                    ),
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical_init = vertical(&client, dir.path(), podman.clone())
+                .with_selinux_enforce_path(enforce.clone());
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = BuildRequest::new(source.clone(), "testproject", "standard", host_arch());
+            req.privileged = true;
+            let err = vertical_init.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildFailed);
+            let message = err.to_string();
+            assert!(message.contains("binary not found: bash"), "{message}");
+            assert!(message.contains("SELinux"), "{message}");
+            // The spec is edited after the init run: the fresh
+            // buildinfo for the `--no-init` rerun names a dep the
+            // reused rpmlist never listed.
+            let edited = buildinfo_ok().replace(
+                "</buildinfo>",
+                &format!(
+                    "<bdep name=\"newdep\" project=\"testproject\" repository=\"standard\" binary=\"newdep-1.0-1.{}.rpm\"/>\n</buildinfo>",
+                    host_arch()
+                ),
+            );
+            let http = FakeHttp::new()
+                .with_get(&buildinfo_url(), &edited)
+                .with_get(&buildconfig_url(), "Macro: test 1\n");
+            let client2 = client_with(&http);
+            let vertical2 =
+                vertical(&client2, dir.path(), podman).with_selinux_enforce_path(enforce);
+            let mut second = BuildRequest::new(source, "testproject", "standard", host_arch());
+            second.noinit = true;
+            second.privileged = true;
+            let err = vertical2.build(&second).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildFailed);
             let message = err.to_string();
             assert!(message.contains("binary not found: bash"), "{message}");
@@ -18682,6 +19233,7 @@ exit 0
                 created_unix: now_unix(),
                 last_build_unix: now_unix(),
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             fs::write(
@@ -23323,6 +23875,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: None,
+                    verified_rpmlist_digest: None,
                     invocation: false,
                 };
                 fs::write(
@@ -23429,6 +23982,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: None,
+                    verified_rpmlist_digest: None,
                     invocation: false,
                 };
                 fs::write(
@@ -23496,6 +24050,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: None,
+                    verified_rpmlist_digest: None,
                     invocation,
                 };
                 fs::write(
@@ -23683,6 +24238,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             fs::write(
@@ -23730,6 +24286,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             for (root, project) in [(&colon_root, "home:foo"), (&plain_root, "home_foo")] {
@@ -23814,6 +24371,7 @@ exit 0
                     created_unix: last_build,
                     last_build_unix: last_build,
                     last_success_digest: Some(format!("{digest}-success")),
+                    verified_rpmlist_digest: None,
                     invocation: false,
                 }
             };
@@ -23954,6 +24512,7 @@ exit 0
                 created_unix: 0,
                 last_build_unix: 0,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             let real_root =
@@ -24014,6 +24573,7 @@ exit 0
                 created_unix: now - 3 * 86400,
                 last_build_unix: now - 3 * 86400,
                 last_success_digest: None,
+                verified_rpmlist_digest: None,
                 invocation: false,
             };
             fs::write(
