@@ -3930,6 +3930,7 @@ mod tests {
             created_unix: 0,
             last_build_unix: 0,
             last_success_digest: None,
+            verified_rpmlist_digest: None,
             invocation: false,
         };
         std::fs::write(
