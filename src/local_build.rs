@@ -145,6 +145,12 @@ const DRAIN_JOIN_TIMEOUT_SECS: u64 = 2;
 /// uncapped read is asked for — a verbose build's whole log must
 /// never be read into memory twice over (see `read_log_tail`).
 const LOG_TAIL_CAP_BYTES: u64 = 4 * 1024 * 1024;
+/// The sysfs file reporting the host SELinux mode: `1` when
+/// enforcing, `0` when permissive, absent when SELinux is not
+/// compiled in. The engine-failure hint reads it (see
+/// `selinux_enforcing_at`): the relabel remedy only applies
+/// on an enforcing host.
+const SELINUX_ENFORCE_PATH: &str = "/sys/fs/selinux/enforce";
 /// The hdrmd5 a download-on-demand binary carries in buildinfo in
 /// place of the real header digest: the file has not been fetched
 /// into the repository yet, so the pool has no real digest for it.
@@ -973,6 +979,10 @@ pub struct LocalBuild<'a> {
     /// outcome so a test can assert the memory flags in
     /// either direction on any host.
     memory_controller_available: Option<bool>,
+    /// The sysfs file reporting the host SELinux mode. Tests
+    /// point it at a temp file so the enforcing-host behaviour
+    /// is pinnable without an SELinux host.
+    selinux_enforce_path: PathBuf,
 }
 
 impl<'a> LocalBuild<'a> {
@@ -994,6 +1004,7 @@ impl<'a> LocalBuild<'a> {
             warm_retries_used: AtomicU32::new(0),
             pkg_lock_probes: AtomicU32::new(0),
             memory_controller_available: None,
+            selinux_enforce_path: PathBuf::from(SELINUX_ENFORCE_PATH),
         }
     }
 
@@ -1070,6 +1081,23 @@ impl<'a> LocalBuild<'a> {
     pub fn with_warm_retry_budget(mut self, budget: u32) -> Self {
         self.warm_retry_budget = budget;
         self
+    }
+
+    /// The sysfs file reporting the host SELinux mode (default
+    /// `/sys/fs/selinux/enforce`). Tests point it at a temp file
+    /// so the enforcing-host behaviour is pinnable without an
+    /// SELinux host.
+    pub fn with_selinux_enforce_path(mut self, path: PathBuf) -> Self {
+        self.selinux_enforce_path = path;
+        self
+    }
+
+    /// Whether the host enforces SELinux, read from
+    /// `selinux_enforce_path`: the `1` in
+    /// `/sys/fs/selinux/enforce`. Anything else — permissive,
+    /// absent, unreadable — is not enforcing.
+    fn selinux_enforcing(&self) -> bool {
+        selinux_enforcing_at(&self.selinux_enforce_path)
     }
 
     /// The cache directory this vertical uses.
@@ -4761,14 +4789,47 @@ impl<'a> LocalBuild<'a> {
         }
         if outcome.exit_code != 0 {
             let tail = last_lines(&log_text, 20).join("\n");
-            return Err(GeectlError::new(
-                ErrorKind::BuildFailed,
-                format!(
-                    "build of {package} failed with exit code {}; log at {}; tail:\n{tail}",
-                    outcome.exit_code,
-                    log_path.display()
-                ),
-            ));
+            let mut message = format!(
+                "build of {package} failed with exit code {}; log at {}; tail:\n{tail}",
+                outcome.exit_code,
+                log_path.display()
+            );
+            // An SELinux-enforcing host with unreadable mounts
+            // fails the engine with an opaque EACCES: the log
+            // shows the access failure, never the cause. Name
+            // the relabel remedy when the log shows it, so the
+            // next person does not lose an hour to the same
+            // mount. The mounts come from
+            // `BuildContainer::mount_paths`, the same builder
+            // `start` binds, so the hint's mount set cannot
+            // drift from the binds.
+            let source_dir =
+                std::path::absolute(&req.source_dir).unwrap_or_else(|_| req.source_dir.clone());
+            let mount_paths =
+                BuildContainer::mount_paths(&self.cache_dir, &source_dir, root, req.privileged);
+            let mounts: Vec<&Path> = mount_paths.iter().map(PathBuf::as_path).collect();
+            if self.selinux_enforcing() {
+                // The spec probe is filesystem work: only run it
+                // when the host enforces, since only then can the
+                // signal fire.
+                let spec_nonempty = find_spec(&req.source_dir)
+                    .ok()
+                    .and_then(|spec| fs::metadata(&spec).ok())
+                    .is_some_and(|metadata| metadata.len() > 0);
+                // The binary arm only fires when the deps were
+                // hdrmd5-verified into the cache before the engine
+                // ran: `--no-init` reuses the on-disk rpmlist with
+                // no re-verification, so a missing binary there may
+                // be a genuinely missing dep.
+                if mounted_path_eacces(&log_text, &mounts, spec_nonempty, !req.noinit) {
+                    // The denial-naming-a-mount line corroborates the
+                    // diagnosis; without it the log only carries a
+                    // mount-agnostic signal, and the hint says so.
+                    let certain = mount_denial_present(&log_text, &mounts);
+                    message.push_str(&selinux_relabel_hint(&mounts, certain));
+                }
+            }
+            return Err(GeectlError::new(ErrorKind::BuildFailed, message));
         }
         Ok(record)
     }
@@ -5111,6 +5172,25 @@ impl BuildContainer {
         }
     }
 
+    /// The host paths the engine container mounts: the cache dir,
+    /// the workdir, and the root in the privileged shape when it
+    /// sits outside the cache dir. One builder for `start` and the
+    /// failure path: a mount added here is bound by `start` and
+    /// named by the hint, and a mount removed here leaves both,
+    /// so the hint's mount set cannot drift from the binds.
+    fn mount_paths(
+        cache_dir: &Path,
+        workdir: &Path,
+        root: &Path,
+        privileged: bool,
+    ) -> Vec<PathBuf> {
+        let mut mounts = vec![cache_dir.to_path_buf(), workdir.to_path_buf()];
+        if privileged && !root.starts_with(cache_dir) && root != workdir {
+            mounts.push(root.to_path_buf());
+        }
+        mounts
+    }
+
     fn start(
         vertical: &LocalBuild<'_>,
         workdir: &Path,
@@ -5149,13 +5229,11 @@ impl BuildContainer {
             .saturating_duration_since(std::time::Instant::now())
             .as_secs()
             .max(1);
-        let mut mounts: Vec<(PathBuf, PathBuf)> = vec![
-            (vertical.cache_dir.clone(), vertical.cache_dir.clone()),
-            (workdir.to_path_buf(), workdir.to_path_buf()),
-        ];
-        if privileged && !root.starts_with(&vertical.cache_dir) && root != workdir {
-            mounts.push((root.to_path_buf(), root.to_path_buf()));
-        }
+        let mounts: Vec<(PathBuf, PathBuf)> =
+            Self::mount_paths(&vertical.cache_dir, workdir, root, privileged)
+                .into_iter()
+                .map(|path| (path.clone(), path))
+                .collect();
         // The engine mounts dev, proc, and sys inside the build
         // root, and the default cap set denies those mounts, so
         // both shapes add SYS_ADMIN and MKNOD. The privileged
@@ -7180,6 +7258,144 @@ fn last_lines(log: &str, n: usize) -> Vec<&str> {
     let lines: Vec<&str> = log.lines().collect();
     let skip = lines.len().saturating_sub(n);
     lines[skip..].to_vec()
+}
+
+/// Whether the host enforces SELinux, read from `path`: the
+/// file holds `1` when enforcing, `0` when permissive, and is
+/// absent when SELinux is not compiled in. A missing or
+/// unreadable file, or any content but `1`, is not enforcing
+/// — the probe must never fail a build for want of SELinux
+/// state.
+fn selinux_enforcing_at(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.trim() == "1")
+}
+
+/// Whether any log line reports `Permission denied` on a
+/// mounted path: the corroborating signal for the SELinux
+/// diagnosis. The mount-agnostic branches below fire without
+/// it — the engine log of #781 carries no denial line — so the
+/// hint states those as likely, never certain.
+fn mount_denial_present(log: &str, mounts: &[&Path]) -> bool {
+    let mount_strs: Vec<String> = mounts
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    log.lines().any(|line| {
+        line.contains("Permission denied")
+            && mount_strs
+                .iter()
+                .any(|m| line_mentions_path(line, m.as_str()))
+    })
+}
+
+/// Whether `line` mentions `path` as a path, not as the
+/// prefix of a longer one: the match must sit on a path boundary
+/// on both sides, so `/home/user/.cache/geectl2` does not count
+/// as a mention of `/home/user/.cache/geectl`, while
+/// `/home/user/.cache/geectl/sub` does.
+fn line_mentions_path(line: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(path) {
+        let at = start + rel;
+        let before_ok = at == 0 || !is_path_char(line[..at].chars().last().unwrap());
+        let after = at + path.len();
+        let after_ok = after == line.len() || !is_path_char(line[after..].chars().next().unwrap());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
+/// Whether a character can continue a path component: the set a
+/// longer path can carry on with after a prefix match.
+fn is_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '~')
+}
+
+/// Whether the engine log shows the container failing to read
+/// a mounted host path: an EACCES on one of `mounts`, as the
+/// engine reports it. EACCES surfaces in engine output as
+/// `Permission denied` naming the path; the engine's own
+/// downstream reports of the same unreadable mount are the
+/// spec it could not read (`<spec> is empty. This should not
+/// happen...`) and the cached rpm it could not see (`binary
+/// not found: <pkg>` — the deps were hdrmd5-verified into the
+/// cache before the engine ran, so a missing one at engine
+/// time means the engine could not see it). The spec-empty
+/// line is only a signal when the spec is non-empty on the
+/// host (`spec_nonempty`): an empty spec is the engine
+/// telling the truth, not an access failure. `deps_verified`
+/// gates the binary arm: with `--no-init` the on-disk rpmlist
+/// is reused with no re-verification, so a missing binary
+/// there may be a genuinely missing dep (a stale rpmlist, a
+/// spec edited since, a dep the previous build
+/// preinstall-skipped) rather than the engine being unable to
+/// see it.
+fn mounted_path_eacces(
+    log: &str,
+    mounts: &[&Path],
+    spec_nonempty: bool,
+    deps_verified: bool,
+) -> bool {
+    mount_denial_present(log, mounts)
+        || (spec_nonempty
+            && log
+                .lines()
+                .any(|line| line.contains(".spec is empty. This should not happen")))
+        || (deps_verified && log.lines().any(|line| line.contains("binary not found:")))
+}
+
+/// The SELinux relabel remedy for a mounted-path EACCES: the
+/// mounts keep their host label, which the container domain
+/// cannot read. Names the `container_file_t` relabel for the
+/// mounted paths, with the persistent `semanage` form: one
+/// line per mounted path, and `restorecon -R` over the same
+/// paths. Each `chcon` path is single-quoted, like the
+/// `semanage` form, so a path with a space relabels as one path.
+///
+/// `certain` is true when the log names a mounted path on a
+/// `Permission denied` line: the diagnosis is stated flat. When
+/// false the log only carries a mount-agnostic signal (a spec
+/// the engine calls empty, a missing binary) — the same lines
+/// occur for causes that are not mount EACCES — so the hint
+/// states the diagnosis as likely and names the discriminating
+/// check (`ls -Zd` on the mounted paths) instead of asserting
+/// the cause.
+fn selinux_relabel_hint(mounts: &[&Path], certain: bool) -> String {
+    let paths = mounts
+        .iter()
+        .map(|p| format!("'{}'", p.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The persistent remedy, copy-paste ready: one `semanage`
+    // line per mounted path, then `restorecon -R` over the same
+    // paths — a bare `restorecon -R` takes no operand and
+    // errors, and a generic placeholder is not a command.
+    let mut persistent: Vec<String> = mounts
+        .iter()
+        .map(|p| {
+            format!(
+                "semanage fcontext -a -t container_file_t '{path}(/.*)?'",
+                path = p.display()
+            )
+        })
+        .collect();
+    persistent.push(format!("restorecon -R {paths}"));
+    let persistent = persistent.join("\n  ");
+    if certain {
+        format!(
+            "\n\nThe container could not read a mounted host path, and this host enforces SELinux: the bind mount keeps its host label, which the container domain cannot read. Relabel the mounted paths for containers: `chcon -R -t container_file_t {paths}` (persistent:\n  {persistent})."
+        )
+    } else {
+        format!(
+            "\n\nThe container likely could not read a mounted host path, and this host enforces SELinux: the bind mount keeps its host label, which the container domain cannot read. Check the mount is the cause first (`ls -Zd` on the mounted paths: a host label rather than `container_file_t` points at the mount), then relabel the mounted paths for containers: `chcon -R -t container_file_t {paths}` (persistent:\n  {persistent})."
+        )
+    }
 }
 
 /// The hdrmd5 of an RPM file: the MD5 of the header section plus the
