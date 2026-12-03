@@ -15452,26 +15452,58 @@ fn cli_leaf_commands(cmd: &clap::Command) -> Vec<String> {
 /// tree, the same source `geectl-gen` uses, so adding a leaf
 /// without documenting it fails the gate, and deleting a section
 /// fails it too. A leaf counts as documented when its backticked
-/// invocation opens a reference bullet: `` `geectl <leaf> `` with
-/// arguments, or `` `geectl <leaf>` `` with none. The boundary
-/// matters: `` `geectl request file `` must not match
+/// invocation opens a reference bullet: a line starting with
+/// "- `geectl <leaf> " (with arguments) or "- `geectl <leaf>`"
+/// (with none). A prose or code-block mention does not count. The
+/// boundary matters: "- `geectl request file " must not match
 /// `request file-add-role`.
+fn cli_leaf_is_documented(doc: &str, leaf: &str) -> bool {
+    let with_args = format!("- `geectl {leaf} ");
+    let bare = format!("- `geectl {leaf}`");
+    doc.lines()
+        .any(|line| line.starts_with(&with_args) || line.starts_with(&bare))
+}
+
 #[test]
 fn cli_md_covers_every_leaf_command() {
     let doc = cli_md();
-    let mut missing = Vec::new();
-    for leaf in cli_leaf_commands(&geectl::cli::cli_command()) {
-        let with_args = format!("`geectl {leaf} ");
-        let bare = format!("`geectl {leaf}`");
-        if !doc.contains(&with_args) && !doc.contains(&bare) {
-            missing.push(leaf);
-        }
-    }
+    let missing: Vec<String> = cli_leaf_commands(&geectl::cli::cli_command())
+        .into_iter()
+        .filter(|leaf| !cli_leaf_is_documented(&doc, leaf))
+        .collect();
     assert!(
         missing.is_empty(),
         "docs/cli.md is missing {} leaf commands: {missing:?}",
         missing.len()
     );
+}
+
+/// The bullet is the contract, not any mention: deleting the
+/// `request file` bullet must fail the guard even though the prose
+/// `` `geectl request file --help` `` still names the leaf, and a
+/// fenced code-block mention alone must not count either.
+#[test]
+fn cli_md_leaf_bullet_is_required() {
+    let doc = cli_md();
+    // Deleting the request file bullet leaves only the prose mention.
+    let without_request_file: String = doc
+        .lines()
+        .filter(|line| !line.starts_with("- `geectl request file "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !cli_leaf_is_documented(&without_request_file, "request file"),
+        "deleting the request file bullet must leave the leaf undocumented"
+    );
+    // A fenced code-block mention alone does not document the leaf.
+    let code_block_only = "```\n`geectl remote versions foo`\n```\n";
+    assert!(
+        !cli_leaf_is_documented(code_block_only, "remote versions"),
+        "a code-block mention must not document the leaf"
+    );
+    // Sanity: the reference documents both leaves by bullet.
+    assert!(cli_leaf_is_documented(&doc, "request file"));
+    assert!(cli_leaf_is_documented(&doc, "remote versions"));
 }
 
 /// `docs/cli.md` must carry one `## <group>` section per command
