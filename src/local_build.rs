@@ -11048,8 +11048,9 @@ fn collect_pkg_files(
     }
 }
 
-/// Whether a marker file belongs to the build root it sits in: the
-/// marker must be a regular file directly inside a
+/// Whether a marker file belongs to the build root it sits in, and
+/// whether that root is a per-invocation root: the marker must be a
+/// regular file directly inside a
 /// `build-roots/<project>/<package>/<repo>-<arch>[-<flavor>]/`
 /// directory, and the directory must name the key the marker
 /// records, or that key's per-invocation form
@@ -11059,21 +11060,27 @@ fn collect_pkg_files(
 /// — a marker that matches neither spelling is planted and is
 /// ignored everywhere markers are trusted. A symlinked marker is
 /// never trusted: it would vouch for a directory with another
-/// root's identity.
+/// root's identity. `None` when the marker does not belong;
+/// otherwise whether the directory name is the per-invocation form.
+/// The invocation flag comes from the directory name, never from
+/// the marker JSON: a planted `invocation` value cannot steal the
+/// newest-root protection slot or shed canonical protection.
 /// The location check is lexical, not canonicalized: a symlinked
 /// intermediate component can make the walked path spell a key the
 /// physical directory does not belong to. A marker at the canonical
 /// location of a never-built key is trusted by construction.
-fn marker_belongs_to_root(roots_base: &Path, marker_path: &Path, marker: &RootMarker) -> bool {
+fn marker_belongs_to_root(
+    roots_base: &Path,
+    marker_path: &Path,
+    marker: &RootMarker,
+) -> Option<bool> {
     match fs::symlink_metadata(marker_path) {
         Ok(meta) if meta.file_type().is_file() => {}
-        _ => return false,
+        _ => return None,
     }
-    let Some(root) = marker_path.parent() else {
-        return false;
-    };
+    let root = marker_path.parent()?;
     let Ok(rel) = root.strip_prefix(roots_base) else {
-        return false;
+        return None;
     };
     let mut parts = rel.components();
     let (Some(project), Some(package), Some(root_name)) = (
@@ -11081,18 +11088,23 @@ fn marker_belongs_to_root(roots_base: &Path, marker_path: &Path, marker: &RootMa
         parts.next().and_then(|c| c.as_os_str().to_str()),
         parts.next().and_then(|c| c.as_os_str().to_str()),
     ) else {
-        return false;
+        return None;
     };
     if parts.next().is_some() {
-        return false;
+        return None;
     }
     // Current spelling: percent-encoded segments.
     let base = LocalBuild::root_name(&marker.repo, &marker.arch, &marker.flavor);
     if project == crate::path_encoding::encode_path_segment(&marker.project)
         && package == crate::path_encoding::encode_path_segment(&marker.package)
-        && (root_name == base || is_per_invocation_name(&base, root_name))
     {
-        return true;
+        if root_name == base {
+            return Some(false);
+        }
+        if is_per_invocation_name(&base, root_name) {
+            return Some(true);
+        }
+        return None;
     }
     // Legacy spelling: raw segments, for roots written before the
     // encoding.
@@ -11101,9 +11113,15 @@ fn marker_belongs_to_root(roots_base: &Path, marker_path: &Path, marker: &RootMa
         legacy.push('-');
         legacy.push_str(flavor);
     }
-    project == marker.project
-        && package == marker.package
-        && (root_name == legacy || is_per_invocation_name(&legacy, root_name))
+    if project == marker.project && package == marker.package {
+        if root_name == legacy {
+            return Some(false);
+        }
+        if is_per_invocation_name(&legacy, root_name) {
+            return Some(true);
+        }
+    }
+    None
 }
 
 /// Whether `name` is the per-invocation form of the build-root
@@ -11130,8 +11148,11 @@ fn is_per_invocation_name(base: &str, name: &str) -> bool {
 /// unparsable or planted markers read as `None`.
 fn trusted_marker_at(roots_base: &Path, marker_path: &Path) -> Option<RootMarker> {
     let text = fs::read_to_string(marker_path).ok()?;
-    let marker = serde_json::from_str::<RootMarker>(&text).ok()?;
-    marker_belongs_to_root(roots_base, marker_path, &marker).then_some(marker)
+    let mut marker = serde_json::from_str::<RootMarker>(&text).ok()?;
+    // The invocation flag is the directory name's, not the JSON's
+    // (see `marker_belongs_to_root`).
+    marker.invocation = marker_belongs_to_root(roots_base, marker_path, &marker)?;
+    Some(marker)
 }
 
 /// Collect build roots under `dir` (project/package/repo-arch
@@ -15399,7 +15420,37 @@ exit 0
                 serde_json::to_string(&valid_marker()).unwrap(),
             )
             .unwrap();
-            assert!(trusted_marker_at(&roots_base, &invocation.join(ROOT_MARKER)).is_some());
+            let trusted = trusted_marker_at(&roots_base, &invocation.join(ROOT_MARKER));
+            assert!(trusted.is_some_and(|marker| marker.invocation));
+            // A planted `invocation: false` in an invocation-named
+            // directory does not steal the newest-root slot: the
+            // flag comes from the directory name.
+            fs::write(
+                invocation.join(ROOT_MARKER),
+                serde_json::to_string(&RootMarker {
+                    invocation: false,
+                    ..valid_marker()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let trusted = trusted_marker_at(&roots_base, &invocation.join(ROOT_MARKER));
+            assert!(trusted.is_some_and(|marker| marker.invocation));
+            // A planted `invocation: true` in a canonical directory
+            // does not shed canonical protection either.
+            let canonical = package_dir.join(format!("standard-{}", host_arch()));
+            fs::create_dir_all(&canonical).unwrap();
+            fs::write(
+                canonical.join(ROOT_MARKER),
+                serde_json::to_string(&RootMarker {
+                    invocation: true,
+                    ..valid_marker()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let trusted = trusted_marker_at(&roots_base, &canonical.join(ROOT_MARKER));
+            assert!(trusted.is_some_and(|marker| !marker.invocation));
             // A non-numeric suffix is not a per-invocation root.
             let fake = package_dir.join(format!("standard-{}-abc-0", host_arch()));
             fs::create_dir_all(&fake).unwrap();
