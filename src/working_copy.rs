@@ -30,7 +30,7 @@ use crate::auth::{alias_for_url, same_api_url, Credentials};
 use crate::changelog::changes::{
     header_line_has_timestamp_shape, normalize_changes_content, parse_changes,
 };
-use crate::changelog::validate::{validate, PackageSnapshot, Rule, ValidateOptions};
+use crate::changelog::validate::{validate, Finding, PackageSnapshot, Rule, ValidateOptions};
 use crate::checkout_record::{
     encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
 };
@@ -5859,21 +5859,63 @@ fn added_entry_spans(staged_text: &str, base_text: Option<&str>) -> Vec<(usize, 
         .collect()
 }
 
-/// The header line of the entry above the one a descending-order
-/// V5 finding names, if the finding is one: check_sequence
-/// reports "entry headers are not strictly descending (this entry
-/// is not older than the one at line N)", where N is the upper
-/// entry's header line. Any other message — including any other
-/// V5 — has no such line.
-fn descending_order_upper_line(message: &str) -> Option<usize> {
-    let rest = message.strip_prefix(
-        "entry headers are not strictly descending (this entry is not older than the one at line ",
-    )?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
+/// Whether a V5 finding refuses the commit, given the added-entry
+/// spans of its file and the staged text. A finding inside an added
+/// span refuses. A descending-order V5 refuses when the upper entry
+/// of its pair is added — the finding carries that line
+/// structurally (`upper_line`), never parsed out of its message, so
+/// rewording the message cannot change the verdict. An
+/// unparsable-header V5 on an old line refuses when the header has
+/// no timestamp shape. Anything else is frozen history. A missing
+/// staged text or an unreadable header line keeps the finding: the
+/// gate fails closed, never open.
+fn v5_finding_refuses(
+    finding: &Finding,
+    spans: &[(usize, usize)],
+    staged_text: Option<&str>,
+) -> bool {
+    if spans
+        .iter()
+        .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
+    {
+        return true;
     }
-    digits.parse().ok()
+    // A descending-order V5 is attributed to the lower entry's
+    // header line, so when the added entry is the upper one — dated
+    // older than the entry below it — the finding lands on the old
+    // entry's line, outside all added spans. The finding carries
+    // the upper entry's line; the finding refuses when that line
+    // is added.
+    if let Some(upper) = finding.upper_line {
+        if spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi) {
+            return true;
+        }
+    }
+    // An unparsable-header V5 on an old line refuses when the
+    // header has no timestamp shape: a foreign-style header the
+    // source validator cannot read, whose minimal repair is
+    // sanctioned — unlike a timestamp-shaped header with a known
+    // non-UTC zone (CET/CEST), which is frozen history.
+    // The finding message cannot tell them apart (parse_header
+    // rejects both), so the shape is read off the staged header
+    // line. A line that cannot be read keeps the finding: the gate
+    // fails closed, never open.
+    if finding.message.starts_with("header does not parse as ") {
+        match staged_text {
+            Some(text) => {
+                match finding
+                    .line
+                    .checked_sub(1)
+                    .and_then(|index| text.lines().nth(index))
+                {
+                    Some(header) => return !header_line_has_timestamp_shape(header),
+                    None => return true,
+                }
+            }
+            None => return true,
+        }
+    }
+    false
 }
 
 /// The changelog gate: validate the `.changes` entries the commit
@@ -5895,8 +5937,8 @@ fn descending_order_upper_line(message: &str) -> Option<usize> {
 /// so it does not refuse the commit. A descending-order V5 is the
 /// exception: check_sequence attributes it to the lower entry's
 /// header line, so when the added entry is the upper one of the
-/// pair the finding lands on the old entry's line — the message
-/// names the upper entry's line, and the finding refuses when
+/// pair the finding lands on the old entry's line — the finding
+/// carries the upper entry's line, and the finding refuses when
 /// that line is added. An unparsable-header V5 is the second
 /// exception: the message cannot tell a frozen-history timestamp
 /// in a non-UTC zone from a foreign-style header, so the gate
@@ -5995,56 +6037,11 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
             // finding: the gate fails closed, never open.
             match added_spans.get(finding.file.as_str()) {
                 None => true,
-                Some(spans) => {
-                    if spans
-                        .iter()
-                        .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
-                    {
-                        return true;
-                    }
-                    // A descending-order V5 is attributed to the
-                    // lower entry's header line, so when the added
-                    // entry is the upper one — dated older than the
-                    // entry below it — the finding lands on the old
-                    // entry's line, outside all added spans. The
-                    // message names the upper entry's line; the
-                    // finding refuses when that line is added.
-                    if let Some(upper) = descending_order_upper_line(&finding.message) {
-                        if spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi) {
-                            return true;
-                        }
-                    }
-                    // An unparsable-header V5 on an old line refuses
-                    // when the header has no timestamp shape: a
-                    // foreign-style header the source validator
-                    // cannot read, whose minimal repair is
-                    // sanctioned — unlike a timestamp-shaped header
-                    // with a known non-UTC zone (CET/CEST), which is
-                    // frozen history.
-                    // The finding message cannot tell them apart
-                    // (parse_header rejects both), so the shape is
-                    // read off the staged header line. A line that
-                    // cannot be read keeps the finding: the gate
-                    // fails closed, never open.
-                    if finding.message.starts_with("header does not parse as ") {
-                        match staged_texts.get(finding.file.as_str()) {
-                            Some(text) => {
-                                match finding
-                                    .line
-                                    .checked_sub(1)
-                                    .and_then(|index| text.lines().nth(index))
-                                {
-                                    Some(header) => {
-                                        return !header_line_has_timestamp_shape(header);
-                                    }
-                                    None => return true,
-                                }
-                            }
-                            None => return true,
-                        }
-                    }
-                    false
-                }
+                Some(spans) => v5_finding_refuses(
+                    finding,
+                    spans,
+                    staged_texts.get(finding.file.as_str()).map(String::as_str),
+                ),
             }
         })
         .collect();
@@ -11157,8 +11154,7 @@ mod tests {
             "Mon May 27 16:31:48 UTC 2019 - Jane Packager <jane@example.com>";
         let dir = TempDirGuard::new("changelog-gate-misdated-deleted");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (UTC_2020, OLD_BODY)]);
-        let staged =
-            changes_file_entries(&[(MISDATED_2019, NEW_BODY), (UTC_2020, OLD_BODY)]);
+        let staged = changes_file_entries(&[(MISDATED_2019, NEW_BODY), (UTC_2020, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
         let err = run_changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
@@ -11181,6 +11177,34 @@ mod tests {
         let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2020, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
         run_changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn v5_attribution_is_structured_not_parsed_from_the_message() {
+        // A descending-order V5 whose message carries no English
+        // descending text at all still attributes to its upper
+        // line: the gate reads `upper_line`, never the message.
+        // If the gate went back to parsing the message, the
+        // reworded finding would not refuse.
+        let finding = Finding {
+            rule: Rule::V5,
+            file: "foo.changes".to_string(),
+            line: 8,
+            message: "reworded".to_string(),
+            upper_line: Some(2),
+        };
+        assert!(v5_finding_refuses(&finding, &[(1, 6)], None));
+        // And without the structured line, the same reworded
+        // message attributes nothing: the message alone carries
+        // no attribution.
+        let unattributed = Finding {
+            rule: Rule::V5,
+            file: "foo.changes".to_string(),
+            line: 8,
+            message: "reworded".to_string(),
+            upper_line: None,
+        };
+        assert!(!v5_finding_refuses(&unattributed, &[(1, 6)], None));
     }
 
     const REV1: &str = "1";
