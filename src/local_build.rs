@@ -10065,6 +10065,9 @@ impl<'a> LocalBuild<'a> {
             .map(|(index, service)| service_outdir(&source_dir, &service.name, index))
             .collect();
         if req.dry_run {
+            // The container workdir the plan reports: the same
+            // path the container would mount the source at.
+            let workdir = service_workdir_path(&source_dir, Some(&context));
             let plan = ServiceRunPlan {
                 image: DEFAULT_IMAGE.to_string(),
                 services: selected
@@ -10075,7 +10078,7 @@ impl<'a> LocalBuild<'a> {
                         mode: service.effective_mode.clone(),
                         argv: service_argv(
                             service,
-                            &service_outdir_container(&service.name, index),
+                            &service_outdir_container(&workdir, &service.name, index),
                         ),
                     })
                     .collect(),
@@ -10184,7 +10187,10 @@ impl<'a> LocalBuild<'a> {
                     format!("cannot create service outdir {}: {e}", outdir.display()),
                 )
             })?;
-            let argv = service_argv(service, &service_outdir_container(&service.name, index));
+            let argv = service_argv(
+                service,
+                &service_outdir_container(container.workdir(), &service.name, index),
+            );
             self.debug.emit(&format!(
                 "service-run {}: {}",
                 req.mode.command_name(),
@@ -10583,6 +10589,10 @@ const SERVICE_CONTAINER_PIDS_LIMIT: &str = "1024";
 struct ServiceContainer {
     podman: PathBuf,
     name: String,
+    /// The container path the source mounts at and the commands
+    /// run from: `/work/<package>` when a package name resolves,
+    /// else the plain `/work`.
+    workdir: String,
 }
 
 static SERVICE_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -10844,6 +10854,9 @@ impl ServiceContainer {
         // here so a future caller cannot build the mount unchecked.
         // A comma path mounts through its stable symlink.
         let mount_src = mount_source(&vertical.cache_dir, source_dir)?;
+        // The container workdir resolves here, before `service_env`
+        // is shadowed by the env-var list below.
+        let workdir = service_workdir_path(source_dir, service_env);
         let podman = which(&vertical.podman).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ImageUnavailable,
@@ -10890,7 +10903,8 @@ impl ServiceContainer {
         // The source mount rides through the shared mount helper:
         // with relabeling on it carries relabel=shared, so the
         // container reads the checkout on an SELinux-enforcing host.
-        let mount_args = bind_mount_args(&mount_src, Path::new("/work"), vertical.selinux_relabel)?;
+        let mount_args =
+            bind_mount_args(&mount_src, Path::new(&workdir), vertical.selinux_relabel)?;
         let mut cmd = Command::new(&podman);
         cmd.arg("run");
         if memory_available {
@@ -10923,7 +10937,7 @@ impl ServiceContainer {
             "-e",
             &osc_version,
             "-w",
-            "/work",
+            &workdir,
             image,
             "sleep",
             &timeout_secs.to_string(),
@@ -10961,7 +10975,18 @@ impl ServiceContainer {
                 "podman run started no container: empty container id",
             ));
         }
-        Ok(ServiceContainer { podman, name })
+        Ok(ServiceContainer {
+            podman,
+            name,
+            workdir,
+        })
+    }
+
+    /// The container working directory for this container: the
+    /// mount point of the source, `/work/<package>` when a package
+    /// name resolved, else `/work`.
+    fn workdir(&self) -> &str {
+        &self.workdir
     }
 
     /// Run `argv` in the container, bounded by the deadline. The
@@ -10985,7 +11010,7 @@ impl ServiceContainer {
         let mut cmd = Command::new(&self.podman);
         cmd.arg("exec")
             .arg("-w")
-            .arg("/work")
+            .arg(&self.workdir)
             .arg(&self.name)
             .args(argv);
         run_with_timeout(&mut cmd, remaining).map_err(|e| {
@@ -11278,10 +11303,71 @@ fn service_outdir(source_dir: &Path, service: &str, index: usize) -> PathBuf {
     source_dir.join(service_outdir_name(service, index))
 }
 
-/// The same directory, as the container sees it (`/work` is the
-/// source directory's mount point).
-fn service_outdir_container(service: &str, index: usize) -> String {
-    format!("/work/{}", service_outdir_name(service, index))
+/// Whether a name is safe as a single container path component:
+/// non-empty, not `.` or `..`, and carrying no separator or comma
+/// (a comma in the mount target would force the `-v` mount form,
+/// which splits on `:`).
+fn is_safe_workdir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains(',')
+        && !name.contains('\0')
+}
+
+/// The package name a service container runs under, when one
+/// resolves: the OBS package when known, else the single `.spec`
+/// file's stem in the source directory, else the source
+/// directory's own name. A name that is not a safe single path
+/// component resolves to nothing, and the caller keeps the plain
+/// `/work`.
+fn service_workdir_name(source_dir: &Path, context: Option<&ServiceContext>) -> Option<String> {
+    if let Some(package) = context.and_then(|c| c.package.as_deref()) {
+        if is_safe_workdir_name(package) {
+            return Some(package.to_string());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(source_dir) {
+        let mut stems = entries.flatten().filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "spec") {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        });
+        if let Some(stem) = stems.next() {
+            if stems.next().is_none() && is_safe_workdir_name(&stem) {
+                return Some(stem);
+            }
+        }
+    }
+    source_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| is_safe_workdir_name(name))
+}
+
+/// The container path the source mounts at for a service run:
+/// `/work/<package>` when a package name resolves, else `/work`.
+/// A service that derives the spec filename from its working
+/// directory (libroast's `roast_scm`, reached by `cargo_vendor`
+/// with a git source, looks for `{directory-name}.spec`) finds
+/// the spec under the package-named workdir; under the plain
+/// `/work` it looks for `work.spec`, which never exists.
+fn service_workdir_path(source_dir: &Path, context: Option<&ServiceContext>) -> String {
+    match service_workdir_name(source_dir, context) {
+        Some(name) => format!("/work/{name}"),
+        None => "/work".to_string(),
+    }
+}
+
+/// The same directory, as the container sees it (the workdir is
+/// the source directory's mount point).
+fn service_outdir_container(workdir: &str, service: &str, index: usize) -> String {
+    format!("{workdir}/{}", service_outdir_name(service, index))
 }
 
 fn service_outdir_name(service: &str, index: usize) -> String {
@@ -26039,8 +26125,8 @@ exit 0
             let log = fs::read_to_string(&call_log).unwrap_or_default();
             assert!(
                 log.lines()
-                    .any(|l| l.starts_with("exec ") && l.contains("-w /work")),
-                "exec calls carry no -w /work: {log}"
+                    .any(|l| l.starts_with("exec ") && l.contains("-w /work/source")),
+                "exec calls carry no -w /work/source: {log}"
             );
             assert!(
                 log.contains(&format!("OSC_VERSION={}", env!("CARGO_PKG_VERSION"))),
@@ -26095,6 +26181,79 @@ exit 0
                 let key = format!("geectl.{key}");
                 git(&["config", "--local", &key, value]);
             }
+        }
+
+        #[test]
+        fn service_container_workdir_uses_the_package_name() {
+            // A service that derives the spec filename from its
+            // working directory (libroast's `roast_scm`, reached by
+            // `cargo_vendor` with a git source) looks for
+            // `{directory-name}.spec`: under the fixed `/work` it
+            // looked for `work.spec` and failed. The container
+            // workdir carries the package name, so the spec is
+            // found.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            req.project = Some("home:alice".to_string());
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            let log = fs::read_to_string(&call_log).unwrap();
+            assert!(
+                log.lines()
+                    .any(|l| l.starts_with("exec ") && l.contains("-w /work/foo")),
+                "exec calls carry no -w /work/foo: {log}"
+            );
+            let run_line = log.lines().find(|l| l.starts_with("run "));
+            let Some(run_line) = run_line else {
+                panic!("no run call in log: {log}");
+            };
+            assert!(
+                run_line.contains(&format!(
+                    "--mount type=bind,src={},target=/work/foo",
+                    src.display()
+                )),
+                "run line mounts no package-named workdir: {run_line}"
+            );
+        }
+
+        #[test]
+        fn service_container_workdir_falls_back_to_the_spec_stem() {
+            // No checkout, so no OBS package: the single `.spec`
+            // file's stem names the workdir.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            fs::write(src.join("widget.spec"), "Name: widget\n").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            let log = fs::read_to_string(&call_log).unwrap_or_default();
+            assert!(
+                log.lines()
+                    .any(|l| l.starts_with("exec ") && l.contains("-w /work/widget")),
+                "exec calls carry no -w /work/widget: {log}"
+            );
         }
 
         #[test]
@@ -26696,7 +26855,7 @@ exit 0
             };
             assert!(
                 run_line.contains(&format!(
-                    "--mount type=bind,src={},target=/work",
+                    "--mount type=bind,src={},target=/work/so:urce",
                     src.display()
                 )),
                 "run line carries no --mount form: {run_line}"
@@ -26825,7 +26984,7 @@ exit 0
             };
             assert!(
                 run_line.contains(&format!(
-                    "--mount type=bind,src={},target=/work",
+                    "--mount type=bind,src={},target=/work/so=urce",
                     src.display()
                 )),
                 "run line carries no --mount form: {run_line}"
@@ -26911,7 +27070,7 @@ exit 0
             };
             assert!(
                 run_line.contains(&format!(
-                    "--mount type=bind,src={},target=/work,relabel=shared",
+                    "--mount type=bind,src={},target=/work/source,relabel=shared",
                     src.display()
                 )),
                 "run line carries no relabeled mount: {run_line}"
