@@ -1581,7 +1581,8 @@ impl<'a> LocalBuild<'a> {
         let _lock = match self.acquire_root_lock(&root, &package) {
             Ok(lock) => lock,
             Err(e) if e.kind() == ErrorKind::BuildInProgress && req.allocates_on_contention() => {
-                let (invocation_root, lock) = self.allocate_invocation_root(&root, &package)?;
+                let (invocation_root, lock) =
+                    self.allocate_invocation_root(&root, &package, &req, &image)?;
                 self.debug.emit(&format!(
                     "local-build: build root {} is locked; building in per-invocation root {}",
                     root.display(),
@@ -1645,13 +1646,6 @@ impl<'a> LocalBuild<'a> {
                 check_clean_custom_root(&root)?;
             }
             self.wipe_root_contents(&root)?;
-        }
-        if allocated_invocation {
-            // Mark the fresh root at once: a build dying between
-            // the allocation and the marker below would leave a
-            // root no cleanup path sees. The engine version is
-            // not known yet; the marker below refreshes it.
-            self.ensure_marker(&root, req, &package, &image, &None, true)?;
         }
         // The build container carries the engine: it starts here,
         // installs the `build` package and `git`, and reports its version
@@ -2750,12 +2744,18 @@ impl<'a> LocalBuild<'a> {
     /// and a stale lock is free, so the acquire succeeds. The
     /// directory may still hold the dead build's files, so anything
     /// besides the lock file is wiped under the held lock before
-    /// the root is returned. The retries are defense only, bounded,
+    /// the root is returned. The marker is written before the root
+    /// is returned: a build dying right after allocation still
+    /// leaves a root the cleanup paths see. The engine version is
+    /// not known yet; the marker refresh after the engine starts
+    /// records it. The retries are defense only, bounded,
     /// and the last error stands.
     fn allocate_invocation_root(
         &self,
         derived: &Path,
         package: &str,
+        req: &BuildRequest,
+        image: &ImageInfo,
     ) -> Result<(PathBuf, BuildLock), GeectlError> {
         let parent = derived.parent().ok_or_else(|| {
             GeectlError::new(
@@ -2806,6 +2806,7 @@ impl<'a> LocalBuild<'a> {
                         ));
                         self.wipe_root_contents(&root)?;
                     }
+                    self.ensure_marker(&root, req, package, image, &None, true)?;
                     return Ok((root, lock));
                 }
                 Err(e) if e.kind() == ErrorKind::BuildInProgress => {
@@ -7773,9 +7774,12 @@ impl<'a> LocalBuild<'a> {
             // canonical store. Invocation roots evict like any other
             // non-newest root once out of the grace period and
             // unlocked — that, not a count, is the bound on how
-            // many linger: the grace period plus the next eviction
-            // run. The same-coordinate key would otherwise skew
-            // eviction toward starving the warm store.
+            // many linger: the grace period plus the first eviction
+            // run that reaches the roots class. A run reaches roots
+            // only when pkg and sccache eviction leave usage above
+            // low-water, and a run skipped under a held eviction
+            // lock evicts nothing. The same-coordinate key would
+            // otherwise skew eviction toward starving the warm store.
             let mut newest: HashMap<(String, String), u64> = HashMap::new();
             for entry in &roots {
                 if entry.invocation {
@@ -15251,7 +15255,8 @@ exit 0
             // make `ensure_marker` fail closed on corruption or
             // read as a previous build. Allocation wipes anything
             // besides the lock file it just created, under the
-            // held lock. The counter is process-global and shared
+            // held lock, and writes a fresh marker before returning.
+            // The counter is process-global and shared
             // with parallel tests, so the stale dirs cover the
             // next 64 counter values rather than one assumed
             // value.
@@ -15274,7 +15279,12 @@ exit 0
                 .unwrap();
                 fs::write(stale.join("stale-output"), b"stale").unwrap();
             }
-            let (root, _lock) = vertical.allocate_invocation_root(&derived, "foo").unwrap();
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let image = ImageInfo { digest: None };
+            let (root, _lock) = vertical
+                .allocate_invocation_root(&derived, "foo", &req, &image)
+                .unwrap();
             // The allocator must have taken one of the pre-created
             // stale names: otherwise the wipe below asserts on a
             // fresh directory and the test proves nothing.
@@ -15295,7 +15305,12 @@ exit 0
                 start + 64
             );
             assert!(!root.join("stale-output").exists());
-            assert!(!root.join(ROOT_MARKER).exists());
+            // Allocation writes the marker: the stale one is wiped
+            // with the dead build's files and a fresh one marks the
+            // root before it is returned.
+            let marker: RootMarker =
+                serde_json::from_str(&fs::read_to_string(root.join(ROOT_MARKER)).unwrap()).unwrap();
+            assert!(marker.invocation);
             assert!(root.join(ROOT_LOCK).exists());
         }
 

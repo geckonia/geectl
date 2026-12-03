@@ -155,8 +155,10 @@ build time (see Cache layout).
    (project, package) is the protected one, and an invocation root
    evicts like any other non-newest root once out of grace. That is
    the retention bound for per-invocation roots: the grace period
-   plus the next eviction run once usage is above the cap — no count
-   bound, since a count would evict a warm canonical store to
+   plus the first eviction run that reaches the roots class — pkg
+   and sccache eviction run first and the run stops at low-water,
+   and a run skipped under a held eviction lock evicts nothing — no
+   count bound, since a count would evict a warm canonical store to
    protect a fresh invocation root.
 4. **Images.** Last, and only superseded digests: an older digest of
    the image may be removed once a newer digest has been pulled **and**
