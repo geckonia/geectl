@@ -1936,6 +1936,7 @@ mod tests {
                 instances: vec![],
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
+                build_selinux_relabel: None,
             },
         };
         let client = obs_client(&http, &endpoints, "diff", false, &Debug::disabled()).unwrap();
@@ -1988,6 +1989,7 @@ mod tests {
                 instances: vec![],
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
+                build_selinux_relabel: None,
             },
         };
         assert!(
@@ -2042,6 +2044,7 @@ mod tests {
                 instances: vec![],
                 build_cache_dir: None,
                 build_cache_cap_gib: None,
+                build_selinux_relabel: None,
             },
         };
         assert!(

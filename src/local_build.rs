@@ -951,6 +951,9 @@ pub struct LocalBuild<'a> {
     obs: &'a ObsClient<'a>,
     cache_dir: PathBuf,
     cache_cap_bytes: u64,
+    /// Relabel bind mounts for SELinux-enforcing hosts (see
+    /// `bind_mount_args`): off unless the config opts in.
+    selinux_relabel: bool,
     podman: PathBuf,
     debug: Debug,
     /// Pause between warm retries (fixed). Tests set it to
@@ -983,6 +986,7 @@ impl<'a> LocalBuild<'a> {
             obs,
             cache_dir: std::path::absolute(&cache_dir).unwrap_or(cache_dir),
             cache_cap_bytes: DEFAULT_CACHE_CAP_GIB * 1024 * 1024 * 1024,
+            selinux_relabel: false,
             podman: PathBuf::from("podman"),
             debug: Debug::disabled(),
             warm_retry_delay: WARM_RETRY_DELAY,
@@ -993,9 +997,9 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
-    /// A vertical resolved from the config file: `build.cache_dir`
-    /// and `build.cache_cap_gib` when set, the XDG default and the
-    /// 20 GiB cap otherwise.
+    /// A vertical resolved from the config file: `build.cache_dir`,
+    /// `build.cache_cap_gib`, and `build.selinux_relabel` when set,
+    /// the XDG default, the 20 GiB cap, and no relabeling otherwise.
     pub fn from_config(obs: &'a ObsClient<'a>, config: &Config) -> Result<Self, GeectlError> {
         let cache_dir = match &config.build_cache_dir {
             Some(dir) => PathBuf::from(dir),
@@ -1009,6 +1013,9 @@ impl<'a> LocalBuild<'a> {
                 .saturating_mul(1024)
                 .saturating_mul(1024)
                 .saturating_mul(1024);
+        }
+        if let Some(relabel) = config.build_selinux_relabel {
+            vertical.selinux_relabel = relabel;
         }
         Ok(vertical)
     }
@@ -1032,6 +1039,17 @@ impl<'a> LocalBuild<'a> {
     pub fn with_cache_cap_bytes(mut self, cap_bytes: u64) -> Self {
         self.cache_cap_bytes = cap_bytes;
         self
+    }
+
+    /// Relabel bind mounts for SELinux-enforcing hosts (default false).
+    pub fn with_selinux_relabel(mut self, relabel: bool) -> Self {
+        self.selinux_relabel = relabel;
+        self
+    }
+
+    /// Whether bind mounts are relabeled for SELinux.
+    pub fn selinux_relabel(&self) -> bool {
+        self.selinux_relabel
     }
 
     /// Report decision lines to `debug` instead of dropping them.
@@ -5153,7 +5171,7 @@ impl BuildContainer {
         cmd.arg("run");
         cmd.args(run_args);
         for (src, target) in &mounts {
-            cmd.args(bind_mount_args(src, target)?);
+            cmd.args(bind_mount_args(src, target, vertical.selinux_relabel)?);
         }
         cmd.args([
             "-w",
@@ -10323,8 +10341,13 @@ fn mount_source_symlink(cache_dir: &Path, source_dir: &Path) -> Result<PathBuf, 
 /// tolerates commas; a path with both `,` and `:` rides on
 /// neither, and is refused naming both. The build container
 /// mounts at the host paths, so its mounts keep the real paths
-/// as both ends — only the form changes.
-fn bind_mount_args(src: &Path, target: &Path) -> Result<Vec<String>, GeectlError> {
+/// as both ends — only the form changes. With `relabel`, the mount
+/// carries `relabel=shared` (`--mount`) or `:z` (`-v`): the
+/// container domain can read host paths an SELinux-enforcing host
+/// labels otherwise, without the caller relabeling the tree by
+/// hand. Off by default: relabeling mutates the host paths'
+/// labels.
+fn bind_mount_args(src: &Path, target: &Path, relabel: bool) -> Result<Vec<String>, GeectlError> {
     let has_comma = src.to_string_lossy().contains(',') || target.to_string_lossy().contains(',');
     let has_colon = src.to_string_lossy().contains(':') || target.to_string_lossy().contains(':');
     if has_comma && has_colon {
@@ -10340,15 +10363,21 @@ fn bind_mount_args(src: &Path, target: &Path) -> Result<Vec<String>, GeectlError
     if has_comma {
         Ok(vec![
             "-v".to_string(),
-            format!("{}:{}", src.display(), target.display()),
+            format!(
+                "{}:{}{}",
+                src.display(),
+                target.display(),
+                if relabel { ":z" } else { "" }
+            ),
         ])
     } else {
         Ok(vec![
             "--mount".to_string(),
             format!(
-                "type=bind,src={},target={}",
+                "type=bind,src={},target={}{}",
                 src.display(),
-                target.display()
+                target.display(),
+                if relabel { ",relabel=shared" } else { "" }
             ),
         ])
     }
@@ -10450,6 +10479,10 @@ impl ServiceContainer {
                 "local-build: memory controller is not delegated to this cgroup tree; starting the service container without --memory",
             );
         }
+        // The source mount rides through the shared mount helper:
+        // with relabeling on it carries relabel=shared, so the
+        // container reads the checkout on an SELinux-enforcing host.
+        let mount_args = bind_mount_args(&mount_src, Path::new("/work"), vertical.selinux_relabel)?;
         let mut cmd = Command::new(&podman);
         cmd.arg("run");
         if memory_available {
@@ -10463,6 +10496,7 @@ impl ServiceContainer {
         for var in &service_env {
             cmd.arg("-e").arg(var);
         }
+        cmd.args(mount_args);
         cmd.args([
             "-d",
             "--rm",
@@ -10480,8 +10514,6 @@ impl ServiceContainer {
             SERVICE_CONTAINER_PIDS_LIMIT,
             "-e",
             &osc_version,
-            "--mount",
-            &format!("type=bind,src={},target=/work", mount_src.display()),
             "-w",
             "/work",
             image,
@@ -11441,6 +11473,7 @@ mod tests {
         let file_config = crate::config::Config {
             build_cache_dir: Some(cache.to_string_lossy().into_owned()),
             build_cache_cap_gib: Some(40),
+            build_selinux_relabel: None,
             ..Default::default()
         };
         let effective = crate::config::effective_config(&file_config).unwrap();
@@ -11453,6 +11486,25 @@ mod tests {
         let expected = std::path::absolute(default_cache_dir().unwrap()).unwrap();
         assert_eq!(vertical.cache_dir(), expected.as_path());
         assert_eq!(vertical.cache_cap_bytes(), 20 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn from_config_honours_selinux_relabel() {
+        // The relabel toggle rides through the effective config
+        // into the vertical; unset means no relabeling.
+        let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let file_config = crate::config::Config {
+            build_selinux_relabel: Some(true),
+            ..Default::default()
+        };
+        let effective = crate::config::effective_config(&file_config).unwrap();
+        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        assert!(vertical.selinux_relabel());
+        let effective = crate::config::effective_config(&crate::config::Config::default()).unwrap();
+        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        assert!(!vertical.selinux_relabel());
     }
 
     #[test]
@@ -25081,7 +25133,7 @@ exit 0
         fn bind_mount_args_choose_the_form_by_characters() {
             let plain = Path::new("/a/b");
             assert_eq!(
-                bind_mount_args(plain, plain).unwrap(),
+                bind_mount_args(plain, plain, false).unwrap(),
                 vec![
                     "--mount".to_string(),
                     "type=bind,src=/a/b,target=/a/b".to_string(),
@@ -25089,21 +25141,34 @@ exit 0
             );
             let comma = Path::new("/a,b");
             assert_eq!(
-                bind_mount_args(comma, comma).unwrap(),
+                bind_mount_args(comma, comma, false).unwrap(),
                 vec!["-v".to_string(), "/a,b:/a,b".to_string(),]
             );
             let colon = Path::new("/a:b");
             assert_eq!(
-                bind_mount_args(colon, colon).unwrap(),
+                bind_mount_args(colon, colon, false).unwrap(),
                 vec![
                     "--mount".to_string(),
                     "type=bind,src=/a:b,target=/a:b".to_string(),
                 ]
             );
             let both = Path::new("/a,:b");
-            let err = bind_mount_args(both, both).unwrap_err();
+            let err = bind_mount_args(both, both, false).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(err.context.contains("both"));
+            // With relabeling, the --mount form carries
+            // relabel=shared and the -v form carries :z.
+            assert_eq!(
+                bind_mount_args(plain, plain, true).unwrap(),
+                vec![
+                    "--mount".to_string(),
+                    "type=bind,src=/a/b,target=/a/b,relabel=shared".to_string(),
+                ]
+            );
+            assert_eq!(
+                bind_mount_args(comma, comma, true).unwrap(),
+                vec!["-v".to_string(), "/a,b:/a,b:z".to_string(),]
+            );
         }
 
         #[test]
@@ -25318,6 +25383,40 @@ exit 0
                     "flag {flag} follows the image name: {run_line}"
                 );
             }
+        }
+
+        #[test]
+        fn service_container_run_relabels_the_mount_when_configured() {
+            // With relabeling on, the source mount carries
+            // relabel=shared, so the container reads the checkout
+            // on an SELinux-enforcing host.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman).with_selinux_relabel(true);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            let log = fs::read_to_string(&call_log).unwrap_or_default();
+            let run_line = log.lines().find(|l| l.starts_with("run "));
+            let Some(run_line) = run_line else {
+                panic!("no run call in log: {log}");
+            };
+            assert!(
+                run_line.contains(&format!(
+                    "--mount type=bind,src={},target=/work,relabel=shared",
+                    src.display()
+                )),
+                "run line carries no relabeled mount: {run_line}"
+            );
         }
 
         #[test]

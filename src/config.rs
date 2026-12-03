@@ -100,6 +100,11 @@ pub struct Config {
     /// The local-build cache cap in GiB (20 by default). Zero is
     /// refused: a zero cap would evict everything at every build.
     pub build_cache_cap_gib: Option<u64>,
+    /// Relabel local-build bind mounts for SELinux (`relabel=shared`
+    /// / `:z`): off by default. Relabeling changes the host paths'
+    /// labels, so it is opt-in — a host without SELinux enforcing
+    /// needs none of it, and a host with it opts in once.
+    pub build_selinux_relabel: Option<bool>,
 }
 
 /// The changelog identity: the name and email a `.changes` entry
@@ -339,6 +344,7 @@ pub fn effective_config(config: &Config) -> Result<EffectiveConfig, GeectlError>
             identity: config.identity.clone(),
             build_cache_dir,
             build_cache_cap_gib,
+            build_selinux_relabel: config.build_selinux_relabel,
         },
         obs_url_source,
         gitea_url_source,
@@ -733,7 +739,7 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, GeectlError> {
             )
         })?;
         for key in build.keys() {
-            if key != "cache_dir" && key != "cache_cap_gib" {
+            if key != "cache_dir" && key != "cache_cap_gib" && key != "selinux_relabel" {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
                     format!("{}: unknown config key 'build.{key}'", path.display()),
@@ -776,6 +782,18 @@ pub fn parse_config(text: &str, path: &Path) -> Result<Config, GeectlError> {
                 ));
             }
             config.build_cache_cap_gib = Some(cap as u64);
+        }
+        if let Some(value) = build.get("selinux_relabel") {
+            let relabel = value.as_bool().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "{}: 'build.selinux_relabel' must be a boolean",
+                        path.display()
+                    ),
+                )
+            })?;
+            config.build_selinux_relabel = Some(relabel);
         }
     }
     Ok(config)
@@ -2005,6 +2023,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.build_cache_dir.as_deref(), Some("/srv/geectl-cache"));
+        // The relabel toggle parses, and defaults to unset.
+        let config = parse_config("[build]\nselinux_relabel = true\n", &config_path()).unwrap();
+        assert_eq!(config.build_selinux_relabel, Some(true));
+        let config = parse_config("[build]\nselinux_relabel = false\n", &config_path()).unwrap();
+        assert_eq!(config.build_selinux_relabel, Some(false));
         // Absent table reads as defaults, like the endpoints.
         let config = parse_config("", &config_path()).unwrap();
         assert_eq!(config.build_cache_dir, None);
@@ -2021,6 +2044,10 @@ mod tests {
         let err = parse_config("build = \"/srv\"\n", &config_path()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("'build' must be a table"));
+        // A non-boolean relabel toggle.
+        let err = parse_config("[build]\nselinux_relabel = \"yes\"\n", &config_path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("build.selinux_relabel"));
         // Empty cache dir.
         let err = parse_config("[build]\ncache_dir = \"  \"\n", &config_path()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2425,6 +2452,7 @@ mod tests {
                 identity: None,
                 build_cache_dir: Some(dir.to_string()),
                 build_cache_cap_gib: None,
+                build_selinux_relabel: None,
             };
             let err = effective_config(&config).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2438,6 +2466,7 @@ mod tests {
             identity: None,
             build_cache_dir: None,
             build_cache_cap_gib: Some(0),
+            build_selinux_relabel: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2481,6 +2510,7 @@ mod tests {
             identity: None,
             build_cache_dir: None,
             build_cache_cap_gib: None,
+            build_selinux_relabel: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2494,6 +2524,7 @@ mod tests {
             identity: None,
             build_cache_dir: None,
             build_cache_cap_gib: None,
+            build_selinux_relabel: None,
         };
         let effective = effective_config(&config).unwrap();
         assert_eq!(
@@ -2617,6 +2648,7 @@ mod tests {
             identity: None,
             build_cache_dir: None,
             build_cache_cap_gib: None,
+            build_selinux_relabel: None,
         };
         let effective = effective_config(&config).unwrap();
         assert_eq!(effective.config.format.as_deref(), Some("text"));
@@ -2638,6 +2670,7 @@ mod tests {
             identity: None,
             build_cache_dir: None,
             build_cache_cap_gib: None,
+            build_selinux_relabel: None,
         };
         let err = effective_config(&config).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -2906,6 +2939,7 @@ mod tests {
             ],
             build_cache_dir: None,
             build_cache_cap_gib: None,
+            build_selinux_relabel: None,
         }
     }
 

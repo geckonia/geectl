@@ -383,7 +383,7 @@ fn config_show_payload(
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
     // The `[build]` tunables come from the file config through
-    // `effective_config`: it carries both through, and a local
+    // `effective_config`: it carries them through, and a local
     // build reads the effective values. The payload carries the
     // effective value either way, so `config show` reports what a
     // build would actually use. A dir that cannot be resolved, or
@@ -411,6 +411,11 @@ fn config_show_payload(
         Some(cap) => (cap, "config"),
         None => (geectl::local_build::DEFAULT_CACHE_CAP_GIB, "default"),
     };
+    let (build_selinux_relabel, build_selinux_relabel_source) =
+        match file_config.build_selinux_relabel {
+            Some(relabel) => (relabel, "config"),
+            None => (false, "default"),
+        };
     // `--instance` names the OBS URL and its source: the
     // flagged alias's URL with source `flag`, else the effective
     // URL with its own source.
@@ -479,6 +484,8 @@ fn config_show_payload(
         "build_cache_dir_source": build_cache_dir_source,
         "build_cache_cap_gib": build_cache_cap_gib,
         "build_cache_cap_gib_source": build_cache_cap_gib_source,
+        "build_selinux_relabel": build_selinux_relabel,
+        "build_selinux_relabel_source": build_selinux_relabel_source,
         "instances": instances_json,
         "obs_auth": obs_auth_status(&obs_url, &effective.config.instances, instance),
         "gitea_auth": gitea_auth,
@@ -585,6 +592,13 @@ fn render_config_show_text(payload: &serde_json::Value) -> String {
             "build_cache_cap_gib: {} GiB ({})",
             payload["build_cache_cap_gib"].as_u64().unwrap_or(0),
             payload["build_cache_cap_gib_source"].as_str().unwrap_or("")
+        ),
+        format!(
+            "build_selinux_relabel: {} ({})",
+            payload["build_selinux_relabel"].as_bool().unwrap_or(false),
+            payload["build_selinux_relabel_source"]
+                .as_str()
+                .unwrap_or("")
         ),
         format!(
             "instances: {}",
