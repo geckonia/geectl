@@ -271,7 +271,10 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
 /// The effective endpoints, output format, and local-build
 /// cache settings: env vars (`GEECTL_OBS_URL` /
 /// `GEECTL_GITEA_URL` / `GEECTL_FORMAT`) win over the config file,
-/// which wins over the built-in defaults.
+/// which wins over the built-in defaults — for the endpoints and
+/// the format. The `[build]` values have no env vars and no
+/// built-in default in the effective config: they ride through
+/// from the file config, or stay unset.
 /// URLs only — never a secret. Values are revalidated here, not
 /// trusted from the parse path: env values and hand-built configs
 /// alike arrive unvalidated.

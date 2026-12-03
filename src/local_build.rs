@@ -11241,10 +11241,8 @@ mod tests {
 
     #[test]
     fn from_config_honours_effective_build_cache_settings() {
-        // The effective config dropped the [build] tunables, so
-        // every local-build leaf read the default cache dir. The
-        // vertical built from the effective config must honour the
-        // configured values, and fall back to the defaults when
+        // The vertical built from the effective config must honour
+        // the configured values, and fall back to the defaults when
         // they are absent.
         // The resolver tests set a malformed Gitea URL under this
         // lock; without it this read could fail on their value.
