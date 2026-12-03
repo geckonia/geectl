@@ -27,10 +27,10 @@
 //! person's identity.
 
 use crate::auth::{alias_for_url, same_api_url, Credentials};
-use crate::changelog::changes::{
-    header_line_has_timestamp_shape, normalize_changes_content, parse_changes,
+use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
+use crate::changelog::validate::{
+    v5_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
 };
-use crate::changelog::validate::{validate, Finding, PackageSnapshot, Rule, ValidateOptions};
 use crate::checkout_record::{
     encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
 };
@@ -5813,111 +5813,6 @@ fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(
     Ok(())
 }
 
-/// The line spans of the `.changes` entries the staged text adds
-/// over the base text: the newest entries with no matching entry
-/// in the base file. Old entries are matched from the end, by
-/// normalized raw text, so a deleted or edited old entry never
-/// hides an added one — only a suffix identical to the base's
-/// counts as old. A file absent from the base (`None`) is all
-/// added. Each span is `(separator_line, end_line)`, inclusive,
-/// covering the entry's separator, header, and body.
-fn added_entry_spans(staged_text: &str, base_text: Option<&str>) -> Vec<(usize, usize)> {
-    let staged = parse_changes(staged_text);
-    let Some(base_text) = base_text else {
-        return staged
-            .entries
-            .iter()
-            .map(|entry| (entry.separator_line, entry.end_line))
-            .collect();
-    };
-    let base = parse_changes(base_text);
-    let mut matched = 0;
-    while matched < staged.entries.len() && matched < base.entries.len() {
-        let staged_entry = &staged.entries[staged.entries.len() - 1 - matched];
-        let base_entry = &base.entries[base.entries.len() - 1 - matched];
-        let staged_raw = normalize_changes_content(staged_entry.raw(&staged.lines).as_bytes());
-        let base_raw = normalize_changes_content(base_entry.raw(&base.lines).as_bytes());
-        // The file's last entry also carries the end of the file:
-        // the write path drops trailing blank lines, so the last
-        // pair compares with the trailing newlines stripped.
-        let same = if matched == 0 {
-            staged_raw.trim_end_matches('\n') == base_raw.trim_end_matches('\n')
-        } else {
-            staged_raw == base_raw
-        };
-        if !same {
-            break;
-        }
-        matched += 1;
-    }
-    let added = staged.entries.len() - matched;
-    staged
-        .entries
-        .iter()
-        .take(added)
-        .map(|entry| (entry.separator_line, entry.end_line))
-        .collect()
-}
-
-/// Whether a V5 finding refuses the commit, given the added-entry
-/// spans of its file and the staged text. A finding inside an added
-/// span refuses. A descending-order V5 refuses when the upper entry
-/// of its pair is added — the finding carries that line
-/// structurally (`upper_line`), never parsed out of its message, so
-/// rewording the message cannot change the verdict. An
-/// unparsable-header V5 on an old line refuses when the header has
-/// no timestamp shape. Anything else is frozen history. A missing
-/// staged text or an unreadable header line keeps the finding: the
-/// gate fails closed, never open.
-fn v5_finding_refuses(
-    finding: &Finding,
-    spans: &[(usize, usize)],
-    staged_text: Option<&str>,
-) -> bool {
-    if spans
-        .iter()
-        .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
-    {
-        return true;
-    }
-    // A descending-order V5 is attributed to the lower entry's
-    // header line, so when the added entry is the upper one — dated
-    // older than the entry below it — the finding lands on the old
-    // entry's line, outside all added spans. The finding carries
-    // the upper entry's line; the finding refuses when that line
-    // is added.
-    if let Some(upper) = finding.upper_line {
-        if spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi) {
-            return true;
-        }
-    }
-    // An unparsable-header V5 on an old line refuses when the
-    // header has no timestamp shape: a foreign-style header the
-    // source validator cannot read, whose minimal repair is
-    // sanctioned — unlike a timestamp-shaped header with a known
-    // non-UTC zone (CET/CEST), which is frozen history.
-    // The finding message cannot tell them apart (parse_header
-    // rejects both), so the shape is read off the staged header
-    // line. A line that cannot be read keeps the finding: the gate
-    // fails closed, never open.
-    if finding.message.starts_with("header does not parse as ") {
-        match staged_text {
-            Some(text) => {
-                match finding
-                    .line
-                    .checked_sub(1)
-                    .and_then(|index| text.lines().nth(index))
-                {
-                    Some(header) => return !header_line_has_timestamp_shape(header),
-                    None => return true,
-                }
-            }
-            None => return true,
-        }
-    }
-    false
-}
-
 /// The changelog gate: validate the `.changes` entries the commit
 /// sends, before a commit files anything. The snapshot is the index
 /// state — the tree the commit sends, never the worktree — with
@@ -10568,6 +10463,7 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
 mod tests {
     use super::*;
     use crate::auth::Credentials;
+    use crate::changelog::validate::Finding;
     use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, HOME_ENV_LOCK};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11205,6 +11101,21 @@ mod tests {
             upper_line: None,
         };
         assert!(!v5_finding_refuses(&unattributed, &[(1, 6)], None));
+        // The same holds for an unparsable header: a reworded
+        // finding still refuses when the entry at its line has no
+        // parsed header and no timestamp shape — and stays frozen
+        // history when the shape is there (CET).
+        let foreign = "-------------------------------------------------------------------\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n";
+        let finding = Finding {
+            rule: Rule::V5,
+            file: "foo.changes".to_string(),
+            line: 2,
+            message: "reworded".to_string(),
+            upper_line: None,
+        };
+        assert!(v5_finding_refuses(&finding, &[], Some(foreign)));
+        let cet = "-------------------------------------------------------------------\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n";
+        assert!(!v5_finding_refuses(&finding, &[], Some(cet)));
     }
 
     const REV1: &str = "1";

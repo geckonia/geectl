@@ -18,7 +18,10 @@
 //! reason, never passed silently. A failed lookup (the target cannot
 //! be read at all) is the caller's error, not a skip — see the CLI.
 
-use crate::changelog::changes::{normalize_changes_content, parse_changes, ChangesFile, Entry};
+use crate::changelog::changes::{
+    added_entry_spans, header_line_has_timestamp_shape, normalize_changes_content, parse_changes,
+    ChangesFile, Entry,
+};
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -682,6 +685,192 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
             }
         }
     }
+}
+
+/// Whether a V5 finding refuses the submission, given the added-entry
+/// spans of its file and the new text. A finding inside an added
+/// span refuses. A descending-order V5 refuses when the upper entry
+/// of its pair is added — the finding carries that line
+/// structurally (`upper_line`), never parsed out of its message, so
+/// rewording the message cannot change the verdict. An
+/// unparsable-header V5 on an old line refuses when the header has
+/// no timestamp shape. Which finding is an unparsable header is
+/// read structurally too — the entry at the finding's line has no
+/// parsed header — never out of the message, so rewording the
+/// message cannot change the verdict either. Anything else is
+/// frozen history. Without the new text there is nothing to
+/// classify against, so the finding is not kept on this account;
+/// an unreadable header line keeps the finding: the gate fails
+/// closed, never open.
+pub(crate) fn v5_finding_refuses(
+    finding: &Finding,
+    spans: &[(usize, usize)],
+    new_text: Option<&str>,
+) -> bool {
+    if spans
+        .iter()
+        .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
+    {
+        return true;
+    }
+    // A descending-order V5 is attributed to the lower entry's
+    // header line, so when the added entry is the upper one — dated
+    // older than the entry below it — the finding lands on the old
+    // entry's line, outside all added spans. The finding carries
+    // the upper entry's line; the finding refuses when that line
+    // is added.
+    if let Some(upper) = finding.upper_line {
+        if spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi) {
+            return true;
+        }
+    }
+    // An unparsable-header V5 on an old line refuses when the
+    // header has no timestamp shape: a foreign-style header the
+    // source validator cannot read, whose minimal repair is
+    // sanctioned — unlike a timestamp-shaped header with a known
+    // non-UTC zone (CET/CEST), which is frozen history. The
+    // finding is classified structurally — the entry at its line
+    // has no parsed header — never out of its message, so
+    // rewording the message cannot change the verdict. The shape
+    // is read off the new header line. A line that cannot be read
+    // keeps the finding: the gate fails closed, never open.
+    // Without the new text there is nothing to classify against,
+    // so the finding is not kept on this account.
+    let Some(text) = new_text else {
+        return false;
+    };
+    let unparsable_header = parse_changes(text)
+        .entries
+        .iter()
+        .any(|entry| entry.header_line == finding.line && entry.header.is_none());
+    if !unparsable_header {
+        return false;
+    }
+    match finding
+        .line
+        .checked_sub(1)
+        .and_then(|index| text.lines().nth(index))
+    {
+        Some(header) => !header_line_has_timestamp_shape(header),
+        None => true,
+    }
+}
+
+/// One local `.changes` file's place in the submission: the spans
+/// of the entries it adds over the target, plus whether it has any
+/// parsable entries left to span-check against. A file identical
+/// to the target has no scope and contributes nothing; a file that
+/// differs is in the submission even when it adds no entry —
+/// entries removed — and a file the target lacks is the submission
+/// whole, even with no parsable entries.
+struct SubmissionScope {
+    /// Line spans of the added entries; the whole file when the
+    /// target has no such file.
+    spans: Vec<(usize, usize)>,
+    /// The local file has no parsable entries: there is no entry
+    /// structure to span-check against, so a line-attributed
+    /// finding describes the file as the submission left it.
+    no_entries: bool,
+}
+
+/// Scope a validation report to the submission: keep only the
+/// findings the local snapshot's diff over the target snapshot is
+/// responsible for. A `.changes` file the submission does not
+/// touch contributes no findings. A file it touches keeps its
+/// file-level findings (entries removed, too many new entries, an
+/// empty file) and the line-attributed findings inside its added
+/// entry spans — a format lint on an old entry is frozen history,
+/// even when `--entries` lints it. A V5 finding in an old entry
+/// is kept only when `v5_finding_refuses` says the submission is
+/// responsible (inside an added span, the upper entry of a
+/// descending pair, or a foreign-style header with no timestamp
+/// shape). A file the target lacks is the submission whole, even
+/// with no parsable entries, so its empty-file/first-line findings
+/// survive. A file the submission deletes counts as touched too:
+/// the report names the deletion (V1) instead of passing silently.
+/// Spec-file findings (V1/V3/V6/V7/V8) cannot be
+/// span-checked; they belong to the submission when it touches a
+/// `.changes` file. V2 and V4 are submission-level findings,
+/// computed from the local/target comparison itself, so scoping
+/// never drops them: V2 is the report that the submission is
+/// empty, V4 that a patch changed without a changelog mention.
+/// Old entries change only through the whole-file normalization,
+/// which already ran on the snapshots, so a unicode-converted old
+/// entry matches its target twin and is not added.
+pub(crate) fn scope_to_submission(
+    mut report: ValidationReport,
+    local: &PackageSnapshot,
+    target: Option<&PackageSnapshot>,
+) -> ValidationReport {
+    // The scope per local `.changes` file, against the target's
+    // copy of the file. A file identical to the target has no
+    // scope; a file the target lacks is the submission whole.
+    let mut scopes: HashMap<&str, SubmissionScope> = HashMap::new();
+    for name in local.changes_names() {
+        let local_text = &local.files[name];
+        let target_text = target.and_then(|t| t.files.get(name)).map(String::as_str);
+        let new_file = target_text.is_none();
+        if !new_file && Some(local_text.as_str()) == target_text {
+            continue;
+        }
+        let spans = if new_file {
+            vec![(0, usize::MAX)]
+        } else {
+            added_entry_spans(local_text, target_text)
+        };
+        let no_entries = parse_changes(local_text).entries.is_empty();
+        scopes.insert(name, SubmissionScope { spans, no_entries });
+    }
+    // A `.changes` file the target has and local lacks was
+    // deleted by the submission: it touches the submission even
+    // though no local file carries a scope for it.
+    let any_touched = !scopes.is_empty()
+        || target.is_some_and(|t| {
+            t.changes_names()
+                .iter()
+                .any(|name| !local.files.contains_key(*name))
+        });
+    report.findings.retain(|finding| {
+        // V2 and V4 are submission-level findings, computed from
+        // the local/target comparison itself: V2 fires only when
+        // no `.changes` file differs, V4 when a patch changes
+        // without a changelog mention. Neither belongs to one
+        // file's added entries, so scoping never drops them.
+        if finding.rule == Rule::V2 || finding.rule == Rule::V4 {
+            return true;
+        }
+        let Some(scope) = scopes.get(finding.file.as_str()) else {
+            // No scope for this file: a `.changes` file the
+            // submission does not touch contributes nothing, while
+            // a spec or other file belongs to the submission when
+            // it touches any `.changes` file. V6 is a spec-file
+            // finding by rule even though its file is a `.changes`
+            // name, so it is kept on the same terms.
+            return (!finding.file.ends_with(".changes") || finding.rule == Rule::V6)
+                && any_touched;
+        };
+        if finding.rule == Rule::V5 {
+            let text = local.files.get(finding.file.as_str()).map(String::as_str);
+            return v5_finding_refuses(finding, &scope.spans, text);
+        }
+        if finding.line == 0 {
+            // A file-level finding (entries removed, too many new
+            // entries, an empty file): the file is touched, so the
+            // submission owns it.
+            return true;
+        }
+        // A line-attributed finding belongs to the submission when
+        // its line sits in an added span — or when the file has no
+        // parsable entries left, so there is no entry structure
+        // to span-check against and the line describes the file as
+        // the submission left it.
+        scope.no_entries
+            || scope
+                .spans
+                .iter()
+                .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
+    });
+    report
 }
 
 /// The entry-length ceiling (non-blank body lines): the skill's
@@ -3478,6 +3667,8 @@ mod tests {
     }
 
     const SPEC: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         fix-crash.patch\n%changelog\n";
+
+    const SPEC_NO_CHANGELOG: &str = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n";
 
     #[test]
     fn validate_flags_cet_old_headers_the_gate_scopes_away() {
@@ -6981,5 +7172,442 @@ mod tests {
             lead_version("  4.0.7 (released ...)"),
             Some("4.0.7".to_string())
         );
+    }
+
+    fn scoped_v5(local_changes: &str, target_changes: &str) -> Vec<Finding> {
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", local_changes)]);
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", target_changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        scoped
+            .findings
+            .into_iter()
+            .filter(|f| f.rule == Rule::V5)
+            .collect()
+    }
+
+    #[test]
+    fn submission_keeps_a_bad_new_entry() {
+        // The new entry's CEST header is unparsable and sits in the
+        // added span, so the submission refuses.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 CEST 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let v5 = scoped_v5(&local_changes, &target_changes);
+        assert_eq!(v5.len(), 1, "findings: {v5:?}");
+        assert!(v5[0].message.contains("header does not parse"));
+    }
+
+    #[test]
+    fn submission_ignores_timestamp_shaped_old_headers() {
+        // The old CET/CEST headers are frozen history: the
+        // submission adds a valid new entry over them and the V5
+        // findings on the old entries are not reported.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n\n{sep}\nFri Jun  5 13:38:32 CEST 2009 - coolo@novell.com\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n\n{sep}\nFri Jun  5 13:38:32 CEST 2009 - coolo@novell.com\n\n- Initial package\n"
+        );
+        let v5 = scoped_v5(&local_changes, &target_changes);
+        assert!(v5.is_empty(), "findings: {v5:?}");
+    }
+
+    #[test]
+    fn submission_refuses_a_foreign_style_old_header() {
+        // An old header with no timestamp shape is not frozen
+        // history: the source validator cannot read it at all, so
+        // its minimal repair is sanctioned and the submission
+        // refuses.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n"
+        );
+        let v5 = scoped_v5(&local_changes, &target_changes);
+        assert_eq!(v5.len(), 1, "findings: {v5:?}");
+        assert!(v5[0].message.contains("header does not parse"));
+    }
+
+    #[test]
+    fn submission_reports_nothing_when_nothing_is_added() {
+        // Local and target are identical: no entry is added, so a
+        // V5 finding on the old CET header is not part of the
+        // submission and is not reported — even though validate
+        // flags it before scoping.
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V5),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        let v5: Vec<_> = scoped
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V5)
+            .collect();
+        assert!(v5.is_empty(), "findings: {v5:?}");
+    }
+
+    #[test]
+    fn submission_keeps_entries_removed_for_a_removal_only_file() {
+        // Deleting the newest entry adds nothing — the suffix
+        // match yields no added spans — but the file differs from
+        // the target, so it is still part of the submission: the
+        // V11 entries-removed finding survives, while the
+        // newest-vs-target V5 does not (that entry is old, and its
+        // header parses).
+        let sep = "-".repeat(67);
+        let entry_a = format!(
+            "{sep}\nThu May 28 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n"
+        );
+        let entry_b = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+        );
+        let entry_c = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!("{entry_b}{entry_c}");
+        let target_changes = format!("{entry_a}{entry_b}{entry_c}");
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("entries removed")),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("entries removed")),
+            "findings: {:?}",
+            scoped.findings
+        );
+        assert!(
+            scoped.findings.iter().all(|f| f.rule != Rule::V5),
+            "findings: {:?}",
+            scoped.findings
+        );
+    }
+
+    #[test]
+    fn submission_keeps_a_new_changes_file_with_no_parsable_entries() {
+        // A new `.changes` file is the submission whole, even when
+        // it parses to zero entries: the empty-file finding (and
+        // the first-line finding for a non-empty one) survive.
+        let target = snapshot(&[("foo.spec", SPEC)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", "")]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11 && f.message.contains("empty .changes file")),
+            "findings: {:?}",
+            scoped.findings
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", "not a changes file\n")]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V11
+                    && f.message.contains("first line is not a separator")),
+            "findings: {:?}",
+            scoped.findings
+        );
+        // And the whole-file span itself: a new file whose second
+        // entry carries a CEST header keeps that V5 — with empty
+        // spans the timestamp-shaped header would be frozen
+        // history, so this pins the span value, not just the
+        // scope's existence.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 CEST 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        let v5: Vec<_> = scoped
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V5)
+            .collect();
+        assert_eq!(v5.len(), 1, "findings: {:?}", scoped.findings);
+        assert_eq!(v5[0].line, 7, "findings: {:?}", scoped.findings);
+    }
+
+    #[test]
+    fn submission_span_checks_format_lints_to_the_added_entry() {
+        // `--entries 5` with one added entry lints five newest
+        // entries before scoping; after scoping only the added
+        // entry's format finding survives — the zero-padded day in
+        // the old entry is frozen history.
+        let sep = "-".repeat(67);
+        let new_entry = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+        );
+        let old_entry = format!(
+            "{sep}\nTue May 06 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        // Both entries carry a zero-padded day; only the new one
+        // is the submission's. (The day is zero-padded in the
+        // header text, not the parsed date.)
+        let new_entry = new_entry.replace("May 27", "May 07");
+        let local_changes = format!("{new_entry}{old_entry}");
+        let target_changes = old_entry.clone();
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let options = ValidateOptions {
+            entries: 5,
+            ..Default::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let zero_padded: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V11 && f.message.contains("zero-padded"))
+            .collect();
+        assert_eq!(zero_padded.len(), 2, "findings: {:?}", report.findings);
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        let zero_padded: Vec<_> = scoped
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V11 && f.message.contains("zero-padded"))
+            .collect();
+        assert_eq!(zero_padded.len(), 1, "findings: {:?}", scoped.findings);
+        assert_eq!(zero_padded[0].line, 2, "findings: {:?}", scoped.findings);
+    }
+
+    #[test]
+    fn submission_keeps_spec_findings_when_it_touches_changes() {
+        // A spec finding (V3: no %changelog line) cannot be
+        // span-checked, so it belongs to the submission when the
+        // submission touches a `.changes` file.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[
+            ("foo.spec", SPEC_NO_CHANGELOG),
+            ("foo.changes", &local_changes),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", SPEC_NO_CHANGELOG),
+            ("foo.changes", &target_changes),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V3),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped.findings.iter().any(|f| f.rule == Rule::V3),
+            "findings: {:?}",
+            scoped.findings
+        );
+    }
+
+    #[test]
+    fn submission_keeps_v2_and_drops_spec_findings_when_nothing_is_added() {
+        // Identical trees: no `.changes` file differs, so V2 is the
+        // report that the submission is empty — scoping keeps it —
+        // while the spec finding on the untouched package drops.
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC_NO_CHANGELOG), ("foo.changes", &changes)]);
+        let target = snapshot(&[("foo.spec", SPEC_NO_CHANGELOG), ("foo.changes", &changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V2),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V3),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped.findings.iter().all(|f| f.rule == Rule::V2),
+            "findings: {:?}",
+            scoped.findings
+        );
+    }
+
+    #[test]
+    fn submission_keeps_v1_when_the_changes_file_is_deleted() {
+        // Deleting the package's `.changes` file touches the
+        // submission even though no local file carries a scope:
+        // V1 (no matching `.changes` file for the spec) survives
+        // instead of the scoped report passing silently.
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[("foo.spec", SPEC)]);
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V1),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped.findings.iter().all(|f| f.rule == Rule::V1),
+            "findings: {:?}",
+            scoped.findings
+        );
+        assert!(
+            !scoped.findings.is_empty(),
+            "findings: {:?}",
+            scoped.findings
+        );
+    }
+
+    #[test]
+    fn submission_keeps_v6_when_the_spec_orphans_an_untouched_changes_file() {
+        // V6 is a spec-file finding by rule even though its file is
+        // a `.changes` name: the spec drops nothing here, but the
+        // orphaned `foo-doc.changes` is reported when the submission
+        // touches `foo.changes`, like V1/V3/V7/V8.
+        let sep = "-".repeat(67);
+        let new_entry = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+        );
+        let old_entry = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let doc_entry = old_entry.clone();
+        let local_changes = format!("{new_entry}{old_entry}");
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &local_changes),
+            ("foo-doc.changes", &doc_entry),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &old_entry),
+            ("foo-doc.changes", &doc_entry),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V6 && f.file == "foo-doc.changes"),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        assert!(
+            scoped
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::V6 && f.file == "foo-doc.changes"),
+            "findings: {:?}",
+            scoped.findings
+        );
+    }
+
+    #[test]
+    fn submission_refuses_a_descending_pair_whose_upper_entry_is_added() {
+        // The new entry is dated older than the entry below it, so
+        // the pair is not strictly descending. The finding is
+        // attributed to the lower (old) entry's line, but the upper
+        // (added) entry's line is carried structurally, so the
+        // submission refuses. The newest-vs-target V5 fires too:
+        // the local newest is not newer than the target's.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let v5 = scoped_v5(&local_changes, &target_changes);
+        assert_eq!(v5.len(), 2, "findings: {v5:?}");
+        assert!(
+            v5.iter()
+                .any(|f| f.message.contains("not strictly descending")),
+            "findings: {v5:?}"
+        );
+    }
+
+    #[test]
+    fn submission_treats_a_unicode_converted_old_entry_as_old() {
+        // The old entry's body is Latin-1 locally and UTF-8 in the
+        // target; the whole-file normalization transcodes it, so the
+        // old entry matches its target twin and is not added — the
+        // V5 finding on its CET header is frozen history.
+        let dir = tempfile::tempdir().unwrap();
+        let local_dir = dir.path().join("local");
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let sep = "-".repeat(67);
+        let new_entry = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+        );
+        let old_header = "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz";
+        // Local old entry body carries the Latin-1 byte 0xE9.
+        let mut local_old = format!("{sep}\n{old_header}\n\n- Update the th").into_bytes();
+        local_old.push(0xE9);
+        local_old.extend_from_slice(b"\n");
+        let mut local_changes = new_entry.into_bytes();
+        local_changes.extend_from_slice(&local_old);
+        // Target old entry body is the UTF-8 twin.
+        let target_changes = format!("{sep}\n{old_header}\n\n- Update the th\u{e9}\n");
+        std::fs::write(local_dir.join("foo.spec"), SPEC).unwrap();
+        std::fs::write(local_dir.join("foo.changes"), &local_changes).unwrap();
+        std::fs::write(target_dir.join("foo.spec"), SPEC).unwrap();
+        std::fs::write(target_dir.join("foo.changes"), target_changes).unwrap();
+        let local = PackageSnapshot::from_dir(&local_dir).unwrap();
+        let target = PackageSnapshot::from_dir(&target_dir).unwrap();
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|f| f.rule == Rule::V5),
+            "findings: {:?}",
+            report.findings
+        );
+        let scoped = scope_to_submission(report, &local, Some(&target));
+        let v5: Vec<_> = scoped
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::V5)
+            .collect();
+        assert!(v5.is_empty(), "findings: {v5:?}");
     }
 }

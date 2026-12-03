@@ -3,7 +3,9 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (public reads,
-//! no credentials). `validate` runs the V1–V16 rules; `generate`
+//! no credentials). `validate` runs the V1–V16 rules; `--submission`
+//! scopes the report to the entries the submission adds over the
+//! target, so frozen history never refuses. `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
 //! complete. Neither command files anything. `commit` runs the
 //! changelog gate on the staged `.changes` entries, before anything
@@ -22,7 +24,9 @@ use crate::changelog::generate::{generate, message_bullets, prepend_entry, versi
 use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
 use crate::changelog::spec::parse_spec;
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
-use crate::changelog::validate::{has_version_delta, validate, PackageSnapshot, ValidateOptions};
+use crate::changelog::validate::{
+    has_version_delta, scope_to_submission, validate, PackageSnapshot, ValidateOptions,
+};
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -75,6 +79,14 @@ pub enum ChangelogCommand {
         /// runs, without the news note.
         #[arg(long)]
         git_ref: Option<String>,
+        /// Scope the report to the submission: only the `.changes`
+        /// entries the local package adds over the target are
+        /// judged, so frozen history never refuses. Old entries are
+        /// left alone, except a foreign-style header (no timestamp
+        /// shape), whose minimal repair is sanctioned. Needs a
+        /// target (`--target-project`/`--target-package`).
+        #[arg(long)]
+        submission: bool,
     },
     /// Generate a skeleton `.changes` entry from the diff against
     /// the target (version line, patch and dependency lists,
@@ -155,12 +167,14 @@ pub fn run_changelog(
             target_package,
             entries,
             git_ref,
+            submission,
         } => run_validate(
             &dir,
             target_project,
             target_package,
             entries,
             git_ref,
+            submission,
             debug,
             instance,
         ),
@@ -651,16 +665,27 @@ fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_validate(
     dir: &Path,
     target_project: Option<String>,
     target_package: Option<String>,
     entries: usize,
     git_ref: Option<String>,
+    submission: bool,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let target = resolve_target(target_project, target_package)?;
+    // `--submission` without a target is refused before any work:
+    // validating first and refusing after would run the NEWS and
+    // identity lookups for a report that is then thrown away.
+    if submission && target.is_none() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--submission needs a target; pass --target-project and --target-package",
+        ));
+    }
     let (local, service_text) = match &git_ref {
         Some(git_ref) => {
             let (snapshot, service) = load_from_git_ref(dir, git_ref)?;
@@ -715,6 +740,11 @@ fn run_validate(
         ..Default::default()
     };
     let report = validate(&local, target_snapshot.as_ref(), &options);
+    let report = if submission {
+        scope_to_submission(report, &local, target_snapshot.as_ref())
+    } else {
+        report
+    };
     let skipped = report.skipped.clone();
     let target_text = target
         .as_ref()
@@ -1917,7 +1947,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("foo-2.0.tar.gz"), b"not a tarball at all").unwrap();
         let (debug, lines) = Debug::captured(true, false);
-        let err = run_validate(dir.path(), None, None, 1, None, &debug, None)
+        let err = run_validate(dir.path(), None, None, 1, None, false, &debug, None)
             .expect_err("a bare update is a V9 finding");
         assert!(err.context.contains("finding(s)"), "{}", err.context);
         let lines = lines.lock().unwrap();
@@ -2423,5 +2453,29 @@ mod tests {
             Some("100644".to_string())
         );
         assert_eq!(git_ref_blob_mode(root, "HEAD", "pkg/nope").unwrap(), None);
+    }
+
+    #[test]
+    fn run_validate_submission_needs_a_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("foo.changes"),
+            "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n",
+        )
+        .unwrap();
+        let (debug, _) = Debug::captured(true, false);
+        let err = run_validate(dir.path(), None, None, 1, None, true, &debug, None)
+            .expect_err("--submission without a target is refused");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("--submission needs a target"),
+            "{}",
+            err.context
+        );
     }
 }
