@@ -6019,7 +6019,8 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
                     // foreign-style header the source validator
                     // cannot read, whose minimal repair is
                     // sanctioned — unlike a timestamp-shaped header
-                    // with a non-UTC zone, which is frozen history.
+                    // with a known non-UTC zone (CET/CEST), which is
+                    // frozen history.
                     // The finding message cannot tell them apart
                     // (parse_header rejects both), so the shape is
                     // read off the staged header line. A line that
@@ -11091,6 +11092,32 @@ mod tests {
             (NEW_HEADER, NEW_BODY),
             (UTC_2025, OLD_BODY),
             (MEEGO_2007, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("commit refused"), "message: {message}");
+        assert!(message.contains("foo.changes:13: V5"), "message: {message}");
+        assert!(
+            message.contains("header does not parse"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_garbage_zone_old_header_under_a_new_entry() {
+        // Issue #843: a garbage-zone old header (a timestamp shape
+        // with a zone no real header carries) refuses, even under
+        // a valid new entry — it is no real timestamp, so unlike a
+        // CET header it is not frozen history.
+        const GARBAGE_2012: &str = "Thu Nov 29 19:06:23 XXX 2012 - sbrabec@suse.cz";
+        let dir = TempDirGuard::new("changelog-gate-garbage-zone-old");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (GARBAGE_2012, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (UTC_2025, OLD_BODY),
+            (GARBAGE_2012, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
         let err = run_changelog_gate(&wc).unwrap_err();

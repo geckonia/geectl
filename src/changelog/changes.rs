@@ -73,6 +73,12 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// The zones a timestamp-shaped header may carry: the canonical
+/// `UTC` plus `CET`/`CEST`, the only zones attested in real headers
+/// (165/6/6 occurrences across the tree). A garbage zone has no
+/// shape, so the gate fails closed on it.
+const KNOWN_TIMESTAMP_ZONES: [&str; 3] = ["UTC", "CET", "CEST"];
+
 /// The month name, `None` for an out-of-range month: a `Header`
 /// built by hand with `month: 0` or `month: 13` must not panic its
 /// renderer.
@@ -200,12 +206,14 @@ pub fn parse_header(line: &str) -> Option<Header> {
 }
 
 /// Whether a header line carries a timestamp shape: `Day Mon DD
-/// HH:MM:SS ZONE YYYY - Name <email>`. The zone is any token and
-/// the date is shape-checked, not validated: a CET/CEST header has
-/// the shape but fails [`parse_header`]'s UTC demand, so the shape
-/// separates frozen history (a real timestamp in a non-UTC zone)
-/// from a foreign-style header (no time, no separator) the source
-/// validator cannot read at all.
+/// HH:MM:SS ZONE YYYY - Name <email>`, with the zone one of
+/// [`KNOWN_TIMESTAMP_ZONES`]. The date is shape-checked, not
+/// validated: a CET/CEST header has the shape but fails
+/// [`parse_header`]'s UTC demand, so the shape separates frozen
+/// history (a real timestamp in a known non-UTC zone) from a
+/// foreign-style header (no time, no separator) the source
+/// validator cannot read at all — and from a garbage zone, which
+/// is no real timestamp either.
 pub fn header_line_has_timestamp_shape(line: &str) -> bool {
     let Some((date_part, author)) = line.split_once(" - ") else {
         return false;
@@ -226,7 +234,7 @@ pub fn header_line_has_timestamp_shape(line: &str) -> bool {
     let Some(time) = parts.next() else {
         return false;
     };
-    let Some(_zone) = parts.next() else {
+    let Some(zone) = parts.next() else {
         return false;
     };
     let Some(year) = parts.next() else {
@@ -236,6 +244,7 @@ pub fn header_line_has_timestamp_shape(line: &str) -> bool {
         return false;
     }
     WEEKDAYS.contains(&weekday)
+        && KNOWN_TIMESTAMP_ZONES.contains(&zone)
         && month_number(month).is_some()
         && !day.is_empty()
         && day.bytes().all(|b| b.is_ascii_digit())
@@ -566,6 +575,14 @@ mod tests {
         ));
         assert!(header_line_has_timestamp_shape(
             "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>"
+        ));
+        // A garbage zone has no shape: it is no real timestamp,
+        // so the gate fails closed on it (issue #843).
+        assert!(!header_line_has_timestamp_shape(
+            "Thu Nov 29 19:06:23 XXX 2012 - sbrabec@suse.cz"
+        ));
+        assert!(!header_line_has_timestamp_shape(
+            "Thu Nov 29 19:06:23 FOO 2012 - sbrabec@suse.cz"
         ));
         // The Meego shape has no time and no separator: foreign.
         assert!(!header_line_has_timestamp_shape(
