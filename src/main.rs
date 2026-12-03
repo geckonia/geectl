@@ -382,15 +382,14 @@ fn config_show_payload(
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
-    // The `[build]` tunables come from the file config, NOT from
-    // `effective_config`: it hardcodes both to `None`, and a local
-    // build reads the file config plus the defaults instead. The
-    // payload carries the effective value either way, so `config
-    // show` reports what a build would actually use. A dir that
-    // cannot be resolved, or is not valid UTF-8, reports `null`
-    // with source `error` instead of failing the whole command.
-    // A configured relative dir is absolutized the same way the
-    // build absolutizes it.
+    // The `[build]` tunables come from the file config through
+    // `effective_config`: it carries both through, and a local
+    // build reads the effective values. The payload carries the
+    // effective value either way, so `config show` reports what a
+    // build would actually use. A dir that cannot be resolved, or
+    // is not valid UTF-8, reports `null` with source `error`
+    // instead of failing the whole command. A configured relative
+    // dir is absolutized the same way the build absolutizes it.
     let (build_cache_dir, build_cache_dir_source) = match &file_config.build_cache_dir {
         Some(dir) => {
             let absolute =
