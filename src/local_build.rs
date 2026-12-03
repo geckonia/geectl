@@ -1399,16 +1399,14 @@ impl<'a> LocalBuild<'a> {
         // the live run would do. `--no-init` is exempt: it builds in
         // the existing root by definition, and a wipe would delete
         // the rpmlist/buildconfig it needs.
-        let clean_forced = !req.clean && !req.noinit && previous_build_failed(&root);
+        // The caller's clean flag, before any forcing: a fresh
+        // per-invocation root resets to it below.
+        let caller_clean = req.clean;
+        let mut clean_forced = !req.clean && !req.noinit && previous_build_failed(&root);
         let mut req = req.clone();
         if clean_forced {
             req.clean = true;
-            self.debug.emit(&format!(
-                "local-build: previous build in {} failed; forcing --clean",
-                root.display()
-            ));
         }
-        let req = &req;
         // The dry run stops here: the plan is data, and nothing
         // below it (no fetch, no root, no eviction) is touched.
         if req.dry_run {
@@ -1441,11 +1439,17 @@ impl<'a> LocalBuild<'a> {
             let argv = self.engine_argv(
                 &engine_root,
                 &spec,
-                req,
+                &req,
                 &engine_root.join(RPMLIST),
                 &engine_root.join(BUILDCONFIG),
                 None,
             );
+            if clean_forced {
+                self.debug.emit(&format!(
+                    "local-build: previous build in {} failed; forcing --clean",
+                    root.display()
+                ));
+            }
             self.debug.emit(&format!(
                 "local-build dry-run: {} {} {}",
                 req.project, package, req.repo
@@ -1603,6 +1607,14 @@ impl<'a> LocalBuild<'a> {
                 // survives in this root.
                 root_existed = false;
                 allocated_invocation = true;
+                // The forced clean names the derived root's failed
+                // build, not this root: the fresh root carries no
+                // previous verdict, so the forcing is dropped and
+                // the clean flag returns to what the caller asked
+                // for — the record, the wipe, and the engine argv
+                // all agree the fresh root was never forced clean.
+                clean_forced = false;
+                req.clean = caller_clean;
                 if req.privileged {
                     engine_root = root.clone();
                 }
@@ -1610,11 +1622,25 @@ impl<'a> LocalBuild<'a> {
             }
             Err(e) => return Err(e),
         };
-        if req.clean {
+        // The request is shared from here on.
+        let req = &req;
+        // The forcing is final here: a fresh per-invocation root
+        // above resets it, so the message only fires when a --clean
+        // is actually forced.
+        if clean_forced {
+            self.debug.emit(&format!(
+                "local-build: previous build in {} failed; forcing --clean",
+                root.display()
+            ));
+        }
+        if req.clean && !allocated_invocation {
             // Re-check under the lock: the validation-time gate
             // raced the wipe — a marker removed, or files added to
             // an empty root, in between would be wiped unchecked.
             // Cache-dir roots are geectl-managed and need no gate.
+            // A fresh per-invocation root skips the wipe: allocation
+            // already wiped the dead build's files, so there is
+            // nothing left to clean.
             if req.root.is_some() {
                 check_clean_custom_root(&root)?;
             }
@@ -13952,6 +13978,45 @@ exit 0
             let argv = fs::read_to_string(&argv_log).unwrap();
             assert!(
                 argv.lines().any(|line| line.contains("--clean")),
+                "engine argv: {argv}"
+            );
+        }
+
+        #[test]
+        fn failed_build_under_contention_does_not_force_clean() {
+            // A rerun after a failed build forces --clean on the
+            // derived root — but under contention the build runs in
+            // a fresh per-invocation root, which carries no previous
+            // verdict: the record must not claim a forced clean, and
+            // the engine gets no --clean either.
+            let dir = TempDir::new();
+            let (podman, _, argv_log) = stub_podman_opts(
+                dir.path(),
+                PodmanStubOpts {
+                    finish_line: false,
+                    ..PodmanStubOpts::new(true)
+                },
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            let first = vertical.build(&req).unwrap();
+            assert_eq!(first.verdict, "failed");
+            assert!(!first.clean_forced);
+            let derived = vertical.root_path("testproject", "foo", "standard", host_arch(), &None);
+            let _lock = match vertical.acquire_root_lock(&derived, "foo") {
+                Ok(lock) => lock,
+                Err(e) => panic!("derived lock acquire failed: {e}"),
+            };
+            let second = vertical.build(&req).unwrap();
+            assert_eq!(second.verdict, "failed");
+            assert!(!second.clean_forced);
+            assert_ne!(second.root_path, derived);
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                !argv.lines().any(|line| line.contains("--clean")),
                 "engine argv: {argv}"
             );
         }
