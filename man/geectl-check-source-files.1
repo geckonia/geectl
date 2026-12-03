@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-check-source-files 1  "geectl-check-source-files 0.3.2" 
+.TH geectl-check-source-files 1  "geectl-check-source-files 0.3.3" 
 .SH NAME
 geectl\-check\-source\-files \- Cross\-check a package\*(Aqs spec `Source:`/`Patch:` entries against the files actually committed: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A mismatch fails the run (exit 24); clean exits 0 with `verdict: "pass"`. Links are expanded, so a linked package is checked against the files the build sees
 .SH SYNOPSIS
@@ -18,4 +18,4 @@ The project the package is in
 <\fIPACKAGE\fR>
 The package to check
 .SH VERSION
-v0.3.2
+v0.3.3
