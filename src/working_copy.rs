@@ -27,8 +27,10 @@
 //! person's identity.
 
 use crate::auth::{alias_for_url, same_api_url, Credentials};
-use crate::changelog::changes::normalize_changes_content;
-use crate::changelog::validate::{validate, PackageSnapshot, ValidateOptions};
+use crate::changelog::changes::{
+    header_line_has_timestamp_shape, normalize_changes_content, parse_changes,
+};
+use crate::changelog::validate::{validate, PackageSnapshot, Rule, ValidateOptions};
 use crate::checkout_record::{
     encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
 };
@@ -5811,6 +5813,69 @@ fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(
     Ok(())
 }
 
+/// The line spans of the `.changes` entries the staged text adds
+/// over the base text: the newest entries with no matching entry
+/// in the base file. Old entries are matched from the end, by
+/// normalized raw text, so a deleted or edited old entry never
+/// hides an added one — only a suffix identical to the base's
+/// counts as old. A file absent from the base (`None`) is all
+/// added. Each span is `(separator_line, end_line)`, inclusive,
+/// covering the entry's separator, header, and body.
+fn added_entry_spans(staged_text: &str, base_text: Option<&str>) -> Vec<(usize, usize)> {
+    let staged = parse_changes(staged_text);
+    let Some(base_text) = base_text else {
+        return staged
+            .entries
+            .iter()
+            .map(|entry| (entry.separator_line, entry.end_line))
+            .collect();
+    };
+    let base = parse_changes(base_text);
+    let mut matched = 0;
+    while matched < staged.entries.len() && matched < base.entries.len() {
+        let staged_entry = &staged.entries[staged.entries.len() - 1 - matched];
+        let base_entry = &base.entries[base.entries.len() - 1 - matched];
+        let staged_raw = normalize_changes_content(staged_entry.raw(&staged.lines).as_bytes());
+        let base_raw = normalize_changes_content(base_entry.raw(&base.lines).as_bytes());
+        // The file's last entry also carries the end of the file:
+        // the write path drops trailing blank lines, so the last
+        // pair compares with the trailing newlines stripped.
+        let same = if matched == 0 {
+            staged_raw.trim_end_matches('\n') == base_raw.trim_end_matches('\n')
+        } else {
+            staged_raw == base_raw
+        };
+        if !same {
+            break;
+        }
+        matched += 1;
+    }
+    let added = staged.entries.len() - matched;
+    staged
+        .entries
+        .iter()
+        .take(added)
+        .map(|entry| (entry.separator_line, entry.end_line))
+        .collect()
+}
+
+/// The header line of the entry above the one a descending-order
+/// V5 finding names, if the finding is one: check_sequence
+/// reports "entry headers are not strictly descending (this entry
+/// is not older than the one at line N)", where N is the upper
+/// entry's header line. Any other message — including any other
+/// V5 — has no such line.
+fn descending_order_upper_line(message: &str) -> Option<usize> {
+    let rest = message.strip_prefix(
+        "entry headers are not strictly descending (this entry is not older than the one at line ",
+    )?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// The changelog gate: validate the `.changes` entries the commit
 /// sends, before a commit files anything. The snapshot is the index
 /// state — the tree the commit sends, never the worktree — with
@@ -5820,7 +5885,27 @@ fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(
 /// violation in a file the commit does not touch is pre-existing
 /// state, not this commit's entry, and the target-relative rules
 /// are skipped (local-only mode) — the gate validates what this
-/// commit sends, it does not require an entry. A deletion carries
+/// commit sends, it does not require an entry. V5 is file-global in
+/// validate, so the gate scopes it to the entries the commit adds:
+/// the staged file's newest entries with no matching entry in the
+/// base file, matched from the end, so a deleted or edited old
+/// entry never hides an added one. A V5 finding in an older entry
+/// is frozen history — old entries change only through the
+/// whole-file normalization, which already ran on the snapshot —
+/// so it does not refuse the commit. A descending-order V5 is the
+/// exception: check_sequence attributes it to the lower entry's
+/// header line, so when the added entry is the upper one of the
+/// pair the finding lands on the old entry's line — the message
+/// names the upper entry's line, and the finding refuses when
+/// that line is added. An unparsable-header V5 is the second
+/// exception: the message cannot tell a frozen-history timestamp
+/// in a non-UTC zone from a foreign-style header, so the gate
+/// reads the shape off the staged header line — a timestamp shape
+/// stays frozen history, a foreign-style header refuses, since
+/// its minimal repair is sanctioned. Every other finding keeps
+/// the file scope: V11 format already lints only the newest
+/// entries, and the file-ending check belongs to the file as a
+/// whole. A deletion carries
 /// no content to validate. The gate runs after the service gate,
 /// on the final index state, on both commit paths; a violation
 /// fails the commit with the findings, naming the entries. The
@@ -5853,6 +5938,41 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
         };
         files.insert(name.clone(), content);
     }
+    // The V5 scope, per staged file: the line spans of the entries
+    // the commit adds, against the base file. A file absent from
+    // the base is all added; a base read failure fails the gate
+    // instead of guessing the scope.
+    let base = wc.base_commit()?;
+    let base_entries = ls_tree_entries(&wc.root, &base)?;
+    let base_names: std::collections::HashSet<&str> = base_entries
+        .iter()
+        .map(|(name, _, _, _)| name.as_str())
+        .collect();
+    let mut added_spans: std::collections::HashMap<&str, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    // The staged `.changes` texts, owned: the filter reads the
+    // header line a V5 finding names, and `files` moves into
+    // `validate` below.
+    let mut staged_texts: std::collections::HashMap<&str, String> =
+        std::collections::HashMap::new();
+    for name in &staged_changes {
+        let staged_text = files.get(name).map(String::as_str).unwrap_or_default();
+        staged_texts.insert(name.as_str(), staged_text.to_string());
+        let base_text = if base_names.contains(name.as_str()) {
+            Some(normalize_changes_content(&git_bytes(
+                &wc.root,
+                "show",
+                &["--no-textconv", &format!("{base}:{name}")],
+                &[],
+            )?))
+        } else {
+            None
+        };
+        added_spans.insert(
+            name.as_str(),
+            added_entry_spans(staged_text, base_text.as_deref()),
+        );
+    }
     let report = validate(
         &PackageSnapshot { files },
         None,
@@ -5863,7 +5983,69 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     let findings: Vec<_> = report
         .findings
         .iter()
-        .filter(|finding| staged.contains(finding.file.as_str()))
+        .filter(|finding| {
+            if !staged.contains(finding.file.as_str()) {
+                return false;
+            }
+            if finding.rule != Rule::V5 {
+                return true;
+            }
+            // A V5 finding refuses only inside an added entry's
+            // span. No scope computed for the file keeps the
+            // finding: the gate fails closed, never open.
+            match added_spans.get(finding.file.as_str()) {
+                None => true,
+                Some(spans) => {
+                    if spans
+                        .iter()
+                        .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
+                    {
+                        return true;
+                    }
+                    // A descending-order V5 is attributed to the
+                    // lower entry's header line, so when the added
+                    // entry is the upper one — dated older than the
+                    // entry below it — the finding lands on the old
+                    // entry's line, outside all added spans. The
+                    // message names the upper entry's line; the
+                    // finding refuses when that line is added.
+                    if let Some(upper) = descending_order_upper_line(&finding.message) {
+                        if spans.iter().any(|(lo, hi)| upper >= *lo && upper <= *hi) {
+                            return true;
+                        }
+                    }
+                    // An unparsable-header V5 on an old line refuses
+                    // when the header has no timestamp shape: a
+                    // foreign-style header the source validator
+                    // cannot read, whose minimal repair is
+                    // sanctioned — unlike a timestamp-shaped header
+                    // with a non-UTC zone, which is frozen history.
+                    // The finding message cannot tell them apart
+                    // (parse_header rejects both), so the shape is
+                    // read off the staged header line. A line that
+                    // cannot be read keeps the finding: the gate
+                    // fails closed, never open.
+                    if finding.message.starts_with("header does not parse as ") {
+                        match staged_texts.get(finding.file.as_str()) {
+                            Some(text) => {
+                                match finding
+                                    .line
+                                    .checked_sub(1)
+                                    .and_then(|index| text.lines().nth(index))
+                                {
+                                    Some(header) => {
+                                        return !header_line_has_timestamp_shape(header);
+                                    }
+                                    None => return true,
+                                }
+                            }
+                            None => return true,
+                        }
+                    }
+                    false
+                }
+            }
+        })
         .collect();
     let lines: Vec<String> = findings
         .iter()
@@ -10639,6 +10821,300 @@ mod tests {
             ],
         );
         record_obs(dir, rev, srcmd5);
+    }
+
+    /// A `.changes` file from (header, body) pairs, newest first.
+    fn changes_file_entries(entries: &[(&str, &str)]) -> String {
+        let sep = "-".repeat(67);
+        entries
+            .iter()
+            .map(|(header, body)| format!("{sep}\n{header}\n\n{body}\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const NEW_HEADER: &str = "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>";
+    const NEW_BODY: &str = "- Update to 2.0\n  * Fix a crash (boo#123456)";
+    const OLD_BODY: &str = "- Initial package";
+    /// Real history headers from the pure-ftpd repro (issue #834).
+    const UTC_2025: &str = "Tue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>";
+    const CET_2012: &str = "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz";
+    const CEST_2009: &str = "Fri Jun  5 13:38:32 CEST 2009 - coolo@novell.com";
+    /// Real 2006 headers from the same file (the #813 chrpath class).
+    const CEST_2006_A: &str = "Mon Sep  4 11:15:57 CEST 2006 - kukuk@suse.de";
+    const CET_2006: &str = "Mon Jan 16 16:40:55 CET 2006 - hvogel@suse.de";
+    const CEST_2006_B: &str = "Mon Apr 10 17:04:23 CEST 2006 - mrueckert@suse.de";
+
+    #[test]
+    fn added_entry_spans_cover_only_the_new_entry() {
+        // The pure-ftpd shape: two CET/CEST old entries under one
+        // valid new entry. Only the new entry's span is added; the
+        // old header lines (8, 13) sit outside it.
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (CET_2012, OLD_BODY),
+            (CEST_2009, OLD_BODY),
+        ]);
+        let base = changes_file_entries(&[(CET_2012, OLD_BODY), (CEST_2009, OLD_BODY)]);
+        assert_eq!(added_entry_spans(&staged, Some(&base)), vec![(1, 6)]);
+    }
+
+    #[test]
+    fn added_entry_spans_cover_only_the_new_entry_over_2006_headers() {
+        // The chrpath shape: three 2006 headers under one new entry.
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (CEST_2006_A, OLD_BODY),
+            (CET_2006, OLD_BODY),
+            (CEST_2006_B, OLD_BODY),
+        ]);
+        let base = changes_file_entries(&[
+            (CEST_2006_A, OLD_BODY),
+            (CET_2006, OLD_BODY),
+            (CEST_2006_B, OLD_BODY),
+        ]);
+        assert_eq!(added_entry_spans(&staged, Some(&base)), vec![(1, 6)]);
+    }
+
+    #[test]
+    fn added_entry_spans_new_file_is_all_added() {
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, "- Change"),
+            (CET_2012, "- Change"),
+            (CEST_2009, "- Change"),
+        ]);
+        assert_eq!(
+            added_entry_spans(&staged, None),
+            vec![(1, 5), (6, 10), (11, 14)]
+        );
+    }
+
+    #[test]
+    fn added_entry_spans_edited_old_entry_counts_as_added() {
+        // The top old entry's header was rewritten UTC→CET: the
+        // suffix match stops there, so it counts as added.
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (CET_2012, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (
+                "Tue Jun 17 07:57:50 CET 2025 - Peter Simons <psimons@suse.com>",
+                OLD_BODY,
+            ),
+            (CET_2012, OLD_BODY),
+        ]);
+        assert_eq!(added_entry_spans(&staged, Some(&base)), vec![(1, 5)]);
+    }
+
+    #[test]
+    fn added_entry_spans_removal_only_adds_nothing() {
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (CET_2012, OLD_BODY)]);
+        let staged = changes_file_entries(&[(CET_2012, OLD_BODY)]);
+        assert_eq!(
+            added_entry_spans(&staged, Some(&base)),
+            Vec::<(usize, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn added_entry_spans_trailing_blank_on_last_entry_still_matches() {
+        // The base file's last entry carries a trailing blank line
+        // the staged file drops: the pair matches, so only the new
+        // top entry is added.
+        let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (CET_2012, OLD_BODY)]);
+        let base = format!("{}\n", changes_file_entries(&[(CET_2012, OLD_BODY)]));
+        assert_eq!(added_entry_spans(&staged, Some(&base)), vec![(1, 6)]);
+    }
+
+    /// A checkout whose base commit carries `base_changes` (or no
+    /// `.changes` at all) and whose index stages `staged_changes`,
+    /// for the changelog gate tests. The spec and the referenced
+    /// tarball/patch mirror the clean `validate` fixture, so the
+    /// gate's verdict turns on the `.changes` entries alone.
+    fn gate_checkout(
+        dir: &TempDirGuard,
+        base_changes: Option<&str>,
+        staged_changes: &str,
+    ) -> WorkingCopy {
+        init_repo(&dir.path);
+        write_file(
+            &dir.path,
+            "foo.spec",
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         fix-crash.patch\n%changelog\n",
+        );
+        write_file(&dir.path, "foo-2.0.tar.gz", "binary");
+        write_file(&dir.path, "fix-crash.patch", "diff");
+        if let Some(base_changes) = base_changes {
+            write_file(&dir.path, "foo.changes", base_changes);
+        }
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        write_file(&dir.path, "foo.changes", staged_changes);
+        git_ok(&dir.path, &["add", "foo.changes"]);
+        open(&dir.path).unwrap()
+    }
+
+    #[test]
+    fn changelog_gate_passes_old_cet_headers_under_a_new_entry() {
+        // Issue #834 (pure-ftpd): CET/CEST old headers under a
+        // valid new entry pass the gate — the old entries are frozen
+        // history, the new entry is clean.
+        let dir = TempDirGuard::new("changelog-gate-pure-ftpd");
+        let base = changes_file_entries(&[
+            (UTC_2025, OLD_BODY),
+            (CET_2012, OLD_BODY),
+            (CEST_2009, OLD_BODY),
+        ]);
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (UTC_2025, OLD_BODY),
+            (CET_2012, OLD_BODY),
+            (CEST_2009, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        run_changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_passes_2006_headers_under_a_new_entry() {
+        // The #813 chrpath class: three 2006 headers under one new
+        // entry pass the gate.
+        let dir = TempDirGuard::new("changelog-gate-chrpath");
+        let base = changes_file_entries(&[
+            (CEST_2006_A, OLD_BODY),
+            (CET_2006, OLD_BODY),
+            (CEST_2006_B, OLD_BODY),
+        ]);
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (CEST_2006_A, OLD_BODY),
+            (CET_2006, OLD_BODY),
+            (CEST_2006_B, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        run_changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_cet_header_in_the_added_entry() {
+        // V5 requires UTC on new entries: a CET header on the
+        // added entry refuses the commit.
+        let dir = TempDirGuard::new("changelog-gate-added-cet");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (
+                "Wed May 27 16:31:48 CET 2026 - Jane Packager <jane@example.com>",
+                NEW_BODY,
+            ),
+            (UTC_2025, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("commit refused"), "message: {message}");
+        assert!(message.contains("foo.changes:2: V5"), "message: {message}");
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_new_file_with_a_cet_header() {
+        // A `.changes` file new in this commit is all added: a
+        // CET header in its second entry refuses.
+        let dir = TempDirGuard::new("changelog-gate-new-file");
+        let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (CET_2012, OLD_BODY)]);
+        let wc = gate_checkout(&dir, None, &staged);
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("foo.changes:8: V5"), "message: {message}");
+    }
+
+    #[test]
+    fn changelog_gate_passes_a_removal_only_change() {
+        // Deleting the newest old entry adds nothing, so the
+        // remaining old entry's V5 finding does not refuse.
+        let dir = TempDirGuard::new("changelog-gate-removal");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (CET_2012, OLD_BODY)]);
+        let staged = changes_file_entries(&[(CET_2012, OLD_BODY)]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        run_changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_misdated_added_entry_over_a_newer_old_entry() {
+        // A new entry dated older than the entry directly below
+        // it: check_sequence attributes the descending violation
+        // to the lower (old) entry's header line, outside all
+        // added spans, so without the pair rule the gate passes
+        // a commit the source validator refuses on submit.
+        let dir = TempDirGuard::new("changelog-gate-misdated-added");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (
+                "Mon May 27 16:31:48 UTC 2024 - Jane Packager <jane@example.com>",
+                NEW_BODY,
+            ),
+            (UTC_2025, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("commit refused"), "message: {message}");
+        assert!(message.contains("foo.changes:8: V5"), "message: {message}");
+        assert!(
+            message.contains("not older than the one at line 2"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn changelog_gate_refuses_a_meego_style_old_header_under_a_new_entry() {
+        // A Meego-style old header (no time, no ` - ` separator)
+        // in the base file refuses, even under a valid new entry:
+        // the source validator reads every header the same way,
+        // so the finding is not frozen history — unlike a CET
+        // header, whose timestamp shape marks it as history. The
+        // minimal repair (adding the separator and a time) is
+        // sanctioned.
+        const MEEGO_2007: &str = "Sat Apr 14 2007 Tobias Blomberg <t@example.com>";
+        let dir = TempDirGuard::new("changelog-gate-meego-old");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (MEEGO_2007, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (UTC_2025, OLD_BODY),
+            (MEEGO_2007, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("commit refused"), "message: {message}");
+        assert!(message.contains("foo.changes:13: V5"), "message: {message}");
+        assert!(
+            message.contains("header does not parse"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn changelog_gate_passes_a_correctly_dated_added_entry() {
+        // The boundary: the same shape with the added entry dated
+        // newer than the entry below it passes — the pair rule
+        // refuses only a descending violation the added entry
+        // introduces.
+        let dir = TempDirGuard::new("changelog-gate-dated-added");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2025, OLD_BODY)]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        run_changelog_gate(&wc).unwrap();
     }
 
     const REV1: &str = "1";

@@ -43,7 +43,11 @@ skipped. Any other fetch failure is a hard error.
   `%{...}` is a wildcard, over the value's basename).
 - V5 — `.changes` headers parse and run strictly descending, old
   entries included (the source validator checks every header, so a
-  foreign-style old header is repaired, not tolerated); a
+  foreign-style old header is repaired, not tolerated); the commit
+  gate applies V5 only to the entries the commit adds, so an old
+  entry's V5 finding is frozen history there and never refuses the
+  commit, except a descending-order V5 whose pair's upper entry is
+  added (the finding names the upper entry's line); a
   duplicated header (a short `* Day Mon DD YYYY Name` line matching
   the entry's own header, same date and author) is a finding; the
   newest local entry is newer than the target's newest (target
