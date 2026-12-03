@@ -192,6 +192,7 @@ directory's `.env` only.
 - `geectl remote project-meta <PROJECT>` — Show a project's meta (title, description, persons, repositories).
 - `geectl remote set-project-meta <PROJECT>` — Set a project's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>; not covered by the devel-project write guard: project-scoped, no package to resolve a devel mapping from
 - `geectl remote package-meta <PROJECT> <PACKAGE>` — Show a package's meta (title, description, persons, devel project); reads the authenticated route when credentials are configured, the public route otherwise.
+- `geectl remote package-scmsync <PROJECT> <PACKAGE>` — Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks; reads the authenticated route when credentials are configured, the public route otherwise.
 - `geectl remote set-package-meta <PROJECT> <PACKAGE>` — Set a package's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --devel-package <DEVEL_PACKAGE>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>, --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl remote update-package-meta-from-spec <PROJECT> <PACKAGE>` — Update a package's meta from its spec file; key flags: --spec <SPEC>, --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl remote search-packages [TERM]` — Search packages by name; key flags: --exact, --devel-project <DEVEL_PROJECT>
@@ -359,6 +360,7 @@ without evaluating trust.
 - `geectl gitea branch-list <OWNER> <REPO>` — List the branches of a repository.
 - `geectl gitea branch-get <OWNER> <REPO> <BRANCH>` — Show one branch: name, head commit, protection.
 - `geectl gitea branch-head <OWNER> <REPO> <BRANCH>` — Print the head commit SHA of a branch.
+- `geectl gitea pool-resolve <PACKAGE> <RELEASE>` — Resolve a package + a Leap release to the pool repo and branch it lives on: the repo is always `pool/<package>`, and the branch is the release's codestream branch (Leap 16.0 lives on `slfo-1.2`, Leap 16.1 on `slfo-1.3`), verified to exist on the pool repo; a codestream or `factory` name is its own branch.
 - `geectl gitea raw-file <OWNER> <REPO> <PATH>` — Print one file from a repository verbatim; key flags: --ref <REF>
 - `geectl gitea repo-tree <OWNER> <REPO> <SHA>` — List a repository tree: the entries at a commit or tree SHA, and the tree's own SHA; key flags: --recursive
 - `geectl gitea commit-statuses <OWNER> <REPO> <SHA>` — List a commit's statuses: the CI states reported for that commit.

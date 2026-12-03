@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-remote-package-scmsync 1  "geectl-remote-package-scmsync 0.3.3" 
+.SH NAME
+geectl\-remote\-package\-scmsync \- Show whether a package is git\-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta\*(Aqs `<scmsync>` when present, else the `_scmsync.obsinfo` URL — so a package whose meta carries no `<scmsync>` can still report as git\-backed. No scmsync anywhere is `git_backed: false`, not an error: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise
+.SH SYNOPSIS
+\fBgeectl remote package\-scmsync\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Show whether a package is git\-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta\*(Aqs `<scmsync>` when present, else the `_scmsync.obsinfo` URL — so a package whose meta carries no `<scmsync>` can still report as git\-backed. No scmsync anywhere is `git_backed: false`, not an error: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project the package lives in
+.TP
+<\fIPACKAGE\fR>
+The package to show
+.SH VERSION
+v0.3.3

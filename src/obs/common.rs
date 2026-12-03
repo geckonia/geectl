@@ -186,6 +186,30 @@ pub(crate) fn parse_obsinfo_scmsync(body: &str) -> Option<String> {
     }
 }
 
+/// The `trackingbranch:` line of a `_scmsync.obsinfo` body (`key:
+/// value` lines): the branch the OBS side tracks the git-backed
+/// package on. `None` when the body carries no non-empty
+/// trackingbranch. The parse rules the `commit:` reader shares,
+/// adopted from osc's `test_scmsync_obsinfo.py` — including
+/// first-wins on a duplicated key, even when the first value is
+/// empty.
+pub(crate) fn parse_obsinfo_tracking_branch(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "trackingbranch" {
+            let value = value.trim();
+            return if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            };
+        }
+    }
+    None
+}
+
 /// The `projectscmsync:` line of a `_scmsync.obsinfo` body (`key:
 /// value` lines): the repo the package's project syncs from, when
 /// the project syncs from one repo. `None` when the body carries
@@ -1878,6 +1902,27 @@ mod tests {
                 "url: https://example.com/first\nurl: https://example.com/second\nrevision: main\n"
             ),
             Some("https://example.com/first#main".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_obsinfo_tracking_branch_reads_the_tracked_branch() {
+        // The live SLFO shape: the revision pins a commit, and the
+        // trackingbranch line names the branch it tracks.
+        let body = "url: https://src.opensuse.org/pool/systemd\nrevision: a5cf6407a4e1ca631bbb66f0b14e63b74f925f6e30cd40996ceb16a049d93dd6\ntrackingbranch: slfo-1.2\n";
+        assert_eq!(
+            parse_obsinfo_tracking_branch(body),
+            Some("slfo-1.2".to_string())
+        );
+        assert_eq!(
+            parse_obsinfo_tracking_branch("url: https://example.com/foo\n"),
+            None
+        );
+        assert_eq!(parse_obsinfo_tracking_branch("trackingbranch: \n"), None);
+        // First wins, like the `commit:` reader.
+        assert_eq!(
+            parse_obsinfo_tracking_branch("trackingbranch: slfo-1.2\ntrackingbranch: slfo-1.3\n"),
+            Some("slfo-1.2".to_string())
         );
     }
 

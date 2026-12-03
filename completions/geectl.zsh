@@ -328,6 +328,19 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to show:_default' \
 && ret=0
 ;;
+(package-scmsync)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to show:_default' \
+&& ret=0
+;;
 (set-package-meta)
 _arguments "${_arguments_options[@]}" : \
 '(--title --description --url --scmsync --releasename --devel-project --devel-package --add-person --remove-person)--from-file=[Write the given meta file as the whole meta instead of setting fields\: the file is the typed JSON \`remote package-meta\` emits (an OBS XML \`<package>\` document stays accepted as a legacy format) whose name and project match the package. Conflicts with every field and person flag]:FROM_FILE:_files' \
@@ -1013,6 +1026,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (package-meta)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(package-scmsync)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3165,6 +3182,19 @@ _arguments "${_arguments_options[@]}" : \
 ':branch -- The branch name:_default' \
 && ret=0
 ;;
+(pool-resolve)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':package -- The package to resolve:_default' \
+':release -- The release\: a Leap release (`leap-16.0`, `leap-16.1`) or a codestream branch (`slfo-1.2`, `factory`):_default' \
+&& ret=0
+;;
 (raw-file)
 _arguments "${_arguments_options[@]}" : \
 '--ref=[The branch, tag, or commit to read from; the default branch when omitted]:GIT_REF:_default' \
@@ -3334,6 +3364,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (branch-head)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pool-resolve)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4296,6 +4330,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(package-scmsync)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (set-package-meta)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -4929,6 +4967,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (branch-head)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pool-resolve)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5881,6 +5923,7 @@ _geectl__subcmd__gitea_commands() {
 'branch-list:List the branches of a repository' \
 'branch-get:Show one branch\: name, head commit, protection' \
 'branch-head:Print the head commit SHA of a branch. Content command\: the text IS the SHA, with no header' \
+'pool-resolve:Resolve a package + a Leap release to the pool repo and branch it lives on\: the repo is always \`pool/<package>\`, and the branch is the release'\''s codestream branch (Leap 16.0 lives on \`slfo-1.2\`, Leap 16.1 on \`slfo-1.3\`), verified to exist on the pool repo. A codestream or \`factory\` name is its own branch. A release with no branch on the repo is an error naming the branches the repo does carry' \
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
@@ -5937,6 +5980,7 @@ _geectl__subcmd__gitea__subcmd__help_commands() {
 'branch-list:List the branches of a repository' \
 'branch-get:Show one branch\: name, head commit, protection' \
 'branch-head:Print the head commit SHA of a branch. Content command\: the text IS the SHA, with no header' \
+'pool-resolve:Resolve a package + a Leap release to the pool repo and branch it lives on\: the repo is always \`pool/<package>\`, and the branch is the release'\''s codestream branch (Leap 16.0 lives on \`slfo-1.2\`, Leap 16.1 on \`slfo-1.3\`), verified to exist on the pool repo. A codestream or \`factory\` name is its own branch. A release with no branch on the repo is an error naming the branches the repo does carry' \
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
@@ -5989,6 +6033,11 @@ _geectl__subcmd__gitea__subcmd__help__subcmd__help_commands() {
 _geectl__subcmd__gitea__subcmd__help__subcmd__maintainers_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea help maintainers commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__pool-resolve_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__pool-resolve_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help pool-resolve commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__raw-file_commands] )) ||
 _geectl__subcmd__gitea__subcmd__help__subcmd__raw-file_commands() {
@@ -6054,6 +6103,11 @@ _geectl__subcmd__gitea__subcmd__help__subcmd__whoami_commands() {
 _geectl__subcmd__gitea__subcmd__maintainers_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea maintainers commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__pool-resolve_commands] )) ||
+_geectl__subcmd__gitea__subcmd__pool-resolve_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea pool-resolve commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__gitea__subcmd__raw-file_commands] )) ||
 _geectl__subcmd__gitea__subcmd__raw-file_commands() {
@@ -6475,6 +6529,7 @@ _geectl__subcmd__help__subcmd__gitea_commands() {
 'branch-list:List the branches of a repository' \
 'branch-get:Show one branch\: name, head commit, protection' \
 'branch-head:Print the head commit SHA of a branch. Content command\: the text IS the SHA, with no header' \
+'pool-resolve:Resolve a package + a Leap release to the pool repo and branch it lives on\: the repo is always \`pool/<package>\`, and the branch is the release'\''s codestream branch (Leap 16.0 lives on \`slfo-1.2\`, Leap 16.1 on \`slfo-1.3\`), verified to exist on the pool repo. A codestream or \`factory\` name is its own branch. A release with no branch on the repo is an error naming the branches the repo does carry' \
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
@@ -6521,6 +6576,11 @@ _geectl__subcmd__help__subcmd__gitea__subcmd__commit-statuses_commands() {
 _geectl__subcmd__help__subcmd__gitea__subcmd__maintainers_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help gitea maintainers commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__pool-resolve_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__pool-resolve_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea pool-resolve commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__raw-file_commands] )) ||
 _geectl__subcmd__help__subcmd__gitea__subcmd__raw-file_commands() {
@@ -6846,6 +6906,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
 'set-project-meta:Set a project'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'package-meta:Show a package'\''s meta (title, description, persons, devel project). Reads the authenticated route when credentials are configured, the public route otherwise' \
+'package-scmsync:Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta'\''s \`<scmsync>\` when present, else the \`_scmsync.obsinfo\` URL — so a package whose meta carries no \`<scmsync>\` can still report as git-backed. No scmsync anywhere is \`git_backed\: false\`, not an error\: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise' \
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
@@ -7061,6 +7122,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__package-log_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__package-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote package-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__package-scmsync_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__package-scmsync_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote package-scmsync commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__project-diff_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__project-diff_commands() {
@@ -7895,6 +7961,7 @@ _geectl__subcmd__remote_commands() {
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
 'set-project-meta:Set a project'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'package-meta:Show a package'\''s meta (title, description, persons, devel project). Reads the authenticated route when credentials are configured, the public route otherwise' \
+'package-scmsync:Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta'\''s \`<scmsync>\` when present, else the \`_scmsync.obsinfo\` URL — so a package whose meta carries no \`<scmsync>\` can still report as git-backed. No scmsync anywhere is \`git_backed\: false\`, not an error\: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise' \
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
@@ -8053,6 +8120,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
 'set-project-meta:Set a project'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'package-meta:Show a package'\''s meta (title, description, persons, devel project). Reads the authenticated route when credentials are configured, the public route otherwise' \
+'package-scmsync:Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta'\''s \`<scmsync>\` when present, else the \`_scmsync.obsinfo\` URL — so a package whose meta carries no \`<scmsync>\` can still report as git-backed. No scmsync anywhere is \`git_backed\: false\`, not an error\: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise' \
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
@@ -8275,6 +8343,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__package-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help package-meta commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__package-scmsync_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__package-scmsync_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help package-scmsync commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__project-diff_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__project-diff_commands() {
     local commands; commands=()
@@ -8454,6 +8527,11 @@ _geectl__subcmd__remote__subcmd__package-log_commands() {
 _geectl__subcmd__remote__subcmd__package-meta_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote package-meta commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__package-scmsync_commands] )) ||
+_geectl__subcmd__remote__subcmd__package-scmsync_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote package-scmsync commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__project-diff_commands] )) ||
 _geectl__subcmd__remote__subcmd__project-diff_commands() {
