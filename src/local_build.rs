@@ -10354,6 +10354,47 @@ fn bind_mount_args(src: &Path, target: &Path) -> Result<Vec<String>, GeectlError
     }
 }
 
+/// Whether a failed container start died applying a cgroup limit:
+/// the runtime reports the cgroup configuration it could not
+/// apply ("setting cgroup config" — runc with an "error" prefix,
+/// crun without one), the cgroup file it could not write
+/// (`memory.max` / `memory.swap` / `pids.max` with an errno —
+/// crun reports strerror capitalised, so the match is
+/// case-insensitive), or a controller crun reports as not
+/// available ("controller `pids` is not available under ...",
+/// "the requested cgroup controller `pids` is not available").
+/// A warning that merely mentions cgroups is not a limit failure.
+fn is_cgroup_limit_failure(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("setting cgroup config")
+            || is_cgroup_file_errno(line)
+            || is_cgroup_controller_unavailable(line)
+    })
+}
+
+/// A failed write to a cgroup limit file: the line names the file
+/// and carries an errno. crun surfaces strerror, which capitalises
+/// ("No such file or directory", "Permission denied"), so the
+/// errno match is case-insensitive.
+fn is_cgroup_file_errno(line: &str) -> bool {
+    const FILES: [&str; 3] = ["memory.max", "memory.swap", "pids.max"];
+    if !FILES.iter().any(|file| line.contains(file)) {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    lower.contains("no such file or directory")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+}
+
+/// crun replaces the write error with a controller-not-available
+/// message when the controller is missing from cgroup.controllers
+/// (write_file_and_check_controllers_at).
+fn is_cgroup_controller_unavailable(line: &str) -> bool {
+    (line.contains("controller") && line.contains("is not available under"))
+        || (line.contains("cgroup controller") && line.contains("is not available"))
+}
+
 impl ServiceContainer {
     fn start(
         vertical: &LocalBuild<'_>,
@@ -10455,12 +10496,23 @@ impl ServiceContainer {
                 )
             })?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = last_lines(&stderr, 20).join("\n");
+            // A container that dies applying a cgroup limit is a
+            // host delegation problem, not an image problem: the
+            // image resolves fine, the runtime cannot set the
+            // limits. A bare "cgroup" mention is not one — a warning
+            // on an image, pull, or auth failure must stay the real
+            // error.
+            if is_cgroup_limit_failure(&tail) {
+                return Err(GeectlError::new(
+                    ErrorKind::CgroupUnavailable,
+                    format!("cannot start the service container: {tail}"),
+                ));
+            }
             return Err(GeectlError::new(
                 ErrorKind::ImageUnavailable,
-                format!(
-                    "cannot start the service container: {}",
-                    last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
-                ),
+                format!("cannot start the service container: {tail}"),
             ));
         }
         if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
@@ -23757,7 +23809,7 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   exit 0
 fi
 if [ "$1" = "pull" ]; then exit 0; fi
-if [ "$1" = "run" ]; then echo "fake-container-id"; exit 0; fi
+if [ "$1" = "run" ]; then if [ -f "{DIR}/fail-run-cgroup-warning" ]; then echo "WARN[0000] cgroup: memory controller not available in this slice, continuing without limits" >&2; echo "Error: image not known" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup" ]; then echo "Error: runc: runc create failed: unable to start container process: error during container init: error setting cgroup config for procHooks process: openat2 /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/memory.max: no such file or directory" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-pids" ]; then echo 'Error: crun: controller `pids` is not available under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/cgroup.controllers' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-controller" ]; then echo 'Error: OCI runtime error: crun: the requested cgroup controller `pids` is not available' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-open-memory" ]; then echo "Error: crun: open memory.max: No such file or directory" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-write-memory" ]; then echo "Error: crun: write memory.max: Permission denied" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-setting" ]; then echo "Error: setting cgroup config for procHooks process: failed to write 536870912 to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/memory.max: permission denied" >&2; exit 1; fi; echo "fake-container-id"; exit 0; fi
 if [ "$1" = "stop" ]; then exit 0; fi
 if [ "$1" = "exec" ]; then
   shift 1
@@ -25336,6 +25388,195 @@ exit 0
             assert!(
                 run_line.find(flag).unwrap() < image_pos,
                 "flag {flag} follows the image name: {run_line}"
+            );
+        }
+
+        #[test]
+        fn service_container_cgroup_failure_is_not_an_image_failure() {
+            // A container that dies on a cgroup write is a host
+            // delegation problem, not an image problem: the image
+            // resolves fine, the runtime cannot set the limits.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
+            assert!(
+                err.context.contains("memory.max"),
+                "context: {}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn service_container_cgroup_warning_is_not_a_cgroup_failure() {
+            // A cgroup warning on a real failure stays the real
+            // error: only a failed cgroup-limit application reads
+            // as CgroupUnavailable.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup-warning"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ImageUnavailable);
+        }
+
+        #[test]
+        fn service_container_cgroup_crun_pids_controller_unavailable() {
+            // crun reports a missing controller instead of the
+            // write error: "controller `pids` is not available
+            // under ..." is a host delegation problem, not an
+            // image problem.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup-crun-pids"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
+            assert!(err.context.contains("pids"), "context: {}", err.context);
+        }
+
+        #[test]
+        fn service_container_cgroup_crun_requested_controller_unavailable() {
+            // crun's other controller message: "the requested
+            // cgroup controller `pids` is not available" is a
+            // host delegation problem, not an image problem.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup-crun-controller"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
+            assert!(err.context.contains("pids"), "context: {}", err.context);
+        }
+
+        #[test]
+        fn service_container_cgroup_crun_open_memory_max() {
+            // crun's memory.max write goes through write_cgroup_file,
+            // whose errors are `open memory.max` / `write memory.max`
+            // plus strerror — capitalised, so the old lowercase
+            // match missed it. A failed cgroup write is a host
+            // delegation problem, not an image problem.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup-crun-open-memory"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
+            assert!(
+                err.context.contains("memory.max"),
+                "context: {}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn service_container_cgroup_crun_write_memory_max() {
+            // crun's `write memory.max: Permission denied` is the
+            // EACCES half of the capitalised-strerror shape: a
+            // failed cgroup write is a host delegation problem,
+            // not an image problem.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup-crun-write-memory"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
+            assert!(
+                err.context.contains("memory.max"),
+                "context: {}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn service_container_cgroup_crun_setting_config_without_error_prefix() {
+            // crun's bare "setting cgroup config ...: failed to
+            // write ...: permission denied" carries no "error"
+            // prefix and an EACCES, not an ENOENT — the old arms
+            // missed it. A failed cgroup write is a host
+            // delegation problem, not an image problem.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            fs::write(dir.path().join("fail-run-cgroup-crun-setting"), b"").unwrap();
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let err = vertical.service_run(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::CgroupUnavailable);
+            assert!(
+                err.context.contains("memory.max"),
+                "context: {}",
+                err.context
             );
         }
 
