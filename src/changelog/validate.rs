@@ -69,13 +69,21 @@ impl Rule {
 }
 
 /// One finding: the rule, the file, the 1-based line (0 when the
-/// finding is about the file as a whole), and the message.
+/// finding is about the file as a whole), and the message. A
+/// descending-order V5 also carries the upper entry's header line
+/// (`upper_line`); every other finding leaves it `None`, so the
+/// gate reads the attribution structurally and never parses the
+/// message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub rule: Rule,
     pub file: String,
     pub line: usize,
     pub message: String,
+    /// For a descending-order V5 finding, the header line of the
+    /// upper entry of the pair — the entry the added entry is dated
+    /// against. `None` for every other finding.
+    pub upper_line: Option<usize>,
 }
 
 /// A rule that did not run, with the reason.
@@ -373,6 +381,7 @@ pub fn validate(
                 rule: Rule::V1,
                 file: spec_name.to_string(),
                 line: 0,
+                upper_line: None,
                 message: format!("no matching {wanted} file for this spec"),
             });
         }
@@ -386,6 +395,7 @@ pub fn validate(
                 rule: Rule::V3,
                 file: spec_name.clone(),
                 line: 0,
+                upper_line: None,
                 message: "no %changelog line in this spec".to_string(),
             });
         }
@@ -394,6 +404,7 @@ pub fn validate(
                 rule: Rule::V8,
                 file: spec_name.clone(),
                 line: 0,
+                upper_line: None,
                 message: "no Version: tag at line start in this spec".to_string(),
             }),
             Some(version) if version.split_whitespace().count() != 1 => {
@@ -401,6 +412,7 @@ pub fn validate(
                     rule: Rule::V8,
                     file: spec_name.clone(),
                     line: 0,
+                    upper_line: None,
                     message: format!("Version: {version:?} is not a single token"),
                 });
             }
@@ -424,6 +436,7 @@ pub fn validate(
                 rule: Rule::V6,
                 file: changes_name.to_string(),
                 line: 0,
+                upper_line: None,
                 message: format!(
                     "{changes_name} matches no subpackage of the spec and is not a Source: in it"
                 ),
@@ -460,6 +473,7 @@ pub fn validate(
                 rule: Rule::V7,
                 file: file.clone(),
                 line: 0,
+                upper_line: None,
                 message: "file is in the package directory but referenced by no Source: or Patch: in the spec"
                     .to_string(),
             });
@@ -596,6 +610,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
                 rule: Rule::V5,
                 file: changes_name.to_string(),
                 line: entry.header_line,
+                upper_line: None,
                 message: format!(
                     "header does not parse as 'Day Mon DD HH:MM:SS UTC YYYY - Name <email>': {} — the source validator rejects an unparsable header anywhere in the file, so repair this header instead of deleting the entry",
                     entry.header_raw.trim()
@@ -608,6 +623,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
                             rule: Rule::V5,
                             file: changes_name.to_string(),
                             line: entry.header_line,
+                            upper_line: Some(prev_line),
                             message: format!(
                                 "entry headers are not strictly descending (this entry is not older than the one at line {prev_line})"
                             ),
@@ -658,6 +674,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
                         rule: Rule::V5,
                         file: changes_name.to_string(),
                         line: line_no,
+                        upper_line: None,
                         message: "short '* Day Mon DD YYYY Name' header after a full-timestamp header — the duplicated-header pair the source validator rejects as an invalid date"
                             .to_string(),
                     });
@@ -688,6 +705,7 @@ fn check_entry_format(
                 rule: Rule::V11,
                 file: changes_name.to_string(),
                 line: 0,
+                upper_line: None,
                 message: "empty .changes file — a submission carries an entry".to_string(),
             });
         } else {
@@ -695,6 +713,7 @@ fn check_entry_format(
                 rule: Rule::V11,
                 file: changes_name.to_string(),
                 line: 1,
+                upper_line: None,
                 message: "first line is not a separator".to_string(),
             });
         }
@@ -708,6 +727,7 @@ fn check_entry_format(
                 rule: Rule::V11,
                 file: changes_name.to_string(),
                 line: entry.separator_line,
+                upper_line: None,
                 message: format!(
                     "separator is {} dashes, must be exactly 67",
                     sep.trim_end().len()
@@ -720,6 +740,7 @@ fn check_entry_format(
                 rule: Rule::V11,
                 file: changes_name.to_string(),
                 line: entry.header_line,
+                upper_line: None,
                 message: "entry has no body — describe the change".to_string(),
             });
         } else if let Some((_, first)) = entry.body.first() {
@@ -728,6 +749,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: entry.header_line + 1,
+                    upper_line: None,
                     message: "missing blank line after the entry header".to_string(),
                 });
             }
@@ -741,6 +763,7 @@ fn check_entry_format(
                 rule: Rule::V11,
                 file: changes_name.to_string(),
                 line: entry.header_line,
+                upper_line: None,
                 message: format!(
                     "entry has {body_lines} non-blank body lines, over the ~20-line ceiling — summarise the changes instead of listing every item"
                 ),
@@ -758,6 +781,7 @@ fn check_entry_format(
                         rule: Rule::V11,
                         file: changes_name.to_string(),
                         line: next_sep - 1,
+                        upper_line: None,
                         message: "missing blank line before the separator".to_string(),
                     });
                 }
@@ -771,6 +795,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: entry.header_line,
+                    upper_line: None,
                     message: format!(
                         "bare email in author field — use 'Name <email>', not '{}'",
                         header.author
@@ -786,6 +811,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: entry.header_line,
+                    upper_line: None,
                     message: "header day is zero-padded — use the space-padded form ('Jul  9', not 'Jul 09') the generator writes"
                         .to_string(),
                 });
@@ -804,6 +830,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: *line_no,
+                    upper_line: None,
                     message: "trailing whitespace".to_string(),
                 });
             }
@@ -817,6 +844,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: *line_no,
+                    upper_line: None,
                     message: "third-level '+' bullet — use '-' for the first level and '*' for the second only"
                         .to_string(),
                 });
@@ -828,6 +856,7 @@ fn check_entry_format(
                         rule: Rule::V11,
                         file: changes_name.to_string(),
                         line: *line_no,
+                        upper_line: None,
                         message: format!(
                             "first-level '-' bullet is indented (indent {indent}) — top-level bullets start at column 0"
                         ),
@@ -852,6 +881,7 @@ fn check_entry_format(
                             rule: Rule::V11,
                             file: changes_name.to_string(),
                             line: *line_no,
+                            upper_line: None,
                             message,
                         });
                     }
@@ -861,6 +891,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: *line_no,
+                    upper_line: None,
                     message: format!(
                         "top-level line is neither bullet nor continuation: {:?}",
                         line.chars().take(50).collect::<String>()
@@ -888,6 +919,7 @@ fn check_entry_format(
                         rule: Rule::V11,
                         file: changes_name.to_string(),
                         line: *line_no,
+                        upper_line: None,
                         message: format!(
                             "line is {} characters: wrap it at 67, the .changes convention",
                             line.chars().count()
@@ -905,6 +937,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: line_no,
+                    upper_line: None,
                     message: "bullet names a submit request or a staging order — put it in the SR message, not in .changes"
                         .to_string(),
                 });
@@ -913,6 +946,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: line_no,
+                    upper_line: None,
                     message: "bullet reports submission or review status — that goes in the SR message, not in .changes, which ships in the RPM"
                         .to_string(),
                 });
@@ -921,6 +955,7 @@ fn check_entry_format(
                     rule: Rule::V11,
                     file: changes_name.to_string(),
                     line: line_no,
+                    upper_line: None,
                     message: format!(
                         "bullet names a branch or scratch project ({project}) — put it in the SR message, not in .changes, which ships in the RPM"
                     ),
@@ -1051,6 +1086,7 @@ fn check_target_rules(
                 })
                 .unwrap_or_default(),
             line: 0,
+            upper_line: None,
             message:
                 "no .changes file differs from the target — every submit request carries an entry"
                     .to_string(),
@@ -1167,6 +1203,7 @@ fn check_target_rules(
                             .unwrap_or("")
                             .to_string(),
                         line: 0,
+                        upper_line: None,
                         message: format!(
                             "A patch ({patch}) is being {verb} without this {noun} being mentioned in the changelog.{hint}"
                         ),
@@ -1190,6 +1227,7 @@ fn check_target_rules(
                         rule: Rule::V5,
                         file: name.clone(),
                         line: file.entries.first().map(|e| e.header_line).unwrap_or(1),
+                        upper_line: None,
                         message: "newest local entry is not newer than the target's newest entry — re-file against the current target"
                             .to_string(),
                     });
@@ -1214,6 +1252,7 @@ fn check_target_rules(
                 rule: Rule::V11,
                 file: name.clone(),
                 line: 0,
+                upper_line: None,
                 message: format!(
                     "entries removed vs the target ({local_count} local, {target_count} target) — never alter or delete a previous entry"
                 ),
@@ -1226,6 +1265,7 @@ fn check_target_rules(
                 rule: Rule::V11,
                 file: name.clone(),
                 line: 0,
+                upper_line: None,
                 message: format!(
                     "{new_entries} new entries vs the target, expected at most {entries} — fold a fix-up into the top entry (one entry per SR); pass --entries {new_entries} for deliberate per-version entries"
                 ),
@@ -1257,6 +1297,7 @@ fn check_target_rules(
                     rule: Rule::V11,
                     file: name.clone(),
                     line: old_entry.separator_line,
+                    upper_line: None,
                     message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
                         .to_string(),
                 });
@@ -1336,6 +1377,7 @@ fn check_spec_change_coverage(
                 rule: Rule::V15,
                 file: name.clone(),
                 line,
+                upper_line: None,
                 message,
             });
         };
@@ -1409,6 +1451,7 @@ fn check_spec_change_coverage(
                     rule: Rule::V15,
                     file: name,
                     line,
+                    upper_line: None,
                     message: format!(
                         "spec {verb} baselibs.conf but no new entry mentions it — a spec-only change needs entry coverage"
                     ),
@@ -1600,6 +1643,7 @@ fn check_version_claim(
                 rule: Rule::V16,
                 file: changes_name.to_string(),
                 line: entry.header_line,
+                upper_line: None,
                 message: format!(
                     "entry claims an update to {claimed} but the spec Version: is {local_version}"
                 ),
@@ -1609,6 +1653,7 @@ fn check_version_claim(
                 rule: Rule::V16,
                 file: changes_name.to_string(),
                 line: entry.header_line,
+                upper_line: None,
                 message: format!(
                     "entry claims an update to {claimed} but the spec Version: tag is unchanged vs the target ({local_version})"
                 ),
@@ -1685,6 +1730,7 @@ fn check_patch_claims(
                         rule: Rule::V16,
                         file: changes_name.to_string(),
                         line: line_no,
+                        upper_line: None,
                         message: format!(
                             "entry says patch {patch} is added but the package carries no such file"
                         ),
@@ -1695,6 +1741,7 @@ fn check_patch_claims(
                         rule: Rule::V16,
                         file: changes_name.to_string(),
                         line: line_no,
+                        upper_line: None,
                         message: format!(
                             "entry says patch {patch} is added but it is already in the target"
                         ),
@@ -1705,6 +1752,7 @@ fn check_patch_claims(
                         rule: Rule::V16,
                         file: changes_name.to_string(),
                         line: line_no,
+                        upper_line: None,
                         message: format!(
                             "entry says patch {patch} is dropped but the package still carries it"
                         ),
@@ -1715,6 +1763,7 @@ fn check_patch_claims(
                         rule: Rule::V16,
                         file: changes_name.to_string(),
                         line: line_no,
+                        upper_line: None,
                         message: format!(
                             "entry says patch {patch} is dropped but the package never carried it"
                         ),
@@ -1731,6 +1780,7 @@ fn check_patch_claims(
                             rule: Rule::V16,
                             file: changes_name.to_string(),
                             line: line_no,
+                            upper_line: None,
                             message: format!(
                                 "entry names patch {patch}, which is in neither the package directory nor the spec"
                             ),
@@ -1798,6 +1848,7 @@ fn check_file_ending(
             rule: Rule::V11,
             file: changes_name.to_string(),
             line: file.lines.len(),
+            upper_line: None,
             message: "missing newline at end of file".to_string(),
         });
     } else if text.ends_with("\n\n")
@@ -1810,6 +1861,7 @@ fn check_file_ending(
             rule: Rule::V11,
             file: changes_name.to_string(),
             line: file.lines.len(),
+            upper_line: None,
             message: "trailing blank line(s) at end of file".to_string(),
         });
     }
@@ -1842,6 +1894,7 @@ fn check_bare_update(
             rule: Rule::V9,
             file: changes_name.to_string(),
             line: entry.bullets().first().map(|(n, _, _)| *n).unwrap_or(entry.header_line),
+            upper_line: None,
             message: "entry still carries unfilled generation slots (TODO) — fill in the reasons and the upstream highlights before filing"
                 .to_string(),
         });
@@ -1917,6 +1970,7 @@ fn check_bare_update(
                 .first()
                 .map(|(n, _, _)| *n)
                 .unwrap_or(entry.header_line),
+            upper_line: None,
             message: message.to_string(),
         });
     }
@@ -2021,6 +2075,7 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
         rule: Rule::V9,
         file: changes_name.to_string(),
         line: lines.first().map(|(n, _)| *n).unwrap_or(entry.header_line),
+        upper_line: None,
         message: "entry body is only URLs — add a human-readable summary of the changes; a link is not a summary"
             .to_string(),
     });
@@ -2133,6 +2188,7 @@ fn check_license(
                     rule: Rule::V10,
                     file: changes_name.to_string(),
                     line: line_no,
+                    upper_line: None,
                     message: format!(
                         "entry names license {normalized}, which the spec License: tag ({spec_license}) does not carry — a license change in the entry needs the matching spec change"
                     ),
@@ -2165,6 +2221,7 @@ fn check_license(
                             rule: Rule::V10,
                             file: changes_name.to_string(),
                             line: line_no,
+                            upper_line: None,
                             message: "entry claims a license change but the spec License: tag is unchanged vs the target"
                                 .to_string(),
                         });
@@ -2181,6 +2238,7 @@ fn check_license(
                     rule: Rule::V10,
                     file: changes_name.to_string(),
                     line: entry.header_line,
+                    upper_line: None,
                     message: format!(
                         "spec License: tag changed vs the target ({old} -> {new}) but the entry does not mention a license change"
                     ),
@@ -2324,6 +2382,7 @@ fn check_entry_author(
         rule: Rule::V14,
         file: changes_name.to_string(),
         line: entry.header_line,
+        upper_line: None,
         message: format!(
             "entry author '{}' does not match the resolved submitter identity '{}' — file the entry under the submitter's identity",
             header.author, expected_author
@@ -2365,6 +2424,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                 rule: Rule::V12,
                 file: changes_name.to_string(),
                 line: line_no,
+                upper_line: None,
                 message: format!(
                     "bug reference {id} uses the old bnc# abbreviation — use boo# (openSUSE) or bsc# (SUSE)"
                 ),
@@ -2377,6 +2437,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                 rule: Rule::V12,
                 file: changes_name.to_string(),
                 line: line_no,
+                upper_line: None,
                 message: format!(
                     "incomplete CVE id ({partial}) — cite the full CVE-YYYY-NNNN, or leave it out"
                 ),
@@ -2435,6 +2496,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                 rule: Rule::V12,
                 file: changes_name.to_string(),
                 line: line_no,
+                upper_line: None,
                 message: "bullet says 'CVE'/'CVEs' without a full CVE id — cite each CVE-YYYY-NNNN, or describe the fix itself"
                     .to_string(),
             });
@@ -2443,6 +2505,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                 rule: Rule::V12,
                 file: changes_name.to_string(),
                 line: line_no,
+                upper_line: None,
                 message: "bullet claims security fixes without a full CVE id — cite each CVE-YYYY-NNNN (with its boo#/bsc#), or describe the fix itself without the security claim"
                     .to_string(),
             });
@@ -2492,6 +2555,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                     rule: Rule::V12,
                     file: changes_name.to_string(),
                     line: line_no,
+                    upper_line: None,
                     message: format!(
                         "bullet cites {} for an issue it says is not fixed / not affected — the trackers read any CVE/boo#/bsc#/bnc# in .changes as fixed here; put the assessment in the bug comment",
                         ids.join(", ")
@@ -2800,6 +2864,7 @@ fn check_release_range(
             rule: Rule::V13,
             file: name.to_string(),
             line: file.entries.first().map(|e| e.header_line).unwrap_or(0),
+            upper_line: None,
             message: format!(
                 "{new} here is older than {old} in the target: a downgrade, or a checkout the \
                 target has moved past"
@@ -2851,6 +2916,7 @@ fn check_release_range(
             rule: Rule::V13,
             file: name.to_string(),
             line,
+            upper_line: None,
             message: format!(
                 "{version}: the new entries describe it, and the target's {name} already does"
             ),
@@ -2920,6 +2986,7 @@ fn check_release_range(
             rule: Rule::V13,
             file: name.to_string(),
             line,
+            upper_line: None,
             message: format!(
                 "{} ({}): crossed, and the new entries never name it",
                 release.version, how
