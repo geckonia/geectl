@@ -19492,6 +19492,155 @@ exit 0
             assert!(!is_repo_metadata_failure(""));
         }
 
+        /// The transport error the container exec reports when a
+        /// command cannot run at all, for the
+        /// `install_with_repo_fallback` pins: the production shape
+        /// is `InternalError` with the `cannot run a command in
+        /// the build container` prefix.
+        fn transport_error() -> GeectlError {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                "cannot run a command in the build container: No such file or directory (os error 2)",
+            )
+        }
+
+        /// A failed install output carrying the live metadata
+        /// failure text, for the `install_with_repo_fallback`
+        /// pins.
+        fn failed_metadata_install() -> std::process::Output {
+            let status = std::process::Command::new("false")
+                .output()
+                .expect("false runs")
+                .status;
+            std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr: b"Repository 'openSUSE-Tumbleweed-Oss' is invalid.\n[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata.\nHistory:\n - File './repodata/a00e5cdb-appdata.xml.gz' not found on medium 'http://download.opensuse.org/tumbleweed/repo/oss/'"
+                    .to_vec(),
+            }
+        }
+
+        /// A successful exec output, for the
+        /// `install_with_repo_fallback` pins.
+        fn successful_exec() -> std::process::Output {
+            std::process::Command::new("true")
+                .output()
+                .expect("true runs")
+        }
+
+        #[test]
+        fn repo_fallback_propagates_a_transport_error_from_the_repo_swap() {
+            // A re-point the exec cannot run at all (a transport
+            // error) propagates instead of reporting the original
+            // install's output: swallowing it would hide the
+            // failure that actually happened behind a stale
+            // metadata error, and the second re-point command
+            // never runs.
+            let (debug, _lines) = Debug::captured(true, false);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let install_argv = vec![
+                "zypper".to_string(),
+                "install".to_string(),
+                "build".to_string(),
+            ];
+            let swap_argv = swap_repo_oss_to_fallback_argv();
+            let calls = std::cell::Cell::new(0);
+            let err = install_with_repo_fallback(
+                &|argv, _| {
+                    calls.set(calls.get() + 1);
+                    if argv.get(1).map(String::as_str) == Some("install") {
+                        Ok(failed_metadata_install())
+                    } else {
+                        Err(transport_error())
+                    }
+                },
+                &install_argv,
+                &swap_argv,
+                deadline,
+                &debug,
+            )
+            .unwrap_err();
+            assert_eq!(calls.get(), 2);
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(
+                err.to_string()
+                    .contains("cannot run a command in the build container"),
+                "error: {err}"
+            );
+        }
+
+        #[test]
+        fn repo_fallback_propagates_a_transport_error_from_the_install() {
+            // The install itself cannot run: the transport error
+            // propagates before any metadata check — there is no
+            // output to report as-is.
+            let (debug, _lines) = Debug::captured(true, false);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let install_argv = vec![
+                "zypper".to_string(),
+                "install".to_string(),
+                "build".to_string(),
+            ];
+            let swap_argv = swap_repo_oss_to_fallback_argv();
+            let err = install_with_repo_fallback(
+                &|_, _| Err(transport_error()),
+                &install_argv,
+                &swap_argv,
+                deadline,
+                &debug,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(
+                err.to_string()
+                    .contains("cannot run a command in the build container"),
+                "error: {err}"
+            );
+        }
+
+        #[test]
+        fn repo_fallback_propagates_a_transport_error_from_the_retry_install() {
+            // The install fails on metadata, the re-point
+            // succeeds, and the retry itself cannot run: the
+            // transport error propagates, not the original
+            // install's output.
+            let (debug, _lines) = Debug::captured(true, false);
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let install_argv = vec![
+                "zypper".to_string(),
+                "install".to_string(),
+                "build".to_string(),
+            ];
+            let swap_argv = swap_repo_oss_to_fallback_argv();
+            let calls = std::cell::Cell::new(0);
+            let err = install_with_repo_fallback(
+                &|argv, _| {
+                    let n = calls.get();
+                    calls.set(n + 1);
+                    if n == 3 {
+                        return Err(transport_error());
+                    }
+                    if argv.get(1).map(String::as_str) == Some("install") {
+                        Ok(failed_metadata_install())
+                    } else {
+                        Ok(successful_exec())
+                    }
+                },
+                &install_argv,
+                &swap_argv,
+                deadline,
+                &debug,
+            )
+            .unwrap_err();
+            assert_eq!(calls.get(), 4);
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(
+                err.to_string()
+                    .contains("cannot run a command in the build container"),
+                "error: {err}"
+            );
+        }
+
         #[test]
         fn repo_oss_fallback_swap_repoints_the_same_alias() {
             let argv = swap_repo_oss_to_fallback_argv();
