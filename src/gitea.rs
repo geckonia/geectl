@@ -1448,6 +1448,54 @@ impl ScmHead for GiteaClient<'_> {
     }
 }
 
+/// A resolved pool location: the pool repo and the branch a release
+/// lives on, with the branch's head commit — the routing answer
+/// for a package + a Leap release, so a caller never has to know
+/// the pool layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolResolution {
+    /// The pool org: always `pool`.
+    pub owner: String,
+    /// The pool repo: the package name.
+    pub repo: String,
+    /// The branch the release lives on.
+    pub branch: String,
+    /// The branch's head commit SHA.
+    pub head: String,
+}
+
+/// The pool branch a release lives on. Leap releases map to their
+/// SLFO codestream — Leap 16.0 is built from SLFO 1.2, Leap 16.1
+/// from SLFO 1.3 — and a codestream or `factory` name is its own
+/// branch. The products org records SLFO 1.2 as the base for Leap
+/// 16.0; SLFO 1.3 is the live current codestream, and SLFO:1.3
+/// packages track the slfo-1.3 branch, which is the evidence for
+/// the 16.1 leg. The mapping is the one part that cannot be
+/// derived from the pool org: the pool repos carry `slfo-*`
+/// branches, never `leap-16.x`, so a Leap release needs its
+/// codestream named. An unknown release is an error naming the
+/// accepted forms, not a guess: a release that does not resolve
+/// must not silently land on another codestream's branch.
+pub(crate) fn pool_branch_for_release(release: &str) -> Result<String, GeectlError> {
+    match release {
+        "leap-16.0" => Ok("slfo-1.2".to_string()),
+        "leap-16.1" => Ok("slfo-1.3".to_string()),
+        _ => {
+            validate_git_branch_name(release)?;
+            if release == "factory" || release.starts_with("slfo-") {
+                Ok(release.to_string())
+            } else {
+                Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "unknown release {release:?}: expected a Leap release (leap-16.0, leap-16.1) or a codestream branch (slfo-*, factory)"
+                    ),
+                ))
+            }
+        }
+    }
+}
+
 impl<'a> GiteaClient<'a> {
     /// Build a client for the configured Gitea instance
     /// (`DEFAULT_GITEA_URL`) with the given Bearer credentials.
@@ -2849,6 +2897,42 @@ impl<'a> GiteaClient<'a> {
             &format!("branches of {owner}/{repo}"),
             "the list is bounded at 500 entries",
         )
+    }
+
+    /// Resolve a package + a Leap release to the pool repo and
+    /// branch it lives on: the repo is always `pool/<package>`,
+    /// and the branch is the release's codestream branch,
+    /// verified to exist on the pool repo — the branch list is
+    /// the source of truth, so a release with no branch on this
+    /// repo is an error naming the branches the repo does carry,
+    /// not a silent wrong branch. A package with no pool repo at
+    /// all fails on the branch-list read, naming the repo.
+    pub fn pool_resolve(
+        &self,
+        package: &str,
+        release: &str,
+    ) -> Result<PoolResolution, GeectlError> {
+        let branch = pool_branch_for_release(release)?;
+        let branches = self.branch_list("pool", package)?;
+        match branches.iter().find(|b| b.name == branch) {
+            Some(found) => Ok(PoolResolution {
+                owner: "pool".to_string(),
+                repo: package.to_string(),
+                branch,
+                head: found.commit.id.clone(),
+            }),
+            None => Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "no branch {branch} on pool/{package} for release {release}: available branches: {}",
+                    branches
+                        .iter()
+                        .map(|b| b.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )),
+        }
     }
 
     /// Read one branch (`GET
@@ -7409,6 +7493,88 @@ mod tests {
         );
         let branches = client(&http).branch_list("pool", "systemd").unwrap();
         assert!(branches.is_empty());
+    }
+
+    #[test]
+    fn pool_branch_for_release_maps_leap_to_its_codestream() {
+        assert_eq!(pool_branch_for_release("leap-16.0").unwrap(), "slfo-1.2");
+        assert_eq!(pool_branch_for_release("leap-16.1").unwrap(), "slfo-1.3");
+        assert_eq!(pool_branch_for_release("slfo-1.2").unwrap(), "slfo-1.2");
+        assert_eq!(pool_branch_for_release("slfo-main").unwrap(), "slfo-main");
+        assert_eq!(pool_branch_for_release("factory").unwrap(), "factory");
+    }
+
+    #[test]
+    fn pool_branch_for_release_rejects_an_unknown_release() {
+        assert!(pool_branch_for_release("leap-16.2").is_err());
+        assert!(pool_branch_for_release("leap-15.6").is_err());
+        assert!(pool_branch_for_release("").is_err());
+        assert!(pool_branch_for_release("foo/bar").is_err());
+    }
+
+    #[test]
+    fn pool_resolve_returns_the_pool_repo_branch_and_head() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+            &branch_list_json(&[
+                branch_json("factory", sha, "OBS bridge sync", false),
+                branch_json("slfo-1.2", sha, "OBS bridge sync", true),
+            ]),
+        );
+        let resolved = client(&http).pool_resolve("systemd", "leap-16.0").unwrap();
+        assert_eq!(resolved.owner, "pool");
+        assert_eq!(resolved.repo, "systemd");
+        assert_eq!(resolved.branch, "slfo-1.2");
+        assert_eq!(resolved.head, sha);
+    }
+
+    #[test]
+    fn pool_resolve_names_the_available_branches_when_the_release_has_none() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+            &branch_list_json(&[branch_json("factory", sha, "OBS bridge sync", false)]),
+        );
+        let err = client(&http)
+            .pool_resolve("systemd", "leap-16.0")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("no branch slfo-1.2 on pool/systemd"),
+            "message: {message}"
+        );
+        assert!(message.contains("factory"), "message: {message}");
+    }
+
+    #[test]
+    fn pool_resolve_missing_repo_is_not_found() {
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/repos/pool/nosuchpackage/branches?page=1&limit=50",
+            ErrorKind::NotFound,
+        );
+        let err = client(&http)
+            .pool_resolve("nosuchpackage", "leap-16.0")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn pool_resolve_empty_branch_list_names_no_branches() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+            "null",
+        );
+        let err = client(&http)
+            .pool_resolve("systemd", "leap-16.0")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("no branch slfo-1.2 on pool/systemd"),
+            "message: {message}"
+        );
     }
 
     /// A git-tree JSON body, shaped like Gitea 1.24.7 answers for

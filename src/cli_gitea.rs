@@ -50,7 +50,7 @@ use crate::gitea::{
     require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
     ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
     GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership,
-    RepoCreateOptions,
+    PoolResolution, RepoCreateOptions,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
@@ -136,6 +136,21 @@ pub enum GiteaCommand {
         repo: String,
         /// The branch name.
         branch: String,
+    },
+    /// Resolve a package + a Leap release to the pool repo and
+    /// branch it lives on: the repo is always `pool/<package>`,
+    /// and the branch is the release's codestream branch
+    /// (Leap 16.0 lives on `slfo-1.2`, Leap 16.1 on `slfo-1.3`),
+    /// verified to exist on the pool repo. A codestream or
+    /// `factory` name is its own branch. A release with no
+    /// branch on the repo is an error naming the branches the
+    /// repo does carry.
+    PoolResolve {
+        /// The package to resolve.
+        package: String,
+        /// The release: a Leap release (`leap-16.0`, `leap-16.1`)
+        /// or a codestream branch (`slfo-1.2`, `factory`).
+        release: String,
     },
     /// Print one file from a repository verbatim. Content
     /// command: the text IS the file content, with no header.
@@ -251,6 +266,7 @@ impl GiteaCommand {
             | GiteaCommand::BranchList { .. }
             | GiteaCommand::BranchGet { .. }
             | GiteaCommand::BranchHead { .. }
+            | GiteaCommand::PoolResolve { .. }
             | GiteaCommand::RawFile { .. }
             | GiteaCommand::CommitStatuses { .. }
             | GiteaCommand::Maintainers { .. }
@@ -566,6 +582,17 @@ pub fn run_gitea(
             });
             // Content command: the text IS the SHA.
             Ok((payload, head))
+        }
+        GiteaCommand::PoolResolve { package, release } => {
+            let resolved = client.pool_resolve(&package, &release)?;
+            let payload = pool_resolution_json(&package, &release, &resolved);
+            Ok((
+                payload,
+                with_header(
+                    &format!("package: {package} release: {release}"),
+                    render_pool_resolution(&resolved),
+                ),
+            ))
         }
         GiteaCommand::RawFile {
             owner,
@@ -1109,6 +1136,29 @@ fn render_branch(branch: &GiteaBranch) -> String {
     lines.join("\n")
 }
 
+/// A pool resolution as JSON: the package and release asked for,
+/// and the pool repo, branch, and head commit they resolve to.
+fn pool_resolution_json(package: &str, release: &str, resolved: &PoolResolution) -> Value {
+    json!({
+        "package": package,
+        "release": release,
+        "owner": resolved.owner,
+        "repo": resolved.repo,
+        "branch": resolved.branch,
+        "head": resolved.head,
+    })
+}
+
+/// A pool resolution as `key: value` lines: the repo, branch, and
+/// head commit. The package and release are the header, so they
+/// are not repeated here.
+fn render_pool_resolution(resolved: &PoolResolution) -> String {
+    format!(
+        "repo: {}/{}\nbranch: {}\nhead: {}",
+        resolved.owner, resolved.repo, resolved.branch, resolved.head
+    )
+}
+
 /// One tree entry as JSON: the path, mode, kind, size, and SHA.
 fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
     json!({
@@ -1479,6 +1529,17 @@ mod tests {
             parse(&["geectl", "gitea", "maintainers", "pool", "systemd"]),
             GiteaCommand::Maintainers { .. }
         ));
+    }
+
+    #[test]
+    fn pool_resolve_command_parses() {
+        match parse(&["geectl", "gitea", "pool-resolve", "systemd", "leap-16.0"]) {
+            GiteaCommand::PoolResolve { package, release } => {
+                assert_eq!(package, "systemd");
+                assert_eq!(release, "leap-16.0");
+            }
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

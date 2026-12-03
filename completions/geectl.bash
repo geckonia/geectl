@@ -406,6 +406,9 @@ _geectl() {
             geectl__subcmd__gitea,maintainers)
                 cmd="geectl__subcmd__gitea__subcmd__maintainers"
                 ;;
+            geectl__subcmd__gitea,pool-resolve)
+                cmd="geectl__subcmd__gitea__subcmd__pool__subcmd__resolve"
+                ;;
             geectl__subcmd__gitea,raw-file)
                 cmd="geectl__subcmd__gitea__subcmd__raw__subcmd__file"
                 ;;
@@ -468,6 +471,9 @@ _geectl() {
                 ;;
             geectl__subcmd__gitea__subcmd__help,maintainers)
                 cmd="geectl__subcmd__gitea__subcmd__help__subcmd__maintainers"
+                ;;
+            geectl__subcmd__gitea__subcmd__help,pool-resolve)
+                cmd="geectl__subcmd__gitea__subcmd__help__subcmd__pool__subcmd__resolve"
                 ;;
             geectl__subcmd__gitea__subcmd__help,raw-file)
                 cmd="geectl__subcmd__gitea__subcmd__help__subcmd__raw__subcmd__file"
@@ -739,6 +745,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__gitea,maintainers)
                 cmd="geectl__subcmd__help__subcmd__gitea__subcmd__maintainers"
                 ;;
+            geectl__subcmd__help__subcmd__gitea,pool-resolve)
+                cmd="geectl__subcmd__help__subcmd__gitea__subcmd__pool__subcmd__resolve"
+                ;;
             geectl__subcmd__help__subcmd__gitea,raw-file)
                 cmd="geectl__subcmd__help__subcmd__gitea__subcmd__raw__subcmd__file"
                 ;;
@@ -975,6 +984,9 @@ _geectl() {
                 ;;
             geectl__subcmd__help__subcmd__remote,package-meta)
                 cmd="geectl__subcmd__help__subcmd__remote__subcmd__package__subcmd__meta"
+                ;;
+            geectl__subcmd__help__subcmd__remote,package-scmsync)
+                cmd="geectl__subcmd__help__subcmd__remote__subcmd__package__subcmd__scmsync"
                 ;;
             geectl__subcmd__help__subcmd__remote,project-diff)
                 cmd="geectl__subcmd__help__subcmd__remote__subcmd__project__subcmd__diff"
@@ -1456,6 +1468,9 @@ _geectl() {
             geectl__subcmd__remote,package-meta)
                 cmd="geectl__subcmd__remote__subcmd__package__subcmd__meta"
                 ;;
+            geectl__subcmd__remote,package-scmsync)
+                cmd="geectl__subcmd__remote__subcmd__package__subcmd__scmsync"
+                ;;
             geectl__subcmd__remote,project-diff)
                 cmd="geectl__subcmd__remote__subcmd__project__subcmd__diff"
                 ;;
@@ -1626,6 +1641,9 @@ _geectl() {
                 ;;
             geectl__subcmd__remote__subcmd__help,package-meta)
                 cmd="geectl__subcmd__remote__subcmd__help__subcmd__package__subcmd__meta"
+                ;;
+            geectl__subcmd__remote__subcmd__help,package-scmsync)
+                cmd="geectl__subcmd__remote__subcmd__help__subcmd__package__subcmd__scmsync"
                 ;;
             geectl__subcmd__remote__subcmd__help,project-diff)
                 cmd="geectl__subcmd__remote__subcmd__help__subcmd__project__subcmd__diff"
@@ -4155,7 +4173,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea)
-            opts="-h --format --debug --debug-body --live --instance --help repo-get repo-list repo-search whoami whois repo-create repo-delete repo-fork branch-list branch-get branch-head raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment help"
+            opts="-h --format --debug --debug-body --live --instance --help repo-get repo-list repo-search whoami whois repo-create repo-delete repo-fork branch-list branch-get branch-head pool-resolve raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4321,7 +4339,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__help)
-            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment help"
+            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head pool-resolve raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4433,6 +4451,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__help__subcmd__maintainers)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__help__subcmd__pool__subcmd__resolve)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -4615,6 +4647,28 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__maintainers)
+            opts="-h --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__gitea__subcmd__pool__subcmd__resolve)
             opts="-h --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5689,7 +5743,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__gitea)
-            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment"
+            opts="repo-get repo-list repo-search whoami repo-create repo-delete repo-fork branch-list branch-get branch-head pool-resolve raw-file repo-tree commit-statuses maintainers team-list team-list-members team-member-get cleanup-forks build-comment"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5787,6 +5841,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__gitea__subcmd__maintainers)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__gitea__subcmd__pool__subcmd__resolve)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -6557,7 +6625,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__remote)
-            opts="cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta set-package-meta update-package-meta-from-spec search-packages devel-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers maintainers-union whois group-members link-target expand-link project-diff diff-packages devel-project versions repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers"
+            opts="cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta package-scmsync set-package-meta update-package-meta-from-spec search-packages devel-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers maintainers-union whois group-members link-target expand-link project-diff diff-packages devel-project versions repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7033,6 +7101,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__remote__subcmd__package__subcmd__meta)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__remote__subcmd__package__subcmd__scmsync)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -9687,7 +9769,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote)
-            opts="-h --format --debug --debug-body --live --instance --help cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta set-package-meta update-package-meta-from-spec search-packages devel-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers maintainers-union whois whoami group-members link-target expand-link project-diff diff-packages devel-project versions repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers help"
+            opts="-h --format --debug --debug-body --live --instance --help cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta package-scmsync set-package-meta update-package-meta-from-spec search-packages devel-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers maintainers-union whois whoami group-members link-target expand-link project-diff diff-packages devel-project versions repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10199,7 +10281,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__help)
-            opts="cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta set-package-meta update-package-meta-from-spec search-packages devel-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers maintainers-union whois group-members link-target expand-link project-diff diff-packages devel-project versions repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers help"
+            opts="cat download list-files list-packages list-projects list-staging-projects staging-project package-log revision-patch project-meta set-project-meta package-meta package-scmsync set-package-meta update-package-meta-from-spec search-packages devel-packages search-projects search-projects-by-person search-packages-by-person count-scmsync-projects list-scmsync-projects owners owners-for-binary owners-for-package maintainers maintainers-union whois group-members link-target expand-link project-diff diff-packages devel-project versions repo-add repo-remove upload-file create-project create-package create-token list-tokens delete-token delete-package delete-link delete-file delete-project undelete-package undelete-project aggregate-package release-package release-project lock unlock add-channels add-containers help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10689,6 +10771,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__help__subcmd__package__subcmd__meta)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__remote__subcmd__help__subcmd__package__subcmd__scmsync)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -11329,6 +11425,28 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__package__subcmd__meta)
+            opts="-h --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__remote__subcmd__package__subcmd__scmsync)
             opts="-h --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

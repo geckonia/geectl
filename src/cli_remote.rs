@@ -87,9 +87,9 @@ use crate::auth::{
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::{parse_scmsync_url, GiteaClient, ScmsyncUrl};
+use crate::gitea::{looks_like_commit_sha, parse_scmsync_url, GiteaClient, ScmsyncUrl};
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::common::parse_obsinfo_project_scmsync;
+use crate::obs::common::{parse_obsinfo_project_scmsync, parse_obsinfo_tracking_branch};
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
@@ -304,6 +304,20 @@ pub enum RemoteCommand {
     /// Reads the authenticated route when credentials are configured,
     /// the public route otherwise.
     PackageMeta {
+        /// The project the package lives in.
+        project: String,
+        /// The package to show.
+        package: String,
+    },
+    /// Show whether a package is git-backed and, when it is, the
+    /// scmsync URL it syncs from with the repo and branch it
+    /// tracks. The meta's `<scmsync>` when present, else the
+    /// `_scmsync.obsinfo` URL — so a package whose meta carries
+    /// no `<scmsync>` can still report as git-backed. No scmsync
+    /// anywhere is `git_backed: false`, not an error: the caller
+    /// routes to OBS. Reads the authenticated route when
+    /// credentials are configured, the public route otherwise.
+    PackageScmsync {
         /// The project the package lives in.
         project: String,
         /// The package to show.
@@ -1273,6 +1287,28 @@ pub fn run_remote(
             let meta = package_meta_for_read(&client, &project, &package)?;
             let payload = package_meta_json(&meta);
             Ok((payload, render_package_meta(&meta)))
+        }
+        RemoteCommand::PackageScmsync { project, package } => {
+            let meta = package_meta_for_read(&client, &project, &package)?;
+            // The obsinfo body travels with the URL when the URL
+            // came from the fallback: its `trackingbranch:` line
+            // names the branch the revision pins, which the
+            // composed `{url}#{revision}` URL does not carry.
+            let (scmsync, tracking_branch) =
+                match client.package_scmsync_with_obsinfo(meta.scmsync, &project, &package)? {
+                    Some((url, body)) => (
+                        Some(url),
+                        body.as_deref().and_then(parse_obsinfo_tracking_branch),
+                    ),
+                    None => (None, None),
+                };
+            let (payload, text) = package_scmsync_payload(
+                &project,
+                &package,
+                scmsync.as_deref(),
+                tracking_branch.as_deref(),
+            )?;
+            Ok((payload, text))
         }
         RemoteCommand::SetProjectMeta {
             project,
@@ -5741,6 +5777,71 @@ fn render_package_meta(meta: &PackageMeta) -> String {
     lines.join("\n")
 }
 
+/// The `package-scmsync` answer: whether the package is
+/// git-backed, the scmsync URL when it is, and the repo and branch
+/// the URL tracks. `tracking_branch` is the obsinfo body's
+/// `trackingbranch:` line, when the URL came from the fallback:
+/// the composed `{url}#{revision}` URL never carries it, and a
+/// revision pinning a commit names no branch. A scmsync URL that
+/// does not parse is a server error — a malformed record must fail
+/// closed, never read as "not git-backed".
+fn package_scmsync_payload(
+    project: &str,
+    package: &str,
+    scmsync: Option<&str>,
+    tracking_branch: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let Some(url) = scmsync else {
+        let payload = json!({
+            "project": project,
+            "package": package,
+            "git_backed": false,
+            "scmsync_url": Value::Null,
+            "repo": Value::Null,
+            "branch": Value::Null,
+        });
+        let text = format!("project: {project} package: {package}\ngit_backed: false");
+        return Ok((payload, text));
+    };
+    let parsed = parse_scmsync_url(url).map_err(|_| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "{project}/{package} carries a scmsync URL that does not parse: {url:?}; refusing to treat it as not git-backed"
+            ),
+        )
+    })?;
+    let repo = format!("{}/{}", parsed.owner, parsed.repo);
+    // The tracked branch: the fragment when it names a branch, the
+    // tracking branch when the fragment pins a commit — the URL's
+    // own `trackingbranch` query value first, else the obsinfo
+    // body's `trackingbranch:` line, which the fallback path's
+    // composed URL never carries. With neither, the package tracks
+    // the repo's default branch, which this read does not resolve.
+    let branch = match &parsed.branch {
+        Some(fragment) if looks_like_commit_sha(fragment) => parsed
+            .tracking_branch
+            .clone()
+            .or_else(|| tracking_branch.map(str::to_string)),
+        branch => branch.clone(),
+    };
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "git_backed": true,
+        "scmsync_url": url,
+        "repo": repo,
+        "branch": branch,
+    });
+    let mut text = format!(
+        "project: {project} package: {package}\ngit_backed: true\nscmsync_url: {url}\nrepo: {repo}"
+    );
+    if let Some(branch) = &branch {
+        text.push_str(&format!("\nbranch: {branch}"));
+    }
+    Ok((payload, text))
+}
+
 fn render_package_matches(term: &str, matches: &[PackageMatch]) -> String {
     if matches.is_empty() {
         return format!("no packages matching '{term}'");
@@ -6253,6 +6354,10 @@ mod tests {
         assert!(matches!(
             parse(&["geectl", "remote", "package-meta", "P", "K"]),
             RemoteCommand::PackageMeta { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "package-scmsync", "P", "K"]),
+            RemoteCommand::PackageScmsync { .. }
         ));
         assert!(matches!(
             parse(&["geectl", "remote", "search-packages", "vim"]),
@@ -10171,6 +10276,81 @@ mod tests {
         assert!(text.contains("build: disable repository=openSUSE_Leap_15.6"));
         assert!(text.contains("build: enable repository=openSUSE_Tumbleweed arch=x86_64"));
         assert!(text.lines().any(|line| line == "build: disable"));
+    }
+
+    #[test]
+    fn package_scmsync_payload_reports_a_git_backed_package() {
+        let (payload, text) = package_scmsync_payload(
+            "openSUSE:Factory",
+            "systemd",
+            Some("https://src.opensuse.org/pool/systemd#slfo-1.2"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["git_backed"], true);
+        assert_eq!(
+            payload["scmsync_url"],
+            "https://src.opensuse.org/pool/systemd#slfo-1.2"
+        );
+        assert_eq!(payload["repo"], "pool/systemd");
+        assert_eq!(payload["branch"], "slfo-1.2");
+        assert!(text.contains("git_backed: true"));
+        assert!(text.contains("repo: pool/systemd"));
+        assert!(text.contains("branch: slfo-1.2"));
+    }
+
+    #[test]
+    fn package_scmsync_payload_reports_the_tracking_branch_when_the_fragment_pins_a_commit() {
+        let (payload, text) = package_scmsync_payload(
+            "openSUSE:Factory",
+            "systemd",
+            Some(
+                "https://src.opensuse.org/pool/systemd?trackingbranch=slfo-1.2#e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["git_backed"], true);
+        assert_eq!(payload["repo"], "pool/systemd");
+        assert_eq!(payload["branch"], "slfo-1.2");
+        assert!(text.contains("branch: slfo-1.2"));
+    }
+
+    #[test]
+    fn package_scmsync_payload_prefers_the_obsinfo_tracking_branch() {
+        // The real obsinfo shape: the composed URL carries only
+        // `{url}#{revision}`, and the revision is a commit SHA, so
+        // without the body's `trackingbranch:` line the branch
+        // would read null. Live: SUSE:SLFO:1.2/systemd's obsinfo.
+        let (payload, text) = package_scmsync_payload(
+            "SUSE:SLFO:1.2",
+            "systemd",
+            Some("https://src.opensuse.org/pool/systemd#a5cf6407a4e1ca631bbb66f0b14e63b74f925f6e30cd40996ceb16a049d93dd6"),
+            Some("slfo-1.2"),
+        )
+        .unwrap();
+        assert_eq!(payload["git_backed"], true);
+        assert_eq!(payload["repo"], "pool/systemd");
+        assert_eq!(payload["branch"], "slfo-1.2");
+        assert!(text.contains("branch: slfo-1.2"));
+    }
+
+    #[test]
+    fn package_scmsync_payload_reports_an_obs_native_package_as_not_git_backed() {
+        let (payload, text) =
+            package_scmsync_payload("openSUSE:Factory", "vim", None, None).unwrap();
+        assert_eq!(payload["git_backed"], false);
+        assert!(payload["scmsync_url"].is_null());
+        assert!(payload["repo"].is_null());
+        assert!(payload["branch"].is_null());
+        assert!(text.contains("git_backed: false"));
+    }
+
+    #[test]
+    fn package_scmsync_payload_fails_closed_on_an_unparsable_url() {
+        let err =
+            package_scmsync_payload("openSUSE:Factory", "vim", Some("::::"), None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]
