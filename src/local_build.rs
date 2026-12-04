@@ -26273,13 +26273,45 @@ exit 0
         }
 
         #[test]
+        fn service_container_workdir_falls_back_to_the_spec_stem_from_an_unsafe_package() {
+            // An unsafe OBS package name falls through to the
+            // single `.spec` file's stem, not to nothing.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            fs::write(src.join("widget.spec"), "Name: widget\n").unwrap();
+            make_working_copy(&src, "home:alice", "foo,bar", "git");
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            req.project = Some("home:alice".to_string());
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            let log = fs::read_to_string(&call_log).unwrap_or_default();
+            assert!(
+                log.lines()
+                    .any(|l| l.starts_with("exec ") && l.contains("-w /work/widget")),
+                "exec calls carry no -w /work/widget: {log}"
+            );
+            // The unsafe package was consulted, not ignored: the
+            // run carries it in the container environment.
+            assert!(
+                log.contains("-e OBS_SERVICE_PACKAGE=foo,bar"),
+                "container carries no unsafe package env: {log}"
+            );
+        }
+
+        #[test]
         fn service_container_workdir_falls_back_to_plain_work() {
-            // Every name source fails or is unsafe: the OBS
-            // package name carries a comma, two `.spec` files
-            // leave no single stem, and the source directory's
-            // own name carries a comma. The container then runs
-            // under the plain `/work`, and the mount target is
-            // `/work` exactly — not a package-named workdir.
+            // Every name source fails or is unsafe, so the
+            // container runs under the plain `/work`.
             let dir = TempDir::new();
             let src = dir.path().join("so,urce");
             fs::create_dir_all(&src).unwrap();
