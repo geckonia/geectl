@@ -8,12 +8,20 @@
 //! the source validator both pass such a package, because the defect
 //! is invisible with only one version installed.
 //!
-//! RPMs are read natively: the lead plus the signature and main
-//! headers, which carry the package name, the provides (the SONAMEs
-//! rpm recorded), and the file list with modes and link targets.
-//! The payload is never read — the audit needs header data only.
-//! No `rpm` binary is required, so the check runs on every host
-//! geectl ships on.
+//! RPMs are read with the `rpm` crate: the lead plus the signature
+//! and main headers, which carry the package name, the provides
+//! (the SONAMEs rpm recorded), and the file list with modes and
+//! link targets. The payload is never read — the audit needs
+//! header data only. No `rpm` binary is required, so the check
+//! runs on every host geectl ships on.
+//!
+//! The crate decodes the header store; geectl keeps a structural
+//! pre-pass over the lead and both header intros and the index
+//! (see `read_header_bytes`): the crate has no size caps, ignores
+//! the reserved header bytes, and indexes the store with the
+//! entry's signed offset, so the bounds, the strictness, and the
+//! duplicate-tag and provides-degradation policies stay geectl's
+//! own.
 //!
 //! The same module also carries the install-conflict join over the
 //! file lists `read_rpm` returns, following Factory installcheck
@@ -37,10 +45,11 @@
 //! are not suppressed.
 
 use crate::error::{ErrorKind, GeectlError};
+use rpm::IndexTag;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 /// The RPM lead magic.
@@ -65,15 +74,22 @@ const TAG_FILEFLAGS: u32 = 1037;
 const TAG_FILEUSERNAME: u32 = 1039;
 const TAG_FILEGROUPNAME: u32 = 1040;
 
+/// RPMTAG_ENCODING (5062): a main-header tag declaring the
+/// header's string encoding; modern rpmbuild writes "utf-8".
+const TAG_ENCODING: u32 = 5062;
+
+/// The RPM string type (6): the type `neutralise_encoding`
+/// matches on before patching the declared encoding.
+const RPM_TYPE_STRING: u32 = 6;
+
+/// The RPM string-array (8) and I18N-string (9) types: the
+/// types a string-array tag may carry, and the types the
+/// unterminated-string scan distinguishes from a plain string.
+const RPM_TYPE_STRING_ARRAY: u32 = 8;
+const RPM_TYPE_I18NSTRING: u32 = 9;
+
 /// The ghost bit of the file flags (`RPMFILE_GHOST`).
 const FLAG_GHOST: u32 = 64;
-
-/// Header value types the audit reads.
-const TYPE_INT16: u32 = 3;
-const TYPE_INT32: u32 = 4;
-const TYPE_STRING: u32 = 6;
-const TYPE_STRING_ARRAY: u32 = 8;
-const TYPE_I18NSTRING: u32 = 9;
 
 fn invalid(message: String) -> GeectlError {
     GeectlError::new(ErrorKind::InvalidInput, message)
@@ -258,131 +274,6 @@ impl SonameAudit {
     }
 }
 
-/// One header index entry: tag, type, offset into the store, count.
-#[derive(Debug, Clone, Copy)]
-struct HeaderEntry {
-    tag: u32,
-    typ: u32,
-    offset: u32,
-    count: u32,
-}
-
-/// One parsed header: its index entries and the store they point into.
-struct HeaderBlob {
-    entries: Vec<HeaderEntry>,
-    store: Vec<u8>,
-}
-
-impl HeaderBlob {
-    fn entry(&self, tag: u32) -> Option<&HeaderEntry> {
-        self.entries.iter().find(|entry| entry.tag == tag)
-    }
-
-    /// Read one NUL-terminated string at `offset` in the store.
-    fn string_at(&self, offset: usize) -> Option<String> {
-        let rest = self.store.get(offset..)?;
-        let end = rest.iter().position(|byte| *byte == 0)?;
-        String::from_utf8(rest[..end].to_vec()).ok()
-    }
-
-    /// Read a single string (STRING or I18NSTRING) tag.
-    fn string(&self, tag: u32) -> Option<String> {
-        let entry = self.entry(tag)?;
-        if entry.typ != TYPE_STRING && entry.typ != TYPE_I18NSTRING {
-            return None;
-        }
-        self.string_at(entry.offset as usize)
-    }
-
-    /// Read a string-array (STRING_ARRAY or I18NSTRING) tag.
-    fn string_array(&self, tag: u32) -> Option<Vec<String>> {
-        let entry = self.entry(tag)?;
-        if entry.typ != TYPE_STRING_ARRAY && entry.typ != TYPE_I18NSTRING {
-            return None;
-        }
-        // Each string needs at least its NUL byte, so a count
-        // larger than the store cannot be real: refuse the
-        // allocation instead of aborting on a corrupt header.
-        if entry.count as usize > self.store.len() {
-            return None;
-        }
-        let mut offset = entry.offset as usize;
-        let mut out = Vec::new();
-        for _ in 0..entry.count {
-            let value = self.string_at(offset)?;
-            offset += value.len() + 1;
-            out.push(value);
-        }
-        Some(out)
-    }
-
-    /// Read a string-array tag the way the file list does: a
-    /// string that is not UTF-8 reads lossily, so one odd filename
-    /// cannot fail the whole check. The type and count guards are
-    /// the strict ones: a wrong type or a count past the store is
-    /// still unparsable.
-    fn string_array_lossy(&self, tag: u32) -> Option<Vec<String>> {
-        let entry = self.entry(tag)?;
-        if entry.typ != TYPE_STRING_ARRAY && entry.typ != TYPE_I18NSTRING {
-            return None;
-        }
-        // Each string needs at least its NUL byte, so a count
-        // larger than the store cannot be real: refuse the
-        // allocation instead of aborting on a corrupt header.
-        if entry.count as usize > self.store.len() {
-            return None;
-        }
-        let mut offset = entry.offset as usize;
-        let mut out = Vec::new();
-        for _ in 0..entry.count {
-            let rest = self.store.get(offset..)?;
-            let end = rest.iter().position(|byte| *byte == 0)?;
-            let value = String::from_utf8_lossy(&rest[..end]).into_owned();
-            offset += end + 1;
-            out.push(value);
-        }
-        Some(out)
-    }
-
-    /// Read an INT16 array tag.
-    fn i16_array(&self, tag: u32) -> Option<Vec<i16>> {
-        let entry = self.entry(tag)?;
-        if entry.typ != TYPE_INT16 {
-            return None;
-        }
-        let start = entry.offset as usize;
-        let len = entry.count as usize * 2;
-        let bytes = self.store.get(start..start.checked_add(len)?)?;
-        Some(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| i16::from_be_bytes(*chunk))
-                .collect(),
-        )
-    }
-
-    /// Read an INT32 array tag.
-    fn i32_array(&self, tag: u32) -> Option<Vec<i32>> {
-        let entry = self.entry(tag)?;
-        if entry.typ != TYPE_INT32 {
-            return None;
-        }
-        let start = entry.offset as usize;
-        let len = entry.count as usize * 4;
-        let bytes = self.store.get(start..start.checked_add(len)?)?;
-        Some(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| i32::from_be_bytes(*chunk))
-                .collect(),
-        )
-    }
-}
-
 /// The largest lead-plus-headers the RPM reader will accept, in
 /// bytes: real RPM headers are kilobytes; a declared size past
 /// this is malformed, not a reason to allocate. The cap is total
@@ -391,20 +282,61 @@ impl HeaderBlob {
 /// let a 17-64 MiB header allocate before any check fired.
 const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read one header (its 16-byte introduction, the index, the store)
-/// from the reader, which sits at the header's start. `used` counts
-/// the bytes already read toward the total header cap (the lead,
-/// then the signature header and its padding); it advances only
-/// once this header is fully read.
-fn read_header_blob(
-    reader: &mut impl Read,
+/// No header carries more than ten thousand index entries, and no
+/// header store is larger than 64 MiB: real headers are far
+/// smaller, and the crate allocates from the declared sizes
+/// unchecked, so the pre-pass refuses an implausible size before
+/// anything is allocated for it.
+const MAX_HEADER_INDEX_ENTRIES: u32 = 10_000;
+const MAX_HEADER_STORE_BYTES: u32 = 64 * 1024 * 1024;
+
+/// Read the lead plus both headers into one buffer, enforcing the
+/// structural policy the `rpm` crate does not: the header magic
+/// (all four bytes, version included), the zero reserved bytes,
+/// the per-header size caps, the 16 MiB total cap, one million
+/// values per tag, an entry offset inside the store, and no
+/// duplicated name, provides, or file-list tag. The crate has
+/// none of these — it ignores the reserved bytes, allocates from
+/// the declared sizes unchecked, and indexes the store with the
+/// entry's signed offset, so a negative offset panics and a huge
+/// numeric count reserves gigabytes before any read fails. The
+/// checks run here, before the crate sees the bytes, so the
+/// errors are geectl's own, with the wording the suite pins.
+///
+/// The buffer holds exactly lead + signature header (+ padding)
+/// + main header, in file order; the payload is never read.
+fn read_header_bytes(file: &mut File, path: &Path) -> Result<Vec<u8>, GeectlError> {
+    let mut buf = Vec::new();
+    let mut used = 0usize;
+    let mut lead = [0u8; 96];
+    file.read_exact(&mut lead)
+        .map_err(|_| invalid(format!("{}: truncated RPM lead", path.display())))?;
+    if lead[..4] != RPM_LEAD_MAGIC {
+        return Err(invalid(format!("{}: not an RPM file", path.display())));
+    }
+    // The lead counts toward the 16 MiB total header cap, the way
+    // the old file-list reader counted it.
+    buf.extend_from_slice(&lead);
+    used += lead.len();
+    read_one_header(file, path, "signature", false, &mut buf, &mut used)?;
+    read_one_header(file, path, "main", true, &mut buf, &mut used)?;
+    Ok(buf)
+}
+
+/// Read one header — its 16-byte intro, the index, the store —
+/// into the buffer, validating the intro and the index as it goes.
+/// The signature header's padding to a multiple of 8 bytes is
+/// read too, so the buffer stays in file order for the crate.
+fn read_one_header(
+    file: &mut File,
     path: &Path,
     what: &str,
+    main: bool,
+    buf: &mut Vec<u8>,
     used: &mut usize,
-) -> Result<HeaderBlob, GeectlError> {
+) -> Result<(), GeectlError> {
     let mut intro = [0u8; 16];
-    reader
-        .read_exact(&mut intro)
+    file.read_exact(&mut intro)
         .map_err(|_| invalid(format!("{}: truncated RPM {what} header", path.display())))?;
     // The first eight bytes are the magic (whose last byte is the
     // version) plus four reserved zero bytes; rpm compares all
@@ -423,7 +355,7 @@ fn read_header_blob(
     }
     let nindex = u32::from_be_bytes(intro[8..12].try_into().unwrap());
     let hsize = u32::from_be_bytes(intro[12..16].try_into().unwrap());
-    if nindex > 10_000 || hsize > 64 * 1024 * 1024 {
+    if nindex > MAX_HEADER_INDEX_ENTRIES || hsize > MAX_HEADER_STORE_BYTES {
         return Err(invalid(format!(
             "{}: implausible RPM {what} header size",
             path.display()
@@ -439,31 +371,265 @@ fn read_header_blob(
             path.display()
         )));
     }
+    let index_start = buf.len() + 16;
+    buf.extend_from_slice(&intro);
     let mut index_bytes = vec![0u8; nindex as usize * 16];
-    reader.read_exact(&mut index_bytes).map_err(|_| {
+    file.read_exact(&mut index_bytes).map_err(|_| {
         invalid(format!(
             "{}: truncated RPM {what} header index",
             path.display()
         ))
     })?;
+    let provides = scan_index(&index_bytes, hsize, path, what, main)?;
+    buf.extend_from_slice(&index_bytes);
     let mut store = vec![0u8; hsize as usize];
-    reader.read_exact(&mut store).map_err(|_| {
+    file.read_exact(&mut store).map_err(|_| {
         invalid(format!(
             "{}: truncated RPM {what} header store",
             path.display()
         ))
     })?;
-    let mut entries = Vec::with_capacity(nindex as usize);
-    for chunk in index_bytes.as_chunks::<16>().0 {
-        entries.push(HeaderEntry {
-            tag: u32::from_be_bytes(chunk[0..4].try_into().unwrap()),
-            typ: u32::from_be_bytes(chunk[4..8].try_into().unwrap()),
-            offset: u32::from_be_bytes(chunk[8..12].try_into().unwrap()),
-            count: u32::from_be_bytes(chunk[12..16].try_into().unwrap()),
-        });
-    }
+    buf.extend_from_slice(&store);
     *used += header_len;
-    Ok(HeaderBlob { entries, store })
+    if main {
+        neutralise_encoding(buf, index_start, nindex, hsize);
+        sanitise_provides(buf, index_start, provides, hsize);
+    } else {
+        // The signature section is padded to a multiple of 8 bytes
+        // before the main header.
+        let padded = header_len.div_ceil(8) * 8;
+        if padded > header_len {
+            let mut pad = vec![0u8; padded - header_len];
+            file.read_exact(&mut pad).map_err(|_| {
+                invalid(format!(
+                    "{}: truncated RPM signature padding",
+                    path.display()
+                ))
+            })?;
+            buf.extend_from_slice(&pad);
+            // The signature padding counts toward the cap too.
+            *used += padded - header_len;
+        }
+    }
+    Ok(())
+}
+
+/// Validate one header's index entries: every count within the
+/// million-value bound, every offset inside the store, and — for
+/// the main header — no duplicated name, provides, or file-list
+/// tag, and no file-list string-array tag stored as a plain
+/// string. PROVIDENAME is excepted from that refusal: a
+/// non-array provides tag degrades to empty instead — see
+/// sanitise_provides. The count bound runs on the signature
+/// header too: the crate parses numeric entries eagerly and
+/// reserves the full count up front, so an unchecked count there
+/// would allocate before any read fails. An offset outside the
+/// store would panic the crate's store indexing, which takes the
+/// entry's signed offset as-is. A duplicated tag is malformed:
+/// the first copy would silently win, so refuse instead of
+/// guessing which one the packager meant. A string-array tag
+/// stored as a plain string is malformed too: the crate reads it
+/// leniently as a one-element array, where the old reader
+/// required the array type and errored. Returns the PROVIDENAME
+/// entry's count and the position of its count field within the
+/// index, when the header carries one.
+fn scan_index(
+    index: &[u8],
+    hsize: u32,
+    path: &Path,
+    what: &str,
+    main: bool,
+) -> Result<Option<(usize, u32)>, GeectlError> {
+    let mut provides = None;
+    let mut seen: Vec<u32> = Vec::new();
+    for (entry_index, chunk) in index.as_chunks::<16>().0.iter().enumerate() {
+        let tag = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
+        let typ = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
+        let offset = i32::from_be_bytes(chunk[8..12].try_into().unwrap());
+        let count = u32::from_be_bytes(chunk[12..16].try_into().unwrap());
+        if count > MAX_HEADER_TAG_COUNT {
+            return Err(invalid(format!(
+                "{}: RPM {what} header tag {tag} has implausible count {count}",
+                path.display()
+            )));
+        }
+        if offset < 0 || offset as usize > hsize as usize {
+            return Err(invalid(format!(
+                "{}: RPM {what} header tag {tag} has an offset outside the store",
+                path.display()
+            )));
+        }
+        // The caller only sanitises the main header's provides,
+        // so the signature header's PROVIDENAME — never present in
+        // practice — is not tracked.
+        if main && tag == TAG_PROVIDENAME {
+            provides = Some((entry_index * 16 + 12, count));
+        }
+        // A file-list string-array tag stored as a plain string
+        // reads leniently in the crate as a one-element array;
+        // the old reader required the array type, so refuse it
+        // here with the tag-read wording. Other wrong types need
+        // no pre-pass check: the crate's getters refuse them and
+        // the tag reads report them the same way. PROVIDENAME is
+        // excepted: a non-array provides tag degrades to empty
+        // instead — see sanitise_provides.
+        if main
+            && matches!(
+                tag,
+                TAG_BASENAMES
+                    | TAG_DIRNAMES
+                    | TAG_FILELINKTOS
+                    | TAG_FILEUSERNAME
+                    | TAG_FILEGROUPNAME
+            )
+            && typ == RPM_TYPE_STRING
+        {
+            return Err(invalid(format!(
+                "{}: RPM tag {} ({tag}) is present but unparsable",
+                path.display(),
+                file_list_tag_name(tag)
+            )));
+        }
+        if main
+            && [
+                TAG_NAME,
+                TAG_PROVIDENAME,
+                TAG_BASENAMES,
+                TAG_DIRNAMES,
+                TAG_DIRINDEXES,
+                TAG_FILEMODES,
+                TAG_FILEFLAGS,
+                TAG_FILELINKTOS,
+                TAG_FILEUSERNAME,
+                TAG_FILEGROUPNAME,
+            ]
+            .contains(&tag)
+        {
+            if seen.contains(&tag) {
+                return Err(invalid(format!(
+                    "{}: RPM header carries a duplicate {} tag",
+                    path.display(),
+                    file_list_tag_name(tag)
+                )));
+            }
+            seen.push(tag);
+        }
+    }
+    Ok(provides)
+}
+
+/// PROVIDENAME keeps degrading to empty: the tag is read
+/// leniently, so a corrupt provides list reads as no provides
+/// instead of failing the parse — the crate validates string
+/// arrays eagerly and would refuse the whole header on a count
+/// the store cannot satisfy, or on a provides string that is not
+/// valid UTF-8. Walk the tag's strings in the buffered store the
+/// way the old reader did, and patch the count to zero in the
+/// buffered copy (the file on disk is untouched) whenever the
+/// walk fails, so the crate parses the header and the provides
+/// read below finds an empty tag. The walk needs only
+/// termination and UTF-8, not the values: an unterminated string,
+/// or one that is not valid UTF-8, is corrupt in exactly the
+/// cases the old strict reader degraded on — a count larger than
+/// the store included, since each string needs at least its NUL
+/// byte. A provides tag that is not a string array at all
+/// degrades the same way: the old reader's string-array read
+/// accepted only STRING_ARRAY and I18NSTRING, so any other type
+/// read as no provides — and the walk cannot run on it, since
+/// its store bytes are not strings (an INT32 provides walks as
+/// strings and then fails the crate's numeric parse). Rewrite
+/// such an entry to an empty string array in the buffered copy
+/// instead.
+fn sanitise_provides(
+    buf: &mut [u8],
+    index_start: usize,
+    provides: Option<(usize, u32)>,
+    hsize: u32,
+) {
+    let Some((count_at, count)) = provides else {
+        return;
+    };
+    // The entry's type field sits eight bytes before its count
+    // field. A provides tag that is not a string array degrades
+    // to empty: rewrite it to an empty string array in the
+    // buffered copy (the file on disk is untouched) and return —
+    // the walk below only runs on array types, whose store bytes
+    // are strings at all.
+    let type_at = index_start + count_at - 8;
+    let typ = u32::from_be_bytes(buf[type_at..type_at + 4].try_into().unwrap());
+    if typ != RPM_TYPE_STRING_ARRAY && typ != RPM_TYPE_I18NSTRING {
+        buf[type_at..type_at + 4].copy_from_slice(&RPM_TYPE_STRING_ARRAY.to_be_bytes());
+        buf[index_start + count_at..index_start + count_at + 4]
+            .copy_from_slice(&0u32.to_be_bytes());
+        return;
+    }
+    // The entry's offset field sits four bytes before its count
+    // field; the pre-pass already refused a negative or
+    // out-of-store offset, so this slice is in bounds.
+    let offset = i32::from_be_bytes(
+        buf[index_start + count_at - 4..index_start + count_at]
+            .try_into()
+            .unwrap(),
+    );
+    let corrupt = {
+        let store = &buf[buf.len() - hsize as usize..];
+        let mut pos = offset as usize;
+        let mut corrupt = false;
+        for _ in 0..count {
+            let Some(nul) = store[pos..].iter().position(|byte| *byte == 0) else {
+                corrupt = true;
+                break;
+            };
+            if std::str::from_utf8(&store[pos..pos + nul]).is_err() {
+                corrupt = true;
+                break;
+            }
+            pos += nul + 1;
+        }
+        corrupt
+    };
+    if corrupt {
+        buf[index_start + count_at..index_start + count_at + 4]
+            .copy_from_slice(&0u32.to_be_bytes());
+    }
+}
+
+/// Geectl reads filenames lossily, unconditionally: a non-UTF-8
+/// basename reads with U+FFFD, never fails the package. The crate
+/// does the same only when the header does NOT declare itself
+/// utf-8 — a header carrying RPMTAG_ENCODING=utf-8 (what modern
+/// rpmbuild writes) makes its getters strict, so one bad byte in
+/// a filename would fail the whole read. Neutralise the declared
+/// encoding in the buffered copy (the file on disk is untouched)
+/// so the crate takes its lossy path, the way it does for a
+/// header with no encoding tag at all. Only the declaration is
+/// changed, from "utf-8" to "utf-9": no string is rewritten, and
+/// the tag is never read by geectl, so no output changes for a
+/// header whose strings are valid UTF-8. Every ENCODING entry is
+/// checked: the tag may be duplicated, and the crate treats the
+/// header as utf-8 when any entry declares it, so stopping at
+/// the first would leave a later declaration in force.
+fn neutralise_encoding(buf: &mut [u8], index_start: usize, nindex: u32, hsize: u32) {
+    let store_start = buf.len() - hsize as usize;
+    for entry_index in 0..nindex as usize {
+        let start = index_start + entry_index * 16;
+        let tag = u32::from_be_bytes(buf[start..start + 4].try_into().unwrap());
+        if tag != TAG_ENCODING {
+            continue;
+        }
+        let typ = u32::from_be_bytes(buf[start + 4..start + 8].try_into().unwrap());
+        if typ != RPM_TYPE_STRING {
+            continue;
+        }
+        let offset = i32::from_be_bytes(buf[start + 8..start + 12].try_into().unwrap());
+        // The pre-pass already refused a negative or out-of-store
+        // offset, so this slice is in bounds; a value shorter
+        // than "utf-8\0" simply does not match.
+        let value = &mut buf[store_start + offset as usize..];
+        if value.starts_with(b"utf-8\0") {
+            value[4] = b'9';
+        }
+    }
 }
 
 /// The SONAMEs rpm recorded, from the provides list: `lib...so...`
@@ -488,17 +654,16 @@ fn sonames_from_provides(provides: &[String]) -> Vec<String> {
 /// unparsable": a corrupt tag must error, not read as empty — an
 /// empty file list would let a corrupt RPM pass the audit with
 /// nothing to check.
-fn read_array<T>(
-    blob: &HeaderBlob,
-    tag: u32,
-    name: &str,
+fn read_tag<T>(
     path: &Path,
-    read: fn(&HeaderBlob, u32) -> Option<Vec<T>>,
+    name: &str,
+    tag: u32,
+    read: impl FnOnce() -> Result<Vec<T>, rpm::Error>,
 ) -> Result<Vec<T>, GeectlError> {
-    match read(blob, tag) {
-        Some(values) => Ok(values),
-        None if blob.entry(tag).is_none() => Ok(Vec::new()),
-        None => Err(invalid(format!(
+    match read() {
+        Ok(values) => Ok(values),
+        Err(rpm::Error::TagNotFound(_)) => Ok(Vec::new()),
+        Err(_) => Err(invalid(format!(
             "{}: RPM tag {name} ({tag}) is present but unparsable",
             path.display()
         ))),
@@ -522,6 +687,101 @@ fn file_list_tag_name(tag: u32) -> &'static str {
     }
 }
 
+/// The main header's layout within the buffered lead-plus-headers:
+/// the signature header's intro gives its size, and the section is
+/// padded to a multiple of 8 bytes before the main header. Returns
+/// the index start, the entry count, and the store start and size.
+/// The pre-pass already refused a malformed pair of headers, so
+/// this only runs on a buffer it accepted; it still returns
+/// nothing rather than panicking when the layout does not fit.
+fn main_header_layout(bytes: &[u8]) -> Option<(usize, u32, usize, u32)> {
+    let sig_nindex = u32::from_be_bytes(bytes.get(96 + 8..96 + 12)?.try_into().ok()?);
+    let sig_hsize = u32::from_be_bytes(bytes.get(96 + 12..96 + 16)?.try_into().ok()?);
+    let sig_len = 16 + sig_nindex as usize * 16 + sig_hsize as usize;
+    let main_intro = 96 + sig_len.div_ceil(8) * 8;
+    let main_nindex = u32::from_be_bytes(
+        bytes
+            .get(main_intro + 8..main_intro + 12)?
+            .try_into()
+            .ok()?,
+    );
+    let main_hsize = u32::from_be_bytes(
+        bytes
+            .get(main_intro + 12..main_intro + 16)?
+            .try_into()
+            .ok()?,
+    );
+    let index_start = main_intro + 16;
+    let store_start = index_start + main_nindex as usize * 16;
+    if store_start.checked_add(main_hsize as usize)? > bytes.len() {
+        return None;
+    }
+    Some((index_start, main_nindex, store_start, main_hsize))
+}
+
+/// One main-header index entry, by tag: its type, its offset into
+/// the store, and its count. Nothing when the tag is absent.
+fn main_header_entry(bytes: &[u8], want: u32) -> Option<(u32, i32, u32)> {
+    let (index_start, nindex, _, _) = main_header_layout(bytes)?;
+    for entry_index in 0..nindex as usize {
+        let start = index_start + entry_index * 16;
+        let tag = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap());
+        if tag != want {
+            continue;
+        }
+        let typ = u32::from_be_bytes(bytes[start + 4..start + 8].try_into().unwrap());
+        let offset = i32::from_be_bytes(bytes[start + 8..start + 12].try_into().unwrap());
+        let count = u32::from_be_bytes(bytes[start + 12..start + 16].try_into().unwrap());
+        return Some((typ, offset, count));
+    }
+    None
+}
+
+/// Whether a main-header string tag's strings all terminate
+/// inside the store, the way the crate's eager validation checks
+/// them: one string for a plain string tag, `count` strings for a
+/// string-array or I18NSTRING tag. `Some(true)` terminates,
+/// `Some(false)` does not, `None` when the tag is absent, is not
+/// a string tag, or its offset lies outside the store — the
+/// pre-pass already refused those.
+fn main_string_tag_terminates(bytes: &[u8], tag: u32) -> Option<bool> {
+    let (_, _, store_start, hsize) = main_header_layout(bytes)?;
+    let (typ, offset, count) = main_header_entry(bytes, tag)?;
+    if typ != RPM_TYPE_STRING && typ != RPM_TYPE_STRING_ARRAY && typ != RPM_TYPE_I18NSTRING {
+        return None;
+    }
+    if offset < 0 || offset as usize > hsize as usize {
+        return None;
+    }
+    let store = &bytes[store_start..store_start + hsize as usize];
+    let items = if typ == RPM_TYPE_STRING { 1 } else { count };
+    let mut pos = offset as usize;
+    for _ in 0..items {
+        match store[pos..].iter().position(|byte| *byte == 0) {
+            Some(nul) => pos += nul + 1,
+            None => return Some(false),
+        }
+    }
+    Some(true)
+}
+
+/// Whether the NAME entry's first string is valid UTF-8, read
+/// from the raw store bytes. `None` when the tag is absent or its
+/// offset lies outside the store — the name getter already
+/// reported those.
+fn main_name_is_valid_utf8(bytes: &[u8]) -> Option<bool> {
+    let (_, _, store_start, hsize) = main_header_layout(bytes)?;
+    let (_, offset, _) = main_header_entry(bytes, TAG_NAME)?;
+    if offset < 0 || offset as usize > hsize as usize {
+        return None;
+    }
+    let store = &bytes[store_start..store_start + hsize as usize];
+    let nul = store[offset as usize..]
+        .iter()
+        .position(|byte| *byte == 0)?;
+    Some(std::str::from_utf8(&store[offset as usize..offset as usize + nul]).is_ok())
+}
+
 /// Read one RPM file: the lead plus the signature and main headers.
 /// The payload is never read.
 pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
@@ -540,135 +800,119 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     // instead of reporting a local failure as "retry later".
     let mut file =
         File::open(path).map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
-    let mut lead = [0u8; 96];
-    file.read_exact(&mut lead)
-        .map_err(|_| invalid(format!("{}: truncated RPM lead", path.display())))?;
-    if lead[..4] != RPM_LEAD_MAGIC {
-        return Err(invalid(format!("{}: not an RPM file", path.display())));
-    }
-    // The lead counts toward the 16 MiB total header cap, the way
-    // the old file-list reader counted it.
-    let mut used = lead.len();
-    let signature = read_header_blob(&mut file, path, "signature", &mut used)?;
-    // The signature section is padded to a multiple of 8 bytes
-    // before the main header.
-    let signature_len = 16 + signature.entries.len() * 16 + signature.store.len();
-    let padded = signature_len.div_ceil(8) * 8;
-    if padded > signature_len {
-        let mut pad = vec![0u8; padded - signature_len];
-        file.read_exact(&mut pad).map_err(|_| {
+    let bytes = read_header_bytes(&mut file, path)?;
+    let mut cursor = Cursor::new(bytes.as_slice());
+    let meta = rpm::PackageMetadata::parse(&mut cursor).map_err(|err| {
+        // The pre-pass already refused every structural defect it
+        // can name; what is left is a store the crate cannot
+        // decode. An unterminated string is a present tag that
+        // cannot be read, in the tag-read taxonomy below.
+        match err {
+            rpm::Error::UnterminatedHeaderString => {
+                // Name the tag when the old reader would have
+                // named it: the first read string tag, in read
+                // order, whose strings do not terminate. An
+                // unread tag, or a signature-header string, has
+                // no old message to restore, so it keeps the
+                // generic one.
+                let tag = [
+                    TAG_NAME,
+                    TAG_PROVIDENAME,
+                    TAG_BASENAMES,
+                    TAG_DIRNAMES,
+                    TAG_FILELINKTOS,
+                    TAG_FILEUSERNAME,
+                    TAG_FILEGROUPNAME,
+                ]
+                .into_iter()
+                .find(|tag| main_string_tag_terminates(&bytes, *tag) == Some(false));
+                match tag {
+                    Some(tag) => invalid(format!(
+                        "{}: RPM tag {} ({tag}) is present but unparsable",
+                        path.display(),
+                        file_list_tag_name(tag)
+                    )),
+                    None => invalid(format!(
+                        "{}: RPM header string is present but unparsable",
+                        path.display()
+                    )),
+                }
+            }
+            err => invalid(format!(
+                "{}: RPM header is unparsable: {err}",
+                path.display()
+            )),
+        }
+    })?;
+    // The name reads as an I18N string, the way the old reader
+    // read it: a NAME stored as an I18NSTRING table reads, and a
+    // NAME stored as a plain string reads; anything else is no
+    // name at all.
+    let name = meta
+        .header
+        .get_entry_data_as_i18n_string(IndexTag::RPMTAG_NAME)
+        .map_err(|_| {
             invalid(format!(
-                "{}: truncated RPM signature padding",
+                "{}: RPM header has no package name",
                 path.display()
             ))
         })?;
-    }
-    // The signature padding counts toward the cap too.
-    used += padded - signature_len;
-    let main = read_header_blob(&mut file, path, "main", &mut used)?;
-    for entry in &main.entries {
-        if entry.count > MAX_HEADER_TAG_COUNT {
-            return Err(invalid(format!(
-                "{}: RPM main header tag {} has implausible count {}",
-                path.display(),
-                entry.tag,
-                entry.count
-            )));
-        }
-    }
-    // A duplicated file-list tag is malformed: the first copy
-    // would silently win, so refuse instead of guessing which
-    // one the packager meant. The same holds for the name and
-    // provides tags, whose first-copy reads below would otherwise
-    // silently take the first of a duplicated pair.
-    for tag in [
-        TAG_NAME,
-        TAG_PROVIDENAME,
-        TAG_BASENAMES,
-        TAG_DIRNAMES,
-        TAG_DIRINDEXES,
-        TAG_FILEMODES,
-        TAG_FILEFLAGS,
-        TAG_FILELINKTOS,
-        TAG_FILEUSERNAME,
-        TAG_FILEGROUPNAME,
-    ] {
-        if main.entries.iter().filter(|entry| entry.tag == tag).count() > 1 {
-            return Err(invalid(format!(
-                "{}: RPM header carries a duplicate {} tag",
-                path.display(),
-                file_list_tag_name(tag)
-            )));
-        }
-    }
-    let name = main.string(TAG_NAME).ok_or_else(|| {
-        invalid(format!(
+    // A non-UTF-8 name is no name: the old reader errored, and
+    // the crate's lossy fallback would otherwise read it with
+    // U+FFFD.
+    if main_name_is_valid_utf8(&bytes) == Some(false) {
+        return Err(invalid(format!(
             "{}: RPM header has no package name",
             path.display()
-        ))
-    })?;
+        )));
+    }
     // PROVIDENAME keeps degrading to empty: losing the SONAMEs can
     // only add findings, never hide them — the name advisory is the
     // one output lost when the SONAMEs are lost — so a corrupt
     // provides tag does not fail the audit open (see
     // read_rpm_survives_a_provides_count_larger_than_the_store).
-    let provides = main.string_array(TAG_PROVIDENAME).unwrap_or_default();
-    let basenames = read_array(
-        &main,
-        TAG_BASENAMES,
-        "BASENAMES",
-        path,
-        HeaderBlob::string_array_lossy,
-    )?;
-    let dirnames = read_array(
-        &main,
-        TAG_DIRNAMES,
-        "DIRNAMES",
-        path,
-        HeaderBlob::string_array_lossy,
-    )?;
-    let dirindexes = read_array(
-        &main,
-        TAG_DIRINDEXES,
-        "DIRINDEXES",
-        path,
-        HeaderBlob::i32_array,
-    )?;
-    let modes = read_array(
-        &main,
-        TAG_FILEMODES,
-        "FILEMODES",
-        path,
-        HeaderBlob::i16_array,
-    )?;
-    let flags = read_array(
-        &main,
-        TAG_FILEFLAGS,
-        "FILEFLAGS",
-        path,
-        HeaderBlob::i32_array,
-    )?;
-    let linktos = read_array(
-        &main,
-        TAG_FILELINKTOS,
-        "FILELINKTOS",
-        path,
-        HeaderBlob::string_array_lossy,
-    )?;
-    let usernames = read_array(
-        &main,
-        TAG_FILEUSERNAME,
-        "FILEUSERNAME",
-        path,
-        HeaderBlob::string_array_lossy,
-    )?;
-    let groupnames = read_array(
-        &main,
-        TAG_FILEGROUPNAME,
-        "FILEGROUPNAME",
-        path,
-        HeaderBlob::string_array_lossy,
-    )?;
+    let provides: Vec<String> = meta
+        .header
+        .get_entry_data_as_string_array(IndexTag::RPMTAG_PROVIDENAME)
+        .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+        .unwrap_or_default();
+    let basenames: Vec<String> = read_tag(path, "BASENAMES", TAG_BASENAMES, || {
+        meta.header
+            .get_entry_data_as_string_array(IndexTag::RPMTAG_BASENAMES)
+            .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+    })?;
+    let dirnames: Vec<String> = read_tag(path, "DIRNAMES", TAG_DIRNAMES, || {
+        meta.header
+            .get_entry_data_as_string_array(IndexTag::RPMTAG_DIRNAMES)
+            .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+    })?;
+    let dirindexes = read_tag(path, "DIRINDEXES", TAG_DIRINDEXES, || {
+        meta.header
+            .get_entry_data_as_u32_array(IndexTag::RPMTAG_DIRINDEXES)
+    })?;
+    let modes = read_tag(path, "FILEMODES", TAG_FILEMODES, || {
+        meta.header
+            .get_entry_data_as_u16_array(IndexTag::RPMTAG_FILEMODES)
+    })?;
+    let flags = read_tag(path, "FILEFLAGS", TAG_FILEFLAGS, || {
+        meta.header
+            .get_entry_data_as_u32_array(IndexTag::RPMTAG_FILEFLAGS)
+    })?;
+    let linktos: Vec<String> = read_tag(path, "FILELINKTOS", TAG_FILELINKTOS, || {
+        meta.header
+            .get_entry_data_as_string_array(IndexTag::RPMTAG_FILELINKTOS)
+            .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+    })?;
+    let usernames: Vec<String> = read_tag(path, "FILEUSERNAME", TAG_FILEUSERNAME, || {
+        meta.header
+            .get_entry_data_as_string_array(IndexTag::RPMTAG_FILEUSERNAME)
+            .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+    })?;
+    let groupnames: Vec<String> = read_tag(path, "FILEGROUPNAME", TAG_FILEGROUPNAME, || {
+        meta.header
+            .get_entry_data_as_string_array(IndexTag::RPMTAG_FILEGROUPNAME)
+            .map(|values| values.into_iter().map(|value| value.to_owned()).collect())
+    })?;
     // Any file-list tag without basenames is a partial tag set,
     // not a package with no files: DIRNAMES is never compared to
     // anything else, so a lone DIRNAMES would otherwise read as
@@ -701,13 +945,17 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
     // The owner and group tags are optional: absent reads as empty
     // owners, but a present tag must agree on length with the file
     // list, the way the other tags must.
-    if main.entry(TAG_FILEUSERNAME).is_some() && usernames.len() != basenames.len() {
+    if meta.header.entry_is_present(IndexTag::RPMTAG_FILEUSERNAME)
+        && usernames.len() != basenames.len()
+    {
         return Err(invalid(format!(
             "{}: RPM file list tags disagree on length",
             path.display()
         )));
     }
-    if main.entry(TAG_FILEGROUPNAME).is_some() && groupnames.len() != basenames.len() {
+    if meta.header.entry_is_present(IndexTag::RPMTAG_FILEGROUPNAME)
+        && groupnames.len() != basenames.len()
+    {
         return Err(invalid(format!(
             "{}: RPM file list tags disagree on length",
             path.display()
@@ -731,8 +979,8 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
         })?;
         let mut file = RpmFile {
             path: format!("{dirname}{base}"),
-            mode: modes[index] as u16,
-            flags: flags[index] as u32,
+            mode: modes[index],
+            flags: flags[index],
             owner: usernames.get(index).cloned().unwrap_or_default(),
             group: groupnames.get(index).cloned().unwrap_or_default(),
             is_dir: false,
@@ -745,7 +993,7 @@ pub fn read_rpm(path: &Path) -> Result<RpmPackage, GeectlError> {
         files.push(file);
     }
     Ok(RpmPackage {
-        name,
+        name: name.to_owned(),
         path: path.to_path_buf(),
         sonames: sonames_from_provides(&provides),
         files,
@@ -1399,6 +1647,29 @@ pub fn newest_build_root(cache_dir: &Path) -> Option<PathBuf> {
     resolved.into_iter().next().map(|(dir, _)| dir)
 }
 
+/// Header value types the test builders write.
+#[cfg(test)]
+const TYPE_INT16: u32 = 3;
+#[cfg(test)]
+const TYPE_INT32: u32 = 4;
+#[cfg(test)]
+const TYPE_STRING: u32 = 6;
+#[cfg(test)]
+const TYPE_STRING_ARRAY: u32 = 8;
+#[cfg(test)]
+const TYPE_I18NSTRING: u32 = 9;
+
+/// One header index entry: tag, type, offset into the store, count.
+///
+/// Test-only: the builders below assemble headers by hand.
+#[cfg(test)]
+struct HeaderEntry {
+    tag: u32,
+    typ: u32,
+    offset: u32,
+    count: u32,
+}
+
 /// Build a minimal RPM file in memory: a lead, an empty
 /// signature header, and a main header carrying the tags the
 /// audit reads. The payload is a few zero bytes; the parser
@@ -1674,6 +1945,20 @@ mod tests {
         panic!("tag {tag} not in the fixture header");
     }
 
+    /// Patch one main-header index entry's count, finding the entry
+    /// by tag instead of assuming the builder's entry order.
+    fn patch_entry_count(bytes: &mut [u8], tag: u32, new_count: u32) {
+        let nindex = read_u32(bytes, MAIN_INTRO + 8) as usize;
+        for index in 0..nindex {
+            let start = MAIN_INDEX + index * 16;
+            if read_u32(bytes, start) == tag {
+                patch_u32(bytes, start + 12, new_count);
+                return;
+            }
+        }
+        panic!("tag {tag} not in the fixture header");
+    }
+
     const SYMLINK: u16 = 0o120777;
     const REGULAR: u16 = 0o100755;
     const DIRECTORY: u16 = 0o040755;
@@ -1878,6 +2163,19 @@ mod tests {
     }
 
     #[test]
+    fn read_rpm_survives_a_provides_count_the_store_cannot_satisfy() {
+        // A PROVIDENAME count the store cannot satisfy — fewer
+        // NUL-terminated strings than the count claims — degrades
+        // to no provides too, not just a count larger than the
+        // store: the crate validates string arrays eagerly and
+        // would refuse the whole header on it.
+        let mut bytes = build_rpm("libfoo1", &["libfoo.so.1"], &[]);
+        patch_u32(&mut bytes, MAIN_INDEX + 16 + 12, 3);
+        let package = read_bytes(&bytes).unwrap();
+        assert!(package.sonames.is_empty());
+    }
+
+    #[test]
     fn read_rpm_refuses_a_present_but_unparsable_file_list_tag() {
         let mut bytes = build_rpm(
             "libfoo1",
@@ -2011,6 +2309,40 @@ mod tests {
         let error = read_bytes(&bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(error.to_string().contains("implausible count"));
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_main_header_entry_with_a_negative_offset() {
+        // A negative offset would panic the crate's store indexing,
+        // which takes the entry's signed offset as-is: the pre-pass
+        // refuses it first.
+        let mut bytes = build_rpm("libfoo1", &["libfoo.so.1"], &[]);
+        // BASENAMES is entry 2; its store offset is the third word.
+        patch_u32(&mut bytes, MAIN_INDEX + 2 * 16 + 8, 0xffff_ffff);
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("offset outside the store"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_signature_entry_with_an_implausible_count() {
+        // The crate parses numeric entries eagerly and reserves the
+        // full count up front, so an unchecked count in the signature
+        // header would allocate before any read fails — the bound
+        // runs there too.
+        let mut bytes = build_rpm_signed("libfoo1", &["libfoo.so.1"], &[]);
+        // The signature header carries one entry (SIGTAG_SIZE); its
+        // count field is the last word of the entry at offset 96 + 16.
+        patch_u32(&mut bytes, 96 + 16 + 12, 1_000_001);
+        let error = read_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("implausible count"),
+            "got: {error}"
+        );
     }
 
     #[test]
@@ -2557,6 +2889,197 @@ mod tests {
     fn read_rpm_reads_non_utf8_file_names_lossily() {
         let main = build_header(&[
             name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"\xff\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
+        assert_eq!(
+            package.files,
+            vec![entry_full("/usr/bin/\u{fffd}", 0o100644, 0, "", "", "")]
+        );
+    }
+
+    #[test]
+    fn read_rpm_reads_non_utf8_file_names_lossily_with_an_encoding_tag() {
+        // A header declaring RPMTAG_ENCODING=utf-8 — what modern
+        // rpmbuild writes — must still read a non-UTF-8 filename
+        // lossily: geectl reads filenames lossily unconditionally,
+        // and the crate's getters go strict on a utf-8-declared
+        // header.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_ENCODING, TYPE_STRING, b"utf-8\0".to_vec()),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"\xff\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
+        assert_eq!(
+            package.files,
+            vec![entry_full("/usr/bin/\u{fffd}", 0o100644, 0, "", "", "")]
+        );
+    }
+
+    #[test]
+    fn read_rpm_reads_a_name_stored_as_i18n_string() {
+        // The old reader accepted a NAME stored as an I18NSTRING
+        // table; the crate's plain string getter does not, so the
+        // name reads through the I18N-string getter.
+        let main = build_header(&[
+            (TAG_NAME, TYPE_I18NSTRING, b"test\0".to_vec()),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"x\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
+        assert_eq!(package.name, "test");
+        assert_eq!(
+            package.files,
+            vec![entry_full("/usr/bin/x", 0o100644, 0, "", "", "")]
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_file_list_tag_stored_as_a_plain_string() {
+        // A string-array tag stored as a plain string is
+        // malformed: the crate reads it leniently as a
+        // one-element array, where the old reader required the
+        // array type and errored.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING, b"x\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+        ]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("RPM tag basenames (1117) is present but unparsable"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_names_the_tag_with_an_unterminated_string() {
+        // An unterminated string in a tag geectl reads fails the
+        // crate's eager parse without naming the tag; the error
+        // names it the way the old per-tag reader did. BASENAMES
+        // is the last entry so no later NUL byte can terminate
+        // it by accident.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
+            (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (
+                TAG_FILEMODES,
+                TYPE_INT16,
+                0o100644u16.to_be_bytes().to_vec(),
+            ),
+            (TAG_FILEFLAGS, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
+            (TAG_FILELINKTOS, TYPE_STRING_ARRAY, b"\0".to_vec()),
+            (TAG_BASENAMES, TYPE_STRING_ARRAY, b"xyz".to_vec()),
+        ]);
+        let mut rpm = build_rpm_with_main(&main);
+        patch_entry_count(&mut rpm, TAG_BASENAMES, 1);
+        let error = read_bytes(&rpm).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("RPM tag basenames (1117) is present but unparsable"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_refuses_a_non_utf8_package_name() {
+        // A package name that is not valid UTF-8 is no name: the
+        // old reader errored, and the crate's lossy fallback
+        // would otherwise read it with U+FFFD.
+        let main = build_header(&[(TAG_NAME, TYPE_STRING, b"\xff\0".to_vec())]);
+        let error = read_bytes(&build_rpm_with_main(&main)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("has no package name"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn read_rpm_survives_a_provides_tag_stored_as_a_plain_string() {
+        // A PROVIDENAME stored as a plain string degrades to no
+        // provides, the way the old reader degraded it: its
+        // string-array read accepted only STRING_ARRAY and
+        // I18NSTRING. The type refusal for file-list tags does
+        // not apply to provides.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_PROVIDENAME, TYPE_STRING, b"libfoo.so.1\0".to_vec()),
+        ]);
+        let package = read_bytes(&build_rpm_with_main(&main)).unwrap();
+        assert_eq!(package.name, "test");
+        assert!(package.sonames.is_empty());
+    }
+
+    #[test]
+    fn read_rpm_survives_a_provides_tag_stored_as_int32() {
+        // A PROVIDENAME stored as INT32 degrades to no provides
+        // too: the walk cannot run on it, since its store bytes
+        // are not strings — an INT32 count the store cannot
+        // satisfy as numbers would fail the crate's numeric
+        // parse outright.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_PROVIDENAME, TYPE_INT32, b"a\0b\0c\0d\0".to_vec()),
+        ]);
+        let mut rpm = build_rpm_with_main(&main);
+        patch_entry_count(&mut rpm, TAG_PROVIDENAME, 4);
+        let package = read_bytes(&rpm).unwrap();
+        assert!(package.sonames.is_empty());
+    }
+
+    #[test]
+    fn read_rpm_reads_non_utf8_file_names_lossily_with_a_duplicated_encoding_tag() {
+        // A duplicated RPMTAG_ENCODING — a non-utf-8 declaration
+        // first, a utf-8 declaration second — must still read a
+        // non-UTF-8 filename lossily: the crate treats the header
+        // as utf-8 when any entry declares it, so every entry is
+        // neutralised, not just the first.
+        let main = build_header(&[
+            name_tag(),
+            (TAG_ENCODING, TYPE_STRING, b"latin-1\0".to_vec()),
+            (TAG_ENCODING, TYPE_STRING, b"utf-8\0".to_vec()),
             (TAG_DIRNAMES, TYPE_STRING_ARRAY, b"/usr/bin/\0".to_vec()),
             (TAG_BASENAMES, TYPE_STRING_ARRAY, b"\xff\0".to_vec()),
             (TAG_DIRINDEXES, TYPE_INT32, 0u32.to_be_bytes().to_vec()),
