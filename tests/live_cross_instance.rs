@@ -8,8 +8,8 @@
 //! meta — which is what catches drift as the server changes
 //! underneath us.
 //!
-//! These tests are NOT part of the per-PR gate. They run only in
-//! the scheduled `live` CI job, against the two instances the
+//! These tests run in the `live` CI job, which gates PRs: it is a
+//! required status check. They run against the two instances the
 //! provisioning in `tests/live/` spins up (the second stack on port
 //! 3001 — see `tests/live/README.md`). They are skipped unless BOTH
 //! `GEECTL_LIVE_URL` and `GEECTL_LIVE_URL_2` are set, so `cargo
