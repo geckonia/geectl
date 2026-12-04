@@ -15,6 +15,9 @@ backend choice.
 See [docs/cli.md](docs/cli.md) for the command reference with real
 `--help` output.
 
+See [docs/git-flow.md](docs/git-flow.md) for the flow diagrams and
+command sequences.
+
 [![test](https://github.com/scarabeusiv/geectl/actions/workflows/test.yml/badge.svg)](https://github.com/scarabeusiv/geectl/actions/workflows/test.yml)
 [![freshness](https://github.com/scarabeusiv/geectl/actions/workflows/freshness.yml/badge.svg)](https://github.com/scarabeusiv/geectl/actions/workflows/freshness.yml)
 [![CodeQL](https://github.com/scarabeusiv/geectl/actions/workflows/codeql.yml/badge.svg)](https://github.com/scarabeusiv/geectl/actions/workflows/codeql.yml)
