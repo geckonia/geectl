@@ -742,6 +742,7 @@ fn create_repo_typed(
                 private: false,
                 description: None,
                 default_branch: Some(default_branch.to_string()),
+                org: None,
             },
             &DryRun::new(false),
         )
@@ -1020,6 +1021,51 @@ fn gitea_repo_create_round_trip_and_collision() {
     );
     // Clean up: the created repo is removed again — through
     // the guard, so a failure above still deletes it.
+    let deleted = repo_guard.delete();
+    assert_eq!(deleted, repo);
+}
+
+#[test]
+fn gitea_repo_create_in_org_round_trip() {
+    // The org form of the create: the repo lands under the org,
+    // not under the token owner, and reads back there. The org
+    // is the valid home for shared devel git source — a repo
+    // under one account has a single owner who can unblock it.
+    let Some(base) = gitea_url() else {
+        eprintln!("skipping Gitea live test: GEECTL_GITEA_URL is not set");
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let org = create_org_raw(&http, &base);
+    let repo = unique_repo_name();
+    let repo_guard = LiveRepo::new(&client, &org, &repo);
+    let created = client
+        .repo_create(
+            &repo,
+            &RepoCreateOptions {
+                org: Some(org.clone()),
+                ..Default::default()
+            },
+            &DryRun::new(false),
+        )
+        .expect("typed repo_create with an org creates the repository")
+        .expect("a non-dry-run create returns the repo");
+    assert_eq!(created.full_name, format!("{org}/{repo}"));
+    assert_eq!(created.owner.login, org);
+    assert_eq!(created.name, repo);
+    // The creation shows up on the server under the org.
+    let read = client
+        .repo_get(&org, &repo)
+        .expect("typed repo_get reads the created repository");
+    assert_eq!(read.full_name, created.full_name);
+    let org_repos = client
+        .repo_list(None, Some(&org))
+        .expect("typed repo_list lists the organization's repos");
+    assert!(
+        org_repos.iter().any(|r| r.full_name == created.full_name),
+        "the organization's repository list must contain the created repo"
+    );
     let deleted = repo_guard.delete();
     assert_eq!(deleted, repo);
 }
@@ -2979,7 +3025,8 @@ fn create_org_raw(http: &UreqClient, base: &str) -> String {
 }
 
 /// Create a repository in an organization through the raw API.
-/// The typed create has no org target, so the setup stays raw.
+/// The setup stays raw: these tests need the repo to exist
+/// before the typed operation under test runs.
 fn create_org_repo_raw(http: &UreqClient, base: &str, org: &str, name: &str) {
     let body = serde_json::json!({
         "name": name,
