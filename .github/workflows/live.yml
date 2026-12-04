@@ -5,7 +5,9 @@
 # development containers, runs the live tests in `tests/live.rs`,
 # `tests/live_obs.rs`, `tests/live_cross_instance.rs`, and
 # `tests/e2e_flow.rs` against it (plus a disposable Gitea instance
-# for the e2e-flow Gitea legs), and tears them down. The assertions are on server state —
+# for the e2e-flow Gitea legs), and the live-gated lib tests in
+# `src/cli_gitea.rs` (the lib step below — `cargo test` alone never
+# runs them live, it skips without the URL), and tears them down. The assertions are on server state —
 # what geectl reads must reflect what the server actually holds — which
 # is what catches drift as OBS changes underneath us. Fixtures alone
 # cannot do that.
@@ -160,6 +162,13 @@ jobs:
           # so a silent skip would hide drift.
           GEECTL_LIVE_REQUIRED: "true"
         run: cargo test --locked --test live_obs
+      - name: Run live-gated lib tests against the live instance
+        env:
+          GEECTL_LIVE_URL: http://127.0.0.1:3000
+          # Same marker as above: in this job the URL must be wired,
+          # so a silent skip would hide drift.
+          GEECTL_LIVE_REQUIRED: "true"
+        run: cargo test --locked --lib cli_gitea
       - name: Run cross-instance live test against both instances
         env:
           GEECTL_LIVE_URL: http://127.0.0.1:3000

@@ -133,6 +133,7 @@ pub(crate) struct FakeHttp {
     posts: Mutex<HashMap<String, String>>,
     post_sequences: Mutex<HashMap<String, VecDeque<String>>>,
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
     patches: Mutex<HashMap<String, String>>,
     patch_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     deletes: Mutex<HashMap<String, String>>,
@@ -189,6 +190,7 @@ impl FakeHttp {
             posts: Mutex::new(HashMap::new()),
             post_sequences: Mutex::new(HashMap::new()),
             post_errors: Mutex::new(HashMap::new()),
+            post_error_texts: Mutex::new(HashMap::new()),
             patches: Mutex::new(HashMap::new()),
             patch_errors: Mutex::new(HashMap::new()),
             deletes: Mutex::new(HashMap::new()),
@@ -473,6 +475,18 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), VecDeque::from([kind]));
+        self
+    }
+
+    /// Answer POSTs of `url` with this error and message: lets a
+    /// test model an error the verdict reads by substring (a 404
+    /// carrying the server's diagnosis). The POST twin of
+    /// `with_get_error_text`.
+    pub(crate) fn with_post_error_text(self, url: &str, kind: ErrorKind, message: &str) -> Self {
+        self.post_error_texts
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (kind, message.to_string()));
         self
     }
 
@@ -1113,6 +1127,9 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push(("POST".to_string(), url.to_string()));
+        if let Some((kind, message)) = self.post_error_texts.lock().unwrap().get(url).cloned() {
+            return Err(GeectlError::new(kind, message));
+        }
         if let Some(kind) = self
             .post_errors
             .lock()
