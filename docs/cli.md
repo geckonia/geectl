@@ -356,7 +356,7 @@ without evaluating trust.
 - `geectl gitea repo-search <QUERY>` — Search repositories across the instance by keyword: the keyword matches the name and the description. The Gitea counterpart of `remote search-packages` / `remote search-projects`.
 - `geectl gitea whoami` — Show the token owner: the login, full name, and email the configured Gitea token belongs to (also available as `gitea whois`): token-owner-only — no login is accepted, the token decides.
 - `geectl gitea repo-create <NAME>` — Create a repository under the token owner's account, or in an organization with --org <ORG>; key flags: --private, --description <DESCRIPTION>, --default-branch <DEFAULT_BRANCH>, --org <ORG>. Prefer --org for shared devel git source: an org repo has more than one owner who can unblock it, while a repo under one account has a single owner.
-- `geectl gitea repo-delete <OWNER> <REPO>` — Delete a repository; key flags: --force
+- `geectl gitea repo-delete <OWNER> <REPO>` — Delete a repository; key flags: --force, --i-know-this-destroys-shipped-history; a pool repo is refused while its package is shipped on any product outside Factory or in any branch, with or without --force
 - `geectl gitea repo-fork <OWNER> <REPO>` — Fork a repository into the token owner's account (or an organization with `--organization`); key flags: --new-name <NEW_NAME>, --organization <ORGANIZATION>
 - `geectl gitea branch-list <OWNER> <REPO>` — List the branches of a repository.
 - `geectl gitea branch-get <OWNER> <REPO> <BRANCH>` — Show one branch: name, head commit, protection.

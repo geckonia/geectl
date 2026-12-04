@@ -41,7 +41,7 @@ use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::gitea::{
     ForkRepoOptions, GiteaAccess, GiteaAccessMode, GiteaClient, GiteaPullRequestState,
-    PrCreateOptions, RepoCreateOptions, TeamCreateOptions,
+    PrCreateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, TeamCreateOptions,
 };
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::DryRun;
@@ -645,7 +645,13 @@ fn fork_live(
 /// confirms it.
 fn delete_live(client: &GiteaClient, owner: &str, repo: &str) -> String {
     client
-        .repo_delete(owner, repo, true, &DryRun::new(false))
+        .repo_delete(
+            owner,
+            repo,
+            true,
+            ShippedHistoryGuardBypass::Enforce,
+            &DryRun::new(false),
+        )
         .expect("typed repo_delete deletes the repository")
         .expect("a non-dry-run delete returns the name")
 }
@@ -698,9 +704,13 @@ impl Drop for LiveRepo<'_> {
             // Best effort: the test already failed if this runs
             // during unwinding, and a delete failure must not
             // panic out of a destructor.
-            let _ = self
-                .client
-                .repo_delete(&self.owner, &self.repo, true, &DryRun::new(false));
+            let _ = self.client.repo_delete(
+                &self.owner,
+                &self.repo,
+                true,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            );
         }
     }
 }
@@ -868,7 +878,13 @@ fn gitea_repo_delete_removes_the_repo() {
     // Without force the delete is refused client-side, before any
     // server read — and the repository survives the refusal.
     let err = client
-        .repo_delete(&gitea_user(), &repo, false, &DryRun::new(false))
+        .repo_delete(
+            &gitea_user(),
+            &repo,
+            false,
+            ShippedHistoryGuardBypass::Enforce,
+            &DryRun::new(false),
+        )
         .expect_err("deleting without force must fail");
     assert_eq!(
         err.kind(),
@@ -895,6 +911,7 @@ fn gitea_repo_delete_removes_the_repo() {
             &gitea_user(),
             "geectl-live-no-such-repo",
             true,
+            ShippedHistoryGuardBypass::Enforce,
             &DryRun::new(false),
         )
         .expect_err("deleting a missing repository must fail");
