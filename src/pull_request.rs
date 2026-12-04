@@ -7957,6 +7957,13 @@ please fix this</comment></comments>"#,
         .expect("fixture scmsync parses");
         assert!(scmsync_branch_matches(&pinned_bare, "main", "main"));
         assert!(!scmsync_branch_matches(&pinned_bare, "factory", "main"));
+        // An abbreviated pin tracks the branch the same way: the
+        // fragment is a commit, not a branch name.
+        let abbreviated =
+            parse_scmsync_url("http://127.0.0.1:9/pool/systemd?trackingbranch=factory#e490820")
+                .expect("fixture scmsync parses");
+        assert!(scmsync_branch_matches(&abbreviated, "factory", "factory"));
+        assert!(!scmsync_branch_matches(&abbreviated, "main", "factory"));
         let fragment_names_a_branch =
             parse_scmsync_url("http://127.0.0.1:9/pool/systemd?trackingbranch=factory#main")
                 .expect("fixture scmsync parses");

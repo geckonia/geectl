@@ -41,7 +41,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::classify_git_failure;
 use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
 use crate::gitea::{
-    looks_like_commit_sha, percent_decode, scmsync_tracking_branch,
+    looks_like_commit_sha, looks_like_full_commit_sha, percent_decode, scmsync_tracking_branch,
     validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient,
 };
 use crate::local_build::LocalBuild;
@@ -2935,12 +2935,23 @@ fn checkout_git(
     // and later refuse_pinned diagnostics would name the stale
     // SHA. Refuse a differing pin up front; a matching one is
     // the same checkout.
+    // A `--rev` naming the commit the URL's pin abbreviates is
+    // the same checkout: the pin matches when the full `--rev`
+    // SHA starts with the URL's fragment.
     if let (Some(pin), Some(url_sha)) = (pin, pinned_sha) {
-        if pin != url_sha {
+        if !pin.starts_with(url_sha) {
+            // A `--rev` naming the URL's pin must parse: an
+            // abbreviated pin cannot be passed back as `--rev`,
+            // so the remedy is to drop `--rev` instead.
+            let remedy = if looks_like_full_commit_sha(url_sha) {
+                format!("pass --rev {url_sha} or no --rev")
+            } else {
+                "pass no --rev to take the URL's pin".to_string()
+            };
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; pass --rev {url_sha} or no --rev"
+                    "checkout --rev {pin} disagrees with the scmsync URL's pinned commit {url_sha}: the URL already pins a commit; {remedy}"
                 ),
             ));
         }
@@ -9375,14 +9386,15 @@ fn resolve_git_update_target(
         let gitea = GiteaClient::with_base(client.http, auth.url, Credentials::Bearer { token })?;
         let pr = PullRequestClient::new(None, Some(&gitea)).show(&reference)?;
         if pr.status == PullRequestStatus::Open {
-            // The base commit is a SHA, never a ref: a server
-            // answering with a branch name would pass the
-            // presence check (`main^{commit}` resolves) and be
-            // rebased onto and recorded as the base — pairing
-            // the git backend with a moving ref. The 40/64-hex
-            // gate is the same one the tree and pin reads use.
+            // The base commit is a full SHA, never a ref and never
+            // an abbreviation: a server answering with a branch
+            // name would pass the presence check (`main^{commit}`
+            // resolves) and be rebased onto and recorded as the
+            // base — pairing the git backend with a moving ref.
+            // The 40/64-hex gate is the full-SHA gate the tree
+            // read uses.
             let sha = match pr.target.commit {
-                Some(sha) if looks_like_commit_sha(&sha) => sha,
+                Some(sha) if looks_like_full_commit_sha(&sha) => sha,
                 other => {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
@@ -17834,6 +17846,68 @@ mod tests {
     }
 
     #[test]
+    fn checkout_git_refuses_a_rev_that_disagrees_with_the_urls_abbreviated_pin() {
+        // The meta scmsync URL pins a commit by abbreviation and
+        // the obsinfo agrees with it — but `--rev` names a
+        // different commit: the checkout refuses, like with a
+        // full pin.
+        let dir = TempDirGuard::new("git-checkout-pin-rev-abbrev-mismatch");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let abbrev = main_head[..7].to_string();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{abbrev}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let pin = RevisionSpec::Sha(new_head.clone());
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&pin),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("disagrees with the scmsync URL's pinned commit"),
+            "refusal names the disagreement: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
     fn checkout_git_accepts_a_rev_matching_the_urls_pin() {
         // A `--rev` naming the same commit the URL pins is the
         // same checkout: the refusal only fires on a differing
@@ -17877,6 +17951,91 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_accepts_a_rev_matching_the_urls_abbreviated_pin() {
+        // A `--rev` naming the commit the URL's abbreviated pin
+        // stands for is the same checkout: the pin matches when
+        // the full `--rev` SHA starts with the fragment.
+        let dir = TempDirGuard::new("git-checkout-pin-rev-abbrev-match");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let abbrev = main_head[..7].to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{abbrev}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let pin = RevisionSpec::Sha(main_head.clone());
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&pin),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_checks_out_the_urls_abbreviated_pin() {
+        // A scmsync URL pinning a commit by abbreviation checks
+        // out that commit on a detached HEAD and records the
+        // tracking branch, not the fragment: no `--rev` needed.
+        let dir = TempDirGuard::new("git-checkout-abbrev-pin");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let abbrev = main_head[..7].to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{abbrev}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let wc = do_git_checkout(&http, &dir);
+        assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
+        assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
         let _ = origin;
     }
 
