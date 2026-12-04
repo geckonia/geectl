@@ -15,10 +15,12 @@
 //! environment variable is set, so `cargo test` stays green without
 //! an instance. Each test skips independently on its arm's missing
 //! variable: OBS legs skip without `GEECTL_LIVE_URL`, Gitea legs
-//! skip without `GEECTL_GITEA_URL`. When `GEECTL_LIVE_REQUIRED` /
-//! `GEECTL_GITEA_EXPECTED` is set, a missing URL panics instead
-//! (the `live` workflow sets both markers and wires both URLs, so
-//! an absence there means the wiring broke).
+//! skip without `GEECTL_GITEA_URL`, bridge tests skip without
+//! `SCMSYNC_GITEA_URL`. When `GEECTL_LIVE_REQUIRED` /
+//! `GEECTL_GITEA_EXPECTED` / `GEECTL_SCMSYNC_EXPECTED` is set, a
+//! missing URL panics instead (the `live` workflow sets all three
+//! markers and wires all three URLs, so an absence there means the
+//! wiring broke).
 //!
 //! The OBS instance is plain HTTP on localhost; the Gitea instance
 //! likewise. That is the single sanctioned exception to geectl's
@@ -49,6 +51,18 @@
 //! branch adding a new file; the maintained-branch test carries
 //! that shape rather than adding a second test.
 //!
+//! Bridge (both flows): each Gitea merge leg has a bridge companion
+//! that wires the same repo as the scmsync source of an OBS package
+//! tracking the merged branch, and asserts the package's
+//! `_scmsync.obsinfo` shows the merged HEAD after the merge. The
+//! OBS backend fetches the repo over the shared compose network, so
+//! the bridge URL names the Gitea container
+//! (`SCMSYNC_GITEA_URL`), never the loopback URL the host uses.
+//! That is the end-to-end proof across both forges: a Gitea merge
+//! lands on the OBS side. The bridge is provisioned by the `live`
+//! job (Gitea joins the OBS stack's network); without it the
+//! bridge tests skip, and the Gitea legs still run on their own.
+//!
 //! The Factory legs need a project literally named
 //! `openSUSE:Factory` on the dev instance, which no live test has
 //! ever created: `ensure_factory_project` probes that first. If the
@@ -62,22 +76,23 @@
 //! sharing: the two live files already duplicate the whole
 //! URL-validation harness.
 
-use geectl::config::Config;
-use geectl::working_copy;
-use geectl::working_copy::ServiceSkips;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth};
+use geectl::config::Config;
 use geectl::error::ErrorKind;
 use geectl::gitea::{GiteaClient, PrCreateOptions, RepoCreateOptions};
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
-    BranchOptions, ChangeDevelPayload, DevelGuardBypass, DryRun, MaintenanceBranchOptions,
-    ObsClient, Request, RequestAction, RequestState, SourceUpdate, SrFiling, SrPayload,
+    BranchOptions, ChangeDevelPayload, CreatePackageOptions, DevelGuardBypass, DryRun,
+    MaintenanceBranchOptions, ObsClient, Request, RequestAction, RequestState, SourceUpdate,
+    SrFiling, SrPayload,
 };
 use geectl::pull_request::{PullRequestClient, PullRequestRef, SubmitTarget};
 use geectl::url::sanitize_url_for_error;
+use geectl::working_copy;
+use geectl::working_copy::ServiceSkips;
 
 /// The literal Factory project name. The Factory legs file against
 /// a project with exactly this name, so `check_target`'s
@@ -88,20 +103,20 @@ const FACTORY_PROJECT: &str = "openSUSE:Factory";
 /// cannot host a literal `openSUSE:Factory` project.
 const FACTORY_SKIP_REASON: &str = "the live instance cannot host a literal openSUSE:Factory project, so `check_target`'s Factory exact-match rule and `check_new_factory_dependencies` are not exercised";
 
-/// Whether `url` points at a loopback host.
-///
-/// The host is extracted exactly: the authority after `http://` up to
-/// the next `/`, `?`, or `#`, minus any userinfo (the text before the
-/// LAST `@` — a password may itself contain `@`), minus any `:port`,
-/// minus IPv6 brackets. A prefix check would also accept
-/// `http://127.0.0.1.evil.com`, which is not loopback, and without the
-/// userinfo strip `http://127.0.0.1:80@evil.com` would be classified
-/// loopback while ureq resolves the real host to evil.com. A bracketed
-/// host counts only when the closing bracket is followed by the end of
-/// the authority or a `:port`, so `http://[::1]evil.com` is not
-/// loopback. The hostname comparison is case-insensitive (DNS), so
-/// `LOCALHOST` is loopback.
-fn is_loopback_url(url: &str) -> bool {
+/// The host part of an `http://` URL's authority: the text after
+/// `http://` up to the next `/`, `?`, or `#`, minus any userinfo
+/// (the text before the LAST `@` — a password may itself contain
+/// `@`) and any `:port`, with IPv6 brackets stripped when the
+/// closing bracket is followed by the end of the authority or a
+/// `:port`. A prefix check would also accept
+/// `http://127.0.0.1.evil.com`, which is not loopback, and without
+/// the userinfo strip `http://127.0.0.1:80@evil.com` would be
+/// classified loopback while ureq resolves the real host to
+/// evil.com. A bracketed host counts only when the closing bracket
+/// is followed by the end of the authority or a `:port`, so
+/// `http://[::1]evil.com` is not loopback. An unterminated bracket
+/// is not a host at all.
+fn url_host(url: &str) -> &str {
     let after_scheme = url.strip_prefix("http://").unwrap_or("");
     let authority_end = after_scheme
         .find(['/', '?', '#'])
@@ -111,23 +126,23 @@ fn is_loopback_url(url: &str) -> bool {
         Some(at) => &authority[at + 1..],
         None => authority,
     };
-    // A bracketed host is only a bracketed host if the closing bracket
-    // is followed by the end of the authority or a `:port`: without
-    // that, `http://[::1]evil.com` would read as `::1` and be classified
-    // loopback while the real host is `[::1]evil.com`. An unterminated
-    // bracket is not a host at all.
-    let host = if let Some(bracketed) = hostport.strip_prefix('[') {
+    if let Some(bracketed) = hostport.strip_prefix('[') {
         match bracketed.split_once(']') {
             Some((inside, rest)) if rest.is_empty() || rest.starts_with(':') => inside,
             _ => "",
         }
     } else {
         hostport.split(':').next().unwrap_or("")
-    };
-    // DNS is case-insensitive: `LOCALHOST` is loopback too. The
-    // 127.0.0.0/8 range is loopback, not just 127.0.0.1 — the same
-    // check `http.rs` uses (`IpAddr::is_loopback`), so the harness
-    // and the transport agree on what loopback means.
+    }
+}
+
+/// Whether `url` points at a loopback host. The hostname comparison
+/// is case-insensitive (DNS), so `LOCALHOST` is loopback. The
+/// 127.0.0.0/8 range is loopback, not just 127.0.0.1 — the same
+/// check `http.rs` uses (`IpAddr::is_loopback`), so the harness
+/// and the transport agree on what loopback means.
+fn is_loopback_url(url: &str) -> bool {
+    let host = url_host(url);
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
@@ -250,6 +265,81 @@ fn gitea_url() -> Option<String> {
         sanitize_url_for_error(&url)
     );
     Some(url)
+}
+
+/// The Gitea container name on the shared compose network: the
+/// only non-loopback host the bridge URL may name.
+const SCMSYNC_CONTAINER_NAME: &str = "geectl-gitea-live";
+
+/// Validate a bridge base URL: trim whitespace, strip trailing
+/// slashes, require a bare base (no path, query, or fragment), and
+/// require exactly the Gitea container name. The OBS backend fetches
+/// the repo over the shared compose network, so the bridge URL names
+/// the container; a loopback URL would point at the backend's own
+/// loopback from inside its container, never at Gitea, and any other
+/// host would be an unrelated machine, which this suite never
+/// targets. Pure, so it is unit-testable; `scmsync_gitea_url` turns
+/// the error into a panic at the boundary.
+fn validate_scmsync_base(raw: &str) -> Result<String, String> {
+    let url = raw.trim().trim_end_matches('/').trim().to_string();
+    if !url.starts_with("http://") {
+        return Err(format!(
+            "must be an http:// URL (the bridge is plain HTTP on the shared compose network); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    let after_scheme = url.strip_prefix("http://").unwrap_or(&url);
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return Err(format!(
+            "must not contain userinfo (credentials go through the auth provider, not the URL); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    if after_scheme.contains(['/', '?', '#']) {
+        return Err(format!(
+            "must be a bare base URL (http://geectl-gitea-live:3000), with no path, query, or fragment; got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    let host = url_host(&url);
+    if !host.eq_ignore_ascii_case(SCMSYNC_CONTAINER_NAME) {
+        return Err(format!(
+            "must be the Gitea container (http://{SCMSYNC_CONTAINER_NAME}:3000); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    Ok(url)
+}
+
+/// The Gitea base URL the OBS backend uses to fetch a repo over the
+/// shared compose network: the Gitea container's name on that
+/// network (`http://geectl-gitea-live:3000`), never the loopback URL
+/// the host uses. Set by the `live` job (see
+/// `.github/workflows/live.yml`); unset on a local run without the
+/// bridge provisioned.
+///
+/// Returns `None` (skip the bridge test) when `SCMSYNC_GITEA_URL`
+/// is unset or empty — unless `GEECTL_SCMSYNC_EXPECTED` is set, in
+/// which case a missing URL panics (the `live` job provisions the
+/// bridge, so an absence there means the wiring broke).
+fn scmsync_gitea_url() -> Option<String> {
+    let raw = match std::env::var("SCMSYNC_GITEA_URL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            if std::env::var_os("GEECTL_SCMSYNC_EXPECTED").is_some_and(|v| !v.is_empty()) {
+                panic!("SCMSYNC_GITEA_URL is not set: the bridge provisioning must export it");
+            }
+            eprintln!("skipping bridge test: SCMSYNC_GITEA_URL is not set");
+            return None;
+        }
+    };
+    match validate_scmsync_base(&raw) {
+        Ok(url) => Some(url),
+        Err(reason) => panic!("SCMSYNC_GITEA_URL {reason}"),
+    }
 }
 
 /// The live instance's bootstrap admin credentials (the OBS
@@ -624,6 +714,86 @@ fn wait_until_present(base: &str, path: &str) {
     );
 }
 
+/// The commit OBS last synced for a scmsync package, or `None`
+/// when the first sync has not landed: reads `_scmsync.obsinfo`
+/// and returns its `commit:` line. The file does not exist until
+/// the first sync, so a missing file means "not synced yet", not an
+/// error. The same primitive `working_copy::commit` polls.
+fn obs_sync_commit(base: &str, project: &str, package: &str) -> Option<String> {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let body = http
+        .get_with(
+            &format!("{base}/source/{project}/{package}/_scmsync.obsinfo"),
+            &live_credentials(),
+        )
+        .ok()?;
+    body.lines()
+        .find_map(|line| {
+            line.strip_prefix("commit:")
+                .map(|value| value.trim().to_string())
+        })
+        .filter(|value| !value.is_empty())
+}
+
+/// Force a scmsync re-sync for `project`/`package` with `service
+/// trigger`, which the backend routes to the re-sync for a
+/// git-backed package: native scmsync never re-syncs on its own
+/// (no polling, webhook-driven only), and the bridge tests set up
+/// no webhook. Panics when the trigger is refused — a refused
+/// trigger would make the wait that follows pointless.
+fn trigger_scmsync_sync(base: &str, project: &str, package: &str) {
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(base), None)
+        .args(["--live", "service", "trigger", project, package])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "service trigger");
+    assert_eq!(
+        value["triggered"],
+        serde_json::json!(true),
+        "the trigger must queue the re-sync; output: {value}"
+    );
+}
+
+/// Poll until OBS shows `head` as the synced commit for the scmsync
+/// package, for up to five minutes: the bridge normally syncs in
+/// seconds to ~2 minutes. Panics naming the last-seen commit when
+/// the deadline passes.
+fn wait_for_scmsync_commit(base: &str, project: &str, package: &str, head: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut last_seen: Option<String> = None;
+    while std::time::Instant::now() < deadline {
+        let seen = obs_sync_commit(base, project, package);
+        if seen.as_deref() == Some(head) {
+            return;
+        }
+        last_seen = seen;
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+    panic!(
+        "OBS did not sync {project}/{package} to {head} within 300s; last synced commit: {}",
+        last_seen.as_deref().unwrap_or("<none>")
+    );
+}
+
+/// The `_meta` document of a package, read back from the server. The
+/// library has no read-a-package-meta operation, so the harness
+/// reads it through geectl's own HTTP client with the admin
+/// credentials.
+fn package_meta(base: &str, project: &str, package: &str) -> String {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    http.get_with(
+        &format!("{base}/source/{project}/{package}/_meta"),
+        &live_credentials(),
+    )
+    .map_err(|err| redact_live_username(&format!("{err}")))
+    .expect("GET package _meta from the live instance")
+}
+
 /// The content of a file in a package, read back from the server.
 /// The library has no read-a-file operation (an agent uploads
 /// files; reading one back is test verification), so the harness
@@ -642,22 +812,6 @@ fn file_content(base: &str, project: &str, package: &str, filename: &str) -> Str
     )
     .map_err(|err| redact_live_username(&format!("{err}")))
     .expect("GET the uploaded file back from the server")
-}
-
-/// The `_meta` document of a package, read back from the server. The
-/// library has no read-a-package-meta operation, so the harness
-/// reads it through geectl's own HTTP client with the admin
-/// credentials.
-fn package_meta(base: &str, project: &str, package: &str) -> String {
-    let http = Box::leak(Box::new(
-        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
-    ));
-    http.get_with(
-        &format!("{base}/source/{project}/{package}/_meta"),
-        &live_credentials(),
-    )
-    .map_err(|err| redact_live_username(&format!("{err}")))
-    .expect("GET package _meta from the live instance")
 }
 
 /// Set attribute `namespace:name` on a project: POST the
@@ -739,6 +893,61 @@ fn create_kind_project_colon(client: &ObsClient<'_>, base: &str, kind: &str) -> 
         .expect("create project on the live instance");
     set_project_kind(base, &project, kind);
     project
+}
+
+/// Create a package in `project` that syncs its sources from
+/// `branch` of `repo` on the Gitea instance the OBS backend
+/// reaches at `scmsync_base`. Returns the package name. The
+/// instance is destroyed after the run, so the leftover project
+/// never piles up.
+fn create_scmsync_package_in(
+    client: &ObsClient<'_>,
+    project: &str,
+    scmsync_base: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> String {
+    let package = live_package();
+    client
+        .create_package_with_options(
+            project,
+            &package,
+            "geectl e2e-flow test",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &CreatePackageOptions {
+                scmsync: Some(format!("{scmsync_base}/{owner}/{repo}.git#{branch}")),
+                force: false,
+            },
+            &DryRun::new(false),
+        )
+        .expect("create scmsync package on the live instance");
+    package
+}
+
+/// Create a uniquely-named scratch project plus a package in it
+/// that syncs its sources from `branch` of `repo` on the Gitea
+/// instance the OBS backend reaches at `scmsync_base`. Returns
+/// `(project, package)`. The instance is destroyed after the run,
+/// so the leftover project never piles up.
+fn create_scmsync_package(
+    client: &ObsClient<'_>,
+    scmsync_base: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> (String, String) {
+    let project = format!("geectl-tmp-scmsync-{}", unique_suffix());
+    client
+        .create_project(
+            &project,
+            "geectl e2e-flow test",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create project on the live instance");
+    let package = create_scmsync_package_in(client, &project, scmsync_base, owner, repo, branch);
+    (project, package)
 }
 
 /// A temp dir under the system temp dir, removed on drop: the
@@ -2146,6 +2355,121 @@ fn e2e_flow_gitea_pr_targets_devel_branch_and_merges() {
     assert!(merged.merged, "the pull request must read back merged");
 }
 
+/// Flow 1, Gitea→OBS bridge: a merge on Gitea lands on the OBS
+/// side. The repo is the scmsync source of an OBS package tracking
+/// the `devel` branch: after the feature PR merges into `devel`,
+/// the package's `_scmsync.obsinfo` must show the merged HEAD.
+/// Skips when the bridge is not provisioned (`SCMSYNC_GITEA_URL`
+/// unset): the OBS backend fetches the repo over the shared compose
+/// network, so the bridge needs the Gitea container on that network.
+#[test]
+fn e2e_flow_gitea_pr_merge_syncs_to_obs() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let obs_client = live_client_authed(&obs_base);
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &gitea_base);
+    let addr = RepoAddr {
+        base: &gitea_base,
+        owner: &owner,
+        repo: &repo,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "devel.txt",
+        "devel branch\n",
+        "main",
+        Some("devel"),
+    );
+    let devel_head = client
+        .branch_head(&owner, &repo, "devel")
+        .expect("read the devel branch head");
+    let (project, package) =
+        create_scmsync_package(&obs_client, &scmsync_base, &owner, &repo, "devel");
+    wait_for_scmsync_commit(&obs_base, &project, &package, &devel_head);
+    create_commit_raw(
+        &http,
+        &addr,
+        "feature.txt",
+        "feature change\n",
+        "devel",
+        Some("feature"),
+    );
+    let pr_client = PullRequestClient::new(None, Some(&client));
+    let dry = DryRun::new(false);
+    let submitted = pr_client
+        .submit(
+            &SubmitTarget::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                options: PrCreateOptions::new(
+                    "feature",
+                    "devel",
+                    "Target the devel branch: e2e-flow test",
+                )
+                .expect("e2e-flow PR options"),
+            },
+            &[],
+            &dry,
+        )
+        .expect("open the pull request on the Gitea instance")
+        .expect("live submit returns a handle");
+    let PullRequestRef::Gitea { number, .. } = submitted.reference else {
+        panic!("a Gitea submit must return a gitea: handle");
+    };
+    let created = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the created pull request back");
+    assert_eq!(
+        created.base.branch, "devel",
+        "the pull request must target the devel branch"
+    );
+    assert_eq!(
+        created.head.branch, "feature",
+        "the pull request must come from the feature branch"
+    );
+    assert_eq!(created.state, "open", "the pull request must be open");
+    pr_client
+        .merge(
+            &PullRequestRef::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                number,
+            },
+            None,
+            None,
+            false,
+            &dry,
+        )
+        .expect("merge the pull request on the Gitea instance");
+    let merged = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the merged pull request back");
+    assert_eq!(merged.state, "closed", "the pull request must be closed");
+    assert!(merged.merged, "the pull request must read back merged");
+    let merged_head = client
+        .branch_head(&owner, &repo, "devel")
+        .expect("read the merged devel head");
+    assert_ne!(
+        merged_head, devel_head,
+        "the merge must advance the devel branch"
+    );
+    trigger_scmsync_sync(&obs_base, &project, &package);
+    wait_for_scmsync_commit(&obs_base, &project, &package, &merged_head);
+}
+
 /// Flow 1, Gitea arm, negative companion: `--base factory` is
 /// refused — the `factory` branch never takes pull requests. The
 /// refusal names the devel branch and the OBS submit route. The
@@ -2807,6 +3131,262 @@ fn e2e_flow_maintenance_submit_gitea_pr_targets_maintained_branch_and_merges() {
     assert!(merged.merged, "the pull request must read back merged");
 }
 
+/// Flow 2, Gitea→OBS bridge: a maintenance merge on Gitea lands
+/// on the OBS side. Same shape as the Flow 1 bridge, tracking the
+/// `maintenance` branch: after the fix PR merges, the scmsync
+/// package's `_scmsync.obsinfo` must show the merged HEAD. Skips
+/// when the bridge is not provisioned (`SCMSYNC_GITEA_URL` unset).
+#[test]
+fn e2e_flow_maintenance_gitea_pr_merge_syncs_to_obs() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let obs_client = live_client_authed(&obs_base);
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &gitea_base);
+    let addr = RepoAddr {
+        base: &gitea_base,
+        owner: &owner,
+        repo: &repo,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "maintenance.txt",
+        "maintained branch\n",
+        "main",
+        Some("maintenance"),
+    );
+    let maintenance_head = client
+        .branch_head(&owner, &repo, "maintenance")
+        .expect("read the maintained branch head");
+    let (project, package) =
+        create_scmsync_package(&obs_client, &scmsync_base, &owner, &repo, "maintenance");
+    wait_for_scmsync_commit(&obs_base, &project, &package, &maintenance_head);
+    create_commit_raw(
+        &http,
+        &addr,
+        "new-package.txt",
+        "new package\n",
+        "maintenance",
+        Some("fix"),
+    );
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, None, Some(&gitea_base))
+        .args([
+            "--live",
+            "maintenance",
+            "submit",
+            "--backend",
+            "gitea",
+            "--repo",
+            &format!("{owner}/{repo}"),
+            "--head",
+            "fix",
+            "--base",
+            "maintenance",
+            "--title",
+            "Maintenance update: e2e-flow test",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance submit");
+    assert_eq!(
+        value["superseded"],
+        serde_json::json!([]),
+        "the Gitea arm never supersedes; output: {value}"
+    );
+    let (ref_owner, ref_repo, number) = cli_gitea_reference(&value);
+    assert_eq!(ref_owner, owner, "the handle must name the repo owner");
+    assert_eq!(ref_repo, repo, "the handle must name the repo");
+    let created = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the created pull request back");
+    assert_eq!(
+        created.base.branch, "maintenance",
+        "the pull request must target the maintained branch"
+    );
+    assert_eq!(
+        created.head.branch, "fix",
+        "the pull request must come from the fix branch"
+    );
+    assert_eq!(created.state, "open", "the pull request must be open");
+    let pr_client = PullRequestClient::new(None, Some(&client));
+    let dry = DryRun::new(false);
+    pr_client
+        .merge(
+            &PullRequestRef::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                number,
+            },
+            None,
+            None,
+            false,
+            &dry,
+        )
+        .expect("merge the pull request on the Gitea instance");
+    let merged = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the merged pull request back");
+    assert_eq!(merged.state, "closed", "the pull request must be closed");
+    assert!(merged.merged, "the pull request must read back merged");
+    let merged_head = client
+        .branch_head(&owner, &repo, "maintenance")
+        .expect("read the merged maintained head");
+    assert_ne!(
+        merged_head, maintenance_head,
+        "the merge must advance the maintained branch"
+    );
+    trigger_scmsync_sync(&obs_base, &project, &package);
+    wait_for_scmsync_commit(&obs_base, &project, &package, &merged_head);
+}
+
+/// Flow 2, Gitea→OBS bridge for a maintenance package: the update
+/// is developed on a Gitea leaf branch and lands on the OBS side.
+/// The scmsync package lives in a maintenance project (kind
+/// `maintenance` + the `OBS:MaintenanceProject` attribute) and
+/// tracks the repo's `maintenance` branch: after the fix PR merges,
+/// the package's `_scmsync.obsinfo` must show the merged HEAD. This
+/// is the Gitea half of the Factory-sourced maintenance scenario;
+/// the OBS incident half is
+/// `e2e_flow_maintenance_submit_update_from_factory_accept_creates_incident`.
+/// Skips when the bridge is not provisioned (`SCMSYNC_GITEA_URL`
+/// unset). OBS build verification is not covered: the dev instance
+/// provisions no build worker, so no test builds a package.
+#[test]
+fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let obs_client = live_client_authed(&obs_base);
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let package = live_package();
+    let spec = format!("{package}.spec");
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &gitea_base);
+    let addr = RepoAddr {
+        base: &gitea_base,
+        owner: &owner,
+        repo: &repo,
+    };
+    let v1 = format!("Name: {package}\nVersion: 1.0\n");
+    create_commit_raw(&http, &addr, &spec, &v1, "main", Some("maintenance"));
+    let maintenance_head = client
+        .branch_head(&owner, &repo, "maintenance")
+        .expect("read the maintained branch head");
+    let maintenance_project = create_kind_project(&obs_client, &obs_base, "maintenance");
+    set_project_attribute(&obs_base, &maintenance_project, "OBS", "MaintenanceProject");
+    let scmsync_package = create_scmsync_package_in(
+        &obs_client,
+        &maintenance_project,
+        &scmsync_base,
+        &owner,
+        &repo,
+        "maintenance",
+    );
+    wait_for_scmsync_commit(
+        &obs_base,
+        &maintenance_project,
+        &scmsync_package,
+        &maintenance_head,
+    );
+    let v2 = format!("Name: {package}\nVersion: 2.0\n");
+    create_commit_raw(&http, &addr, &spec, &v2, "maintenance", Some("fix"));
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, None, Some(&gitea_base))
+        .args([
+            "--live",
+            "maintenance",
+            "submit",
+            "--backend",
+            "gitea",
+            "--repo",
+            &format!("{owner}/{repo}"),
+            "--head",
+            "fix",
+            "--base",
+            "maintenance",
+            "--title",
+            "Maintenance update: e2e-flow test",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance submit");
+    assert_eq!(
+        value["superseded"],
+        serde_json::json!([]),
+        "the Gitea arm never supersedes; output: {value}"
+    );
+    let (ref_owner, ref_repo, number) = cli_gitea_reference(&value);
+    assert_eq!(ref_owner, owner, "the handle must name the repo owner");
+    assert_eq!(ref_repo, repo, "the handle must name the repo");
+    let created = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the created pull request back");
+    assert_eq!(
+        created.base.branch, "maintenance",
+        "the pull request must target the maintained branch"
+    );
+    assert_eq!(
+        created.head.branch, "fix",
+        "the pull request must come from the fix branch"
+    );
+    assert_eq!(created.state, "open", "the pull request must be open");
+    let pr_client = PullRequestClient::new(None, Some(&client));
+    let dry = DryRun::new(false);
+    pr_client
+        .merge(
+            &PullRequestRef::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                number,
+            },
+            None,
+            None,
+            false,
+            &dry,
+        )
+        .expect("merge the pull request on the Gitea instance");
+    let merged = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the merged pull request back");
+    assert_eq!(merged.state, "closed", "the pull request must be closed");
+    assert!(merged.merged, "the pull request must read back merged");
+    let merged_head = client
+        .branch_head(&owner, &repo, "maintenance")
+        .expect("read the merged maintained head");
+    assert_ne!(
+        merged_head, maintenance_head,
+        "the merge must advance the maintained branch"
+    );
+    wait_for_scmsync_commit(
+        &obs_base,
+        &maintenance_project,
+        &scmsync_package,
+        &merged_head,
+    );
+}
+
 /// Flow 2, Gitea arm, negative companion: a `--base` the target
 /// repo does not carry is refused as `InvalidInput` before anything
 /// is created.
@@ -2878,6 +3458,24 @@ mod tests {
         assert!(validate_live_base("http://127.0.0.1.evil.com:3000").is_err());
         assert!(validate_live_base("http://user:pass@127.0.0.1:3000").is_err());
         assert!(validate_live_base("http://127.0.0.1:3000/path").is_err());
+    }
+
+    #[test]
+    fn validate_scmsync_base_accepts_the_container_name() {
+        assert_eq!(
+            validate_scmsync_base("http://geectl-gitea-live:3000").unwrap(),
+            "http://geectl-gitea-live:3000"
+        );
+    }
+
+    #[test]
+    fn validate_scmsync_base_rejects_other_hosts_and_userinfo() {
+        assert!(validate_scmsync_base("http://other-host:3000").is_err());
+        assert!(validate_scmsync_base("http://127.0.0.1:3002/").is_err());
+        assert!(validate_scmsync_base("http://geectl-gitea-live.evil.com:3000").is_err());
+        assert!(validate_scmsync_base("http://user:pass@geectl-gitea-live:3000").is_err());
+        assert!(validate_scmsync_base("https://geectl-gitea-live:3000").is_err());
+        assert!(validate_scmsync_base("http://geectl-gitea-live:3000/path").is_err());
     }
 
     #[test]

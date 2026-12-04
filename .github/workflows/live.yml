@@ -10,6 +10,14 @@
 # is what catches drift as OBS changes underneath us. Fixtures alone
 # cannot do that.
 #
+# The Gitea instance joins the first OBS stack's compose network, so
+# the OBS backend reaches it by container name: the e2e-flow bridge
+# tests wire a Gitea repo as the scmsync source of an OBS package and
+# assert the OBS side follows a Gitea merge — the end-to-end proof
+# across both forges. The first stack's compose project is named
+# explicitly (`geectl-live`) so the network name is deterministic
+# rather than derived from the compose file's directory.
+#
 # This job gates PRs: it is a required status check. When it regresses,
 # it blocks the merge until fixed. It runs
 # on every pull request, on every push to main, weekly
@@ -107,6 +115,9 @@ jobs:
           # image build (see tests/live/docker-compose.cache.yml).
           # Local runs leave it unset and build uncached, as before.
           LIVE_CACHE: "1"
+          # Its own compose project, so the Gitea container can join
+          # this stack's network by name below (the bridge).
+          COMPOSE_PROJECT_NAME: geectl-live
         run: bash tests/live/provision.sh
       - name: Provision second live OBS instance
         env:
@@ -123,10 +134,15 @@ jobs:
       # Gitea on port 3002: the second OBS stack already takes 3001.
       # The provision step exports GEECTL_GITEA_URL and
       # GEECTL_GITEA_TOKEN for the test step (see
-      # tests/gitea/provision.sh).
+      # tests/gitea/provision.sh). It also joins the first OBS
+      # stack's network, so the OBS backend reaches it by container
+      # name for the e2e-flow bridge tests (SCMSYNC_GITEA_URL in the
+      # test step below). The loopback publish is untouched: geectl
+      # and git still use 127.0.0.1.
       - name: Provision Gitea for e2e-flow tests
         env:
           GITEA_PORT: "3002"
+          GITEA_NETWORK: geectl-live_default
         run: bash tests/gitea/provision.sh
       - name: Run live tests against the live instance
         env:
@@ -168,6 +184,11 @@ jobs:
           # that skip would hide lost Factory coverage, so it panics
           # instead.
           GEECTL_FACTORY_EXPECTED: "1"
+          # The bridge arm: the URL the OBS backend uses to fetch a
+          # repo — the Gitea container's name on the shared compose
+          # network. Same marker discipline as the Gitea arm.
+          SCMSYNC_GITEA_URL: http://geectl-gitea-live:3000
+          GEECTL_SCMSYNC_EXPECTED: "1"
         run: cargo test --locked --test e2e_flow
       - name: Tear down Gitea for e2e-flow tests
         if: always()
@@ -180,4 +201,6 @@ jobs:
         run: bash tests/live/teardown.sh
       - name: Tear down live OBS instance
         if: always()
+        env:
+          COMPOSE_PROJECT_NAME: geectl-live
         run: bash tests/live/teardown.sh
