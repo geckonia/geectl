@@ -828,6 +828,29 @@ fn wait_for_scmsync_commit(base: &str, project: &str, package: &str, head: &str)
     );
 }
 
+/// Poll until the server reports the pull request mergeable, for
+/// up to two minutes: Gitea computes mergeability asynchronously
+/// after the PR is created, and a merge before the check finishes
+/// answers 405 ("Please try again later"). Panics naming the
+/// last-seen flag when the deadline passes.
+fn wait_for_mergeable(client: &GiteaClient, owner: &str, repo: &str, number: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut last_seen: Option<bool> = None;
+    while std::time::Instant::now() < deadline {
+        let pr = client
+            .pr_get(owner, repo, number)
+            .expect("read the pull request back");
+        if pr.mergeable == Some(true) {
+            return;
+        }
+        last_seen = pr.mergeable;
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    panic!(
+        "pull request {owner}/{repo}#{number} never read mergeable within 120s; last seen: {last_seen:?}"
+    );
+}
+
 /// The `_meta` document of a package, read back from the server. The
 /// library has no read-a-package-meta operation, so the harness
 /// reads it through geectl's own HTTP client with the admin
@@ -1531,8 +1554,14 @@ struct RepoAddr<'a> {
 /// and return the commit SHA. `new_branch` creates the branch from
 /// `branch` instead of committing onto it — the branch-creation
 /// setup the branch tests use, since branch creation itself is a
-/// phase-4 operation. Raw setup, like `create_repo_typed`'s typed
-/// counterpart: the assertions then go through the typed operations.
+/// phase-4 operation. Create and update are separate verbs on
+/// the contents API: a POST creates and 422s when the file
+/// already exists, so the helper PUTs when the GET found the file
+/// on the branch. A file onto a new branch still goes through
+/// `create_branch_raw` first: the update PUTs onto the branch,
+/// never through `new_branch`. Raw setup, like
+/// `create_repo_typed`'s typed counterpart: the assertions then
+/// go through the typed operations.
 fn create_commit_raw(
     http: &UreqClient,
     at: &RepoAddr,
@@ -1542,11 +1571,12 @@ fn create_commit_raw(
     new_branch: Option<&str>,
 ) -> String {
     use base64::Engine as _;
-    // The contents API creates a file: posting a path that already
-    // exists on the base branch 422s. Read the blob SHA first and
-    // carry it as `sha` when the file exists, so the same call
-    // creates or updates — the maintenance leg bumps the spec
-    // 1.0 -> 2.0 on a new branch, which re-posts the same path.
+    // The contents API splits create from update: a POST creates
+    // and 422s on a path that already exists, even with its blob
+    // SHA — the update is a PUT carrying that SHA. Read the blob
+    // SHA first: its presence selects the verb below. The
+    // maintenance leg bumps the spec 1.0 -> 2.0 on a new branch,
+    // which re-posts the same path.
     let existing_sha = match http.get(&format!(
         "{}/api/v1/repos/{}/{}/contents/{path}?ref={branch}",
         at.base, at.owner, at.repo
@@ -1569,27 +1599,57 @@ fn create_commit_raw(
         "content": base64::engine::general_purpose::STANDARD.encode(content),
         "branch": branch,
     });
-    if let Some(sha) = existing_sha {
-        body["sha"] = serde_json::Value::String(sha);
+    if let Some(sha) = &existing_sha {
+        body["sha"] = serde_json::Value::String(sha.clone());
     }
     if let Some(new_branch) = new_branch {
         body["new_branch"] = serde_json::Value::String(new_branch.to_string());
     }
-    let created = http
-        .post_json(
-            &format!(
-                "{}/api/v1/repos/{}/{}/contents/{path}",
-                at.base, at.owner, at.repo
-            ),
-            &body.to_string(),
-        )
-        .expect("POST the contents API on the Gitea instance");
+    let url = format!(
+        "{}/api/v1/repos/{}/{}/contents/{path}",
+        at.base, at.owner, at.repo
+    );
+    let created = if existing_sha.is_some() {
+        let credentials = Credentials::Bearer {
+            token: gitea_token(),
+        };
+        http.put_json_with(&url, &body.to_string(), &credentials)
+            .expect("PUT the contents API on the Gitea instance")
+    } else {
+        http.post_json(&url, &body.to_string())
+            .expect("POST the contents API on the Gitea instance")
+    };
     let created: serde_json::Value =
         serde_json::from_str(&created).expect("POST the contents API returns valid JSON");
     created["commit"]["sha"]
         .as_str()
         .expect("the contents API returns the commit SHA")
         .to_string()
+}
+
+/// Create a branch from an existing branch through the raw
+/// branches API. Branch creation kept apart from file creation:
+/// the contents API's `new_branch` cannot carry a file the base
+/// branch already has, so a branch that then takes an updated file
+/// is created here and committed onto afterwards.
+fn create_branch_raw(http: &UreqClient, at: &RepoAddr, new_branch: &str, old_branch: &str) {
+    let created = http
+        .post_json(
+            &format!("{}/api/v1/repos/{}/{}/branches", at.base, at.owner, at.repo),
+            &serde_json::json!({
+                "new_branch_name": new_branch,
+                "old_branch_name": old_branch,
+            })
+            .to_string(),
+        )
+        .expect("POST the branches API on the Gitea instance");
+    let created: serde_json::Value =
+        serde_json::from_str(&created).expect("POST the branches API returns valid JSON");
+    assert_eq!(
+        created["name"].as_str(),
+        Some(new_branch),
+        "the branches API must create the named branch"
+    );
 }
 
 /// Create a repository with an explicit default branch and a first
@@ -3686,7 +3746,11 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
         repo: &repo,
     };
     let v1 = format!("Name: {package}\nVersion: 1.0\n");
-    create_commit_raw(&http, &addr, &spec, &v1, "main", Some("maintenance"));
+    // Commit onto main first, then branch maintenance from it: the
+    // spec lands on the new branch through the branch, not through
+    // the contents API's `new_branch`.
+    create_commit_raw(&http, &addr, &spec, &v1, "main", None);
+    create_branch_raw(&http, &addr, "maintenance", "main");
     let maintenance_head = client
         .branch_head(&owner, &repo, "maintenance")
         .expect("read the maintained branch head");
@@ -3709,7 +3773,11 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
         &maintenance_head,
     );
     let v2 = format!("Name: {package}\nVersion: 2.0\n");
-    create_commit_raw(&http, &addr, &spec, &v2, "maintenance", Some("fix"));
+    // Same shape as the v1 setup: branch first, then update the
+    // spec onto the branch. Posting the bump with `new_branch`
+    // 422s — the spec already exists on maintenance.
+    create_branch_raw(&http, &addr, "fix", "maintenance");
+    create_commit_raw(&http, &addr, &spec, &v2, "fix", None);
     let dir = LiveTempDir::new();
     let output = live_geectl_both(&dir, None, Some(&gitea_base))
         .args([
@@ -3750,6 +3818,7 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
         "the pull request must come from the fix branch"
     );
     assert_eq!(created.state, "open", "the pull request must be open");
+    wait_for_mergeable(&client, &owner, &repo, number);
     let pr_client = PullRequestClient::new(None, Some(&client));
     let dry = DryRun::new(false);
     pr_client
@@ -3777,6 +3846,7 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
         merged_head, maintenance_head,
         "the merge must advance the maintained branch"
     );
+    trigger_scmsync_sync(&obs_base, &maintenance_project, &scmsync_package);
     wait_for_scmsync_commit(
         &obs_base,
         &maintenance_project,
