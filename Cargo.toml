@@ -38,6 +38,7 @@ html2text = "0.17"
 libc = "0.2"
 log = "0.4"
 md5 = "0.8"
+percent-encoding = "2.3"
 pulldown-cmark = "0.13"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
