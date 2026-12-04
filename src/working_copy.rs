@@ -61,7 +61,9 @@ use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -757,20 +759,24 @@ fn network_git_env<'a>(
 /// fit the unix socket limit — 104 characters on macOS, 108 on
 /// Linux. A longer leaf would push a macOS temp directory over the
 /// limit and switch the sharing off there.
+#[cfg(unix)]
 const SSH_CONTROL_DIR_LEAF_PREFIX: &str = "gssh-";
 
 /// The longest a control socket path may be: the macOS limit (104
 /// including the terminating NUL) is the tighter of the two, so 103
 /// keeps the path valid on both.
+#[cfg(unix)]
 const SSH_CONTROL_PATH_MAX: usize = 103;
 
 /// The `%C` token in a ControlPath expands to a 40-character hash
 /// of the connection parameters (local host, remote host, port,
 /// remote user).
+#[cfg(unix)]
 const SSH_CONTROL_HASH_LEN: usize = 40;
 
 /// Whether the control socket path for `dir` fits the limit: the
 /// directory, a slash, and the 40 characters `%C` expands to.
+#[cfg(unix)]
 fn ssh_control_path_fits(dir: &Path) -> bool {
     dir.as_os_str().len() + 1 + SSH_CONTROL_HASH_LEN <= SSH_CONTROL_PATH_MAX
 }
@@ -974,15 +980,14 @@ fn ensure_ssh_dir_for(home: &Path) {
     if dir.is_dir() {
         return;
     }
-    if std::fs::create_dir(&dir).is_err() {
-        return;
-    }
-    // Only the directory this call created gets its mode set; an
-    // existing directory keeps its own permissions.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    if std::fs::create_dir(&dir).is_ok() {
+        // Only the directory this call created gets its mode set; an
+        // existing directory keeps its own permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
 }
 
@@ -12353,7 +12358,9 @@ mod tests {
         // cap keeps one call under half the limit, leaving the other
         // half for the program path, the `update-index --add` prefix
         // and quoting of paths with spaces.
-        assert!(BATCH_ARG_BYTES <= 16 * 1024, "cap: {BATCH_ARG_BYTES}");
+        const {
+            assert!(BATCH_ARG_BYTES <= 16 * 1024);
+        }
     }
 
     #[test]
@@ -16649,6 +16656,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn ssh_control_path_fits_refuses_an_overlong_directory() {
         let long = PathBuf::from("x".repeat(200));
         assert!(!ssh_control_path_fits(&long));

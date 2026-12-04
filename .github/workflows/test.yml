@@ -158,8 +158,9 @@ jobs:
         run: cargo check --all-targets --locked
 
   # Platform spread: the CLI must build and pass its tests on macOS too.
-  # Clippy is platform-independent and Linux clippy covers it, so macOS
-  # runs only the test suite. Matches rpmcrab's rust-macos job.
+  # Lint runs here as well: clippy is not platform-independent for
+  # cfg-gated code, so Linux clippy cannot see macOS-only dead code
+  # (proven by the Windows log on #903). Matches rpmcrab's rust-macos job.
   rust-macos:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -177,6 +178,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
+          components: rustfmt, clippy
       - name: Assert derived toolchain
         env:
           TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
@@ -189,10 +191,13 @@ jobs:
           workspaces: . -> target
       - name: Run the test suite
         run: cargo test --locked
+      - name: Lint
+        run: cargo clippy --all-targets --features gen --locked -- -D warnings
 
   # Platform spread: the CLI must build and pass its tests on Windows too.
-  # Clippy is platform-independent and Linux clippy covers it, so Windows
-  # runs only the test suite. Mirrors rust-macos.
+  # Lint runs here as well: clippy is not platform-independent for
+  # cfg-gated code, so Linux clippy cannot see Windows-only dead code
+  # (proven by the Windows log on #903). Mirrors rust-macos.
   rust-windows:
     runs-on: windows-2025
     timeout-minutes: 30
@@ -211,6 +216,7 @@ jobs:
         with:
           # Derived from Cargo.toml rust-version, not floating stable.
           toolchain: ${{ steps.toolchain.outputs.value }}
+          components: rustfmt, clippy
       - name: Assert derived toolchain
         env:
           TOOLCHAIN: ${{ steps.toolchain.outputs.value }}
@@ -225,6 +231,8 @@ jobs:
           workspaces: . -> target
       - name: Run the test suite
         run: cargo test --locked
+      - name: Lint
+        run: cargo clippy --all-targets --features gen --locked -- -D warnings
 
   # Dependency policy as a CI gate (not only the weekly freshness
   # workflow): licenses, advisories, sources. Matches rpmcrab's
