@@ -210,6 +210,32 @@ pub(crate) fn parse_obsinfo_tracking_branch(body: &str) -> Option<String> {
     None
 }
 
+/// The `revision:` line of a `_scmsync.obsinfo` body (`key:
+/// value` lines): the revision the OBS side synced — a branch name
+/// for a plain `url#branch` scmsync, a full commit SHA when the
+/// scmsync pins a revision (the SLFO shape, where `trackingbranch:`
+/// names the branch it tracks). `None` when the body carries no
+/// non-empty revision. The parse rules the `commit:` reader shares,
+/// adopted from osc's `test_scmsync_obsinfo.py` — including
+/// first-wins on a duplicated key, even when the first value is
+/// empty.
+pub(crate) fn parse_obsinfo_revision(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "revision" {
+            let value = value.trim();
+            return if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            };
+        }
+    }
+    None
+}
+
 /// The `projectscmsync:` line of a `_scmsync.obsinfo` body (`key:
 /// value` lines): the repo the package's project syncs from, when
 /// the project syncs from one repo. `None` when the body carries
@@ -1924,6 +1950,27 @@ mod tests {
             parse_obsinfo_tracking_branch("trackingbranch: slfo-1.2\ntrackingbranch: slfo-1.3\n"),
             Some("slfo-1.2".to_string())
         );
+    }
+
+    #[test]
+    fn parse_obsinfo_revision_reads_a_branch_name_and_a_pinned_sha() {
+        // The plain branch-tracking shape: the revision names the
+        // branch, and there is no trackingbranch line.
+        let body = "mtime: 1\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/foo\nrevision: main\n";
+        assert_eq!(parse_obsinfo_revision(body), Some("main".to_string()));
+        // The pinned-revision shape: the revision is a full SHA.
+        let body = "url: https://src.opensuse.org/pool/systemd\nrevision: a5cf6407a4e1ca631bbb66f0b14e63b74f925f6e30cd40996ceb16a049d93dd6\ntrackingbranch: slfo-1.2\n";
+        assert_eq!(
+            parse_obsinfo_revision(body),
+            Some("a5cf6407a4e1ca631bbb66f0b14e63b74f925f6e30cd40996ceb16a049d93dd6".to_string())
+        );
+        assert_eq!(
+            parse_obsinfo_revision("url: https://example.com/foo\n"),
+            None
+        );
+        assert_eq!(parse_obsinfo_revision("revision: \n"), None);
+        // First wins, even when the first value is empty.
+        assert_eq!(parse_obsinfo_revision("revision: \nrevision: main\n"), None);
     }
 
     #[test]

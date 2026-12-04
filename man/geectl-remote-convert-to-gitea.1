@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-remote\-convert\-to\-gitea \- Convert an existing OBS package to a git\-backed (Gitea) package: create the Gitea repo, push the package\*(Aqs source to it, and wire the package to sync from it (scmsync), so the package becomes git\-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git\-backed, not a move off OBS. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the conversion. Refuses when the package is already git\-backed or linked
 .SH SYNOPSIS
-\fBgeectl remote convert\-to\-gitea\fR [\fB\-\-repo\fR] [\fB\-\-org\fR] [\fB\-\-branch\fR] [\fB\-\-description\fR] [\fB\-\-private\fR] [\fB\-\-gitea\-instance\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+\fBgeectl remote convert\-to\-gitea\fR [\fB\-\-repo\fR] [\fB\-\-org\fR] [\fB\-\-branch\fR] [\fB\-\-description\fR] [\fB\-\-private\fR] [\fB\-\-gitea\-instance\fR] [\fB\-\-scmsync\-base\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
 Convert an existing OBS package to a git\-backed (Gitea) package: create the Gitea repo, push the package\*(Aqs source to it, and wire the package to sync from it (scmsync), so the package becomes git\-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git\-backed, not a move off OBS. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the conversion. Refuses when the package is already git\-backed or linked
 .SH OPTIONS
@@ -26,6 +26,9 @@ Create a private repository; public by default
 .TP
 \fB\-\-gitea\-instance\fR \fI<GITEA_INSTANCE>\fR
 The Gitea instance alias for the repo and the push; the configured default when unset
+.TP
+\fB\-\-scmsync\-base\fR \fI<SCMSYNC_BASE>\fR
+The base URL the OBS backend fetches the scmsync repo from; the clone URL\*(Aqs base when unset. Set it when the backend reaches Gitea by another name than the clone URL carries: a test instance wires the Gitea container by name (`http://geectl\-gitea\-live:3000`) while the clone URL names loopback, which the backend container cannot fetch
 .TP
 \fB\-\-force\fR
 Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for the scmsync meta write. Without it, an opted\-in guard refuses the conversion of a package living in its devel project
