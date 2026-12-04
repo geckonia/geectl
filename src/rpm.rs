@@ -2259,6 +2259,7 @@ mod tests {
     /// `build-roots/<project>/<package>/<root>` with a
     /// `.build.packages/RPMS` holding one fixture RPM. Returns the
     /// RPMS dir.
+    #[cfg(unix)]
     fn write_build_root(cache: &Path, project: &str, package: &str, root: &str) -> PathBuf {
         let rpms = cache
             .join("build-roots")

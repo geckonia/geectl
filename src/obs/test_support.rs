@@ -340,6 +340,7 @@ impl FakeHttp {
     /// a download that does not exist yet and then appears (a
     /// download-on-demand binary fetched after the versions listing
     /// warms it).
+    #[cfg(unix)]
     pub(crate) fn with_get_bytes_error_sequence(self, url: &str, kinds: &[ErrorKind]) -> Self {
         self.get_bytes_error_sequences
             .lock()
@@ -353,6 +354,7 @@ impl FakeHttp {
     /// limit. Models a body the real transport refuses, so a caller
     /// that falls back to streaming can be tested without serving a
     /// 100 MiB body.
+    #[cfg(unix)]
     pub(crate) fn with_get_bytes_cap_error(self, url: &str) -> Self {
         self.get_bytes_cap_errors
             .lock()
@@ -376,6 +378,7 @@ impl FakeHttp {
     /// leaving a partial file for the caller to delete. An
     /// `AlreadyExists` error writes nothing: a server 409 never
     /// creates the file.
+    #[cfg(unix)]
     pub(crate) fn with_get_to_file_error_after_write(
         self,
         url: &str,
@@ -426,6 +429,7 @@ impl FakeHttp {
     /// `location`: the fake follows it through the same
     /// redirect-resolution as the real client, so a test can model
     /// the 302 a download mirror answers with.
+    #[cfg(unix)]
     pub(crate) fn with_mirror_redirect(self, url: &str, location: &str) -> Self {
         self.mirror_redirects
             .lock()
@@ -451,6 +455,7 @@ impl FakeHttp {
     /// mid-download, leaving a partial file for the caller to
     /// delete. The mirror twin of
     /// `with_get_to_file_error_after_write`.
+    #[cfg(unix)]
     pub(crate) fn with_mirror_error_after_write(
         self,
         url: &str,

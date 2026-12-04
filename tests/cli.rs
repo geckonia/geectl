@@ -480,14 +480,14 @@ fn dotenv_without_opt_in_is_ignored() {
     let dir = TempDir::new();
     // A 0644 file carrying geectl keys — and a malformed line — must
     // not fail a run that never opted into `.env` loading.
-    let path = write_dotenv(
+    let _path = write_dotenv(
         &dir,
         "GEECTL_OBS_URL=https://file.example.com\nBROKEN LINE\n",
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&_path, fs::Permissions::from_mode(0o644)).unwrap();
     }
     let out = geectl_isolated(&dir)
         .arg("version")
@@ -504,11 +504,11 @@ fn dotenv_without_opt_in_is_ignored() {
 #[test]
 fn dotenv_opted_in_ignores_a_file_without_geectl_keys() {
     let dir = TempDir::new();
-    let path = write_dotenv(&dir, "OTHER=1\nBROKEN LINE\n");
+    let _path = write_dotenv(&dir, "OTHER=1\nBROKEN LINE\n");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&_path, fs::Permissions::from_mode(0o644)).unwrap();
     }
     let out = geectl_isolated(&dir)
         .env("GEECTL_DOTENV", "1")
@@ -15288,6 +15288,7 @@ fn config_import_oscrc_existing_alias_refuses_and_force_replaces() {
 /// block is the text from `<service name="NAME"` to the next
 /// `</service>`, so a count in one service never sees another
 /// service's srcdir.
+#[cfg(unix)]
 fn service_srcdir_count(service: &str, name: &str, needle: &str) -> usize {
     let start = match service.find(&format!("<service name=\"{name}\"")) {
         Some(start) => start,

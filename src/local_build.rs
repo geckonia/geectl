@@ -10678,13 +10678,13 @@ fn mount_source(cache_dir: &Path, source_dir: &Path) -> Result<PathBuf, GeectlEr
     #[cfg(not(unix))]
     {
         let _ = cache_dir;
-        return Err(GeectlError::new(
+        Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
                 "source directory {} contains a ','; the --mount form cannot carry a comma in the path",
                 source_dir.display()
             ),
-        ));
+        ))
     }
 }
 
@@ -11940,6 +11940,7 @@ mod tests {
         std::env::consts::ARCH
     }
 
+    #[cfg(unix)]
     fn other_arch() -> &'static str {
         if host_arch() == "x86_64" {
             "aarch64"
@@ -11948,6 +11949,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn buildinfo_url() -> String {
         format!(
             "https://api.opensuse.org/build/testproject/standard/{}/foo/_buildinfo",
@@ -11955,6 +11957,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn buildconfig_url() -> String {
         "https://api.opensuse.org/build/testproject/standard/_buildconfig".to_string()
     }
