@@ -7118,6 +7118,8 @@ fn pull_request_help_lists_the_subcommands() {
         "request-changes",
         "comment",
         "comments",
+        "pr-build-status",
+        "pr-staging",
         "request-review",
         "cancel-review-request",
         "merge",

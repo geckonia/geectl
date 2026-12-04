@@ -1602,8 +1602,10 @@ fn create_commit_raw(
     if let Some(sha) = &existing_sha {
         body["sha"] = serde_json::Value::String(sha.clone());
     }
-    if let Some(new_branch) = new_branch {
-        body["new_branch"] = serde_json::Value::String(new_branch.to_string());
+    if existing_sha.is_none() {
+        if let Some(new_branch) = new_branch {
+            body["new_branch"] = serde_json::Value::String(new_branch.to_string());
+        }
     }
     let url = format!(
         "{}/api/v1/repos/{}/{}/contents/{path}",

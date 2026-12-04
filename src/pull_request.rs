@@ -21,8 +21,9 @@ use crate::obs::request::{
     ReviewState, ReviewTarget,
 };
 use crate::obs::{
-    CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults, MaintenanceIncidentPayload,
-    ObsClient, ScmHead, ScmHeadResolver, SrFiling, SrPayload,
+    BuildResults, CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults,
+    MaintenanceIncidentPayload, ObsClient, ResultsQuery, ScmHead, ScmHeadResolver, SrFiling,
+    SrPayload, VerdictOutcome, VerdictScope,
 };
 use crate::obs_name::valid_obs_name;
 use crate::working_copy::{
@@ -412,6 +413,28 @@ pub struct StagingCoordinates {
     pub project: String,
     /// The package built in the staging project.
     pub package: String,
+}
+
+/// The judged build status of a Gitea pull request's staged
+/// build: the staging coordinates with the verdict over the
+/// staged package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBuildStatus {
+    /// The staging project and package.
+    pub coordinates: StagingCoordinates,
+    /// The judged verdict for the staged package.
+    pub outcome: VerdictOutcome,
+}
+
+/// The staging-project state of a Gitea pull request: the
+/// staging coordinates with the staging project's build-results
+/// matrix for the staged package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrStaging {
+    /// The staging project and package.
+    pub coordinates: StagingCoordinates,
+    /// The staging project's build-results matrix.
+    pub results: BuildResults,
 }
 
 /// The staging bot's login: only a comment by this bot names the
@@ -1808,6 +1831,58 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
+    /// Report the build status of a Gitea pull request's staged
+    /// build: the judged verdict for the package the staging bot
+    /// builds in the staging project, over `scope`, polling while
+    /// the verdict is PENDING until `deadline_secs` passes (zero
+    /// judges once). The coordinates come from
+    /// [`Self::staging_coordinates`]; an OBS ref is refused there,
+    /// and a missing OBS arm fails closed after the coordinates
+    /// resolve. The verdict read is the existing
+    /// [`ObsClient::build_verdict`]: no new OBS read.
+    pub fn build_status(
+        &self,
+        reference: &PullRequestRef,
+        scope: &VerdictScope,
+        deadline_secs: u64,
+    ) -> Result<PrBuildStatus, GeectlError> {
+        let coordinates = self.staging_coordinates(reference)?;
+        let obs = self.obs.ok_or_else(missing_obs_arm)?;
+        let outcome = obs.build_verdict(
+            &coordinates.project,
+            &coordinates.package,
+            scope,
+            deadline_secs,
+            false,
+        )?;
+        Ok(PrBuildStatus {
+            coordinates,
+            outcome,
+        })
+    }
+
+    /// Report the staging-project state of a Gitea pull request:
+    /// the staging coordinates with the staging project's
+    /// build-results matrix for the staged package. The matrix
+    /// read is the existing [`ObsClient::results`] with the
+    /// per-package query (multibuild + locallink): no new OBS
+    /// read.
+    pub fn staging(&self, reference: &PullRequestRef) -> Result<PrStaging, GeectlError> {
+        let coordinates = self.staging_coordinates(reference)?;
+        let obs = self.obs.ok_or_else(missing_obs_arm)?;
+        let query = ResultsQuery {
+            package: Some(coordinates.package.clone()),
+            multibuild: true,
+            locallink: true,
+            ..Default::default()
+        };
+        let results = obs.results(&coordinates.project, &query)?;
+        Ok(PrStaging {
+            coordinates,
+            results,
+        })
+    }
+
     /// Ask reviewers to review a pull request. `reviewers`
     /// names the reviewers to ask (`@team` for a team). On
     /// Gitea the ask is the `requested_reviewers` POST: the
@@ -1885,6 +1960,14 @@ impl<'a> PullRequestClient<'a> {
                 let mut teams = Vec::new();
                 for reviewer in reviewers {
                     match reviewer.strip_prefix('@') {
+                        Some("") => {
+                            return Err(GeectlError::new(
+                                ErrorKind::InvalidInput,
+                                format!(
+                                    "invalid reviewer {reviewer:?}: the team name after '@' must not be empty"
+                                ),
+                            ));
+                        }
                         Some(team) => teams.push(team.to_string()),
                         None => users.push(reviewer.clone()),
                     }
@@ -6883,6 +6966,135 @@ please fix this</comment></comments>"#,
             .expect_err("an OBS ref must be refused");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("is an OBS submit request"));
+    }
+
+    /// The staged build's results matrix, shaped like the OBS
+    /// `_result` answer for the staging project.
+    fn staging_results_xml() -> &'static str {
+        "<resultlist state=\"abc\"><result project=\"home:autogits_obs_staging_bot:perl:PR:1305\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"perl-Font-TTF\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>"
+    }
+
+    /// The staged package's source directory, with no link: the
+    /// verdict judges the red on its own codes.
+    fn staging_sources_xml() -> &'static str {
+        "<directory><entry name=\"perl-Font-TTF.spec\"/></directory>"
+    }
+
+    #[test]
+    fn build_status_reports_the_staged_verdict() {
+        let http = staging_comments_http(&staging_comments_json())
+            .with_get(
+                "https://api.opensuse.org/build/home:autogits_obs_staging_bot:perl:PR:1305/_result?package=perl-Font-TTF&multibuild=1",
+                staging_results_xml(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF",
+                staging_sources_xml(),
+            );
+        let gitea = gitea_client(&http);
+        let obs = obs_client(&http);
+        let status = act_client(Some(&obs), Some(&gitea))
+            .build_status(&gitea_ref(), &VerdictScope::default(), 0)
+            .unwrap();
+        assert_eq!(
+            status.coordinates.project,
+            "home:autogits_obs_staging_bot:perl:PR:1305"
+        );
+        assert_eq!(status.coordinates.package, "perl-Font-TTF");
+        assert_eq!(status.outcome.verdict, crate::obs::BuildVerdict::Failed);
+        assert_eq!(
+            status.outcome.red,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "nothing provides libfoo".to_string(),
+            )]
+        );
+        // One Gitea read (the comments) and two OBS reads (the
+        // results matrix, then the link-origin directory).
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn build_status_obs_ref_is_refused() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .build_status(&obs_ref(), &VerdictScope::default(), 0)
+            .expect_err("an OBS ref must be refused");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn build_status_without_obs_arm_fails_closed() {
+        let http = staging_comments_http(&staging_comments_json());
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .build_status(&gitea_ref(), &VerdictScope::default(), 0)
+            .expect_err("a missing OBS arm must fail closed");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // The coordinates resolve first; only the verdict read is
+        // missing its arm.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn staging_reports_the_staging_matrix() {
+        let http = staging_comments_http(&staging_comments_json()).with_get(
+            "https://api.opensuse.org/build/home:autogits_obs_staging_bot:perl:PR:1305/_result?package=perl-Font-TTF&multibuild=1&locallink=1",
+            "<resultlist state=\"abc\"><result project=\"home:autogits_obs_staging_bot:perl:PR:1305\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"perl-Font-TTF\" code=\"succeeded\"/></result></resultlist>",
+        );
+        let gitea = gitea_client(&http);
+        let obs = obs_client(&http);
+        let staging = act_client(Some(&obs), Some(&gitea))
+            .staging(&gitea_ref())
+            .unwrap();
+        assert_eq!(
+            staging.coordinates.project,
+            "home:autogits_obs_staging_bot:perl:PR:1305"
+        );
+        assert_eq!(staging.coordinates.package, "perl-Font-TTF");
+        assert_eq!(staging.results.state.as_deref(), Some("abc"));
+        assert_eq!(staging.results.results.len(), 1);
+        assert_eq!(staging.results.results[0].statuses[0].code, "succeeded");
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn staging_obs_ref_is_refused() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .staging(&obs_ref())
+            .expect_err("an OBS ref must be refused");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn staging_without_obs_arm_fails_closed() {
+        let http = staging_comments_http(&staging_comments_json());
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .staging(&gitea_ref())
+            .expect_err("a missing OBS arm must fail closed");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn request_review_gitea_bare_team_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .request_review(&gitea_ref(), &["@".to_string()], None, &DryRun::new(false))
+            .expect_err("a bare @ must fail fast, never reach the server");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("\"@\""));
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
