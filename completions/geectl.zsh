@@ -2903,8 +2903,10 @@ _arguments "${_arguments_options[@]}" : \
 (maintenance-branch)
 _arguments "${_arguments_options[@]}" : \
 '--package=[The package to branch into its maintenance branch project]:PACKAGE:_default' \
-'--attribute=[The attribute marking a project as maintaining the package (\`NAMESPACE\:NAME\`, default \`OBS\:Maintained\`)]:ATTRIBUTE:_default' \
-'--update-project-attribute=[The attribute pointing a project at its update project (\`NAMESPACE\:NAME\`, default \`OBS\:UpdateProject\`)]:UPDATE_PROJECT_ATTRIBUTE:_default' \
+'--backend=[Which forge the maintenance branch sets up on\: \`obs\` for the server-side branch into the maintenance branch project, \`gitea\` for the git-backed setup (fork the pool repo, create the maintenance branch package tracking the fork). Default \`obs\`\: the Gitea arm is opt-in]:BACKEND:_default' \
+'--release=[The Leap release the Gitea arm sets the branch up for (\`leap-16.0\`, \`leap-16.1\`, or a codestream branch). Gitea only; required there. The pool repo and the maintained branch come from the release, not from the caller]:RELEASE:_default' \
+'--attribute=[The attribute marking a project as maintaining the package (\`NAMESPACE\:NAME\`, default \`OBS\:Maintained\`). OBS only]:ATTRIBUTE:_default' \
+'--update-project-attribute=[The attribute pointing a project at its update project (\`NAMESPACE\:NAME\`, default \`OBS\:UpdateProject\`). OBS only]:UPDATE_PROJECT_ATTRIBUTE:_default' \
 '--target-project=[Override the server-derived branch project (\`home\:<user>\:branches\:OBS_Maintained\:<package>\`)]:TARGET_PROJECT:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \

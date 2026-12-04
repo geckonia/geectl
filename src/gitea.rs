@@ -49,6 +49,7 @@ use crate::http::HttpClient;
 use crate::obs::maintenance::refuse_maintained_product_target;
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
+use crate::obs::CreatePackageOptions;
 use crate::obs::DeleteProjectOptions;
 use crate::obs::DryRun;
 use crate::obs::ObsClient;
@@ -265,6 +266,40 @@ pub enum FirstBuild {
     /// alongside it — with the read error — instead of failing the
     /// branch on a read the build itself never produced.
     Unreadable(String),
+}
+
+/// Options for the `maintenance_branch` composite (Gitea fork +
+/// OBS maintenance branch package via scmsync).
+#[derive(Debug, Clone, Default)]
+pub struct GiteaMaintenanceBranchOptions {
+    /// OBS maintenance branch project for the package; defaults to
+    /// the server's maintenance branch project
+    /// (`home:<user>:branches:OBS_Maintained:<package>`).
+    pub target_project: Option<String>,
+}
+
+/// The result of the `maintenance_branch` composite: the fork, the
+/// maintained branch it tracks, the scmsync URL the OBS side syncs
+/// from, and the OBS maintenance branch project/package. No local
+/// clone is made. Plain fields only — no `Gitea*` type leaks into
+/// the uniform-flow result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiteaMaintenanceBranchResult {
+    /// The fork's owner (the token owner).
+    pub owner: String,
+    /// The fork's repo name (the package name).
+    pub repo: String,
+    /// The maintained branch the fork tracks (the release's
+    /// codestream branch).
+    pub branch: String,
+    /// The maintained branch's head commit on the pool repo.
+    pub head: String,
+    /// The scmsync URL the OBS package syncs from.
+    pub scmsync: String,
+    /// The OBS project the maintenance branch package lives in.
+    pub target_project: String,
+    /// The OBS package the maintenance branch package lives in.
+    pub target_package: String,
 }
 
 /// One `home:<user>:branches:*` project in a `cleanup-forks` run:
@@ -4784,6 +4819,7 @@ impl<'a> GiteaClient<'a> {
                     target,
                     &title,
                     &description,
+                    "test project",
                     dry_run,
                     std::time::Duration::from_secs(30),
                 )?
@@ -4891,6 +4927,209 @@ impl<'a> GiteaClient<'a> {
             clone_url: fork.clone_url,
             ssh_url: fork.ssh_url,
             first_build,
+        }))
+    }
+
+    /// Set up a git-backed maintenance branch for a Leap release:
+    /// fork the pool repo and create the OBS maintenance branch
+    /// package tracking the fork via scmsync, in one call. The
+    /// Gitea arm of `maintenance maintenance-branch` — the OBS arm
+    /// branches a maintained package server-side, which OBS refuses
+    /// for a scmsync-managed package; this arm forks the git side
+    /// instead. No local clone is made, and no maintenance incident
+    /// is filed: the branch is the setup the maintenance flow then
+    /// works from.
+    ///
+    /// Steps: resolve the package + release to the pool repo and
+    /// its maintained branch (`pool_resolve` — the branch list is
+    /// the source of truth, so a release with no branch on this
+    /// repo is a `NotFound` naming the branches it does carry);
+    /// Gitea fork of the pool repo (reused when it already exists);
+    /// ensure the maintenance branch project exists — the explicit
+    /// target, or the default
+    /// `home:<user>:branches:OBS_Maintained:<package>` when the
+    /// acting OBS username is known (a Bearer <redacted> carries no
+    /// username, so the default cannot be named client-side and the
+    /// call fails naming `--target-project`); create the package
+    /// in that project wired to the fork's scmsync URL
+    /// `{base}/{fork-owner}/{fork-repo}#{branch}`. An existing
+    /// package in the branch project is refused, never overwritten:
+    /// re-running the setup must not destroy the branch's work.
+    /// The branch project carries no branch marker: it is a
+    /// maintenance branch project, not a `branch create` test
+    /// project, so `cleanup-forks` must not treat it as one. No
+    /// repositories are copied and no first build is waited for:
+    /// the branch project is the maintenance setup, not a test
+    /// project — the build runs when the maintenance flow files
+    /// from it.
+    ///
+    /// In dry-run the setup is recorded in the plan and nothing is
+    /// created — the guard runs before any server read, like
+    /// `branch` — and the result is `None`. The plan names what is
+    /// known without a read; the rest is the server default.
+    pub fn maintenance_branch(
+        &self,
+        obs: &ObsClient,
+        package: &str,
+        release: &str,
+        options: &GiteaMaintenanceBranchOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError> {
+        if !valid_obs_name(package) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {package:?}"),
+            ));
+        }
+        // The release is validated before the dry-run guard: an
+        // unknown release fails in dry-run too, like the invalid
+        // package name above — validation runs before the guard.
+        let branch = pool_branch_for_release(release)?;
+        if let Some(target) = &options.target_project {
+            if !valid_obs_name(target) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS target project name: {target:?}"),
+                ));
+            }
+        }
+        // A maintained product is never branched into directly:
+        // the composite refuses up front, before the dry-run plan
+        // and before the Gitea fork and the target-project
+        // creation — a refused branch must litter nothing.
+        if let Some(target) = &options.target_project {
+            refuse_maintained_product_target(target, "maintenance-branch")?;
+        }
+        // The dry-run guard: in dry-run the setup is recorded in
+        // the plan and nothing is created — not even the pool
+        // resolution runs. The plan names the target only when the
+        // caller gave one; otherwise it says the default
+        // maintenance branch project instead of guessing it, and
+        // the fork name likewise.
+        let target_project = options
+            .target_project
+            .as_deref()
+            .unwrap_or("the default maintenance branch project");
+        if !dry_run.allow(&format!(
+            "set up git-backed maintenance branch for package {package} ({release}, branch {branch}): Gitea fork pool/{package} + OBS package in {target_project}/{package}"
+        )) {
+            return Ok(None);
+        }
+        let resolved = self.pool_resolve(package, release)?;
+        // The resolved branch is the release's codestream branch,
+        // verified to exist on the pool repo by the resolution —
+        // and the fork carries every branch, so the branch exists
+        // in the fork too.
+        let fork = match self.fork_repo(
+            &resolved.owner,
+            &resolved.repo,
+            &ForkRepoOptions::default(),
+            dry_run,
+        )? {
+            Some(fork) => fork,
+            None => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    "fork_repo returned no fork in live mode",
+                ));
+            }
+        };
+        // The OBS package's scmsync is the full URL: the server
+        // stores it verbatim and the sync backend clones it.
+        let fork_scmsync = format!(
+            "{}/{}/{}#{}",
+            self.base, fork.owner.login, fork.name, resolved.branch
+        );
+        // The maintenance branch project: the explicit target, or
+        // the default (`home:<user>:branches:OBS_Maintained:<package>`)
+        // when the acting OBS username is known — a Bearer <redacted> carries
+        // no username, so the default cannot be named client-side
+        // and the call fails naming the override, like
+        // `cleanup-forks` fails without a username. A computed
+        // default that is not a valid OBS name (a username the
+        // project-name shape refuses) fails the same way instead
+        // of branching into a project the server would reject.
+        let target_project = match &options.target_project {
+            Some(target) => target.clone(),
+            None => {
+                let user = obs.credentials().username().ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ConfigError,
+                        "maintenance-branch needs an OBS username to name the default maintenance branch project (GEECTL_OBS_USERNAME, or --target-project): a Bearer <redacted> carries none",
+                    )
+                })?;
+                let target = format!("home:{user}:branches:OBS_Maintained:{package}");
+                if !valid_obs_name(&target) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "cannot name the default maintenance branch project {target:?}: pass --target-project"
+                        ),
+                    ));
+                }
+                target
+            }
+        };
+        let created_target_project = self.ensure_branch_target_project(
+            obs,
+            &target_project,
+            &format!("Maintenance branch project for package {package}"),
+            &format!("Maintenance branch project for {package} ({release})"),
+            "maintenance branch project",
+            dry_run,
+            std::time::Duration::from_secs(30),
+        )?;
+        match obs.create_package_with_options(
+            &target_project,
+            package,
+            &format!("Maintenance branch for {package}"),
+            &format!("Maintenance branch of {package} for {release}"),
+            &CreatePackageOptions {
+                scmsync: Some(fork_scmsync.clone()),
+                force: false,
+            },
+            dry_run,
+        ) {
+            Ok(()) => {}
+            Err(create_err) => {
+                // The package creation failed after this branch
+                // generated the target project: delete the
+                // orphaned empty project it leaves behind instead
+                // of littering the user's home-project namespace
+                // with it. Only a project this branch created is
+                // deleted — a pre-existing target is left alone.
+                // The delete is non-recursive: a package that
+                // partially landed, or a concurrent branch that
+                // added to the project, leaves the project behind
+                // rather than deleting another branch's package,
+                // and a delete failure is reported alongside the
+                // creation error instead of silently swallowing
+                // the orphan.
+                if created_target_project {
+                    if let Err(delete_err) = obs.delete_project(
+                        &target_project,
+                        &DeleteProjectOptions::default(),
+                        dry_run,
+                    ) {
+                        return Err(GeectlError::new(
+                            create_err.kind(),
+                            format!(
+                                "{create_err} (and deleting the just-created maintenance branch project {target_project} failed: {delete_err})"
+                            ),
+                        ));
+                    }
+                }
+                return Err(create_err);
+            }
+        }
+        Ok(Some(GiteaMaintenanceBranchResult {
+            owner: fork.owner.login,
+            repo: fork.name,
+            branch: resolved.branch,
+            head: resolved.head,
+            scmsync: fork_scmsync,
+            target_project,
+            target_package: package.to_string(),
         }))
     }
 
@@ -5101,13 +5340,18 @@ impl<'a> GiteaClient<'a> {
     /// the fork-failure path in `branch`, instead of orphaning it.
     /// The budget is a parameter so tests can pass a zero budget
     /// for the never-registers case instead of waiting out the
-    /// 30 s the branch passes.
+    /// 30 s the branch passes. `kind` names the project being
+    /// ensured (`test project`, `maintenance branch project`) for
+    /// the creation report and the orphan-delete error, so each
+    /// caller names its own project.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_branch_target_project(
         &self,
         obs: &ObsClient,
         target: &str,
         title: &str,
         description: &str,
+        kind: &str,
         dry_run: &DryRun,
         budget: std::time::Duration,
     ) -> Result<bool, GeectlError> {
@@ -5146,14 +5390,14 @@ impl<'a> GiteaClient<'a> {
                                     return Err(GeectlError::new(
                                         wait_err.kind(),
                                         format!(
-                                            "{wait_err} (and deleting the just-created test project {target} failed: {delete_err})"
+                                            "{wait_err} (and deleting the just-created {kind} {target} failed: {delete_err})"
                                         ),
                                     ));
                                 }
                                 return Err(wait_err);
                             }
                         }
-                        self.debug.emit(&format!("created test project {target}"));
+                        self.debug.emit(&format!("created {kind} {target}"));
                         Ok(true)
                     }
                     Err(err) => Err(err),
@@ -11731,6 +11975,354 @@ mod tests {
         assert!(obs_http.post_calls()[0].2);
     }
 
+    /// The Gitea half of a maintenance-branch fixture: the pool
+    /// repo's branch list (carrying the release's codestream
+    /// branch) and the fork of `pool/foo` to `fbui/foo`.
+    fn maintenance_branch_gitea_fixture(http: FakeHttp, sha: &str) -> FakeHttp {
+        let fork_body = repo_json_branch("fbui", "foo", Some(("pool", "foo")), "factory", false);
+        fork_fixture(
+            http.with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/foo/branches?page=1&limit=50",
+                &branch_list_json(&[
+                    branch_json("factory", sha, "OBS bridge sync", false),
+                    branch_json("slfo-1.2", sha, "OBS bridge sync", true),
+                ]),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "pool",
+            "foo",
+            "https://src.opensuse.org/api/v1/repos/fbui/foo",
+            &fork_body,
+        )
+    }
+
+    /// The OBS half of a maintenance-branch fixture with a missing
+    /// target project: the project meta 404s on both reads, then
+    /// answers once created; the package meta 404s.
+    fn maintenance_branch_obs_fixture(http: FakeHttp, target: &str) -> FakeHttp {
+        let project = project_meta(target, None, None);
+        http.with_get(
+            &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+            &project,
+        )
+        .with_get_error_sequence(
+            &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+            &[ErrorKind::NotFound],
+        )
+        .with_get(
+            &format!("https://api.opensuse.org/source/{target}/_meta"),
+            &project,
+        )
+        .with_get_error_sequence(
+            &format!("https://api.opensuse.org/source/{target}/_meta"),
+            &[ErrorKind::NotFound],
+        )
+        .with_put(
+            &format!("https://api.opensuse.org/source/{target}/_meta"),
+            "<status code=\"ok\"/>",
+        )
+        .with_get_error(
+            &format!("https://api.opensuse.org/source/{target}/foo/_meta"),
+            ErrorKind::NotFound,
+        )
+        .with_put(
+            &format!("https://api.opensuse.org/source/{target}/foo/_meta"),
+            "<status code=\"ok\"/>",
+        )
+    }
+
+    #[test]
+    fn maintenance_branch_dry_run_records_plan_and_touches_nothing() {
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let result = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: set up git-backed maintenance branch for package foo (leap-16.0, branch slfo-1.2): Gitea fork pool/foo + OBS package in the default maintenance branch project/foo"
+                .to_string()]
+        );
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_rejects_invalid_package_release_and_target_without_http() {
+        // Validation runs before the DryRun guard: a dry-run with
+        // an unknown release fails, like the OBS arm's invalid
+        // package name.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        let live = DryRun::new(false);
+        assert!(client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo/bar",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &live,
+            )
+            .is_err());
+        assert!(client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.2",
+                &GiteaMaintenanceBranchOptions::default(),
+                &live,
+            )
+            .is_err());
+        let dry_run = DryRun::new(true);
+        assert!(client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.2",
+                &GiteaMaintenanceBranchOptions::default(),
+                &dry_run,
+            )
+            .is_err());
+        assert!(dry_run.plan().is_empty());
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: Some("foo/bar".to_string()),
+        };
+        assert!(client(&gitea_http)
+            .maintenance_branch(&obs_client(&obs_http), "foo", "leap-16.0", &options, &live)
+            .is_err());
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_a_maintained_product_target_without_http() {
+        // The target override is a write like any other: a
+        // maintained product is refused live and dry-run alike,
+        // before any request — and before the Gitea fork, so a
+        // refused branch litters nothing.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: Some("openSUSE:Leap:15.6:Update".to_string()),
+        };
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        let dry_run = DryRun::new(true);
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &dry_run,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        assert!(dry_run.plan().is_empty());
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_sets_up_the_fork_and_the_branch_package() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture(FakeHttp::new(), sha);
+        let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+        let (debug, lines) = Debug::captured(true, false);
+        let result = client(&gitea_http)
+            .with_debug(debug)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            GiteaMaintenanceBranchResult {
+                owner: "fbui".to_string(),
+                repo: "foo".to_string(),
+                branch: "slfo-1.2".to_string(),
+                head: sha.to_string(),
+                scmsync: "https://src.opensuse.org/fbui/foo#slfo-1.2".to_string(),
+                target_project: target.to_string(),
+                target_package: "foo".to_string(),
+            }
+        );
+        // The project PUT carries the maintenance title and
+        // description; the package PUT carries the fork's scmsync
+        // URL, so the OBS side syncs from the fork.
+        assert_eq!(
+            obs_http.put_calls(),
+            vec![
+                (
+                    format!("https://api.opensuse.org/source/{target}/_meta"),
+                    format!(
+                        "<project name=\"{target}\"><title>Maintenance branch project for package foo</title><description>Maintenance branch project for foo (leap-16.0)</description></project>"
+                    ),
+                    true,
+                ),
+                (
+                    format!("https://api.opensuse.org/source/{target}/foo/_meta"),
+                    format!(
+                        "<package name=\"foo\" project=\"{target}\"><title>Maintenance branch for foo</title><description>Maintenance branch of foo for leap-16.0</description><scmsync>https://src.opensuse.org/fbui/foo#slfo-1.2</scmsync></package>"
+                    ),
+                    true,
+                ),
+            ]
+        );
+        assert_eq!(
+            lines.lock().unwrap().clone(),
+            vec![format!("created maintenance branch project {target}")]
+        );
+    }
+
+    #[test]
+    fn maintenance_branch_reuses_an_existing_target_project() {
+        // The project answers on the public read, so no project
+        // PUT runs: only the package PUT lands.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture(FakeHttp::new(), sha);
+        let project = project_meta(target, None, None);
+        let obs_http = FakeHttp::new()
+            .with_get(
+                &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+                &project,
+            )
+            .with_get(
+                &format!("https://api.opensuse.org/source/{target}/_meta"),
+                &project,
+            )
+            .with_get_error(
+                &format!("https://api.opensuse.org/source/{target}/foo/_meta"),
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                &format!("https://api.opensuse.org/source/{target}/foo/_meta"),
+                "<status code=\"ok\"/>",
+            );
+        let result = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.target_project, target);
+        assert_eq!(obs_http.put_calls().len(), 1);
+        assert_eq!(
+            obs_http.put_calls()[0].0,
+            format!("https://api.opensuse.org/source/{target}/foo/_meta")
+        );
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_an_existing_branch_package() {
+        // Re-running the setup must not destroy the branch's work:
+        // an existing package in the branch project is refused,
+        // and no PUT runs.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture(FakeHttp::new(), sha);
+        let project = project_meta(target, None, None);
+        let obs_http = FakeHttp::new()
+            .with_get(
+                &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+                &project,
+            )
+            .with_get(
+                &format!("https://api.opensuse.org/source/{target}/_meta"),
+                &project,
+            )
+            .with_get(
+                &format!("https://api.opensuse.org/source/{target}/foo/_meta"),
+                &format!(
+                    "<package name=\"foo\" project=\"{target}\"><title>Maintenance branch for foo</title><description>Maintenance branch of foo for leap-16.0</description><scmsync>https://src.opensuse.org/fbui/foo#slfo-1.2</scmsync></package>"
+                ),
+            );
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("already exists"), "error: {err}");
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_without_an_obs_username_names_target_project() {
+        // A Bearer <redacted> carries no username, so the default
+        // maintenance branch project cannot be named client-side:
+        // the call fails naming --target-project, after the fork
+        // (which a retry reuses) and before any OBS call.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let gitea_http = maintenance_branch_gitea_fixture(FakeHttp::new(), sha);
+        let obs_http = FakeHttp::new();
+        let obs = ObsClient::with_base_and_credentials(
+            &obs_http,
+            "https://api.opensuse.org",
+            crate::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs,
+                "foo",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("--target-project"), "error: {err}");
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
     #[test]
     fn branch_reads_the_source_package_meta_from_the_authenticated_endpoint() {
         // The public route omits `<scmsync>`, so the source read
@@ -15040,6 +15632,7 @@ mod tests {
                 "home:fbui:test:descent3",
                 "Branch project for package descent3",
                 "Test project for the master branch of games/descent3",
+                "test project",
                 &DryRun::new(false),
                 std::time::Duration::from_secs(0),
             )
@@ -15088,6 +15681,7 @@ mod tests {
                 "home:fbui:test:descent3",
                 "Branch project for package descent3",
                 "Test project for the master branch of games/descent3",
+                "test project",
                 &DryRun::new(false),
                 std::time::Duration::from_secs(0),
             )
