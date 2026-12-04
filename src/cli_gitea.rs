@@ -1750,8 +1750,31 @@ fn pool_create_wire_and_verify(
         ));
     }
     // The branch head proves the template's git content landed:
-    // an empty repo has no head to read.
-    let head = gitea.branch_head(&created.owner.login, &created.name, &branch)?;
+    // an empty repo has no head to read. Read it from the branch
+    // list, not the single-branch endpoint: on a just-generated
+    // repo the single-branch read 404s for a variable window
+    // after generate even though the branch already exists and
+    // the list already returns it.
+    let branches = gitea.branch_list(&created.owner.login, &created.name)?;
+    let head = match branches.iter().find(|b| b.name == branch) {
+        Some(found) => found.commit.id.clone(),
+        None => {
+            let message = if branches.is_empty() {
+                format!("no branch {branch} on {}", created.full_name)
+            } else {
+                format!(
+                    "no branch {branch} on {}: available branches: {}",
+                    created.full_name,
+                    branches
+                        .iter()
+                        .map(|b| b.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            return Err(GeectlError::new(ErrorKind::NotFound, message));
+        }
+    };
     // The established scmsync form (branch, maintenance-branch)
     // names the repo without the clone URL's `.git` suffix.
     let scmsync_url = format!(
@@ -2348,8 +2371,8 @@ mod tests {
                 &pool_created_repo_body(),
             )
             .with_get(
-                "https://example.com/api/v1/repos/pool/new-package/branches/main",
-                &pool_branch_body(),
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/_meta",
@@ -2393,6 +2416,53 @@ mod tests {
     }
 
     #[test]
+    fn pool_create_reads_the_head_from_the_branch_list() {
+        // A just-generated repo 404s the single-branch read for a
+        // variable window after generate while the branch list
+        // already returns the branch: pool_create reads the head
+        // from the list, so a 404 on the single-branch endpoint
+        // is not a failure.
+        let scmsync = "https://example.com/pool/new-package#main";
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package/branches/main",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &pool_package_meta(scmsync),
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let (payload, _) = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
+        assert_eq!(payload["branch"], "main");
+        assert_eq!(payload["head"], "0123456789abcdef0123456789abcdef01234567");
+    }
+
+    #[test]
     fn pool_create_refuses_an_existing_pool_repo() {
         let http = FakeHttp::new().with_get(
             "https://example.com/api/v1/repos/pool/new-package",
@@ -2431,8 +2501,8 @@ mod tests {
                 &pool_created_repo_body(),
             )
             .with_get(
-                "https://example.com/api/v1/repos/pool/new-package/branches/main",
-                &pool_branch_body(),
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/_meta",
