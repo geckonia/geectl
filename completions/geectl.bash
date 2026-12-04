@@ -874,6 +874,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__pull__subcmd__request,request-changes)
                 cmd="geectl__subcmd__help__subcmd__pull__subcmd__request__subcmd__request__subcmd__changes"
                 ;;
+            geectl__subcmd__help__subcmd__pull__subcmd__request,request-review)
+                cmd="geectl__subcmd__help__subcmd__pull__subcmd__request__subcmd__request__subcmd__review"
+                ;;
             geectl__subcmd__help__subcmd__pull__subcmd__request,search)
                 cmd="geectl__subcmd__help__subcmd__pull__subcmd__request__subcmd__search"
                 ;;
@@ -1315,6 +1318,9 @@ _geectl() {
             geectl__subcmd__pull__subcmd__request,request-changes)
                 cmd="geectl__subcmd__pull__subcmd__request__subcmd__request__subcmd__changes"
                 ;;
+            geectl__subcmd__pull__subcmd__request,request-review)
+                cmd="geectl__subcmd__pull__subcmd__request__subcmd__request__subcmd__review"
+                ;;
             geectl__subcmd__pull__subcmd__request,search)
                 cmd="geectl__subcmd__pull__subcmd__request__subcmd__search"
                 ;;
@@ -1362,6 +1368,9 @@ _geectl() {
                 ;;
             geectl__subcmd__pull__subcmd__request__subcmd__help,request-changes)
                 cmd="geectl__subcmd__pull__subcmd__request__subcmd__help__subcmd__request__subcmd__changes"
+                ;;
+            geectl__subcmd__pull__subcmd__request__subcmd__help,request-review)
+                cmd="geectl__subcmd__pull__subcmd__request__subcmd__help__subcmd__request__subcmd__review"
                 ;;
             geectl__subcmd__pull__subcmd__request__subcmd__help,search)
                 cmd="geectl__subcmd__pull__subcmd__request__subcmd__help__subcmd__search"
@@ -6423,7 +6432,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__pull__subcmd__request)
-            opts="show diff search approve request-changes comment edit comments cancel-review-request merge decline withdraw reopen submit cleanup"
+            opts="show diff search approve request-changes comment edit comments request-review cancel-review-request merge decline withdraw reopen submit cleanup"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6577,6 +6586,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__pull__subcmd__request__subcmd__request__subcmd__changes)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__pull__subcmd__request__subcmd__request__subcmd__review)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -9123,7 +9146,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request)
-            opts="-h --format --debug --debug-body --live --instance --help show diff search approve request-changes comment edit comments cancel-review-request merge decline withdraw reopen submit cleanup help"
+            opts="-h --format --debug --debug-body --live --instance --help show diff search approve request-changes comment edit comments request-review cancel-review-request merge decline withdraw reopen submit cleanup help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9373,7 +9396,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__help)
-            opts="show diff search approve request-changes comment edit comments cancel-review-request merge decline withdraw reopen submit cleanup help"
+            opts="show diff search approve request-changes comment edit comments request-review cancel-review-request merge decline withdraw reopen submit cleanup help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9554,6 +9577,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__pull__subcmd__request__subcmd__help__subcmd__request__subcmd__review)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__pull__subcmd__request__subcmd__help__subcmd__search)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -9702,6 +9739,36 @@ _geectl() {
                     return 0
                     ;;
                 --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__pull__subcmd__request__subcmd__request__subcmd__review)
+            opts="-h --reviewer --comment --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --reviewer)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --comment)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

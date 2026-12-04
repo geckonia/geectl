@@ -1808,6 +1808,81 @@ impl<'a> PullRequestClient<'a> {
         }
     }
 
+    /// Ask reviewers to review a pull request. `reviewers`
+    /// names the reviewers to ask (`@team` for a team). On
+    /// Gitea the ask is the `requested_reviewers` POST: the
+    /// request is recorded for any reviewer — asking a user
+    /// other than the token owner is the normal case, the
+    /// token-owner-only rule is the search filter, not this
+    /// POST. A comment is refused on a Gitea ref: the POST
+    /// carries no comment. On OBS each reviewer is asked with
+    /// `add_review` by user, so a `@team` is refused there
+    /// (ask a group with `request add-review --group`) and the
+    /// comment is the required reason. Returns the asked names,
+    /// or `None` in dry-run.
+    pub fn request_review(
+        &self,
+        reference: &PullRequestRef,
+        reviewers: &[String],
+        comment: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<Option<Vec<String>>, GeectlError> {
+        match reference {
+            PullRequestRef::Obs(id) => {
+                if reviewers.is_empty() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("no reviewers to ask on submit request {id}"),
+                    ));
+                }
+                let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                let reason = comment.unwrap_or_default();
+                let mut requested = Vec::with_capacity(reviewers.len());
+                for reviewer in reviewers {
+                    if let Some(team) = reviewer.strip_prefix('@') {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "cannot ask team {team} to review submit request {id}: ask a group with `request add-review --group`"
+                            ),
+                        ));
+                    }
+                    let target = ReviewTarget::new(Some(reviewer.as_str()), None, None, None)?;
+                    obs.add_review(&id.to_string(), &target, reason, dry_run)?;
+                    requested.push(reviewer.clone());
+                }
+                if dry_run.enabled() {
+                    return Ok(None);
+                }
+                Ok(Some(requested))
+            }
+            PullRequestRef::Gitea {
+                owner,
+                repo,
+                number,
+            } => {
+                if let Some(comment) = comment {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        format!(
+                            "--comment {comment:?} does not apply to a Gitea pull request: the review request carries no comment"
+                        ),
+                    ));
+                }
+                let mut users = Vec::new();
+                let mut teams = Vec::new();
+                for reviewer in reviewers {
+                    match reviewer.strip_prefix('@') {
+                        Some(team) => teams.push(team.to_string()),
+                        None => users.push(reviewer.clone()),
+                    }
+                }
+                let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                gitea.pr_review_request(owner, repo, *number, &users, &teams, dry_run)
+            }
+        }
+    }
+
     /// Cancel pending review requests on a pull request.
     /// `reviewers` names the reviewers to cancel (`@team` for a
     /// team); `all` cancels every pending request, minus
@@ -7059,6 +7134,147 @@ please fix this</comment></comments>"#,
             http.delete_json_calls()[0].1,
             r#"{"reviewers":["bob"],"team_reviewers":[]}"#
         );
+    }
+
+    #[test]
+    fn request_review_gitea_asks_users_and_teams() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+            "[]",
+        );
+        let gitea = gitea_client(&http);
+        let requested = act_client(None, Some(&gitea))
+            .request_review(
+                &gitea_ref(),
+                &["bob".to_string(), "@probe-team".to_string()],
+                None,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested, vec!["bob", "@probe-team"]);
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            r#"{"reviewers":["bob"],"team_reviewers":["probe-team"]}"#
+        );
+    }
+
+    #[test]
+    fn request_review_gitea_comment_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .request_review(
+                &gitea_ref(),
+                &["bob".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .expect_err("a comment on a Gitea ask must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_review_gitea_empty_is_refused() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .request_review(&gitea_ref(), &[], None, &DryRun::new(false))
+            .expect_err("an empty Gitea ask must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_review_gitea_dry_run_posts_nothing() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+            "[]",
+        );
+        let gitea = gitea_client(&http);
+        let requested = act_client(None, Some(&gitea))
+            .request_review(&gitea_ref(), &["bob".to_string()], None, &DryRun::new(true))
+            .unwrap();
+        assert!(requested.is_none());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_review_obs_asks_each_user_with_the_reason() {
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=bob",
+                r#"<status code="ok" />"#,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=carol",
+                r#"<status code="ok" />"#,
+            );
+        let obs = obs_client(&http);
+        let requested = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string(), "carol".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested, vec!["bob", "carol"]);
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, "please review");
+        assert_eq!(calls[1].1, "please review");
+    }
+
+    #[test]
+    fn request_review_obs_team_is_refused() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["@probe-team".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .expect_err("a team ask on OBS must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("request add-review --group"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_review_obs_empty_reason_is_refused() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .request_review(&obs_ref(), &["bob".to_string()], None, &DryRun::new(false))
+            .expect_err("an OBS ask without a reason must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_review_obs_dry_run_posts_nothing() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=bob",
+            r#"<status code="ok" />"#,
+        );
+        let obs = obs_client(&http);
+        let requested = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string()],
+                Some("please review"),
+                &DryRun::new(true),
+            )
+            .unwrap();
+        assert!(requested.is_none());
+        assert!(http.post_calls().is_empty());
     }
 
     // --- Pull-request-level act tests ---

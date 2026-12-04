@@ -787,6 +787,14 @@ struct CancelReviewersRequest {
     team_reviewers: Vec<String>,
 }
 
+/// The body of a review-request POST: the users and teams asked
+/// to review the pull request.
+#[derive(Serialize)]
+struct RequestReviewersRequest {
+    reviewers: Vec<String>,
+    team_reviewers: Vec<String>,
+}
+
 /// The body of an issue-comment POST.
 #[derive(Serialize)]
 struct IssueCommentRequest {
@@ -3747,6 +3755,76 @@ impl<'a> GiteaClient<'a> {
         );
         self.http.delete_json_with(&url, &body, &self.credentials)?;
         Ok(Some(cancelled))
+    }
+
+    /// Ask users and teams to review a pull request (`POST
+    /// /api/v1/repos/{owner}/{repo}/pulls/{number}/
+    /// requested_reviewers`) and return the asked names: user
+    /// logins as themselves, team names with the `@` prefix the
+    /// review flags accept. Both lists empty is refused
+    /// client-side instead of sending a POST that asks nobody.
+    /// DryRun-guarded like `fork_repo`: the guard runs before
+    /// the POST, and the result is `None` in dry-run.
+    ///
+    /// The POST records the request for any reviewer: asking a
+    /// user other than the token owner is the normal case — the
+    /// live cancel round-trip asks a freshly created user and
+    /// reads the pending `REQUEST_REVIEW` entry back. The
+    /// token-owner-only rule is the search filter
+    /// (`review_requested=true` filters review requests for the
+    /// authenticated user only; see `pr_search`), not this POST.
+    pub fn pr_review_request(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        reviewers: &[String],
+        team_reviewers: &[String],
+        dry_run: &DryRun,
+    ) -> Result<Option<Vec<String>>, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        validate_pr_number(number)?;
+        if reviewers.is_empty() && team_reviewers.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("no reviewers to ask on pull request {owner}/{repo}#{number}"),
+            ));
+        }
+        let mut requested: Vec<String> = reviewers.to_vec();
+        requested.extend(team_reviewers.iter().map(|team| format!("@{team}")));
+        if !dry_run.allow(&format!(
+            "ask {} to review pull request {owner}/{repo}#{number}",
+            requested.join(", ")
+        )) {
+            return Ok(None);
+        }
+        let request = RequestReviewersRequest {
+            reviewers: reviewers.to_vec(),
+            team_reviewers: team_reviewers.to_vec(),
+        };
+        let body = serde_json::to_string(&request).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot serialize the Gitea review-request: {err}"),
+            )
+        })?;
+        let url = build_url(
+            &self.base,
+            &[
+                "api",
+                "v1",
+                "repos",
+                owner,
+                repo,
+                "pulls",
+                &number.to_string(),
+                "requested_reviewers",
+            ],
+            &[],
+        );
+        self.http.post_json_with(&url, &body, &self.credentials)?;
+        Ok(Some(requested))
     }
 
     /// List a repository's labels (`GET
@@ -9085,6 +9163,63 @@ mod tests {
             .unwrap();
         assert!(cancelled.is_none());
         assert!(http.delete_json_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_review_request_posts_with_the_lists() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+            "[]",
+        );
+        let requested = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &["probe-team".to_string()],
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested, vec!["bob", "@probe-team"]);
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].1,
+            r#"{"reviewers":["bob"],"team_reviewers":["probe-team"]}"#
+        );
+        assert!(calls[0].2);
+    }
+
+    #[test]
+    fn pr_review_request_empty_lists_are_refused() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .pr_review_request("openSUSE", "geectl", 122, &[], &[], &DryRun::new(false))
+            .expect_err("an empty request must fail before any POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_review_request_dry_run_posts_nothing() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+            "[]",
+        );
+        let requested = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &[],
+                &DryRun::new(true),
+            )
+            .unwrap();
+        assert!(requested.is_none());
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
