@@ -101,6 +101,20 @@ pub struct GiteaOwner {
     pub login: String,
 }
 
+/// A Gitea organization, as `GET /api/v1/orgs/{org}` answers it:
+/// the login and the display name. Only the login is verified —
+/// the read exists to prove the org exists, not to carry its
+/// profile. A field the operation does not need is not parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GiteaOrganization {
+    /// The org login (`username` on the wire).
+    #[serde(rename = "username")]
+    pub login: String,
+    /// The display name, empty when unset.
+    #[serde(default, rename = "full_name")]
+    pub full_name: String,
+}
+
 /// The parent of a fork: only the identity is modelled — the fork
 /// verification compares the parent's full name with the source.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1915,6 +1929,70 @@ impl<'a> GiteaClient<'a> {
         parse_repository(&body, owner, repo)
     }
 
+    /// Read an organization (`GET /api/v1/orgs/{org}`). A missing
+    /// org answers 404, which reads as `NotFound` — the org-exists
+    /// check the convert pre-check builds on. The answered login
+    /// is verified against the org asked for, like the repo read
+    /// verifies its owner. The response carries no caller
+    /// permission, so this proves existence only, never the right
+    /// to create a repo in the org. Terminal control characters
+    /// are stripped from the display name, like `user_get`
+    /// strips them from the user fields.
+    pub fn org_get(&self, org: &str) -> Result<GiteaOrganization, GeectlError> {
+        validate_gitea_name(org, "organization")?;
+        let url = build_url(&self.base, &["api", "v1", "orgs", org], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let mut parsed: GiteaOrganization = serde_json::from_str(&body).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected Gitea organization response for {org}: {err}"),
+            )
+        })?;
+        if !parsed.login.eq_ignore_ascii_case(org) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea organization response for {org}: the server answered for {}",
+                    parsed.login
+                ),
+            ));
+        }
+        parsed.full_name = strip_terminal_controls(&parsed.full_name);
+        Ok(parsed)
+    }
+
+    /// Read one user by login (`GET /api/v1/users/{login}`).
+    /// A login with no account answers 404, which reads as
+    /// `NotFound` — the maintainer-mapping check the convert
+    /// pre-check builds on. The answered login is verified
+    /// against the login asked for, and terminal control
+    /// characters are stripped from the free-text fields, like
+    /// the user search strips them.
+    pub fn user_get(&self, login: &str) -> Result<GiteaUser, GeectlError> {
+        validate_gitea_name(login, "user")?;
+        let url = build_url(&self.base, &["api", "v1", "users", login], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let mut user: GiteaUser = serde_json::from_str(&body).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("unexpected Gitea user response for {login}: {err}"),
+            )
+        })?;
+        if !user.login.eq_ignore_ascii_case(login) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea user response for {login}: the server answered for {}",
+                    user.login
+                ),
+            ));
+        }
+        user.login = strip_terminal_controls(&user.login);
+        user.full_name = strip_terminal_controls(&user.full_name);
+        user.email = strip_terminal_controls(&user.email);
+        Ok(user)
+    }
+
     /// Read the token owner (`GET /api/v1/user`): the login,
     /// full name, and email the token belongs to. Terminal
     /// control characters are stripped from all three before
@@ -2826,10 +2904,12 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(org, "organization")?;
         validate_gitea_team_name(name)?;
         if let Some(description) = &options.description {
-            if description.chars().count() > 255 {
+            if description.chars().count() > GITEA_TEAM_DESCRIPTION_MAX_LEN {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
-                    "invalid Gitea team description: over 255 characters".to_string(),
+                    format!(
+                        "invalid Gitea team description: over {GITEA_TEAM_DESCRIPTION_MAX_LEN} characters"
+                    ),
                 ));
             }
         }
@@ -6054,11 +6134,16 @@ fn validate_team_id(id: i64) -> Result<(), GeectlError> {
     Ok(())
 }
 
+/// The longest Gitea team description, in characters: the
+/// create refuses anything longer. The convert pre-check
+/// validates the derived description against the same bound.
+pub(crate) const GITEA_TEAM_DESCRIPTION_MAX_LEN: usize = 255;
+
 /// A Gitea team name: the server's rule is alphanumerics plus
 /// `-_.`, at most 255 characters — spaces are refused with 422,
 /// and a longer name too. The server is the authority on the
 /// rest.
-fn validate_gitea_team_name(name: &str) -> Result<(), GeectlError> {
+pub(crate) fn validate_gitea_team_name(name: &str) -> Result<(), GeectlError> {
     let valid = !name.is_empty()
         && name.chars().count() <= 255
         && name
@@ -17356,6 +17441,95 @@ mod tests {
         );
         let teams = client(&http).team_list("pool").unwrap();
         assert!(teams.is_empty());
+    }
+
+    fn org_json(login: &str, full_name: &str) -> String {
+        format!(
+            r#"{{"id": 4, "name": "{login}", "full_name": "{full_name}", "username": "{login}", "future_field": "tolerated"}}"#
+        )
+    }
+
+    #[test]
+    fn org_get_parses_the_org() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/orgs/pool",
+            &org_json("pool", "Pool Org"),
+        );
+        let org = client(&http).org_get("pool").unwrap();
+        assert_eq!(org.login, "pool");
+        assert_eq!(org.full_name, "Pool Org");
+    }
+
+    #[test]
+    fn org_get_missing_is_not_found() {
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/orgs/nosuchorg",
+            ErrorKind::NotFound,
+        );
+        let err = client(&http).org_get("nosuchorg").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn org_get_wrong_login_is_a_server_error() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/orgs/pool",
+            &org_json("other", "Other Org"),
+        );
+        let err = client(&http).org_get("pool").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("other"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn org_get_refuses_an_invalid_org_name() {
+        let http = FakeHttp::new();
+        let err = client(&http).org_get("has space").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn user_get_parses_the_user() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/users/alice",
+            &user_json("alice", "Alice", "alice@example.com"),
+        );
+        let user = client(&http).user_get("alice").unwrap();
+        assert_eq!(user.login, "alice");
+        assert_eq!(user.full_name, "Alice");
+    }
+
+    #[test]
+    fn user_get_missing_is_not_found() {
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/users/nosuchuser",
+            ErrorKind::NotFound,
+        );
+        let err = client(&http).user_get("nosuchuser").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn user_get_wrong_login_is_a_server_error() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/users/alice",
+            &user_json("mallory", "Mallory", "mallory@example.com"),
+        );
+        let err = client(&http).user_get("alice").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("mallory"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn user_get_refuses_an_invalid_login() {
+        let http = FakeHttp::new();
+        let err = client(&http).user_get("has space").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]

@@ -383,7 +383,7 @@ _arguments "${_arguments_options[@]}" : \
 (convert-to-gitea)
 _arguments "${_arguments_options[@]}" : \
 '--repo=[The Gitea repository name; the package name when unset. Created under the token owner'\''s account, or in the named org with \`--org\`]:REPO:_default' \
-'--org=[Create the repository in this organization instead of under the token owner'\''s account. An org repo has more than one owner who can unblock it; a repo under one account has a single owner, so the org form is the valid one for shared devel git source]:ORG:_default' \
+'--org=[Create the repository in this organization instead of under the token owner'\''s account. An org repo has more than one owner who can unblock it; a repo under one account has a single owner, so the org form is the valid one for shared devel git source. The conversion copies the package'\''s OBS maintainers into a team in the org with write access to the repo; pass --force to confirm the grant]:ORG:_default' \
 '--branch=[The branch the source lands on; \`main\` when unset. The repo is created with this default branch, and the package tracks it]:BRANCH:_default' \
 '--description=[A short description for the new repository]:DESCRIPTION:_default' \
 '--gitea-instance=[The Gitea instance alias for the repo and the push; the configured default when unset]:GITEA_INSTANCE:_default' \
@@ -391,7 +391,7 @@ _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--private[Create a private repository; public by default]' \
-'--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for the scmsync meta write. Without it, an opted-in guard refuses the conversion of a package living in its devel project]' \
+'--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for the scmsync meta write. Without it, an opted-in guard refuses the conversion of a package living in its devel project. It also confirms the org team grant for \`--org\` conversions]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
