@@ -2439,6 +2439,7 @@ mod tests {
         GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions,
         GiteaTeamOrg, GiteaTree, GiteaTreeEntry,
     };
+    use crate::obs::maintenance::NO_MAINTAINED_INSTANCES_DIAGNOSIS;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::url::build_url;
     use clap::Parser;
@@ -3499,6 +3500,15 @@ mod tests {
         )
     }
 
+    /// The transport-shaped 404 context for the maintained
+    /// dry-run: the URL, the status, and the server's diagnosis.
+    fn maintained_not_found_context(package: &str, diagnosis: &str) -> String {
+        format!(
+            "{} returned 404: {diagnosis}",
+            maintained_instances_url(package)
+        )
+    }
+
     fn factory_meta(package: &str) -> String {
         format!(
             "<package name=\"{package}\" project=\"openSUSE:Factory\"><title>{package}</title><description>d</description></package>"
@@ -3660,6 +3670,340 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pool_delete_guard_maintained_no_match_not_found_passes() {
+        // The dry-run's no-match 404 is the empty list, so the
+        // guard decides on "not shipped" and the delete passes.
+        let http = FakeHttp::new()
+            .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
+            .with_post_error_text(
+                &maintained_instances_url("foo"),
+                ErrorKind::NotFound,
+                &maintained_not_found_context("foo", NO_MAINTAINED_INSTANCES_DIAGNOSIS),
+            );
+        refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pool_delete_guard_maintained_other_not_found_fails_closed() {
+        // A differently-worded 404 — a link target deleted after
+        // instances were found — is a failed lookup, never empty:
+        // the guard fails closed instead of letting the delete
+        // proceed while the package may still be shipped.
+        let http = FakeHttp::new()
+            .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
+            .with_post_error_text(
+                &maintained_instances_url("foo"),
+                ErrorKind::NotFound,
+                &maintained_not_found_context(
+                    "foo",
+                    "Package not found: openSUSE:Leap:15.6:Update/foo",
+                ),
+            );
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    /// A real ObsClient against the loopback live instance, or None
+    /// when the live env is absent (the test skips): the guard fns
+    /// are pure over ObsClient, and the CLI entry point cannot run
+    /// them locally (the production-base gate), so these tests are
+    /// the live proof of the guard logic itself — seeded state on a
+    /// real OBS, read back through the same searches the guard uses.
+    struct LiveObs {
+        http: &'static UreqClient,
+        obs: ObsClient<'static>,
+        credentials: Credentials,
+        base: String,
+    }
+
+    fn live_obs() -> Option<LiveObs> {
+        // Mirrors the live harness (`tests/live_obs.rs` `live_url`
+        // / `validate_live_base`): a missing URL skips, unless the
+        // live workflow's marker is set — then the wiring broke and
+        // the test panics instead of silently skipping. A present
+        // URL must be a bare loopback http:// base: these probes
+        // mutate (create/delete project/package), so pointing them
+        // at a real server must fail fast, not silently.
+        let raw = match std::env::var("GEECTL_LIVE_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => {
+                if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
+                    panic!(
+                        "GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
+                    );
+                }
+                return None;
+            }
+        };
+        let base = raw.trim().trim_end_matches('/').trim().to_string();
+        // The scheme is checked first: the bare-base check below
+        // sees the `//` in any `scheme://` URL, so a non-http URL
+        // would otherwise be reported as a bare-base violation
+        // instead of a scheme violation.
+        let after_scheme = base.strip_prefix("http://").unwrap_or("");
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        if !base.starts_with("http://")
+            || after_scheme[..authority_end].contains('@')
+            || after_scheme.contains(['/', '?', '#'])
+            || !crate::http::is_loopback_url(&base)
+        {
+            panic!(
+                "GEECTL_LIVE_URL must be a bare loopback http:// URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
+                crate::url::sanitize_url_for_error(&base)
+            );
+        }
+        let username =
+            std::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
+        let password =
+            std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
+        let credentials = Credentials::Basic { username, password };
+        let http: &'static UreqClient =
+            Box::leak(Box::new(UreqClient::new(Timeout::default()).ok()?));
+        let obs = ObsClient::with_base_and_credentials(http, &base, credentials.clone()).ok()?;
+        Some(LiveObs {
+            http,
+            obs,
+            credentials,
+            base,
+        })
+    }
+
+    fn live_unique_suffix() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time is after the epoch")
+            .as_nanos();
+        format!("{}-{nanos}", std::process::id())
+    }
+
+    #[test]
+    fn pool_delete_guard_live_refuses_when_in_factory() {
+        let Some(live) = live_obs() else {
+            return;
+        };
+        let dry = DryRun::new(false);
+        let package = format!("unhappy-pool-guard-{}", live_unique_suffix());
+        // openSUSE:Factory is the guard's hardcoded project: create
+        // it when absent (a previous run may already have made it —
+        // the PUT updates it, so this is idempotent).
+        live.obs
+            .create_project(FACTORY_PROJECT, "Factory", "live guard probe", &dry)
+            .expect("create openSUSE:Factory on the live instance");
+        live.obs
+            .create_package_with_options(
+                FACTORY_PROJECT,
+                &package,
+                "probe",
+                "probe",
+                &CreatePackageOptions {
+                    scmsync: None,
+                    force: false,
+                },
+                &dry,
+            )
+            .expect("create the Factory package");
+        let err = refuse_pool_repo_delete_if_shipped(
+            &live.obs,
+            &package,
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("still in openSUSE:Factory"),
+            "message: {message}"
+        );
+        // The override allows it — and the scratch instance carries
+        // no maintained products, so the maintained arm is empty.
+        refuse_pool_repo_delete_if_shipped(&live.obs, &package, ShippedHistoryGuardBypass::Bypass)
+            .unwrap();
+        live.obs
+            .delete_package(
+                FACTORY_PROJECT,
+                &package,
+                &crate::obs::DeletePackageOptions {
+                    force: false,
+                    message: None,
+                },
+                &dry,
+            )
+            .expect("delete the Factory package");
+        // Dropped from Factory: the guard passes.
+        refuse_pool_repo_delete_if_shipped(&live.obs, &package, ShippedHistoryGuardBypass::Enforce)
+            .unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_live_refuses_factory_package_and_devel_source() {
+        let Some(live) = live_obs() else {
+            return;
+        };
+        let dry = DryRun::new(false);
+        let suffix = live_unique_suffix();
+        let project = format!("unhappy-pool-guard-{suffix}");
+        let package = format!("unhappy-pool-guard-{suffix}");
+        let repo = format!("unhappy-pool-rd7-{suffix}");
+        let scmsync = format!("http://127.0.0.1:3001/pool/{repo}#main");
+        let clone_url = format!("http://127.0.0.1:3001/pool/{repo}.git");
+        let options = CreatePackageOptions {
+            scmsync: Some(scmsync.clone()),
+            force: false,
+        };
+        live.obs
+            .create_project(&project, "probe", "live guard probe", &dry)
+            .expect("create the source project");
+        live.obs
+            .create_package_with_options(&project, &package, "probe", "probe", &options, &dry)
+            .expect("create the scmsync source package");
+        live.obs
+            .create_project(FACTORY_PROJECT, "Factory", "live guard probe", &dry)
+            .expect("create openSUSE:Factory on the live instance");
+        // The same package in Factory, tracking the same repo: the
+        // Factory arm of the guard.
+        live.obs
+            .create_package_with_options(
+                FACTORY_PROJECT,
+                &package,
+                "probe",
+                "probe",
+                &options,
+                &dry,
+            )
+            .expect("create the Factory package");
+        // A Factory package recording this package as its devel: the
+        // devel arm. The meta PUT is the test's own seeding — the
+        // guard only reads it.
+        let devel_package = format!("unhappy-pool-guard-devel-{suffix}");
+        live.obs
+            .create_package_with_options(
+                FACTORY_PROJECT,
+                &devel_package,
+                "probe",
+                "probe",
+                &CreatePackageOptions {
+                    scmsync: None,
+                    force: false,
+                },
+                &dry,
+            )
+            .expect("create the Factory devel-link package");
+        let meta = format!(
+            "<package name=\"{devel_package}\" project=\"{FACTORY_PROJECT}\"><title>probe</title><description>probe</description><devel project=\"{project}\" package=\"{package}\"/></package>"
+        );
+        let url = format!(
+            "{}/source/{FACTORY_PROJECT}/{devel_package}/_meta",
+            live.base
+        );
+        live.http
+            .put(&url, &meta, &live.credentials)
+            .expect("write the devel link into the Factory package meta");
+        assert_eq!(
+            live.obs
+                .devel_project(FACTORY_PROJECT, &devel_package)
+                .expect("read the devel link back"),
+            Some((project.clone(), package.clone())),
+        );
+        let err = refuse_delete_of_scmsync_source_repo(
+            &live.obs,
+            &clone_url,
+            "pool",
+            &repo,
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("still in openSUSE:Factory"),
+            "message: {message}"
+        );
+        assert!(message.contains("devel source for"), "message: {message}");
+        // Clear both blockers: the Factory package and the devel
+        // link go first — the devel guard refuses deleting the
+        // source while the link still points at it.
+        let no_options = crate::obs::DeletePackageOptions {
+            force: false,
+            message: None,
+        };
+        live.obs
+            .delete_package(FACTORY_PROJECT, &devel_package, &no_options, &dry)
+            .expect("delete the Factory devel-link package");
+        live.obs
+            .delete_package(FACTORY_PROJECT, &package, &no_options, &dry)
+            .expect("delete the Factory package");
+        refuse_delete_of_scmsync_source_repo(
+            &live.obs,
+            &clone_url,
+            "pool",
+            &repo,
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap();
+        live.obs
+            .delete_package(&project, &package, &no_options, &dry)
+            .expect("delete the source package");
+        let _ = live.obs.delete_project(
+            &project,
+            &crate::obs::DeleteProjectOptions {
+                recursive: false,
+                ..Default::default()
+            },
+            &dry,
+        );
+    }
+
+    #[test]
+    fn delete_guards_live_fail_closed_on_unreachable_obs() {
+        // No server is needed — the point is the transport failure —
+        // but the test is still live-gated, so the retry backoff
+        // (1s + 2s + 4s per guard call) never slows the default suite.
+        // Like the harness, a missing URL panics when the live
+        // workflow's marker is set: a silent skip would hide drift.
+        if std::env::var("GEECTL_LIVE_URL").is_err() {
+            if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
+                panic!(
+                    "GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
+                );
+            }
+            return;
+        }
+        let credentials = Credentials::Basic {
+            username: "Admin".to_string(),
+            password: "opensuse".to_string(),
+        };
+        let http: &'static UreqClient =
+            Box::leak(Box::new(UreqClient::new(Timeout::default()).unwrap()));
+        let obs = ObsClient::with_base_and_credentials(http, "http://127.0.0.1:9", credentials)
+            .expect("a loopback http base is valid");
+        // A read failure refuses even with the override: the override
+        // cannot acknowledge what cannot be read.
+        let err =
+            refuse_pool_repo_delete_if_shipped(&obs, "foo", ShippedHistoryGuardBypass::Bypass)
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        let err = refuse_delete_of_scmsync_source_repo(
+            &obs,
+            "http://127.0.0.1:3001/pool/foo.git",
+            "pool",
+            "foo",
+            ShippedHistoryGuardBypass::Bypass,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 
     fn scmsync_search_url(repo_url: &str) -> String {
@@ -3929,6 +4273,48 @@ mod tests {
                 "<collection></collection>",
             );
         scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_maintained_no_match_not_found_passes() {
+        // The dry-run's no-match 404 is the empty list, so the
+        // guard decides on "not shipped" and the delete passes.
+        let http = scmsync_guard_http()
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::NotFound)
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post_error_text(
+                &maintained_instances_url("gitea"),
+                ErrorKind::NotFound,
+                &maintained_not_found_context("gitea", NO_MAINTAINED_INSTANCES_DIAGNOSIS),
+            );
+        scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_maintained_other_not_found_fails_closed() {
+        // A differently-worded 404 — a link target deleted after
+        // instances were found — is a failed lookup, never empty:
+        // the guard fails closed instead of letting the delete
+        // proceed while the package may still be shipped.
+        let http = scmsync_guard_http()
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::NotFound)
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post_error_text(
+                &maintained_instances_url("gitea"),
+                ErrorKind::NotFound,
+                &maintained_not_found_context(
+                    "gitea",
+                    "Package not found: openSUSE:Leap:15.6:Update/gitea",
+                ),
+            );
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
