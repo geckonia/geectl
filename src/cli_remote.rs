@@ -10317,6 +10317,22 @@ mod tests {
     }
 
     #[test]
+    fn package_scmsync_payload_reports_the_tracking_branch_when_the_fragment_is_an_abbreviated_pin()
+    {
+        let (payload, text) = package_scmsync_payload(
+            "openSUSE:Factory",
+            "systemd",
+            Some("https://src.opensuse.org/pool/systemd?trackingbranch=slfo-1.2#e490820"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["git_backed"], true);
+        assert_eq!(payload["repo"], "pool/systemd");
+        assert_eq!(payload["branch"], "slfo-1.2");
+        assert!(text.contains("branch: slfo-1.2"));
+    }
+
+    #[test]
     fn package_scmsync_payload_prefers_the_obsinfo_tracking_branch() {
         // The real obsinfo shape: the composed URL carries only
         // `{url}#{revision}`, and the revision is a commit SHA, so

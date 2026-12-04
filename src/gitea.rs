@@ -1407,14 +1407,17 @@ pub fn require_credentials_for_url(
 impl ScmHead for GiteaClient<'_> {
     /// The commit the OBS side should carry for a scmsync URL: the
     /// expected head the filing-path freshness check compares
-    /// against `_scmsync.obsinfo`. A fragment that pins a commit (a
-    /// full SHA) is the expected head itself — no branch read, so a
-    /// branch that moved on does not change the answer. Otherwise
-    /// the scmsync branch (fragment, else `trackingbranch`, else
-    /// the repo's default branch) is read through
-    /// [`GiteaClient::branch_head`]. A URL on another host than
-    /// this client refuses with `ConfigError`, like the fork path
-    /// (decision 5).
+    /// against `_scmsync.obsinfo`. A fragment that pins a commit
+    /// with a full SHA is the expected head itself — no branch
+    /// read, so a branch that moved on does not change the answer.
+    /// An abbreviated fragment names no exact commit, so it
+    /// resolves through the branch it tracks (`trackingbranch`,
+    /// else the repo's default branch), like the fork path.
+    /// Otherwise the scmsync branch (fragment, else
+    /// `trackingbranch`, else the repo's default branch) is read
+    /// through [`GiteaClient::branch_head`]. A URL on another host
+    /// than this client refuses with `ConfigError`, like the fork
+    /// path (decision 5).
     fn expected_head_for_scmsync(&self, scmsync: &str) -> Result<String, GeectlError> {
         let parsed = parse_scmsync_url(scmsync)?;
         let scheme = if self.base.starts_with("https://") {
@@ -1435,7 +1438,26 @@ impl ScmHead for GiteaClient<'_> {
             ));
         }
         match parsed.branch {
-            Some(branch) if looks_like_commit_sha(&branch) => Ok(branch),
+            // A full SHA is the expected head itself — no branch
+            // read, so a branch that moved on does not change the
+            // answer. An abbreviated SHA names no exact commit to
+            // compare, so it resolves through the branch it tracks,
+            // like the fork path: the tracking branch, else the
+            // repo's default branch.
+            Some(branch) if looks_like_full_commit_sha(&branch) => Ok(branch),
+            Some(branch) if looks_like_commit_sha(&branch) => {
+                let tracked = match &parsed.tracking_branch {
+                    Some(tracked) => tracked.clone(),
+                    None => {
+                        let default = self.repo_get(&parsed.owner, &parsed.repo)?.default_branch;
+                        self.debug.emit(&format!(
+                            "decision: the scmsync fragment pins an abbreviated commit with no tracking branch; using the default branch {default}"
+                        ));
+                        default
+                    }
+                };
+                self.branch_head(&parsed.owner, &parsed.repo, &tracked)
+            }
             Some(branch) => self.branch_head(&parsed.owner, &parsed.repo, &branch),
             None => {
                 let default = self.repo_get(&parsed.owner, &parsed.repo)?.default_branch;
@@ -1482,7 +1504,11 @@ pub(crate) fn pool_branch_for_release(release: &str) -> Result<String, GeectlErr
         "leap-16.1" => Ok("slfo-1.3".to_string()),
         _ => {
             validate_git_branch_name(release)?;
-            if release == "factory" || release.starts_with("slfo-") {
+            // The bare `slfo-` prefix names no codestream: it is an
+            // unknown release, not a branch — the branch lookup
+            // would fail later with the confusing `no branch slfo-`
+            // error instead.
+            if release == "factory" || (release.starts_with("slfo-") && release != "slfo-") {
                 Ok(release.to_string())
             } else {
                 Err(GeectlError::new(
@@ -2904,9 +2930,10 @@ impl<'a> GiteaClient<'a> {
     /// and the branch is the release's codestream branch,
     /// verified to exist on the pool repo — the branch list is
     /// the source of truth, so a release with no branch on this
-    /// repo is an error naming the branches the repo does carry,
-    /// not a silent wrong branch. A package with no pool repo at
-    /// all fails on the branch-list read, naming the repo.
+    /// repo is a `NotFound` error naming the branches the repo
+    /// does carry, when it carries any — not a silent wrong
+    /// branch. A package with no pool repo at all fails on the
+    /// branch-list read, naming the repo.
     pub fn pool_resolve(
         &self,
         package: &str,
@@ -2921,17 +2948,24 @@ impl<'a> GiteaClient<'a> {
                 branch,
                 head: found.commit.id.clone(),
             }),
-            None => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "no branch {branch} on pool/{package} for release {release}: available branches: {}",
-                    branches
-                        .iter()
-                        .map(|b| b.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            )),
+            None => {
+                // No suffix when the repo carries no branches: the
+                // list would end in `available branches: ` with
+                // nothing after it.
+                let message = if branches.is_empty() {
+                    format!("no branch {branch} on pool/{package} for release {release}")
+                } else {
+                    format!(
+                        "no branch {branch} on pool/{package} for release {release}: available branches: {}",
+                        branches
+                            .iter()
+                            .map(|b| b.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                Err(GeectlError::new(ErrorKind::NotFound, message))
+            }
         }
     }
 
@@ -3050,7 +3084,7 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<GiteaTree, GeectlError> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
-        if !looks_like_commit_sha(sha) {
+        if !looks_like_full_commit_sha(sha) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -3087,7 +3121,7 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Vec<GiteaCommitStatus>, GeectlError> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
-        if !looks_like_commit_sha(sha) {
+        if !looks_like_full_commit_sha(sha) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid Gitea commit SHA: {sha:?} (expected a 40- or 64-hex-digit SHA)"),
@@ -5667,7 +5701,7 @@ fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTre
             format!("unexpected Gitea tree response for {owner}/{repo}@{sha}: {err}"),
         )
     })?;
-    if !looks_like_commit_sha(&parsed.sha) {
+    if !looks_like_full_commit_sha(&parsed.sha) {
         return Err(GeectlError::new(
             ErrorKind::ServerError,
             format!(
@@ -5907,13 +5941,29 @@ pub(crate) fn scmsync_tracking_branch(url: &str) -> Option<String> {
     })
 }
 
-/// True when `value` is a full git commit SHA (40 hex for SHA-1,
-/// 64 hex for SHA-256): a scmsync fragment shaped like this pins a
-/// commit instead of naming a branch — the `trackingbranch` query
-/// names the branch it tracks. A branch literally named 40 or 64
-/// hex digits would read as a pin; no such branch exists in
-/// practice, and the server's own fixtures pin full SHAs.
+/// True when `value` is a git commit SHA or an abbreviation of one
+/// (7 to 64 hex digits): a scmsync fragment shaped like this pins
+/// a commit instead of naming a branch — the `trackingbranch`
+/// query names the branch it tracks. Seven is git's default short
+/// abbreviation, so a 7-digit fragment is a pin, not a branch;
+/// longer values are abbreviations of a 40-hex SHA-1 or a 64-hex
+/// SHA-256 SHA. A branch literally named 7 or more hex digits
+/// would read as a pin; no such branch exists in practice, and the
+/// server's own fixtures pin SHAs. Callers that need a full SHA —
+/// the tree and commit reads, and SHA values the server answers
+/// with — use [`looks_like_full_commit_sha`] instead.
 pub(crate) fn looks_like_commit_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// True when `value` is a full git commit SHA (40 hex for SHA-1,
+/// 64 hex for SHA-256): the gate for values that must name a
+/// commit exactly — the SHA argument of the tree and commit reads,
+/// and SHA values the server answers with. Only a full SHA proves
+/// the value is a commit: an abbreviation could be a branch name,
+/// and a server answering an abbreviated SHA is malformed data,
+/// never a tree or a base commit.
+pub(crate) fn looks_like_full_commit_sha(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -7510,6 +7560,34 @@ mod tests {
         assert!(pool_branch_for_release("leap-15.6").is_err());
         assert!(pool_branch_for_release("").is_err());
         assert!(pool_branch_for_release("foo/bar").is_err());
+        assert!(pool_branch_for_release("slfo-").is_err());
+    }
+
+    #[test]
+    fn looks_like_commit_sha_accepts_abbreviated_shas() {
+        assert!(looks_like_commit_sha(
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"
+        ));
+        assert!(looks_like_commit_sha(
+            "e490820bfabf010f5f267335067a52757aca72af"
+        ));
+        assert!(looks_like_commit_sha("e490820"));
+        assert!(!looks_like_commit_sha("e49082"));
+        assert!(!looks_like_commit_sha("main"));
+        assert!(!looks_like_commit_sha("e49082g"));
+        assert!(!looks_like_commit_sha(""));
+    }
+
+    #[test]
+    fn looks_like_full_commit_sha_needs_a_full_sha() {
+        assert!(looks_like_full_commit_sha(
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"
+        ));
+        assert!(looks_like_full_commit_sha(
+            "e490820bfabf010f5f267335067a52757aca72af"
+        ));
+        assert!(!looks_like_full_commit_sha("e490820"));
+        assert!(!looks_like_full_commit_sha("main"));
     }
 
     #[test]
@@ -7539,7 +7617,7 @@ mod tests {
         let err = client(&http)
             .pool_resolve("systemd", "leap-16.0")
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::NotFound);
         let message = err.to_string();
         assert!(
             message.contains("no branch slfo-1.2 on pool/systemd"),
@@ -7569,11 +7647,15 @@ mod tests {
         let err = client(&http)
             .pool_resolve("systemd", "leap-16.0")
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::NotFound);
         let message = err.to_string();
         assert!(
             message.contains("no branch slfo-1.2 on pool/systemd"),
             "message: {message}"
+        );
+        assert!(
+            !message.contains("available branches"),
+            "an empty branch list names no branches: {message}"
         );
     }
 
@@ -7639,6 +7721,18 @@ mod tests {
         let http = FakeHttp::new();
         let err = client(&http)
             .repo_tree("openSUSE", "Leap", "leap-16.1", false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_tree_refuses_an_abbreviated_sha() {
+        // The tree read needs a full SHA: an abbreviation is
+        // refused client-side, like a branch name.
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", "e490820", false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -9543,6 +9637,25 @@ mod tests {
             .unwrap();
         assert_eq!(head, sha);
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn expected_head_for_scmsync_abbreviated_pin_resolves_the_tracking_branch() {
+        // An abbreviated fragment pins no exact commit to compare,
+        // so the expected head is the tracked branch's head, like
+        // the fork path — never the abbreviation itself, which
+        // could never equal the obsinfo's full commit.
+        let sha = "abcdef1234567890abcdef1234567890abcdef12";
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/factory",
+            &branch_json("factory", sha, "OBS bridge sync", false),
+        );
+        let head = client(&http)
+            .expected_head_for_scmsync(
+                "https://src.opensuse.org/pool/systemd?trackingbranch=factory#e490820",
+            )
+            .unwrap();
+        assert_eq!(head, sha);
     }
 
     #[test]
