@@ -12676,7 +12676,7 @@ mod tests {
             !http
                 .get_calls()
                 .iter()
-                .any(|url| url.contains("/api/v1/user")),
+                .any(|(url, _)| url.contains("/api/v1/user")),
             "the org pre-check must not read the token owner"
         );
     }
