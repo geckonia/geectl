@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-build-whatdependson-substring 1  "geectl-build-whatdependson-substring 0.3.3" 
+.SH NAME
+geectl\-build\-whatdependson\-substring \- List the packages whose build dependencies contain a substring: the rebuild scope of a soname bump. The typed form of the packaging skill\*(Aqs `rdeps.sh` substring pass
+.SH SYNOPSIS
+\fBgeectl build whatdependson\-substring\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fINEEDLE\fR> <\fIREPOSITORY\fR> <\fIARCH\fR> 
+.SH DESCRIPTION
+List the packages whose build dependencies contain a substring: the rebuild scope of a soname bump. The typed form of the packaging skill\*(Aqs `rdeps.sh` substring pass
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIPROJECT\fR>
+The project the repository is in
+.TP
+<\fINEEDLE\fR>
+The substring to match against build dependency names
+.TP
+<\fIREPOSITORY\fR>
+The repository to read
+.TP
+<\fIARCH\fR>
+The architecture to read
+.SH VERSION
+v0.3.3

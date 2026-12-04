@@ -2375,6 +2375,21 @@ _arguments "${_arguments_options[@]}" : \
 ':arch -- The architecture to read:_default' \
 && ret=0
 ;;
+(whatdependson-substring)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the repository is in:_default' \
+':needle -- The substring to match against build dependency names:_default' \
+':repository -- The repository to read:_default' \
+':arch -- The architecture to read:_default' \
+&& ret=0
+;;
 (check-constraints)
 _arguments "${_arguments_options[@]}" : \
 '--constraints=[The constraints document, as authored. Without it, an empty body is posted, which the server accepts]:CONSTRAINTS:_default' \
@@ -2502,6 +2517,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (whatdependson)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(whatdependson-substring)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4900,6 +4919,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(whatdependson-substring)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (check-constraints)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5629,6 +5652,7 @@ _geectl__subcmd__build_commands() {
 'fileinfo:Read the metadata of a built file\: RPM header fields plus dependency lists' \
 'dependson:List which packages each package depends on for its build' \
 'whatdependson:List the packages that depend on a package for their build' \
+'whatdependson-substring:List the packages whose build dependencies contain a substring\: the rebuild scope of a soname bump. The typed form of the packaging skill'\''s \`rdeps.sh\` substring pass' \
 'check-constraints:List the worker ids satisfying a \`_constraints\` document' \
 'list-repositories:List the repositories of a project' \
 'check-sonames:Audit built RPMs for the cross-version soname trap\: a versioned symlink whose name is not the SONAME. With \`--against\`, also report paths owned by packages in both sets\: the actual install conflict' \
@@ -5713,6 +5737,7 @@ _geectl__subcmd__build__subcmd__help_commands() {
 'fileinfo:Read the metadata of a built file\: RPM header fields plus dependency lists' \
 'dependson:List which packages each package depends on for its build' \
 'whatdependson:List the packages that depend on a package for their build' \
+'whatdependson-substring:List the packages whose build dependencies contain a substring\: the rebuild scope of a soname bump. The typed form of the packaging skill'\''s \`rdeps.sh\` substring pass' \
 'check-constraints:List the worker ids satisfying a \`_constraints\` document' \
 'list-repositories:List the repositories of a project' \
 'check-sonames:Audit built RPMs for the cross-version soname trap\: a versioned symlink whose name is not the SONAME. With \`--against\`, also report paths owned by packages in both sets\: the actual install conflict' \
@@ -5830,6 +5855,11 @@ _geectl__subcmd__build__subcmd__help__subcmd__whatdependson_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build help whatdependson commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__whatdependson-substring_commands] )) ||
+_geectl__subcmd__build__subcmd__help__subcmd__whatdependson-substring_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build help whatdependson-substring commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__build__subcmd__help__subcmd__wipe-binaries_commands] )) ||
 _geectl__subcmd__build__subcmd__help__subcmd__wipe-binaries_commands() {
     local commands; commands=()
@@ -5884,6 +5914,11 @@ _geectl__subcmd__build__subcmd__wait-for-results_commands() {
 _geectl__subcmd__build__subcmd__whatdependson_commands() {
     local commands; commands=()
     _describe -t commands 'geectl build whatdependson commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__build__subcmd__whatdependson-substring_commands] )) ||
+_geectl__subcmd__build__subcmd__whatdependson-substring_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl build whatdependson-substring commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__build__subcmd__wipe-binaries_commands] )) ||
 _geectl__subcmd__build__subcmd__wipe-binaries_commands() {
@@ -6480,6 +6515,7 @@ _geectl__subcmd__help__subcmd__build_commands() {
 'fileinfo:Read the metadata of a built file\: RPM header fields plus dependency lists' \
 'dependson:List which packages each package depends on for its build' \
 'whatdependson:List the packages that depend on a package for their build' \
+'whatdependson-substring:List the packages whose build dependencies contain a substring\: the rebuild scope of a soname bump. The typed form of the packaging skill'\''s \`rdeps.sh\` substring pass' \
 'check-constraints:List the worker ids satisfying a \`_constraints\` document' \
 'list-repositories:List the repositories of a project' \
 'check-sonames:Audit built RPMs for the cross-version soname trap\: a versioned symlink whose name is not the SONAME. With \`--against\`, also report paths owned by packages in both sets\: the actual install conflict' \
@@ -6590,6 +6626,11 @@ _geectl__subcmd__help__subcmd__build__subcmd__wait-for-results_commands() {
 _geectl__subcmd__help__subcmd__build__subcmd__whatdependson_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help build whatdependson commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__whatdependson-substring_commands] )) ||
+_geectl__subcmd__help__subcmd__build__subcmd__whatdependson-substring_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help build whatdependson-substring commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__build__subcmd__wipe-binaries_commands] )) ||
 _geectl__subcmd__help__subcmd__build__subcmd__wipe-binaries_commands() {

@@ -455,6 +455,19 @@ pub enum BuildCommand {
         /// The architecture to read.
         arch: String,
     },
+    /// List the packages whose build dependencies contain a
+    /// substring: the rebuild scope of a soname bump. The typed form
+    /// of the packaging skill's `rdeps.sh` substring pass.
+    WhatdependsonSubstring {
+        /// The project the repository is in.
+        project: String,
+        /// The substring to match against build dependency names.
+        needle: String,
+        /// The repository to read.
+        repository: String,
+        /// The architecture to read.
+        arch: String,
+    },
     /// List the worker ids satisfying a `_constraints` document.
     CheckConstraints {
         /// The project the package is in.
@@ -1301,6 +1314,20 @@ pub fn run_build(
                 with_header(&header, render_deps_text(&packages, true)),
             ))
         }
+        BuildCommand::WhatdependsonSubstring {
+            project,
+            needle,
+            repository,
+            arch,
+        } => {
+            let packages = client.whatdependson_substring(&project, &repository, &arch, &needle)?;
+            let mut payload = deps_payload(&project, &repository, &arch, &packages);
+            payload["needle"] = json!(needle);
+            Ok((
+                payload,
+                with_header(&header, render_whatdependson_substring_text(&packages)),
+            ))
+        }
         BuildCommand::CheckConstraints {
             project,
             package,
@@ -1710,6 +1737,17 @@ fn coordinates_header(command: &BuildCommand) -> String {
         } => {
             coords.push(format!("project: {project}"));
             coords.push(format!("package: {package}"));
+            coords.push(format!("repository: {repository}"));
+            coords.push(format!("arch: {arch}"));
+        }
+        BuildCommand::WhatdependsonSubstring {
+            project,
+            needle,
+            repository,
+            arch,
+        } => {
+            coords.push(format!("project: {project}"));
+            coords.push(format!("needle: {needle}"));
             coords.push(format!("repository: {repository}"));
             coords.push(format!("arch: {arch}"));
         }
@@ -3237,6 +3275,16 @@ fn deps_payload(project: &str, repository: &str, arch: &str, packages: &[Package
     })
 }
 
+/// Substring dependents as text: one entry per consumer, each with
+/// the matching dependency tokens. An empty result is a noted empty
+/// result ("no consumers"), never an error.
+fn render_whatdependson_substring_text(packages: &[PackageDeps]) -> String {
+    if packages.is_empty() {
+        return "no consumers".to_string();
+    }
+    render_deps_text(packages, false)
+}
+
 /// Per-package build dependencies as text. In the reverse view
 /// (`whatdependson`) the dependency list names the packages depending
 /// on the queried package, not its own dependencies.
@@ -3554,6 +3602,16 @@ mod tests {
         assert_eq!(
             coordinates_header(&parse_build(&["whatdependson", "p", "k", "r", "a"])),
             "project: p package: k repository: r arch: a"
+        );
+        assert_eq!(
+            coordinates_header(&parse_build(&[
+                "whatdependson-substring",
+                "p",
+                "mbed",
+                "r",
+                "a"
+            ])),
+            "project: p needle: mbed repository: r arch: a"
         );
         assert_eq!(
             coordinates_header(&parse_build(&["list-binaries", "p", "r", "a"])),
@@ -5589,6 +5647,9 @@ mod tests {
         assert!(reverse.contains("depended on by: bar, baz"));
         assert_eq!(render_deps_text(&[], false), "no dependencies");
         assert_eq!(render_deps_text(&[], true), "no dependents");
+        let substring = render_whatdependson_substring_text(&packages);
+        assert!(substring.contains("depends on: bar, baz"));
+        assert_eq!(render_whatdependson_substring_text(&[]), "no consumers");
         assert_eq!(
             deps_payload("p", "r", "a", &packages)["packages"][0]["name"],
             "foo"

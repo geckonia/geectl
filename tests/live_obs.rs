@@ -6608,6 +6608,13 @@ fn live_dependson_empty_for_a_fresh_repository() {
             .is_empty(),
         "nothing in a fresh repository depends on the package"
     );
+    assert!(
+        client
+            .whatdependson_substring(&source_project, "standard", "x86_64", "mbed")
+            .expect("whatdependson-substring on the live instance")
+            .is_empty(),
+        "no dependency in a fresh repository contains the needle"
+    );
 }
 
 /// The repository list on the server, read as a public read: a fresh
