@@ -1,4 +1,4 @@
-//! Upstream releases for the V13 rule: where a spec's sources live,
+//! Upstream releases for the UpstreamReleases rule: where a spec's sources live,
 //! and every release they publish.
 //!
 //! This is the `changes-range.py` half of the packaging skill, ported
@@ -8,7 +8,7 @@
 //! each source answers with. Drafts, yanked versions and pre-releases
 //! are dropped at fetch time, exactly as the script drops them; a
 //! release GitHub flags as a pre-release keeps its flag, since
-//! whether it counts depends on the package (the V13 rule decides
+//! whether it counts depends on the package (the UpstreamReleases rule decides
 //! that from the fetched list, it does not re-fetch).
 //!
 //! The fetch needs the network, so it lives outside the pure rule:
@@ -58,7 +58,7 @@ pub struct UpstreamSource {
     pub tag_prefix: Option<String>,
 }
 
-/// The outcome of the upstream lookup the caller hands to the V13
+/// The outcome of the upstream lookup the caller hands to the UpstreamReleases
 /// rule. `Fetched` carries the release list and the tag prefix the
 /// spec declares; the other two are skips with a reason, never a
 /// clean pass.

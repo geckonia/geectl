@@ -1,17 +1,21 @@
-//! The validation rules V1–V16 over a package snapshot.
+//! The validation rules over a package snapshot.
 //!
-//! V1–V4 are the `factory-auto` bot (`check_source.py`,
-//! `detect_mentioned_patches`); V5–V8 the source validator service;
-//! V9–V16 the review-team rules. V9 is a heuristic, the rest are
-//! exact. V13 is a port of the skill's `changes-range.py`, simplified
-//! where the script prints an undated release as `None`: here it
-//! prints `release`. Where a rule is already owned by the packaging skill, the
-//! rule text here stays minimal and the skill file owns the detail:
+//! SpecHasChangesFile, SubmissionCarriesEntry, SpecHasChangelog and
+//! PatchesMentionedInChangelog are the `factory-auto` bot (`check_source.py`,
+//! `detect_mentioned_patches`); EntrySequence, ChangesFileBelongsToPackage,
+//! FilesReferencedInSpec and VersionTag the source validator service;
+//! EntryNeedsDetail, LicenseMatchesSpec, ChangesFileFormat, BugReferences,
+//! UpstreamReleases, EntryAuthorMatchesSubmitter, SpecChangeCoverage and
+//! EntryClaimsMatchDiff the review-team rules. EntryNeedsDetail is a heuristic,
+//! the rest are exact. UpstreamReleases is a port of the skill's
+//! `changes-range.py`, simplified where the script prints an undated release as
+//! `None`: here it prints `release`. Where a rule is already owned by the packaging
+//! skill, the rule text here stays minimal and the skill file owns the detail:
 //! format and content in `changelog-rules.md`, mechanics in
 //! `changelog-entry.md`, the mechanical gates in `changes-lint.sh` /
-//! `changes-guard.sh` / `changes-patches.sh` — the V4, V11 and V12
-//! checks below are ports of those scripts, simplified where the
-//! full script carries attribution logic no deterministic layer
+//! `changes-guard.sh` / `changes-patches.sh` — the PatchesMentionedInChangelog,
+//! ChangesFileFormat and BugReferences checks below are ports of those scripts,
+//! simplified where the full script carries attribution logic no deterministic layer
 //! needs (the simplifications are named at each check).
 //!
 //! A check that needs the target and has none is skipped with a
@@ -29,51 +33,51 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// One validation rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rule {
-    V1,
-    V2,
-    V3,
-    V4,
-    V5,
-    V6,
-    V7,
-    V8,
-    V9,
-    V10,
-    V11,
-    V12,
-    V13,
-    V14,
-    V15,
-    V16,
+    SpecHasChangesFile,
+    SubmissionCarriesEntry,
+    SpecHasChangelog,
+    PatchesMentionedInChangelog,
+    EntrySequence,
+    ChangesFileBelongsToPackage,
+    FilesReferencedInSpec,
+    VersionTag,
+    EntryNeedsDetail,
+    LicenseMatchesSpec,
+    ChangesFileFormat,
+    BugReferences,
+    UpstreamReleases,
+    EntryAuthorMatchesSubmitter,
+    SpecChangeCoverage,
+    EntryClaimsMatchDiff,
 }
 
 impl Rule {
-    /// The stable id printed in findings (`V1` … `V13`).
+    /// The id printed in findings (the descriptive rule name).
     pub fn id(self) -> &'static str {
         match self {
-            Rule::V1 => "V1",
-            Rule::V2 => "V2",
-            Rule::V3 => "V3",
-            Rule::V4 => "V4",
-            Rule::V5 => "V5",
-            Rule::V6 => "V6",
-            Rule::V7 => "V7",
-            Rule::V8 => "V8",
-            Rule::V9 => "V9",
-            Rule::V10 => "V10",
-            Rule::V11 => "V11",
-            Rule::V12 => "V12",
-            Rule::V13 => "V13",
-            Rule::V14 => "V14",
-            Rule::V15 => "V15",
-            Rule::V16 => "V16",
+            Rule::SpecHasChangesFile => "SpecHasChangesFile",
+            Rule::SubmissionCarriesEntry => "SubmissionCarriesEntry",
+            Rule::SpecHasChangelog => "SpecHasChangelog",
+            Rule::PatchesMentionedInChangelog => "PatchesMentionedInChangelog",
+            Rule::EntrySequence => "EntrySequence",
+            Rule::ChangesFileBelongsToPackage => "ChangesFileBelongsToPackage",
+            Rule::FilesReferencedInSpec => "FilesReferencedInSpec",
+            Rule::VersionTag => "VersionTag",
+            Rule::EntryNeedsDetail => "EntryNeedsDetail",
+            Rule::LicenseMatchesSpec => "LicenseMatchesSpec",
+            Rule::ChangesFileFormat => "ChangesFileFormat",
+            Rule::BugReferences => "BugReferences",
+            Rule::UpstreamReleases => "UpstreamReleases",
+            Rule::EntryAuthorMatchesSubmitter => "EntryAuthorMatchesSubmitter",
+            Rule::SpecChangeCoverage => "SpecChangeCoverage",
+            Rule::EntryClaimsMatchDiff => "EntryClaimsMatchDiff",
         }
     }
 }
 
 /// One finding: the rule, the file, the 1-based line (0 when the
 /// finding is about the file as a whole), and the message. A
-/// descending-order V5 also carries the upper entry's header line
+/// descending-order EntrySequence also carries the upper entry's header line
 /// (`upper_line`); every other finding leaves it `None`, so the
 /// gate reads the attribution structurally and never parses the
 /// message.
@@ -83,7 +87,7 @@ pub struct Finding {
     pub file: String,
     pub line: usize,
     pub message: String,
-    /// For a descending-order V5 finding, the header line of the
+    /// For a descending-order EntrySequence finding, the header line of the
     /// upper entry of the pair — the entry the added entry is dated
     /// against. `None` for every other finding.
     pub upper_line: Option<usize>,
@@ -113,7 +117,7 @@ impl ValidationReport {
 /// A package directory: file name to text content. Content is
 /// carried only for `.spec` and `.changes` files (UTF-8 lossy);
 /// every other file maps to `""` — it is present by name only, which
-/// is all V7 needs, and a source tarball is never read into memory
+/// is all FilesReferencedInSpec needs, and a source tarball is never read into memory
 /// as text. Only top-level regular files; hidden files (`.`-prefixed)
 /// are skipped by the directory reader.
 #[derive(Debug, Clone, Default)]
@@ -136,11 +140,11 @@ impl PackageSnapshot {
                 continue;
             }
             // Only .spec and .changes files are ever parsed; every
-            // other file is needed by name alone (V7), so its content
+            // other file is needed by name alone (FilesReferencedInSpec), so its content
             // stays empty — a source tarball must not be read into
             // memory as text. A `.changes` file is normalized at
             // load (the whole-file normalization `generate --write`
-            // applies), so V11 compares what the target holds after
+            // applies), so ChangesFileFormat compares what the target holds after
             // that normalization instead of a lossy re-decode: a
             // Latin-1 entry and its UTF-8 twin read as the same
             // entry. A `.spec` file is UTF-8 and keeps the lossy
@@ -178,32 +182,32 @@ impl PackageSnapshot {
 
 /// Options for [`validate`].
 pub struct ValidateOptions<'a> {
-    /// Newest N entries to lint for format (V11), and the number of
+    /// Newest N entries to lint for format (ChangesFileFormat), and the number of
     /// new entries the submission may carry vs the target. Default 1:
     /// one entry per SR.
     pub entries: usize,
     /// The extracted upstream NEWS section for the new version, when
-    /// the tarball has one. `None` means no news was found — the V9
+    /// the tarball has one. `None` means no news was found — the EntryNeedsDetail
     /// finding then says nothing about upstream news, only that the
     /// entry carries no summary of the changes. Whether NEWS exists
     /// only changes the message, never whether the rule fires: the
     /// author, not NEWS, decides there is nothing to say.
     pub news_section: Option<&'a str>,
-    /// The upstream release list for the V13 rule, fetched by the
+    /// The upstream release list for the UpstreamReleases rule, fetched by the
     /// caller. `None` means the caller did not fetch one — the rule
     /// is skipped with a reason, never passed silently.
     pub releases: Option<UpstreamReleases>,
-    /// The resolved submitter identity (`Name <email>`) for the V14
+    /// The resolved submitter identity (`Name <email>`) for the EntryAuthorMatchesSubmitter
     /// author check. `None` means no identity resolved — the rule
     /// is skipped with a reason, never passed silently.
     pub expected_author: Option<&'a str>,
-    /// Ignored: the V9 rule reads `news_section` only. Kept so code
+    /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
-    #[deprecated = "ignored; the V9 rule reads `news_section` only"]
+    #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
     pub tarball_present: bool,
-    /// Ignored: the V9 rule reads `news_section` only. Kept so code
+    /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
-    #[deprecated = "ignored; the V9 rule reads `news_section` only"]
+    #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
     pub news_lookup_failed: bool,
 }
 
@@ -247,7 +251,7 @@ fn is_patch_file(name: &str) -> bool {
 }
 
 /// The LCS table is capped: past this many cells the diff falls back
-/// to a count-aware set diff (V4 only needs membership with
+/// to a count-aware set diff (PatchesMentionedInChangelog only needs membership with
 /// multiplicity, not hunk structure). A `.changes` file pair past
 /// the cap is already absurd; the table would be O(n*m) time and
 /// memory with no bound.
@@ -287,15 +291,15 @@ fn count_diff(from: &[String], to: &[String]) -> Vec<String> {
 
 /// Line-based diff: the added lines (in `new` only) and the removed
 /// lines (in `old` only), via a longest-common-subsequence table.
-/// Only membership with multiplicity matters for V4, not hunk
+/// Only membership with multiplicity matters for PatchesMentionedInChangelog, not hunk
 /// structure: a line twice in `new` and once in `old` is one
-/// addition, and the fallback must match the LCS path there, or V4
+/// addition, and the fallback must match the LCS path there, or PatchesMentionedInChangelog
 /// misfires on long-lived `.changes` files that reach the cap.
 /// (The two paths still split whenever line order prevents matching
 /// all shared copies — a pure reorder is the simplest case, but any
 /// reorder mixed with additions or removals splits them too. The
 /// fallback's set is always a subset of the LCS set, so past the cap
-/// V4 can only gain findings, never lose them.)
+/// PatchesMentionedInChangelog can only gain findings, never lose them.)
 fn diff_added_removed(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
     let n = old.len();
     let m = new.len();
@@ -376,12 +380,12 @@ pub fn validate(
         .flat_map(|spec| spec.sources.iter().cloned())
         .collect();
 
-    // V1: every spec has a matching `<name>.changes` file.
+    // SpecHasChangesFile: every spec has a matching `<name>.changes` file.
     for spec_name in local.spec_names() {
         let wanted = format!("{}.changes", stem(spec_name, ".spec"));
         if !local.files.contains_key(&wanted) {
             report.findings.push(Finding {
-                rule: Rule::V1,
+                rule: Rule::SpecHasChangesFile,
                 file: spec_name.to_string(),
                 line: 0,
                 upper_line: None,
@@ -390,12 +394,12 @@ pub fn validate(
         }
     }
 
-    // V3: every spec contains a `%changelog` line. V8: `Version:` is
+    // SpecHasChangelog: every spec contains a `%changelog` line. VersionTag: `Version:` is
     // present and a single token at line start.
     for (spec_name, spec) in &parsed.specs {
         if !spec.has_changelog {
             report.findings.push(Finding {
-                rule: Rule::V3,
+                rule: Rule::SpecHasChangelog,
                 file: spec_name.clone(),
                 line: 0,
                 upper_line: None,
@@ -404,7 +408,7 @@ pub fn validate(
         }
         match &spec.version {
             None => report.findings.push(Finding {
-                rule: Rule::V8,
+                rule: Rule::VersionTag,
                 file: spec_name.clone(),
                 line: 0,
                 upper_line: None,
@@ -412,7 +416,7 @@ pub fn validate(
             }),
             Some(version) if version.split_whitespace().count() != 1 => {
                 report.findings.push(Finding {
-                    rule: Rule::V8,
+                    rule: Rule::VersionTag,
                     file: spec_name.clone(),
                     line: 0,
                     upper_line: None,
@@ -423,15 +427,15 @@ pub fn validate(
         }
     }
 
-    // V6: every `.changes` file matches a subpackage or is referenced
-    // as a `Source:` in the spec. The Source: comparison is the V7
+    // ChangesFileBelongsToPackage: every `.changes` file matches a subpackage or is referenced
+    // as a `Source:` in the spec. The Source: comparison is the FilesReferencedInSpec
     // glob (`%{...}` is a wildcard), over the value's basename, so a
     // macro or URL source exempts its `.changes` file too. The
     // package-name comparison is the same glob: a `Name:` built from
     // macros (a `_multibuild` flavor suffix, `%{origname}%{psuffix}`)
     // matches the `.changes` stem its macros expand to, and is never
     // failed over a macro the leaf cannot resolve — a macro-built
-    // name wildcards, so V6 cannot judge a stray `.changes` file for
+    // name wildcards, so ChangesFileBelongsToPackage cannot judge a stray `.changes` file for
     // such a package, and does not try.
     for changes_name in local.changes_names() {
         let name = stem(changes_name, ".changes");
@@ -445,7 +449,7 @@ pub fn validate(
             .any(|package| source_value_matches(package, name));
         if !matches_package && !named_as_source {
             report.findings.push(Finding {
-                rule: Rule::V6,
+                rule: Rule::ChangesFileBelongsToPackage,
                 file: changes_name.to_string(),
                 line: 0,
                 upper_line: None,
@@ -456,7 +460,7 @@ pub fn validate(
         }
     }
 
-    // V7: every file in the directory is referenced in the spec as a
+    // FilesReferencedInSpec: every file in the directory is referenced in the spec as a
     // source or a patch. The spec and `.changes` files are the
     // package itself; `_`-prefixed files are service/link state.
     let referenced: BTreeSet<&str> = parsed
@@ -482,7 +486,7 @@ pub fn validate(
             .any(|value| source_value_matches(value, file));
         if !named {
             report.findings.push(Finding {
-                rule: Rule::V7,
+                rule: Rule::FilesReferencedInSpec,
                 file: file.clone(),
                 line: 0,
                 upper_line: None,
@@ -492,7 +496,7 @@ pub fn validate(
         }
     }
 
-    // V5 (file-global) and V11 (newest N entries, plus the file
+    // EntrySequence (file-global) and ChangesFileFormat (newest N entries, plus the file
     // ending), per `.changes` file.
     for (changes_name, file) in &parsed.changes {
         check_sequence(changes_name, file, &mut report);
@@ -510,31 +514,31 @@ pub fn validate(
         (None, _) | (_, None) => {
             for (rule, reason) in [
                 (
-                    Rule::V2,
+                    Rule::SubmissionCarriesEntry,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
                 (
-                    Rule::V4,
+                    Rule::PatchesMentionedInChangelog,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
                 (
-                    Rule::V5,
+                    Rule::EntrySequence,
                     "no target given — the newest-entry-vs-target check did not run",
                 ),
                 (
-                    Rule::V11,
+                    Rule::ChangesFileFormat,
                     "no target given — the older-entries-unchanged check did not run",
                 ),
                 (
-                    Rule::V13,
+                    Rule::UpstreamReleases,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
                 (
-                    Rule::V15,
+                    Rule::SpecChangeCoverage,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
                 (
-                    Rule::V16,
+                    Rule::EntryClaimsMatchDiff,
                     "no target given — pass --target-project/--target-package to compare",
                 ),
             ] {
@@ -565,18 +569,18 @@ pub fn validate(
         }
     }
 
-    // V14: the newest entry's author against the resolved
+    // EntryAuthorMatchesSubmitter: the newest entry's author against the resolved
     // submitter identity. Without an identity the rule cannot run
     // — skipped with a reason, never passed silently.
     if options.expected_author.is_none() {
         report.skipped.push(Skipped {
-            rule: Rule::V14,
+            rule: Rule::EntryAuthorMatchesSubmitter,
             reason: "no submitter identity resolved — pass the resolved identity to compare the entry author against"
                 .to_string(),
         });
     }
 
-    // V9, V10, V12, V14: the newest entry of each `.changes` file —
+    // EntryNeedsDetail, LicenseMatchesSpec, BugReferences, EntryAuthorMatchesSubmitter: the newest entry of each `.changes` file —
     // the entry this submission adds.
     for (changes_name, file) in &parsed.changes {
         let Some(entry) = newest_entry(file) else {
@@ -601,7 +605,7 @@ pub fn validate(
     report
 }
 
-/// V5: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
+/// EntrySequence: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
 /// strictly descending; the duplicated-header pair (a full-timestamp
 /// header followed by a short `* Day Mon DD YYYY Name` header for the
 /// same entry, same date and author) is an invalid date the source
@@ -619,7 +623,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
     for entry in &file.entries {
         match &entry.header {
             None => report.findings.push(Finding {
-                rule: Rule::V5,
+                rule: Rule::EntrySequence,
                 file: changes_name.to_string(),
                 line: entry.header_line,
                 upper_line: None,
@@ -632,7 +636,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
                 if let Some((prev, prev_line)) = last_timestamp {
                     if header.timestamp >= prev {
                         report.findings.push(Finding {
-                            rule: Rule::V5,
+                            rule: Rule::EntrySequence,
                             file: changes_name.to_string(),
                             line: entry.header_line,
                             upper_line: Some(prev_line),
@@ -683,7 +687,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
                 };
                 if is_pair {
                     report.findings.push(Finding {
-                        rule: Rule::V5,
+                        rule: Rule::EntrySequence,
                         file: changes_name.to_string(),
                         line: line_no,
                         upper_line: None,
@@ -696,13 +700,13 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
     }
 }
 
-/// Whether a V5 finding refuses the submission, given the added-entry
+/// Whether an EntrySequence finding refuses the submission, given the added-entry
 /// spans of its file and the new text. A finding inside an added
-/// span refuses. A descending-order V5 refuses when the upper entry
+/// span refuses. A descending-order EntrySequence refuses when the upper entry
 /// of its pair is added — the finding carries that line
 /// structurally (`upper_line`), never parsed out of its message, so
 /// rewording the message cannot change the verdict. An
-/// unparsable-header V5 on an old line refuses when the header has
+/// unparsable-header EntrySequence on an old line refuses when the header has
 /// no timestamp shape. Which finding is an unparsable header is
 /// read structurally too — the entry at the finding's line has no
 /// parsed header — never out of the message, so rewording the
@@ -711,7 +715,7 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
 /// classify against, so the finding is not kept on this account;
 /// an unreadable header line keeps the finding: the gate fails
 /// closed, never open.
-pub(crate) fn v5_finding_refuses(
+pub(crate) fn entry_sequence_finding_refuses(
     finding: &Finding,
     spans: &[(usize, usize)],
     new_text: Option<&str>,
@@ -722,7 +726,7 @@ pub(crate) fn v5_finding_refuses(
     {
         return true;
     }
-    // A descending-order V5 is attributed to the lower entry's
+    // A descending-order EntrySequence is attributed to the lower entry's
     // header line, so when the added entry is the upper one — dated
     // older than the entry below it — the finding lands on the old
     // entry's line, outside all added spans. The finding carries
@@ -733,7 +737,7 @@ pub(crate) fn v5_finding_refuses(
             return true;
         }
     }
-    // An unparsable-header V5 on an old line refuses when the
+    // An unparsable-header EntrySequence on an old line refuses when the
     // header has no timestamp shape: a foreign-style header the
     // source validator cannot read, whose minimal repair is
     // sanctioned — unlike a timestamp-shaped header with a known
@@ -789,20 +793,20 @@ struct SubmissionScope {
 /// file-level findings (entries removed, too many new entries, an
 /// empty file) and the line-attributed findings inside its added
 /// entry spans — a format lint on an old entry is frozen history,
-/// even when `--entries` lints it. A V5 finding in an old entry
-/// is kept only when `v5_finding_refuses` says the submission is
+/// even when `--entries` lints it. An EntrySequence finding in an old entry
+/// is kept only when `entry_sequence_finding_refuses` says the submission is
 /// responsible (inside an added span, the upper entry of a
 /// descending pair, or a foreign-style header with no timestamp
 /// shape). A file the target lacks is the submission whole, even
 /// with no parsable entries, so its empty-file/first-line findings
 /// survive. A file the submission deletes counts as touched too:
-/// the report names the deletion (V1) instead of passing silently.
-/// Spec-file findings (V1/V3/V6/V7/V8) cannot be
+/// the report names the deletion (SpecHasChangesFile) instead of passing silently.
+/// Spec-file findings (SpecHasChangesFile/SpecHasChangelog/ChangesFileBelongsToPackage/FilesReferencedInSpec/VersionTag) cannot be
 /// span-checked; they belong to the submission when it touches a
-/// `.changes` file. V2 and V4 are submission-level findings,
+/// `.changes` file. SubmissionCarriesEntry and PatchesMentionedInChangelog are submission-level findings,
 /// computed from the local/target comparison itself, so scoping
-/// never drops them: V2 is the report that the submission is
-/// empty, V4 that a patch changed without a changelog mention.
+/// never drops them: SubmissionCarriesEntry is the report that the submission is
+/// empty, PatchesMentionedInChangelog that a patch changed without a changelog mention.
 /// Old entries change only through the whole-file normalization,
 /// which already ran on the snapshots, so a unicode-converted old
 /// entry matches its target twin and is not added.
@@ -840,27 +844,30 @@ pub(crate) fn scope_to_submission(
                 .any(|name| !local.files.contains_key(*name))
         });
     report.findings.retain(|finding| {
-        // V2 and V4 are submission-level findings, computed from
-        // the local/target comparison itself: V2 fires only when
-        // no `.changes` file differs, V4 when a patch changes
+        // SubmissionCarriesEntry and PatchesMentionedInChangelog are submission-level findings, computed from
+        // the local/target comparison itself: SubmissionCarriesEntry fires only when
+        // no `.changes` file differs, PatchesMentionedInChangelog when a patch changes
         // without a changelog mention. Neither belongs to one
         // file's added entries, so scoping never drops them.
-        if finding.rule == Rule::V2 || finding.rule == Rule::V4 {
+        if finding.rule == Rule::SubmissionCarriesEntry
+            || finding.rule == Rule::PatchesMentionedInChangelog
+        {
             return true;
         }
         let Some(scope) = scopes.get(finding.file.as_str()) else {
             // No scope for this file: a `.changes` file the
             // submission does not touch contributes nothing, while
             // a spec or other file belongs to the submission when
-            // it touches any `.changes` file. V6 is a spec-file
+            // it touches any `.changes` file. ChangesFileBelongsToPackage is a spec-file
             // finding by rule even though its file is a `.changes`
             // name, so it is kept on the same terms.
-            return (!finding.file.ends_with(".changes") || finding.rule == Rule::V6)
+            return (!finding.file.ends_with(".changes")
+                || finding.rule == Rule::ChangesFileBelongsToPackage)
                 && any_touched;
         };
-        if finding.rule == Rule::V5 {
+        if finding.rule == Rule::EntrySequence {
             let text = local.files.get(finding.file.as_str()).map(String::as_str);
-            return v5_finding_refuses(finding, &scope.spans, text);
+            return entry_sequence_finding_refuses(finding, &scope.spans, text);
         }
         if finding.line == 0 {
             // A file-level finding (entries removed, too many new
@@ -886,7 +893,7 @@ pub(crate) fn scope_to_submission(
 /// summarise-every-bump rule caps an entry at ~20 lines.
 const MAX_ENTRY_BODY_LINES: usize = 20;
 
-/// V11, newest N entries: the format port of `changes-lint.sh`
+/// ChangesFileFormat, newest N entries: the format port of `changes-lint.sh`
 /// (separators, blank lines, bullets, line length, author form, no
 /// request/staging/status mentions). Historical entries are out of
 /// scope, as in the script — except the blank line closing the newest
@@ -900,7 +907,7 @@ fn check_entry_format(
     if file.entries.is_empty() {
         if file.lines.is_empty() {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: changes_name.to_string(),
                 line: 0,
                 upper_line: None,
@@ -908,7 +915,7 @@ fn check_entry_format(
             });
         } else {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: changes_name.to_string(),
                 line: 1,
                 upper_line: None,
@@ -922,7 +929,7 @@ fn check_entry_format(
         let sep = &file.lines[entry.separator_line - 1];
         if sep.len() != 67 || !sep.chars().all(|c| c == '-') {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: changes_name.to_string(),
                 line: entry.separator_line,
                 upper_line: None,
@@ -935,7 +942,7 @@ fn check_entry_format(
         // Blank line after the header; a body of blank lines only is no body at all.
         if entry.body_nonblank().is_empty() {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: changes_name.to_string(),
                 line: entry.header_line,
                 upper_line: None,
@@ -944,7 +951,7 @@ fn check_entry_format(
         } else if let Some((_, first)) = entry.body.first() {
             if !first.trim().is_empty() {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: entry.header_line + 1,
                     upper_line: None,
@@ -958,7 +965,7 @@ fn check_entry_format(
         let body_lines = entry.body_nonblank().len();
         if body_lines > MAX_ENTRY_BODY_LINES {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: changes_name.to_string(),
                 line: entry.header_line,
                 upper_line: None,
@@ -976,7 +983,7 @@ fn check_entry_format(
                 let before = &file.lines[next_sep - 2];
                 if !before.trim().is_empty() {
                     report.findings.push(Finding {
-                        rule: Rule::V11,
+                        rule: Rule::ChangesFileFormat,
                         file: changes_name.to_string(),
                         line: next_sep - 1,
                         upper_line: None,
@@ -985,12 +992,12 @@ fn check_entry_format(
                 }
             }
         }
-        // Author form: the date part is V5's; the `Name <email>`
-        // form is V11's.
+        // Author form: the date part is EntrySequence's; the `Name <email>`
+        // form is ChangesFileFormat's.
         if let Some(header) = &entry.header {
             if !header.author_is_full_form() {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: entry.header_line,
                     upper_line: None,
@@ -1002,11 +1009,11 @@ fn check_entry_format(
             }
             // Day form: the canonical header writes the day
             // space-padded (`Jul  9`, as `generate` writes it); a
-            // zero-padded day (`Jul 09`) is a V11 finding on the
+            // zero-padded day (`Jul 09`) is a ChangesFileFormat finding on the
             // newest entries only — old entries are never rewritten.
             if header.day_zero_padded {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: entry.header_line,
                     upper_line: None,
@@ -1025,7 +1032,7 @@ fn check_entry_format(
         for (line_no, line) in &entry.body {
             if line != &line.trim_end().to_string() {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: *line_no,
                     upper_line: None,
@@ -1039,7 +1046,7 @@ fn check_entry_format(
             let indent = line.len() - trimmed.len();
             if trimmed.starts_with("+ ") {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: *line_no,
                     upper_line: None,
@@ -1051,7 +1058,7 @@ fn check_entry_format(
                     last_bullet = Some((0, 0));
                 } else {
                     report.findings.push(Finding {
-                        rule: Rule::V11,
+                        rule: Rule::ChangesFileFormat,
                         file: changes_name.to_string(),
                         line: *line_no,
                         upper_line: None,
@@ -1076,7 +1083,7 @@ fn check_entry_format(
                                 .to_string()
                         };
                         report.findings.push(Finding {
-                            rule: Rule::V11,
+                            rule: Rule::ChangesFileFormat,
                             file: changes_name.to_string(),
                             line: *line_no,
                             upper_line: None,
@@ -1086,7 +1093,7 @@ fn check_entry_format(
                 }
             } else if indent == 0 && !line.starts_with('\t') {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: *line_no,
                     upper_line: None,
@@ -1114,7 +1121,7 @@ fn check_entry_format(
                 let single_long_word = text.len() == 1 && text[0].chars().count() + lead > 67;
                 if !single_long_word {
                     report.findings.push(Finding {
-                        rule: Rule::V11,
+                        rule: Rule::ChangesFileFormat,
                         file: changes_name.to_string(),
                         line: *line_no,
                         upper_line: None,
@@ -1132,7 +1139,7 @@ fn check_entry_format(
         for (line_no, text) in entry.body_nonblank() {
             if names_request(text) {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: line_no,
                     upper_line: None,
@@ -1141,7 +1148,7 @@ fn check_entry_format(
                 });
             } else if mentions_review_status(text) {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: line_no,
                     upper_line: None,
@@ -1150,7 +1157,7 @@ fn check_entry_format(
                 });
             } else if let Some(project) = names_branch_project(text) {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
                     line: line_no,
                     upper_line: None,
@@ -1244,7 +1251,7 @@ fn mentions_review_status(text: &str) -> bool {
         || contains_ci(text, "forwarding to factory")
 }
 
-/// V2, V4, V5-target, V11-old-entries, and the entry count — the
+/// SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence-target, ChangesFileFormat-old-entries, and the entry count — the
 /// rules that compare the local snapshot against the target.
 #[allow(clippy::too_many_arguments)]
 fn check_target_rules(
@@ -1255,7 +1262,7 @@ fn check_target_rules(
     entries: usize,
     report: &mut ValidationReport,
 ) {
-    // V2: at least one `.changes` file differs from the target
+    // SubmissionCarriesEntry: at least one `.changes` file differs from the target
     // (byte-compare; a new or deleted file counts as changed).
     let mut any_changes_differs = false;
     let mut all_changes: BTreeSet<&str> = BTreeSet::new();
@@ -1270,7 +1277,7 @@ fn check_target_rules(
     }
     if !any_changes_differs {
         report.findings.push(Finding {
-            rule: Rule::V2,
+            rule: Rule::SubmissionCarriesEntry,
             file: local
                 .changes_names()
                 .first()
@@ -1297,15 +1304,15 @@ fn check_target_rules(
     if !target_exists {
         for (rule, reason) in [
             (
-                Rule::V4,
+                Rule::PatchesMentionedInChangelog,
                 "target package does not exist (new package) — factory-auto skips this check",
             ),
             (
-                Rule::V5,
+                Rule::EntrySequence,
                 "target package does not exist (new package) — no target newest entry",
             ),
             (
-                Rule::V11,
+                Rule::ChangesFileFormat,
                 "target package does not exist (new package) — no older entries to compare",
             ),
         ] {
@@ -1317,7 +1324,7 @@ fn check_target_rules(
         return;
     }
 
-    // V4: every patch added or removed appears as a substring in an
+    // PatchesMentionedInChangelog: every patch added or removed appears as a substring in an
     // added or removed line of the `.changes` diff. Exempt when the
     // filename appears as a `Source:` value in either spec. This is
     // the `changes-patches.sh` algorithm against the target
@@ -1375,7 +1382,7 @@ fn check_target_rules(
                     "removal"
                 };
                 // The Source: exemption (either spec). The
-                // comparison is the V7/V6 glob (`%{...}` is a
+                // comparison is the FilesReferencedInSpec/ChangesFileBelongsToPackage glob (`%{...}` is a
                 // wildcard, over the value's basename), not exact
                 // equality: a patch carried as a macro or URL source
                 // is exempt too.
@@ -1393,7 +1400,7 @@ fn check_target_rules(
                         ""
                     };
                     report.findings.push(Finding {
-                        rule: Rule::V4,
+                        rule: Rule::PatchesMentionedInChangelog,
                         file: local
                             .changes_names()
                             .first()
@@ -1411,7 +1418,7 @@ fn check_target_rules(
         }
     }
 
-    // V5 target-relative: the newest local entry must be newer than
+    // EntrySequence target-relative: the newest local entry must be newer than
     // the target's newest entry; a stale-base filing surfaces as a
     // sequence failure, and re-filing is the fix.
     for (name, file) in &parsed.changes {
@@ -1422,7 +1429,7 @@ fn check_target_rules(
             if let Some(target_newest) = newest_timestamp(target_file) {
                 if local_newest <= target_newest {
                     report.findings.push(Finding {
-                        rule: Rule::V5,
+                        rule: Rule::EntrySequence,
                         file: name.clone(),
                         line: file.entries.first().map(|e| e.header_line).unwrap_or(1),
                         upper_line: None,
@@ -1434,7 +1441,7 @@ fn check_target_rules(
         }
     }
 
-    // V11: the number of new entries, and the older entries
+    // ChangesFileFormat: the number of new entries, and the older entries
     // identical to the target's up to the whole-file normalization
     // `generate --write` applies. Sanctioned exceptions (a typo
     // fix, an added bug reference, a header the validator itself
@@ -1447,7 +1454,7 @@ fn check_target_rules(
         let target_count = target_file.entries.len();
         if local_count < target_count {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: name.clone(),
                 line: 0,
                 upper_line: None,
@@ -1460,7 +1467,7 @@ fn check_target_rules(
         let new_entries = local_count - target_count;
         if new_entries > entries {
             report.findings.push(Finding {
-                rule: Rule::V11,
+                rule: Rule::ChangesFileFormat,
                 file: name.clone(),
                 line: 0,
                 upper_line: None,
@@ -1492,7 +1499,7 @@ fn check_target_rules(
             };
             if !same {
                 report.findings.push(Finding {
-                    rule: Rule::V11,
+                    rule: Rule::ChangesFileFormat,
                     file: name.clone(),
                     line: old_entry.separator_line,
                     upper_line: None,
@@ -1505,19 +1512,19 @@ fn check_target_rules(
     }
 }
 
-/// V15 — spec-change coverage (target only): a spec change that
+/// SpecChangeCoverage — spec-change coverage (target only): a spec change that
 /// alters the built package needs coverage in the new entries.
 /// The version bump itself is the coverage for a version change,
 /// so the check runs only when the `Version:` tag is unchanged —
 /// the spec-only change: a `Requires:`/`BuildRequires:` floor, a
-/// `%check` section, or `baselibs.conf`. Patches are V4's, the
-/// license is V10's, the version is V13's. A change is covered when
+/// `%check` section, or `baselibs.conf`. Patches are PatchesMentionedInChangelog's, the
+/// license is LicenseMatchesSpec's, the version is UpstreamReleases's. A change is covered when
 /// the new entries name the dependency, the `%check` section, or
 /// `baselibs.conf` — or name dependencies, checks, or 32-bit
 /// libraries generically. `baselibs.conf` is compared by presence
 /// only: the snapshot carries other files by name, never content,
 /// so a modified `baselibs.conf` with the same name is invisible
-/// here. A pair with no new entries is skipped silently: V2
+/// here. A pair with no new entries is skipped silently: SubmissionCarriesEntry
 /// already reports the missing entry.
 fn check_spec_change_coverage(
     local: &PackageSnapshot,
@@ -1528,7 +1535,7 @@ fn check_spec_change_coverage(
 ) {
     if target.files.is_empty() {
         report.skipped.push(Skipped {
-            rule: Rule::V15,
+            rule: Rule::SpecChangeCoverage,
             reason: "target package does not exist (new package) — no spec diff to cover"
                 .to_string(),
         });
@@ -1572,7 +1579,7 @@ fn check_spec_change_coverage(
         }
         let mut flag = |message: String| {
             report.findings.push(Finding {
-                rule: Rule::V15,
+                rule: Rule::SpecChangeCoverage,
                 file: name.clone(),
                 line,
                 upper_line: None,
@@ -1646,7 +1653,7 @@ fn check_spec_change_coverage(
             if !covered {
                 let verb = if local_baselibs { "adds" } else { "drops" };
                 report.findings.push(Finding {
-                    rule: Rule::V15,
+                    rule: Rule::SpecChangeCoverage,
                     file: name,
                     line,
                     upper_line: None,
@@ -1659,7 +1666,7 @@ fn check_spec_change_coverage(
     }
     if !any_pair {
         report.skipped.push(Skipped {
-            rule: Rule::V15,
+            rule: Rule::SpecChangeCoverage,
             reason: "no .changes file with a spec in both snapshots — no spec diff to cover"
                 .to_string(),
         });
@@ -1710,7 +1717,7 @@ fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
     }
 }
 
-/// V16 — entry claims against the diff (target only): the new
+/// EntryClaimsMatchDiff — entry claims against the diff (target only): the new
 /// entries' claims must match what the diff does. An update line
 /// naming a version the spec does not carry, or a version bump
 /// with no `Version:` change behind it, is a finding; so is a
@@ -1720,7 +1727,7 @@ fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
 /// the entry lists that the patch does not fix — is out of scope:
 /// the snapshot carries patch files by name only, never content,
 /// so no deterministic check can tell what a patch fixes. A pair
-/// with no new entries is skipped silently: V2 already reports
+/// with no new entries is skipped silently: SubmissionCarriesEntry already reports
 /// the missing entry.
 fn check_entry_claims(
     local: &PackageSnapshot,
@@ -1731,7 +1738,7 @@ fn check_entry_claims(
 ) {
     if target.files.is_empty() {
         report.skipped.push(Skipped {
-            rule: Rule::V16,
+            rule: Rule::EntryClaimsMatchDiff,
             reason: "target package does not exist (new package) — no diff to check claims against"
                 .to_string(),
         });
@@ -1772,7 +1779,7 @@ fn check_entry_claims(
     }
     if !any_pair {
         report.skipped.push(Skipped {
-            rule: Rule::V16,
+            rule: Rule::EntryClaimsMatchDiff,
             reason:
                 "no .changes file with a spec in both snapshots — no diff to check claims against"
                     .to_string(),
@@ -1814,7 +1821,7 @@ fn is_version_like(token: &str) -> bool {
     token.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
-/// V16, version direction: the new entry's update line must name
+/// EntryClaimsMatchDiff, version direction: the new entry's update line must name
 /// the spec's `Version:`, and a version bump needs a `Version:`
 /// change behind it. One finding per entry at most.
 fn check_version_claim(
@@ -1834,11 +1841,11 @@ fn check_version_claim(
         let Some(claimed) = claimed_update_version(&text) else {
             continue;
         };
-        // Versions compare by the script's ordering, like V13: a
+        // Versions compare by the script's ordering, like UpstreamReleases: a
         // leading `v` — or a trailing `.0` — is not a difference.
         if version_key(&claimed) != version_key(local_version) {
             report.findings.push(Finding {
-                rule: Rule::V16,
+                rule: Rule::EntryClaimsMatchDiff,
                 file: changes_name.to_string(),
                 line: entry.header_line,
                 upper_line: None,
@@ -1848,7 +1855,7 @@ fn check_version_claim(
             });
         } else if version_key(local_version) == version_key(target_version) {
             report.findings.push(Finding {
-                rule: Rule::V16,
+                rule: Rule::EntryClaimsMatchDiff,
                 file: changes_name.to_string(),
                 line: entry.header_line,
                 upper_line: None,
@@ -1897,7 +1904,7 @@ fn patch_claim_direction(words: &[&str], at: usize) -> Option<&'static str> {
     None
 }
 
-/// V16, patch direction: a patch the entry says is added or
+/// EntryClaimsMatchDiff, patch direction: a patch the entry says is added or
 /// dropped must be added or dropped in the file list, and a patch
 /// the entry names with no verb must exist in the package
 /// directory or the spec. One finding per patch per entry.
@@ -1925,7 +1932,7 @@ fn check_patch_claims(
             match patch_claim_direction(&words, at) {
                 Some("added") if !in_local => {
                     report.findings.push(Finding {
-                        rule: Rule::V16,
+                        rule: Rule::EntryClaimsMatchDiff,
                         file: changes_name.to_string(),
                         line: line_no,
                         upper_line: None,
@@ -1936,7 +1943,7 @@ fn check_patch_claims(
                 }
                 Some("added") if in_target => {
                     report.findings.push(Finding {
-                        rule: Rule::V16,
+                        rule: Rule::EntryClaimsMatchDiff,
                         file: changes_name.to_string(),
                         line: line_no,
                         upper_line: None,
@@ -1947,7 +1954,7 @@ fn check_patch_claims(
                 }
                 Some("dropped") if in_local => {
                     report.findings.push(Finding {
-                        rule: Rule::V16,
+                        rule: Rule::EntryClaimsMatchDiff,
                         file: changes_name.to_string(),
                         line: line_no,
                         upper_line: None,
@@ -1958,7 +1965,7 @@ fn check_patch_claims(
                 }
                 Some("dropped") if !in_local && !in_target => {
                     report.findings.push(Finding {
-                        rule: Rule::V16,
+                        rule: Rule::EntryClaimsMatchDiff,
                         file: changes_name.to_string(),
                         line: line_no,
                         upper_line: None,
@@ -1975,7 +1982,7 @@ fn check_patch_claims(
                         .any(|value| value.rsplit('/').next().unwrap_or(value) == patch);
                     if !in_local && !in_target && !in_spec {
                         report.findings.push(Finding {
-                            rule: Rule::V16,
+                            rule: Rule::EntryClaimsMatchDiff,
                             file: changes_name.to_string(),
                             line: line_no,
                             upper_line: None,
@@ -1993,7 +2000,7 @@ fn check_patch_claims(
 
 /// A bullet that only names a mechanical file, dependency, or
 /// license operation — it says nothing about what the new version
-/// brings upstream, so it never counts as substantive detail for V9.
+/// brings upstream, so it never counts as substantive detail for EntryNeedsDetail.
 /// Mirrors the lines `generate` emits: patch add/drop (G2), source
 /// add/drop (G4), dependency add/drop (G3), license change (G5).
 /// A file add/drop is a single filename token (it carries an
@@ -2024,11 +2031,11 @@ fn is_unfilled_slot(line: &str) -> bool {
     line.contains("reason: TODO") || line.contains("TODO:")
 }
 
-/// V11 (file-global): the file ends with exactly one newline — the
+/// ChangesFileFormat (file-global): the file ends with exactly one newline — the
 /// skill's `--all` end-of-file checks, in the gate. A missing final
 /// newline and trailing blank lines are findings; a trailing line
 /// holding only whitespace counts as a blank line. An empty file is
-/// already a V11 finding in `check_entry_format`, so it is skipped
+/// already a ChangesFileFormat finding in `check_entry_format`, so it is skipped
 /// here. `lines()` cannot see the ending, so this reads the raw
 /// snapshot text (the load normalization keeps the trailing-newline
 /// state, so the check sees what the file holds).
@@ -2043,7 +2050,7 @@ fn check_file_ending(
     }
     if !text.ends_with('\n') {
         report.findings.push(Finding {
-            rule: Rule::V11,
+            rule: Rule::ChangesFileFormat,
             file: changes_name.to_string(),
             line: file.lines.len(),
             upper_line: None,
@@ -2056,7 +2063,7 @@ fn check_file_ending(
             .is_some_and(|line| !line.is_empty() && line.trim().is_empty())
     {
         report.findings.push(Finding {
-            rule: Rule::V11,
+            rule: Rule::ChangesFileFormat,
             file: changes_name.to_string(),
             line: file.lines.len(),
             upper_line: None,
@@ -2065,7 +2072,7 @@ fn check_file_ending(
     }
 }
 
-/// V9: a version update carries more than a bare version line. The
+/// EntryNeedsDetail: a version update carries more than a bare version line. The
 /// author, not NEWS, decides there is nothing to say: a bare update
 /// with no substantive line and no no-visible-changes statement is
 /// a finding whether or not an upstream NEWS section exists for the
@@ -2089,7 +2096,7 @@ fn check_bare_update(
         .any(|(_, line)| is_unfilled_slot(line));
     if has_todo_slot {
         report.findings.push(Finding {
-            rule: Rule::V9,
+            rule: Rule::EntryNeedsDetail,
             file: changes_name.to_string(),
             line: entry.bullets().first().map(|(n, _, _)| *n).unwrap_or(entry.header_line),
             upper_line: None,
@@ -2161,7 +2168,7 @@ fn check_bare_update(
             "bare update line with no summary of the changes — add substantive bullets, or state '* No user-visible changes'"
         };
         report.findings.push(Finding {
-            rule: Rule::V9,
+            rule: Rule::EntryNeedsDetail,
             file: changes_name.to_string(),
             line: entry
                 .bullets()
@@ -2228,7 +2235,7 @@ fn update_line(text: &str) -> Option<&str> {
 
 /// A bullet that carries no text: a bare marker (`- ` alone) or a
 /// bare numbered marker (`1. ` alone). It is not substantive detail
-/// for V9, and it does not stop a URL-only body from reading as
+/// for EntryNeedsDetail, and it does not stop a URL-only body from reading as
 /// one — a body of URLs plus one empty bullet is still only URLs.
 fn is_degenerate_bullet(text: &str) -> bool {
     // Only the leading whitespace goes: the trailing space of a
@@ -2245,16 +2252,16 @@ fn is_degenerate_bullet(text: &str) -> bool {
     rest.trim().is_empty()
 }
 
-/// V9: an entry whose body is only URLs carries no human-readable
+/// EntryNeedsDetail: an entry whose body is only URLs carries no human-readable
 /// summary — a link points at detail, it is not the detail. Blank
 /// lines and bullet markers do not count as text: every non-blank
 /// body line must hold nothing but URLs for the finding to fire, so
 /// any human-readable line alongside the URLs passes. A leftover
-/// generation slot fires its own V9 finding instead — one finding
+/// generation slot fires its own EntryNeedsDetail finding instead — one finding
 /// per entry.
 fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut ValidationReport) {
     let lines = entry.body_nonblank();
-    // A leftover generation slot already fires its own V9 finding
+    // A leftover generation slot already fires its own EntryNeedsDetail finding
     // in `check_bare_update`: one finding per entry, not two.
     if lines.iter().any(|(_, line)| is_unfilled_slot(line)) {
         return;
@@ -2270,7 +2277,7 @@ fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut Validatio
         return;
     }
     report.findings.push(Finding {
-        rule: Rule::V9,
+        rule: Rule::EntryNeedsDetail,
         file: changes_name.to_string(),
         line: lines.first().map(|(n, _)| *n).unwrap_or(entry.header_line),
         upper_line: None,
@@ -2351,7 +2358,7 @@ fn is_url_token(token: &str) -> bool {
         .is_some_and(|after| !after.is_empty())
 }
 
-/// V10: a license named in the entry matches the spec `License:`
+/// LicenseMatchesSpec: a license named in the entry matches the spec `License:`
 /// tag; a license change in the entry without a matching spec change
 /// fails. License tokens are recognised two ways: a token in a line
 /// that names a license (`Change LICENSE: GPLv3 -> SEGV-1.1`), or a
@@ -2383,7 +2390,7 @@ fn check_license(
             if !spec_tokens.contains(&normalized) && !flagged.contains(&normalized) {
                 flagged.insert(normalized.clone());
                 report.findings.push(Finding {
-                    rule: Rule::V10,
+                    rule: Rule::LicenseMatchesSpec,
                     file: changes_name.to_string(),
                     line: line_no,
                     upper_line: None,
@@ -2416,7 +2423,7 @@ fn check_license(
                         && !negated
                     {
                         report.findings.push(Finding {
-                            rule: Rule::V10,
+                            rule: Rule::LicenseMatchesSpec,
                             file: changes_name.to_string(),
                             line: line_no,
                             upper_line: None,
@@ -2433,7 +2440,7 @@ fn check_license(
                     .unwrap_or("(no License: tag)");
                 let new = spec.license.as_deref().unwrap_or("(no License: tag)");
                 report.findings.push(Finding {
-                    rule: Rule::V10,
+                    rule: Rule::LicenseMatchesSpec,
                     file: changes_name.to_string(),
                     line: entry.header_line,
                     upper_line: None,
@@ -2557,13 +2564,13 @@ fn license_tokens_in_tag(tag: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// V14: the newest entry's author matches the resolved submitter
+/// EntryAuthorMatchesSubmitter: the newest entry's author matches the resolved submitter
 /// identity. The email identifies the submitter: when both the
 /// entry author and the resolved identity carry an `<email>`, the
 /// emails compare case-insensitively (a name spelled without
 /// diacritics is the same submitter); otherwise the whole author
 /// lines compare case-insensitively. An entry with no parsable
-/// header has no author to compare — V5 already flags it.
+/// header has no author to compare — EntrySequence already flags it.
 fn check_entry_author(
     changes_name: &str,
     entry: &Entry,
@@ -2577,7 +2584,7 @@ fn check_entry_author(
         return;
     }
     report.findings.push(Finding {
-        rule: Rule::V14,
+        rule: Rule::EntryAuthorMatchesSubmitter,
         file: changes_name.to_string(),
         line: entry.header_line,
         upper_line: None,
@@ -2608,7 +2615,7 @@ fn author_matches_identity(author: &str, expected: &str) -> bool {
     }
 }
 
-/// V12: bug references use the tracker abbreviations (`boo#`,
+/// BugReferences: bug references use the tracker abbreviations (`boo#`,
 /// `bsc#`, `CVE-...`). Simplified port of `changes-lint.sh`: the
 /// full script's not-affected attribution (which id a phrase names,
 /// which sub-bullets a header lists) stays in the skill — this check
@@ -2619,7 +2626,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
         // `boo#`/`bsc#` instead.
         for id in bug_refs(&text, "bnc") {
             report.findings.push(Finding {
-                rule: Rule::V12,
+                rule: Rule::BugReferences,
                 file: changes_name.to_string(),
                 line: line_no,
                 upper_line: None,
@@ -2632,7 +2639,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
         let partials = partial_cve_ids(&text);
         for partial in &partials {
             report.findings.push(Finding {
-                rule: Rule::V12,
+                rule: Rule::BugReferences,
                 file: changes_name.to_string(),
                 line: line_no,
                 upper_line: None,
@@ -2691,7 +2698,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
         });
         if bare_cve && !has_full_cve && !lower.contains("cve pending") {
             report.findings.push(Finding {
-                rule: Rule::V12,
+                rule: Rule::BugReferences,
                 file: changes_name.to_string(),
                 line: line_no,
                 upper_line: None,
@@ -2700,7 +2707,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
             });
         } else if security_claim && !has_full_cve && !has_ref {
             report.findings.push(Finding {
-                rule: Rule::V12,
+                rule: Rule::BugReferences,
                 file: changes_name.to_string(),
                 line: line_no,
                 upper_line: None,
@@ -2750,7 +2757,7 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
                     && !not_affected);
             if (not_fixed || not_affected) && !states_a_fix {
                 report.findings.push(Finding {
-                    rule: Rule::V12,
+                    rule: Rule::BugReferences,
                     file: changes_name.to_string(),
                     line: line_no,
                     upper_line: None,
@@ -2934,7 +2941,7 @@ fn release_pairs<'a>(parsed: &'a Parsed, target_parsed: &'a Parsed) -> Vec<Relea
     out
 }
 
-/// Whether any pair the V13 check ranges over needs a release
+/// Whether any pair the UpstreamReleases check ranges over needs a release
 /// list: readable versions, the checkout newer than the target's,
 /// neither a snapshot, and the local `.changes` has at least one
 /// entry. The gate for the upstream fetch — a same-version
@@ -2957,7 +2964,7 @@ pub(crate) fn has_version_delta(local: &PackageSnapshot, target: &PackageSnapsho
     })
 }
 
-/// V13 — upstream-release coverage. A port of the skill's
+/// UpstreamReleases — upstream-release coverage. A port of the skill's
 /// `changes-range.py`, in the deterministic half only: the versions
 /// the range crosses must each be named in the new entries, a version
 /// heading the new entries describe must not already be in the
@@ -2975,7 +2982,7 @@ fn check_release_coverage(
 ) {
     if target.files.is_empty() {
         report.skipped.push(Skipped {
-            rule: Rule::V13,
+            rule: Rule::UpstreamReleases,
             reason: "target package does not exist (new package) — no range to check".to_string(),
         });
         return;
@@ -3002,7 +3009,7 @@ fn check_release_coverage(
                     None => "None".to_string(),
                 };
                 report.skipped.push(Skipped {
-                    rule: Rule::V13,
+                    rule: Rule::UpstreamReleases,
                     reason: format!(
                         "cannot read the Version of {} in {}: {}",
                         pair.spec_name, side, shown
@@ -3025,7 +3032,7 @@ fn check_release_coverage(
     }
     if !any_pair {
         report.skipped.push(Skipped {
-            rule: Rule::V13,
+            rule: Rule::UpstreamReleases,
             reason: "no .changes file with a readable Version in both snapshots — no range \
                 to check"
                 .to_string(),
@@ -3059,7 +3066,7 @@ fn check_release_range(
         // a second copy of it — and it needs no entries at all, so
         // a separator-less `.changes` still reports it.
         report.findings.push(Finding {
-            rule: Rule::V13,
+            rule: Rule::UpstreamReleases,
             file: name.to_string(),
             line: file.entries.first().map(|e| e.header_line).unwrap_or(0),
             upper_line: None,
@@ -3111,7 +3118,7 @@ fn check_release_range(
     for (key, version) in repeated {
         let _ = key;
         report.findings.push(Finding {
-            rule: Rule::V13,
+            rule: Rule::UpstreamReleases,
             file: name.to_string(),
             line,
             upper_line: None,
@@ -3122,7 +3129,7 @@ fn check_release_range(
     }
     if is_snapshot(old) || is_snapshot(new) {
         report.skipped.push(Skipped {
-            rule: Rule::V13,
+            rule: Rule::UpstreamReleases,
             reason: "a snapshot version: no upstream release range to check".to_string(),
         });
         return;
@@ -3130,7 +3137,7 @@ fn check_release_range(
     let (fetched, tag_prefix) = match releases {
         None => {
             report.skipped.push(Skipped {
-                rule: Rule::V13,
+                rule: Rule::UpstreamReleases,
                 reason: "no upstream release list supplied — the validate caller did not fetch one"
                     .to_string(),
             });
@@ -3138,14 +3145,14 @@ fn check_release_range(
         }
         Some(UpstreamReleases::LookupFailed(reason)) => {
             report.skipped.push(Skipped {
-                rule: Rule::V13,
+                rule: Rule::UpstreamReleases,
                 reason: reason.clone(),
             });
             return;
         }
         Some(UpstreamReleases::NoUpstream) => {
             report.skipped.push(Skipped {
-                rule: Rule::V13,
+                rule: Rule::UpstreamReleases,
                 reason: "no upstream to ask: neither Source0, URL nor a _service obs_scm url \
                     names GitHub, GitLab, PyPI, npm or crates.io"
                     .to_string(),
@@ -3161,7 +3168,7 @@ fn check_release_range(
         Ok(crossed) => crossed,
         Err(reason) => {
             report.skipped.push(Skipped {
-                rule: Rule::V13,
+                rule: Rule::UpstreamReleases,
                 reason,
             });
             return;
@@ -3181,7 +3188,7 @@ fn check_release_range(
             "release".to_string()
         };
         report.findings.push(Finding {
-            rule: Rule::V13,
+            rule: Rule::UpstreamReleases,
             file: name.to_string(),
             line,
             upper_line: None,
@@ -3685,24 +3692,24 @@ mod tests {
         // source validator flags a non-UTC old header wherever it
         // sits — it does not exit clean on pure-ftpd-shaped
         // content. The gate, not the validator, is what passes
-        // pure-ftpd: it scopes V5 to the entries the commit adds.
+        // pure-ftpd: it scopes EntrySequence to the entries the commit adds.
         let sep = "-".repeat(67);
         let changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n\n{sep}\nFri Jun  5 13:38:32 CEST 2009 - coolo@novell.com\n\n- Initial package\n"
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v5: Vec<_> = report
+        let entry_sequence: Vec<_> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V5)
+            .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
-        assert_eq!(v5.len(), 2, "findings: {:?}", report.findings);
-        assert!(v5
+        assert_eq!(entry_sequence.len(), 2, "findings: {:?}", report.findings);
+        assert!(entry_sequence
             .iter()
             .all(|f| f.message.starts_with("header does not parse as ")));
-        assert!(v5.iter().any(|f| f.line == 12));
-        assert!(v5.iter().any(|f| f.line == 17));
+        assert!(entry_sequence.iter().any(|f| f.line == 12));
+        assert!(entry_sequence.iter().any(|f| f.line == 17));
     }
 
     #[test]
@@ -3722,27 +3729,33 @@ mod tests {
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(report.passed(), "findings: {:?}", report.findings);
         // Local-only mode skips the target-relative rules, plus
-        // V14 (no identity passed).
+        // EntryAuthorMatchesSubmitter (no identity passed).
         assert_eq!(report.skipped.len(), 8);
     }
 
     #[test]
-    fn v1_flags_a_spec_without_a_changes_file() {
+    fn spec_has_changes_file_flags_a_spec_without_a_changes_file() {
         let local = snapshot(&[("foo.spec", SPEC)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V1));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::SpecHasChangesFile));
     }
 
     #[test]
-    fn v3_and_v8_flag_a_bare_spec() {
+    fn spec_has_changelog_and_version_tag_flag_a_bare_spec() {
         let local = snapshot(&[("foo.spec", "Name: foo\n"), ("foo.changes", "")]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V3));
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V8));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::SpecHasChangelog));
+        assert!(report.findings.iter().any(|f| f.rule == Rule::VersionTag));
     }
 
     #[test]
-    fn v5_flags_out_of_sequence_and_bad_dates() {
+    fn entry_sequence_flags_out_of_sequence_and_bad_dates() {
         let sep = "-".repeat(67);
         let text = format!(
             "{sep}\n{}\n\n- Update to 2.0\n\n{sep}\n{}\n\n- Initial package\n",
@@ -3751,11 +3764,14 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V5));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::EntrySequence));
     }
 
     #[test]
-    fn v5_flags_the_duplicated_header_pair() {
+    fn entry_sequence_flags_the_duplicated_header_pair() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -3770,15 +3786,15 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V5 && f.message.contains("duplicated-header")));
+            .any(|f| f.rule == Rule::EntrySequence && f.message.contains("duplicated-header")));
     }
 
     #[test]
-    fn v5_flags_a_meego_style_old_header() {
+    fn entry_sequence_flags_a_meego_style_old_header() {
         // A canonical entry prepended over a
         // Meego-style old entry (separator, but a header with no
         // ` - ` separator and no time). The prepend succeeds, but
-        // the local-only validate run flags the file: V5
+        // the local-only validate run flags the file: EntrySequence
         // fires on the old header line, and nothing else fires —
         // the new entry is clean. The strictness is correct: the
         // source validator reads the line after every separator
@@ -3790,25 +3806,30 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v5: Vec<_> = report
+        let entry_sequence: Vec<_> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V5)
+            .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
-        assert_eq!(v5.len(), 1, "findings: {:?}", report.findings);
-        assert_eq!(v5[0].file, "foo.changes");
-        assert_eq!(v5[0].line, 8);
-        assert!(v5[0].message.contains("Sat Apr 14 2007 Tobias Blomberg"));
+        assert_eq!(entry_sequence.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(entry_sequence[0].file, "foo.changes");
+        assert_eq!(entry_sequence[0].line, 8);
+        assert!(entry_sequence[0]
+            .message
+            .contains("Sat Apr 14 2007 Tobias Blomberg"));
         // The refusal names the remedy: repair the header, do not
         // delete the entry.
         assert!(
-            v5[0].message.contains("source validator")
-                && v5[0].message.contains("repair this header"),
+            entry_sequence[0].message.contains("source validator")
+                && entry_sequence[0].message.contains("repair this header"),
             "message: {}",
-            v5[0].message
+            entry_sequence[0].message
         );
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V11),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
             "findings: {:?}",
             report.findings
         );
@@ -3816,7 +3837,7 @@ mod tests {
     }
 
     #[test]
-    fn repairing_a_meego_style_old_header_clears_v5() {
+    fn repairing_a_meego_style_old_header_clears_entry_sequence() {
         // The svxlink remedy: the old header carries a time but no
         // ` - ` separator; adding the separator alone makes it
         // parse, and the whole file passes.
@@ -3833,7 +3854,7 @@ mod tests {
     fn a_dateless_meego_header_needs_a_time_as_well() {
         // The dateless Meego header cannot be repaired by the
         // separator alone: with ` - ` added but no time it still
-        // does not parse, so V5 still fires. Supplying midnight UTC
+        // does not parse, so EntrySequence still fires. Supplying midnight UTC
         // with the separator clears it.
         let sep = "-".repeat(67);
         let unrepaired = format!(
@@ -3842,7 +3863,10 @@ mod tests {
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &unrepaired)]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V5),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence),
             "findings: {:?}",
             report.findings
         );
@@ -3856,10 +3880,10 @@ mod tests {
     }
 
     #[test]
-    fn separator_less_meego_history_is_refused_by_v11_not_v5() {
+    fn separator_less_meego_history_is_refused_by_changes_file_format_not_entry_sequence() {
         // The pure Meego shape prepended over: the parser sees a
         // single entry (the new one) whose body is the whole old
-        // file, so no old header exists for V5 to fire on — but V11
+        // file, so no old header exists for EntrySequence to fire on — but ChangesFileFormat
         // lints the newest entry's body, and the old
         // `* Day Mon DD YYYY Name` lines are top-level `*` bullets
         // with no `-` above them. The gate still refuses; the remedy
@@ -3872,7 +3896,10 @@ mod tests {
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V5),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence),
             "findings: {:?}",
             report.findings
         );
@@ -3880,7 +3907,8 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("'*' bullet at the top level")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("'*' bullet at the top level")),
             "findings: {:?}",
             report.findings
         );
@@ -3888,7 +3916,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_flags_a_changes_file_for_no_subpackage() {
+    fn changes_file_belongs_to_package_flags_a_changes_file_for_no_subpackage() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -3904,11 +3932,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V6 && f.file == "foo-doc.changes"));
+            .any(|f| f.rule == Rule::ChangesFileBelongsToPackage && f.file == "foo-doc.changes"));
     }
 
     #[test]
-    fn v7_flags_an_unreferenced_file() {
+    fn files_referenced_in_spec_flags_an_unreferenced_file() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -3923,11 +3951,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V7 && f.file == "stray.txt"));
+            .any(|f| f.rule == Rule::FilesReferencedInSpec && f.file == "stray.txt"));
     }
 
     #[test]
-    fn v11_flags_format_defects_in_the_newest_entry() {
+    fn changes_file_format_flags_format_defects_in_the_newest_entry() {
         let sep = "-".repeat(67);
         // 66 dashes, no blank line after the header, a 70-char line,
         // a `+` bullet, and a bare prose line.
@@ -3939,20 +3967,28 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &text)]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v11: Vec<&Finding> = report
+        let changes_file_format: Vec<&Finding> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V11)
+            .filter(|f| f.rule == Rule::ChangesFileFormat)
             .collect();
-        assert!(v11.iter().any(|f| f.message.contains("66 dashes")));
-        assert!(v11.iter().any(|f| f.message.contains("blank line after")));
-        assert!(v11.iter().any(|f| f.message.contains("67")));
-        assert!(v11.iter().any(|f| f.message.contains("third-level")));
-        assert!(v11.iter().any(|f| f.message.contains("neither bullet")));
+        assert!(changes_file_format
+            .iter()
+            .any(|f| f.message.contains("66 dashes")));
+        assert!(changes_file_format
+            .iter()
+            .any(|f| f.message.contains("blank line after")));
+        assert!(changes_file_format.iter().any(|f| f.message.contains("67")));
+        assert!(changes_file_format
+            .iter()
+            .any(|f| f.message.contains("third-level")));
+        assert!(changes_file_format
+            .iter()
+            .any(|f| f.message.contains("neither bullet")));
     }
 
     #[test]
-    fn v11_flags_a_request_number_in_the_entry() {
+    fn changes_file_format_flags_a_request_number_in_the_entry() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -3967,11 +4003,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("submit request")));
+            .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("submit request")));
     }
 
     #[test]
-    fn v9_flags_a_bare_update_when_news_exists() {
+    fn entry_needs_detail_flags_a_bare_update_when_news_exists() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -3988,11 +4024,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")));
+            .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")));
     }
 
     #[test]
-    fn v9_flags_a_bare_update_when_no_news_exists() {
+    fn entry_needs_detail_flags_a_bare_update_when_no_news_exists() {
         // No NEWS section: the author, not NEWS, decides there is
         // nothing to say — the bare update is still a finding, with
         // a message that does not claim upstream news exists.
@@ -4004,17 +4040,23 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V9
-            && f.message.contains("bare 'Update")
-            && !f.message.contains("upstream news exists")));
-        assert!(!report.skipped.iter().any(|s| s.rule == Rule::V9));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::EntryNeedsDetail
+                && f.message.contains("bare 'Update")
+                && !f.message.contains("upstream news exists")));
+        assert!(!report
+            .skipped
+            .iter()
+            .any(|s| s.rule == Rule::EntryNeedsDetail));
     }
 
     #[test]
     #[allow(deprecated)]
     fn deprecated_option_fields_are_ignored() {
         // The 0.2.2 fields keep compiling for existing struct
-        // literals; they change nothing — V9 reads `news_section`
+        // literals; they change nothing — EntryNeedsDetail reads `news_section`
         // alone, so the same input yields the same report whether
         // the fields are set or not.
         let local = snapshot(&[
@@ -4041,13 +4083,16 @@ mod tests {
             assert!(report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")));
-            assert!(!report.skipped.iter().any(|s| s.rule == Rule::V9));
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")));
+            assert!(!report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::EntryNeedsDetail));
         }
     }
 
     #[test]
-    fn v9_passes_when_the_entry_states_no_visible_changes() {
+    fn entry_needs_detail_passes_when_the_entry_states_no_visible_changes() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4064,11 +4109,14 @@ mod tests {
             ..Default::default()
         };
         let report = validate(&local, None, &options);
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V9));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::EntryNeedsDetail));
     }
 
     #[test]
-    fn v10_flags_a_license_the_spec_does_not_carry() {
+    fn license_matches_spec_flags_a_license_the_spec_does_not_carry() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4083,16 +4131,16 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V10 && f.message.contains("SEGV-1.1")));
+            .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("SEGV-1.1")));
         // GPLv3 normalises to GPL-3.0, which the spec carries.
         assert!(!report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V10 && f.message.contains("GPL-3.0,")));
+            .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("GPL-3.0,")));
     }
 
     #[test]
-    fn v12_flags_bnc_incomplete_cve_and_bare_cve_claims() {
+    fn bug_references_flags_bnc_incomplete_cve_and_bare_cve_claims() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4104,20 +4152,22 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v12: Vec<&Finding> = report
+        let bug_references: Vec<&Finding> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V12)
+            .filter(|f| f.rule == Rule::BugReferences)
             .collect();
-        assert!(v12.iter().any(|f| f.message.contains("bnc#")));
-        assert!(v12.iter().any(|f| f.message.contains("incomplete CVE")));
-        assert!(v12
+        assert!(bug_references.iter().any(|f| f.message.contains("bnc#")));
+        assert!(bug_references
+            .iter()
+            .any(|f| f.message.contains("incomplete CVE")));
+        assert!(bug_references
             .iter()
             .any(|f| f.message.contains("without a full CVE id")));
     }
 
     #[test]
-    fn v12_reports_one_incomplete_cve_id_once() {
+    fn bug_references_reports_one_incomplete_cve_id_once() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4126,17 +4176,17 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v12: Vec<&Finding> = report
+        let bug_references: Vec<&Finding> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V12)
+            .filter(|f| f.rule == Rule::BugReferences)
             .collect();
-        assert_eq!(v12.len(), 1, "findings: {:?}", report.findings);
-        assert!(v12[0].message.contains("incomplete CVE"));
+        assert_eq!(bug_references.len(), 1, "findings: {:?}", report.findings);
+        assert!(bug_references[0].message.contains("incomplete CVE"));
     }
 
     #[test]
-    fn v12_flags_a_cve_named_as_not_fixed() {
+    fn bug_references_flags_a_cve_named_as_not_fixed() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4148,14 +4198,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V12 && f.message.contains("not fixed / not affected")));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::BugReferences && f.message.contains("not fixed / not affected")
+        ));
     }
 
     #[test]
-    fn target_rules_v2_v4_v5() {
+    fn target_rules_submission_carries_entry_patches_mentioned_in_changelog_entry_sequence() {
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
             ("foo.spec", &target_spec),
@@ -4182,22 +4231,28 @@ mod tests {
             ("new.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        // V2: no .changes differs. V4: old.patch dropped and
+        // SubmissionCarriesEntry: no .changes differs. PatchesMentionedInChangelog: old.patch dropped and
         // new.patch added, neither named.
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V2));
-        let v4: Vec<&Finding> = report
+        assert!(report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V4)
+            .any(|f| f.rule == Rule::SubmissionCarriesEntry));
+        let patches_mentioned: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::PatchesMentionedInChangelog)
             .collect();
-        assert_eq!(v4.len(), 2);
-        // V5 target-relative: the newest local entry is not newer
+        assert_eq!(patches_mentioned.len(), 2);
+        // EntrySequence target-relative: the newest local entry is not newer
         // than the target's (same timestamp).
-        assert!(report.findings.iter().any(|f| f.rule == Rule::V5));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::EntrySequence));
     }
 
     #[test]
-    fn target_rules_v4_passes_when_patches_are_named() {
+    fn target_rules_patches_mentioned_in_changelog_passes_when_patches_are_named() {
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
             ("foo.spec", &target_spec),
@@ -4225,8 +4280,14 @@ mod tests {
             ("new.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V4));
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V2));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::SubmissionCarriesEntry));
     }
 
     #[test]
@@ -4246,16 +4307,15 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
     }
 
     #[test]
     fn target_rules_old_entries_match_when_only_normalization_differs() {
         // The older entry differs only by trailing whitespace —
-        // exactly what `generate --write` strips — so V11 stays
+        // exactly what `generate --write` strips — so ChangesFileFormat stays
         // silent. (CRLF never reaches the comparison: `lines()`
         // strips it at parse time.) The local file carries one
         // genuinely new entry on top, so the comparison runs over
@@ -4273,10 +4333,9 @@ mod tests {
         );
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
     }
 
     #[test]
@@ -4284,7 +4343,7 @@ mod tests {
         // The target's .changes ends in a blank line, the form the
         // previous client wrote. Trimming that blank line — exactly
         // what `generate --write` does — is the sanctioned repair,
-        // not an altered entry: V11 stays silent over the older
+        // not an altered entry: ChangesFileFormat stays silent over the older
         // entries, and the file-ending check passes on the trimmed
         // file.
         let target = snapshot(&[
@@ -4302,14 +4361,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+        ));
     }
 
     #[test]
@@ -4336,14 +4393,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+        ));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
     }
 
     #[test]
@@ -4367,17 +4422,16 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
     }
 
     #[test]
     fn target_rules_old_entries_match_when_the_target_ends_in_a_whitespace_only_line() {
         // A trailing whitespace-only line is a blank line once the
         // whole-file normalization trims each line, so it forgives
-        // like a trailing blank line: V11 stays silent over the
+        // like a trailing blank line: ChangesFileFormat stays silent over the
         // older entries, and the local file ends clean.
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -4397,14 +4451,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+        ));
     }
 
     #[test]
@@ -4431,14 +4483,12 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+        ));
     }
 
     #[test]
@@ -4446,7 +4496,7 @@ mod tests {
         // PROBE3: the local older entry is Latin-1 (`- Fix the
         // thé` with a 0xE9 byte) and the target's is UTF-8. The
         // local snapshot is normalized at load, so the two read as
-        // the same entry and V11 stays silent — a lossy re-decode
+        // the same entry and ChangesFileFormat stays silent — a lossy re-decode
         // (U+FFFD) would have flagged it.
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -4475,10 +4525,9 @@ mod tests {
         assert!(local.files["foo.changes"].contains("Fix the thé"));
         assert!(!local.files["foo.changes"].contains('\u{FFFD}'));
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
     }
 
     #[test]
@@ -4493,8 +4542,14 @@ mod tests {
             ("foo-2.0.tar.gz", "binary"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report.skipped.iter().any(|s| s.rule == Rule::V4));
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V4));
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.rule == Rule::PatchesMentionedInChangelog));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
     }
 
     #[test]
@@ -4522,7 +4577,7 @@ mod tests {
     }
 
     #[test]
-    fn v9_flags_a_bare_update_with_only_a_tarball_line() {
+    fn entry_needs_detail_flags_a_bare_update_with_only_a_tarball_line() {
         // A version line plus a tarball rename is still a bare
         // entry: the file-list line says nothing about what the new
         // version brings.
@@ -4542,11 +4597,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")));
+            .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")));
     }
 
     #[test]
-    fn v9_todo_slot_is_a_finding_but_quoted_todo_text_is_not() {
+    fn entry_needs_detail_todo_slot_is_a_finding_but_quoted_todo_text_is_not() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4563,7 +4618,8 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V9 && f.message.contains("unfilled generation slots")));
+            .any(|f| f.rule == Rule::EntryNeedsDetail
+                && f.message.contains("unfilled generation slots")));
         // A bullet quoting upstream TODO text is not a slot: the
         // slot shapes are `reason: TODO` and `TODO: ...`.
         let local = snapshot(&[
@@ -4577,11 +4633,14 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &options);
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V9));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::EntryNeedsDetail));
     }
 
     #[test]
-    fn v9_todo_slot_is_a_finding_without_an_update_line() {
+    fn entry_needs_detail_todo_slot_is_a_finding_without_an_update_line() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4597,7 +4656,8 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("unfilled generation slots")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail
+                    && f.message.contains("unfilled generation slots")),
             "findings: {:?}",
             report.findings
         );
@@ -4617,14 +4677,15 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("unfilled generation slots")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail
+                    && f.message.contains("unfilled generation slots")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v9_flags_an_entry_body_of_only_urls() {
+    fn entry_needs_detail_flags_an_entry_body_of_only_urls() {
         // A body of bare links carries no human-readable summary:
         // blank lines and bullet markers around the URLs do not
         // count as text.
@@ -4643,7 +4704,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("only URLs")),
             "findings: {:?}",
             report.findings
         );
@@ -4664,14 +4725,14 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("only URLs")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v9_passes_when_a_url_sits_beside_human_text() {
+    fn entry_needs_detail_passes_when_a_url_sits_beside_human_text() {
         // Any human-readable line alongside the URLs is a summary:
         // the link is a pointer, not the whole entry.
         let local = snapshot(&[
@@ -4686,7 +4747,10 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V9),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail),
             "findings: {:?}",
             report.findings
         );
@@ -4703,14 +4767,17 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V9),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v9_flags_a_bare_update_with_only_url_bullets() {
+    fn entry_needs_detail_flags_a_bare_update_with_only_url_bullets() {
         // The most likely real-world shape: a version bump as an
         // update line plus release-note links. Links are not detail,
         // so the bare-update finding fires — once, with its accurate
@@ -4726,14 +4793,19 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v9: Vec<_> = report
+        let entry_needs_detail: Vec<_> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V9)
+            .filter(|f| f.rule == Rule::EntryNeedsDetail)
             .collect();
-        assert_eq!(v9.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(
+            entry_needs_detail.len(),
+            1,
+            "findings: {:?}",
+            report.findings
+        );
         assert!(
-            v9[0].message.contains("bare 'Update"),
+            entry_needs_detail[0].message.contains("bare 'Update"),
             "findings: {:?}",
             report.findings
         );
@@ -4754,7 +4826,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")),
             "findings: {:?}",
             report.findings
         );
@@ -4762,14 +4834,14 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("only URLs")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v9_flags_url_only_bodies_in_other_shapes() {
+    fn entry_needs_detail_flags_url_only_bodies_in_other_shapes() {
         // Uppercase schemes, several URLs on one line, numbered
         // lists, parenthesised and spaced-angle URLs are the same
         // shape: a body of bare links, no human-readable summary.
@@ -4789,7 +4861,7 @@ mod tests {
                 report
                     .findings
                     .iter()
-                    .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                    .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("only URLs")),
                 "body {body:?} findings: {:?}",
                 report.findings
             );
@@ -4797,7 +4869,7 @@ mod tests {
     }
 
     #[test]
-    fn v9_flags_bare_update_in_other_phrasings() {
+    fn entry_needs_detail_flags_bare_update_in_other_phrasings() {
         // `Update 2.0` (no "to"), `Upgrade to 2.0`,
         // `Bump to 2.0`, and an unbulleted `Update to 2.0` line are
         // update lines too — each fires the bare-update finding on
@@ -4816,7 +4888,10 @@ mod tests {
             ]);
             let report = validate(&local, None, &ValidateOptions::default());
             assert!(
-                report.findings.iter().any(|f| f.rule == Rule::V9),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryNeedsDetail),
                 "body {body:?} findings: {:?}",
                 report.findings
             );
@@ -4833,14 +4908,14 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("bare 'Update")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("bare 'Update")),
             "findings: {:?}",
             report.findings
         );
         // `Update the docs` is not an update line: a bare `update`
-        // needs a version-like first token, so it fires no V9
+        // needs a version-like first token, so it fires no EntryNeedsDetail
         // finding on its own. `updates the docs` is not one either,
-        // and a substantive bullet alongside the update line clears V9.
+        // and a substantive bullet alongside the update line clears EntryNeedsDetail.
         for body in [
             "- Update the docs",
             "- Updates the docs",
@@ -4852,7 +4927,10 @@ mod tests {
             ]);
             let report = validate(&local, None, &ValidateOptions::default());
             assert!(
-                !report.findings.iter().any(|f| f.rule == Rule::V9),
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryNeedsDetail),
                 "body {body:?} findings: {:?}",
                 report.findings
             );
@@ -4860,7 +4938,7 @@ mod tests {
     }
 
     #[test]
-    fn v9_url_only_body_pins_wrapped_pairs_and_ignores_empty_bullets() {
+    fn entry_needs_detail_url_only_body_pins_wrapped_pairs_and_ignores_empty_bullets() {
         // two wrapped URLs side by side on one line, one
         // layer each of angle brackets and parentheses, and a body
         // of URLs plus a degenerate empty bullet line, are still
@@ -4882,7 +4960,7 @@ mod tests {
                 report
                     .findings
                     .iter()
-                    .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                    .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("only URLs")),
                 "body {body:?} findings: {:?}",
                 report.findings
             );
@@ -4897,17 +4975,17 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V9 && f.message.contains("only URLs")),
+                .any(|f| f.rule == Rule::EntryNeedsDetail && f.message.contains("only URLs")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v9_todo_slot_suppresses_the_url_only_finding() {
+    fn entry_needs_detail_todo_slot_suppresses_the_url_only_finding() {
         // A URL-only line that itself carries a generation-slot
         // marker is both shapes at once: the TODO finding fires and
-        // the URL-only one is suppressed — one V9 finding per entry.
+        // the URL-only one is suppressed — one EntryNeedsDetail finding per entry.
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -4919,21 +4997,28 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        let v9: Vec<_> = report
+        let entry_needs_detail: Vec<_> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V9)
+            .filter(|f| f.rule == Rule::EntryNeedsDetail)
             .collect();
-        assert_eq!(v9.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(
+            entry_needs_detail.len(),
+            1,
+            "findings: {:?}",
+            report.findings
+        );
         assert!(
-            v9[0].message.contains("unfilled generation slots"),
+            entry_needs_detail[0]
+                .message
+                .contains("unfilled generation slots"),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v10_flags_a_license_change_the_entry_does_not_mention() {
+    fn license_matches_spec_flags_a_license_change_the_entry_does_not_mention() {
         // the reverse direction — a spec License: tag changed
         // vs the target with an entry that never mentions a license
         // change is a finding. Mentioning the license, by word or
@@ -4962,8 +5047,11 @@ mod tests {
             ]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V10
-                    && f.message.contains("does not mention a license change")),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::LicenseMatchesSpec
+                        && f.message.contains("does not mention a license change")),
                 fires,
                 "body {body:?} findings: {:?}",
                 report.findings
@@ -4984,7 +5072,7 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V10
+                .any(|f| f.rule == Rule::LicenseMatchesSpec
                     && f.message.contains("does not mention a license change")),
             "findings: {:?}",
             report.findings
@@ -4992,7 +5080,7 @@ mod tests {
     }
 
     #[test]
-    fn v10_direction_ignores_a_line_saying_no_change() {
+    fn license_matches_spec_direction_ignores_a_line_saying_no_change() {
         let target = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -5011,7 +5099,10 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V10));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LicenseMatchesSpec));
         // The same shape with a real change claim fires.
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -5027,11 +5118,12 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V10 && f.message.contains("claims a license change")));
+            .any(|f| f.rule == Rule::LicenseMatchesSpec
+                && f.message.contains("claims a license change")));
     }
 
     #[test]
-    fn v10_licence_spelling_claims_a_change() {
+    fn license_matches_spec_licence_spelling_claims_a_change() {
         // The `licence` spelling counts like `license` in both
         // directions: a claim with an unchanged spec License: fires,
         // and a licence-named token the spec does not carry fires.
@@ -5053,7 +5145,8 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V10 && f.message.contains("claims a license change")));
+            .any(|f| f.rule == Rule::LicenseMatchesSpec
+                && f.message.contains("claims a license change")));
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -5068,11 +5161,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V10 && f.message.contains("SEGV-1.1")));
+            .any(|f| f.rule == Rule::LicenseMatchesSpec && f.message.contains("SEGV-1.1")));
     }
 
     #[test]
-    fn v11_flags_a_star_at_the_top_level_and_an_indented_dash() {
+    fn changes_file_format_flags_a_star_at_the_top_level_and_an_indented_dash() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -5088,7 +5181,7 @@ mod tests {
             .findings
             .iter()
             .filter(|f| {
-                f.rule == Rule::V11
+                f.rule == Rule::ChangesFileFormat
                     && (f.message.contains("top level") || f.message.contains("indented"))
             })
             .collect();
@@ -5096,9 +5189,9 @@ mod tests {
     }
 
     #[test]
-    fn v11_flags_a_missing_newline_at_end_of_file() {
+    fn changes_file_format_flags_a_missing_newline_at_end_of_file() {
         // The skill's `--all` end-of-file check: a file whose last
-        // line carries no newline is a V11 finding on that line.
+        // line carries no newline is a ChangesFileFormat finding on that line.
         let text = changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
             .trim_end_matches('\n')
             .to_string();
@@ -5107,16 +5200,16 @@ mod tests {
         let eof: Vec<&Finding> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V11 && f.message.contains("missing newline"))
+            .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("missing newline"))
             .collect();
         assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
         assert_eq!(eof[0].line, 10);
     }
 
     #[test]
-    fn v11_flags_trailing_blank_lines_at_end_of_file() {
+    fn changes_file_format_flags_trailing_blank_lines_at_end_of_file() {
         // The skill's `--all` end-of-file check: blank lines after
-        // the last entry are a V11 finding on the last line.
+        // the last entry are a ChangesFileFormat finding on the last line.
         let text = format!(
             "{}\n",
             changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
@@ -5126,14 +5219,16 @@ mod tests {
         let eof: Vec<&Finding> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line"))
+            .filter(|f| {
+                f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+            })
             .collect();
         assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
         assert_eq!(eof[0].line, 11);
     }
 
     #[test]
-    fn v11_flags_a_trailing_whitespace_only_line_at_end_of_file() {
+    fn changes_file_format_flags_a_trailing_whitespace_only_line_at_end_of_file() {
         // A last line holding only whitespace is a trailing blank
         // line even before the load normalization collapses it: the
         // file-ending check fires on the raw snapshot text.
@@ -5146,13 +5241,15 @@ mod tests {
         let eof: Vec<&Finding> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line"))
+            .filter(|f| {
+                f.rule == Rule::ChangesFileFormat && f.message.contains("trailing blank line")
+            })
             .collect();
         assert_eq!(eof.len(), 1, "findings: {:?}", report.findings);
     }
 
     #[test]
-    fn v11_flags_a_newest_entry_whose_body_is_only_blank_lines() {
+    fn changes_file_format_flags_a_newest_entry_whose_body_is_only_blank_lines() {
         // The newest entry carries no content, only the blank line(s) before the next separator.
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -5163,14 +5260,15 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("entry has no body")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("entry has no body")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v11_flags_an_entry_over_the_20_line_ceiling() {
+    fn changes_file_format_flags_an_entry_over_the_20_line_ceiling() {
         // the ~20-line summarise rule is a check now, over
         // non-blank body lines. 21 lines flag; 20 pass.
         let long_body = (1..=21)
@@ -5186,9 +5284,12 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V11
-                && f.message.contains("21 non-blank body lines")
-                && f.message.contains("~20-line ceiling")),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("21 non-blank body lines")
+                    && f.message.contains("~20-line ceiling")),
             "findings: {:?}",
             report.findings
         );
@@ -5208,19 +5309,19 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("ceiling")),
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("ceiling")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v11_flags_a_zero_padded_day_in_the_newest_entry() {
+    fn changes_file_format_flags_a_zero_padded_day_in_the_newest_entry() {
         // the canonical header writes the day space-padded
-        // (`Jul  9`); a zero-padded day (`Jul 09`) is a V11
+        // (`Jul  9`); a zero-padded day (`Jul 09`) is a ChangesFileFormat
         // finding on the newest entry, while a space-padded
         // single-digit day passes. An old entry keeps its form —
-        // V11 lints the newest entries only.
+        // ChangesFileFormat lints the newest entries only.
         let sep = "-".repeat(67);
         let zero_padded = format!(
             "{sep}\nMon Jun 01 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
@@ -5231,7 +5332,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("zero-padded")),
             "findings: {:?}",
             report.findings
         );
@@ -5244,7 +5345,7 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("zero-padded")),
             "findings: {:?}",
             report.findings
         );
@@ -5257,14 +5358,14 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("zero-padded")),
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("zero-padded")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v14_flags_an_entry_authored_under_another_name() {
+    fn entry_author_matches_submitter_flags_an_entry_authored_under_another_name() {
         // the newest entry's author is matched against the
         // resolved submitter identity. A different name and email
         // flags; the same identity, an email that differs only by
@@ -5287,7 +5388,7 @@ mod tests {
             ("J Packager <jane@example.com>", false),
             // No `<email>` on the expected side takes the
             // whole-line fallback: the entry still carries its
-            // email, so the lines differ and V14 fires — a
+            // email, so the lines differ and EntryAuthorMatchesSubmitter fires — a
             // name-prefix match must not pass this silently.
             ("Jane Packager", true),
         ] {
@@ -5297,7 +5398,10 @@ mod tests {
             };
             let report = validate(&local, None, &options);
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V14),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryAuthorMatchesSubmitter),
                 fires,
                 "expected {expected:?} findings: {:?}",
                 report.findings
@@ -5306,8 +5410,8 @@ mod tests {
         // The no-email fallback: when either side carries no
         // `<email>`, the whole author lines compare. A bare name
         // matches only itself — not by prefix, and not across a
-        // one-sided email. (The bare author also trips V11's
-        // full-form rule; this assertion only reads V14.)
+        // one-sided email. (The bare author also trips ChangesFileFormat's
+        // full-form rule; this assertion only reads EntryAuthorMatchesSubmitter.)
         let sep = "-".repeat(67);
         let bare_author = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
@@ -5323,14 +5427,17 @@ mod tests {
             };
             let report = validate(&local, None, &options);
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V14),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryAuthorMatchesSubmitter),
                 fires,
                 "expected {expected:?} findings: {:?}",
                 report.findings
             );
         }
         // An entry with no parsable header has no author to compare
-        // — V5 flags it, V14 stays silent.
+        // — EntrySequence flags it, EntryAuthorMatchesSubmitter stays silent.
         let sep = "-".repeat(67);
         let bad_header = format!(
             "{sep}\nNot a header\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
@@ -5342,19 +5449,25 @@ mod tests {
         };
         let report = validate(&local, None, &options);
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V14),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryAuthorMatchesSubmitter),
             "findings: {:?}",
             report.findings
         );
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V5),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v14_skips_without_an_identity() {
+    fn entry_author_matches_submitter_skips_without_an_identity() {
         // with no resolved identity the rule is skipped with
         // a reason, never passed silently.
         let local = snapshot(&[
@@ -5369,16 +5482,19 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            report.skipped.iter().any(|s| s.rule == Rule::V14),
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::EntryAuthorMatchesSubmitter),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v11_flags_a_branch_or_scratch_project_name_in_the_entry() {
+    fn changes_file_format_flags_a_branch_or_scratch_project_name_in_the_entry() {
         // a branch or scratch-project name in the entry body
-        // is a V11 finding, like an SR number — the entry ships in
+        // is a ChangesFileFormat finding, like an SR number — the entry ships in
         // the RPM and outlives the branch.
         for body in [
             "- Update to 2.0 (from home:scarabeus_iv:branches:foo)",
@@ -5391,8 +5507,11 @@ mod tests {
             ]);
             let report = validate(&local, None, &ValidateOptions::default());
             assert!(
-                report.findings.iter().any(|f| f.rule == Rule::V11
-                    && f.message.contains("branch or scratch project")),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("branch or scratch project")),
                 "body {body:?} findings: {:?}",
                 report.findings
             );
@@ -5408,8 +5527,11 @@ mod tests {
             ]);
             let report = validate(&local, None, &ValidateOptions::default());
             assert!(
-                !report.findings.iter().any(|f| f.rule == Rule::V11
-                    && f.message.contains("branch or scratch project")),
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("branch or scratch project")),
                 "body {body:?} findings: {:?}",
                 report.findings
             );
@@ -5417,7 +5539,7 @@ mod tests {
     }
 
     #[test]
-    fn v15_flags_an_uncovered_requires_floor() {
+    fn spec_change_coverage_flags_an_uncovered_requires_floor() {
         // a same-version spec change that alters the built
         // package needs coverage in the new entry. A Requires floor
         // the entry never mentions flags; naming the dependency, or
@@ -5454,7 +5576,10 @@ mod tests {
             ]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V15),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::SpecChangeCoverage),
                 fires,
                 "body {body:?} findings: {:?}",
                 report.findings
@@ -5463,7 +5588,7 @@ mod tests {
     }
 
     #[test]
-    fn v15_flags_an_uncovered_check_section_and_baselibs() {
+    fn spec_change_coverage_flags_an_uncovered_check_section_and_baselibs() {
         // a %check addition and a baselibs.conf addition are
         // spec-only changes too. Mentioning the tests or baselibs
         // covers them.
@@ -5491,7 +5616,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V15 && f.message.contains("%check")),
+                .any(|f| f.rule == Rule::SpecChangeCoverage && f.message.contains("%check")),
             "findings: {:?}",
             report.findings
         );
@@ -5506,7 +5631,10 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecChangeCoverage),
             "findings: {:?}",
             report.findings
         );
@@ -5525,7 +5653,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V15 && f.message.contains("baselibs.conf")),
+                .any(|f| f.rule == Rule::SpecChangeCoverage && f.message.contains("baselibs.conf")),
             "findings: {:?}",
             report.findings
         );
@@ -5543,14 +5671,17 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecChangeCoverage),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v15_header_words_do_not_cover_requirements() {
+    fn spec_change_coverage_header_words_do_not_cover_requirements() {
         // the coverage text is the new entries' bodies only —
         // the header's author and date words must never satisfy
         // coverage: `Requires: utc` is not covered by `UTC` in the
@@ -5585,7 +5716,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V15 && f.message.contains("utc")),
+                .any(|f| f.rule == Rule::SpecChangeCoverage && f.message.contains("utc")),
             "findings: {:?}",
             report.findings
         );
@@ -5609,7 +5740,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V15 && f.message.contains("mon")),
+                .any(|f| f.rule == Rule::SpecChangeCoverage && f.message.contains("mon")),
             "findings: {:?}",
             report.findings
         );
@@ -5625,14 +5756,14 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V15 && f.message.contains("%check")),
+                .any(|f| f.rule == Rule::SpecChangeCoverage && f.message.contains("%check")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v15_a_word_containing_the_dependency_does_not_cover_it() {
+    fn spec_change_coverage_a_word_containing_the_dependency_does_not_cover_it() {
         // coverage needs the dependency as a whole word — a
         // body word merely containing it (`library` for `lib`)
         // does not cover the requirement.
@@ -5661,7 +5792,10 @@ mod tests {
             ]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V15),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::SpecChangeCoverage),
                 fires,
                 "body {body:?} findings: {:?}",
                 report.findings
@@ -5670,7 +5804,7 @@ mod tests {
     }
 
     #[test]
-    fn v15_build_dependencies_phrase_covers_buildrequires() {
+    fn spec_change_coverage_build_dependencies_phrase_covers_buildrequires() {
         // a `build-dependencies` phrase (hyphenated) covers a
         // BuildRequires change like the spaced phrase does.
         let target = snapshot(&[
@@ -5705,7 +5839,10 @@ mod tests {
             ]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V15),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::SpecChangeCoverage),
                 fires,
                 "body {body:?} findings: {:?}",
                 report.findings
@@ -5714,7 +5851,7 @@ mod tests {
     }
 
     #[test]
-    fn v15_baselibs_change_reports_once_across_changes_files() {
+    fn spec_change_coverage_baselibs_change_reports_once_across_changes_files() {
         // `baselibs.conf` is a package-level fact — a package
         // with two .changes files reports its addition once, not
         // once per file.
@@ -5753,7 +5890,9 @@ mod tests {
             report
                 .findings
                 .iter()
-                .filter(|f| f.rule == Rule::V15 && f.message.contains("baselibs.conf"))
+                .filter(
+                    |f| f.rule == Rule::SpecChangeCoverage && f.message.contains("baselibs.conf")
+                )
                 .count(),
             1,
             "findings: {:?}",
@@ -5762,9 +5901,9 @@ mod tests {
     }
 
     #[test]
-    fn v15_skips_a_version_bump_a_missing_entry_and_no_target() {
+    fn spec_change_coverage_skips_a_version_bump_a_missing_entry_and_no_target() {
         // a version bump is the coverage for a version change;
-        // with no new entries V2 already reports the missing entry;
+        // with no new entries SubmissionCarriesEntry already reports the missing entry;
         // without a target the rule is skipped with a reason.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
@@ -5791,7 +5930,10 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecChangeCoverage),
             "findings: {:?}",
             report.findings
         );
@@ -5815,25 +5957,34 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V2),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SubmissionCarriesEntry),
             "findings: {:?}",
             report.findings
         );
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V15),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecChangeCoverage),
             "findings: {:?}",
             report.findings
         );
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            report.skipped.iter().any(|s| s.rule == Rule::V15),
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::SpecChangeCoverage),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v16_flags_a_version_claim_with_no_version_change() {
+    fn entry_claims_match_diff_flags_a_version_claim_with_no_version_change() {
         // an entry claiming a version bump with no Version
         // change behind it is a finding — the bump did not happen
         // in this diff. An entry without an update line is not a
@@ -5858,7 +6009,8 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V16 && f.message.contains("unchanged vs the target")),
+                .any(|f| f.rule == Rule::EntryClaimsMatchDiff
+                    && f.message.contains("unchanged vs the target")),
             "findings: {:?}",
             report.findings
         );
@@ -5873,14 +6025,17 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V16),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v16_flags_a_version_claim_that_does_not_match_the_spec() {
+    fn entry_claims_match_diff_flags_a_version_claim_that_does_not_match_the_spec() {
         // an update line naming a version the spec does not
         // carry is a finding; naming the spec's Version passes.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
@@ -5906,7 +6061,10 @@ mod tests {
             ]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
             assert_eq!(
-                report.findings.iter().any(|f| f.rule == Rule::V16),
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
                 fires,
                 "body {body:?} findings: {:?}",
                 report.findings
@@ -5915,9 +6073,9 @@ mod tests {
     }
 
     #[test]
-    fn v16_version_claim_ignores_a_leading_v() {
+    fn entry_claims_match_diff_version_claim_ignores_a_leading_v() {
         // the claimed version and the spec Version compare by
-        // the script's ordering, like V13 — a leading `v` on either
+        // the script's ordering, like UpstreamReleases — a leading `v` on either
         // side is not a difference, and a spec that only gains a
         // `v` prefix has not changed its Version.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
@@ -5947,7 +6105,10 @@ mod tests {
             ]);
             let report = validate(&local, Some(&target), &ValidateOptions::default());
             assert!(
-                !report.findings.iter().any(|f| f.rule == Rule::V16),
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
                 "spec {spec_version} body {body:?} findings: {:?}",
                 report.findings
             );
@@ -5974,14 +6135,15 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V16 && f.message.contains("unchanged vs the target")),
+                .any(|f| f.rule == Rule::EntryClaimsMatchDiff
+                    && f.message.contains("unchanged vs the target")),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v16_flags_patch_claims_the_diff_does_not_show() {
+    fn entry_claims_match_diff_flags_patch_claims_the_diff_does_not_show() {
         // a patch the entry says is added or dropped must be
         // added or dropped in the file list, and a patch named with
         // no verb must exist in the package or the spec.
@@ -6029,12 +6191,15 @@ mod tests {
                     report
                         .findings
                         .iter()
-                        .any(|f| f.rule == Rule::V16 && f.message.contains(part)),
+                        .any(|f| f.rule == Rule::EntryClaimsMatchDiff && f.message.contains(part)),
                     "body {body:?} findings: {:?}",
                     report.findings
                 ),
                 None => assert!(
-                    !report.findings.iter().any(|f| f.rule == Rule::V16),
+                    !report
+                        .findings
+                        .iter()
+                        .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
                     "body {body:?} findings: {:?}",
                     report.findings
                 ),
@@ -6043,7 +6208,7 @@ mod tests {
     }
 
     #[test]
-    fn v16_skips_without_a_target() {
+    fn entry_claims_match_diff_skips_without_a_target() {
         // without a target there is no diff to check claims
         // against — the rule is skipped with a reason.
         let local = snapshot(&[
@@ -6054,19 +6219,25 @@ mod tests {
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(
-            report.skipped.iter().any(|s| s.rule == Rule::V16),
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::EntryClaimsMatchDiff),
             "skipped: {:?}",
             report.skipped
         );
         assert!(
-            !report.findings.iter().any(|f| f.rule == Rule::V16),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v12_flags_a_top_level_cve_named_as_not_affected() {
+    fn bug_references_flags_a_top_level_cve_named_as_not_affected() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -6078,14 +6249,13 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V12 && f.message.contains("not fixed / not affected")));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::BugReferences && f.message.contains("not fixed / not affected")
+        ));
     }
 
     #[test]
-    fn v12_flags_a_cve_the_entry_says_does_not_affect_the_package() {
+    fn bug_references_flags_a_cve_the_entry_says_does_not_affect_the_package() {
         for bullet in [
             "- CVE-2026-12345 does not affect this package",
             "- CVE-2026-12345 doesn't affect this package",
@@ -6099,10 +6269,8 @@ mod tests {
             ]);
             let report = validate(&local, None, &ValidateOptions::default());
             assert!(
-                report
-                    .findings
-                    .iter()
-                    .any(|f| f.rule == Rule::V12 && f.message.contains("not fixed / not affected")),
+                report.findings.iter().any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("not fixed / not affected")),
                 "bullet {bullet:?} findings: {:?}",
                 report.findings
             );
@@ -6110,7 +6278,7 @@ mod tests {
     }
 
     #[test]
-    fn v12_flags_a_pure_security_claim() {
+    fn bug_references_flags_a_pure_security_claim() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -6122,11 +6290,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V12 && f.message.contains("claims security fixes")));
+            .any(|f| f.rule == Rule::BugReferences && f.message.contains("claims security fixes")));
     }
 
     #[test]
-    fn v4_source_exemption_covers_a_patch_named_as_source() {
+    fn patches_mentioned_in_changelog_source_exemption_covers_a_patch_named_as_source() {
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
             ("foo.spec", &target_spec),
@@ -6162,8 +6330,11 @@ mod tests {
             ("data.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V4));
-        // Without the Source: declaration the same file is a V4
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
+        // Without the Source: declaration the same file is a PatchesMentionedInChangelog
         // finding.
         let local_spec = SPEC.replace(
             "Patch0:         fix-crash.patch",
@@ -6183,14 +6354,13 @@ mod tests {
             ("data.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V4 && f.message.contains("data.patch")));
+        assert!(report.findings.iter().any(
+            |f| f.rule == Rule::PatchesMentionedInChangelog && f.message.contains("data.patch")
+        ));
     }
 
     #[test]
-    fn v11_entry_count_and_entries_removed() {
+    fn changes_file_format_entry_count_and_entries_removed() {
         let sep = "-".repeat(67);
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -6216,11 +6386,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("new entries vs the target")));
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("older entry differs")));
+            .any(|f| f.rule == Rule::ChangesFileFormat
+                && f.message.contains("new entries vs the target")));
+        assert!(!report.findings.iter().any(
+            |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
+        ));
         // Local with fewer entries than the target: entries removed.
         let local = snapshot(&[
             ("foo.spec", SPEC),
@@ -6235,11 +6405,11 @@ mod tests {
         assert!(report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V11 && f.message.contains("entries removed")));
+            .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("entries removed")));
     }
 
     #[test]
-    fn v5_pair_needs_a_matching_date_and_author() {
+    fn entry_sequence_pair_needs_a_matching_date_and_author() {
         // The date matches the entry header but the author does not:
         // a quoted date, not the duplicated-header pair.
         let local = snapshot(&[
@@ -6256,14 +6426,14 @@ mod tests {
         assert!(!report
             .findings
             .iter()
-            .any(|f| f.rule == Rule::V5 && f.message.contains("duplicated-header")));
+            .any(|f| f.rule == Rule::EntrySequence && f.message.contains("duplicated-header")));
     }
 
     #[test]
-    fn v6_macro_source_exempts_its_changes_file() {
+    fn changes_file_belongs_to_package_macro_source_exempts_its_changes_file() {
         // `foo-2.0.changes` matches no subpackage (the spec names
         // only `foo`), but it is the macro Source: value
-        // `%{name}-%{version}.changes` — the V7 glob exempts it.
+        // `%{name}-%{version}.changes` — the FilesReferencedInSpec glob exempts it.
         let spec = SPEC.replace(
             "Source0:        foo-2.0.tar.gz",
             "Source0:        foo-2.0.tar.gz\nSource1:        %{name}-%{version}.changes",
@@ -6276,18 +6446,21 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V6));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::ChangesFileBelongsToPackage));
     }
 
     #[test]
-    fn v6_macro_built_name_exempts_the_flavor_changes_files() {
+    fn changes_file_belongs_to_package_macro_built_name_exempts_the_flavor_changes_files() {
         // A `_multibuild` spec whose `Name:` is built from a flavor
         // macro, as in python-uv: `%{origname}%{psuffix}` with
         // `origname` defined and `psuffix` set by the flavor. For the
         // default flavor the package is `python-uv`; for the `test`
         // flavor it is `python-uv-test`. Both `.changes` files match
-        // the macro-built name through the V6 glob, so neither is
-        // flagged — an unresolved macro in `Name:` is never a V6
+        // the macro-built name through the ChangesFileBelongsToPackage glob, so neither is
+        // flagged — an unresolved macro in `Name:` is never a ChangesFileBelongsToPackage
         // finding.
         let spec = "%global flavor @BUILD_FLAVOR@%{nil}\n%if \"%{flavor}\" == \"test\"\n%define psuffix -test\n%else\n%define psuffix %{nil}\n%endif\n%define origname python-uv\nName:           %{origname}%{psuffix}\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        python-uv-2.0.tar.gz\n%changelog\n";
         let local = snapshot(&[
@@ -6302,7 +6475,10 @@ mod tests {
             ),
         ]);
         let report = validate(&local, None, &ValidateOptions::default());
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V6));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::ChangesFileBelongsToPackage));
     }
 
     #[test]
@@ -6341,9 +6517,9 @@ mod tests {
     }
 
     #[test]
-    fn v4_source_exemption_covers_macro_and_url_sources() {
+    fn patches_mentioned_in_changelog_source_exemption_covers_macro_and_url_sources() {
         // A patch carried as a Source: via a macro or a URL is
-        // exempt: the V7 glob, not exact equality.
+        // exempt: the FilesReferencedInSpec glob, not exact equality.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
             ("foo.spec", &target_spec),
@@ -6377,7 +6553,10 @@ mod tests {
             ("foo-extra.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        assert!(!report.findings.iter().any(|f| f.rule == Rule::V4));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
     }
 
     fn spec_with(version: &str) -> String {
@@ -6417,7 +6596,7 @@ mod tests {
         }
     }
 
-    fn v13(
+    fn upstream_releases(
         local_version: &str,
         target_version: &str,
         local_body: &str,
@@ -6445,17 +6624,17 @@ mod tests {
         validate(&local, Some(&target), &options)
     }
 
-    fn v13_findings(report: &ValidationReport) -> Vec<&Finding> {
+    fn upstream_releases_findings(report: &ValidationReport) -> Vec<&Finding> {
         report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V13)
+            .filter(|f| f.rule == Rule::UpstreamReleases)
             .collect()
     }
 
     #[test]
-    fn v13_missing_names_the_crossed_release() {
-        let report = v13(
+    fn upstream_releases_missing_names_the_crossed_release() {
+        let report = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
@@ -6466,15 +6645,15 @@ mod tests {
                 release("1.2", Some("2026-05-20T00:00:00+00:00")),
             ])),
         );
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("1.1"));
         assert!(findings[0].message.contains("never name it"));
     }
 
     #[test]
-    fn v13_clean_when_every_crossed_release_is_named() {
-        let report = v13(
+    fn upstream_releases_clean_when_every_crossed_release_is_named() {
+        let report = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2\n  - Includes 1.1",
@@ -6486,20 +6665,23 @@ mod tests {
             ])),
         );
         assert!(
-            v13_findings(&report).is_empty(),
+            upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",
             report.findings
         );
         assert!(
-            !report.skipped.iter().any(|s| s.rule == Rule::V13),
+            !report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::UpstreamReleases),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v13_repeated_flags_a_version_the_target_already_describes() {
-        let report = v13(
+    fn upstream_releases_repeated_flags_a_version_the_target_already_describes() {
+        let report = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2\n- Version 1.1:",
@@ -6510,15 +6692,15 @@ mod tests {
                 release("1.2", Some("2026-05-20T00:00:00+00:00")),
             ])),
         );
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("1.1"));
         assert!(findings[0].message.contains("already does"));
     }
 
     #[test]
-    fn v13_older_flags_a_downgrade_and_drops_the_repeats() {
-        let report = v13(
+    fn upstream_releases_older_flags_a_downgrade_and_drops_the_repeats() {
+        let report = upstream_releases(
             "1.1",
             "1.2",
             "- Update to 1.1\n- Version 1.2:",
@@ -6528,7 +6710,7 @@ mod tests {
                 release("1.2", Some("2026-05-20T00:00:00+00:00")),
             ])),
         );
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("older than"));
         assert!(findings[0]
@@ -6537,22 +6719,22 @@ mod tests {
     }
 
     #[test]
-    fn v13_skips_without_a_release_list() {
-        let report = v13("1.2", "1.0", "- Update to 1.2", "- Update to 1.0", None);
-        assert!(v13_findings(&report).is_empty());
+    fn upstream_releases_skips_without_a_release_list() {
+        let report = upstream_releases("1.2", "1.0", "- Update to 1.2", "- Update to 1.0", None);
+        assert!(upstream_releases_findings(&report).is_empty());
         assert!(
             report
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::V13 && s.reason.contains("did not fetch one")),
+                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("did not fetch one")),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v13_skips_when_the_new_version_is_not_upstream() {
-        let report = v13(
+    fn upstream_releases_skips_when_the_new_version_is_not_upstream() {
+        let report = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
@@ -6562,20 +6744,21 @@ mod tests {
                 release("1.1", Some("2026-03-01T00:00:00+00:00")),
             ])),
         );
-        assert!(v13_findings(&report).is_empty());
+        assert!(upstream_releases_findings(&report).is_empty());
         assert!(
             report
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::V13 && s.reason.contains("not an upstream release")),
+                .any(|s| s.rule == Rule::UpstreamReleases
+                    && s.reason.contains("not an upstream release")),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v13_skips_for_a_snapshot_version() {
-        let report = v13(
+    fn upstream_releases_skips_for_a_snapshot_version() {
+        let report = upstream_releases(
             "1.2+git20260527",
             "1.0",
             "- Update to 1.2+git20260527",
@@ -6585,20 +6768,20 @@ mod tests {
                 release("1.2", Some("2026-05-20T00:00:00+00:00")),
             ])),
         );
-        assert!(v13_findings(&report).is_empty());
+        assert!(upstream_releases_findings(&report).is_empty());
         assert!(
             report
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::V13 && s.reason.contains("snapshot version")),
+                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("snapshot version")),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v13_skips_lookup_failures_and_a_missing_upstream() {
-        let failed = v13(
+    fn upstream_releases_skips_lookup_failures_and_a_missing_upstream() {
+        let failed = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
@@ -6607,37 +6790,37 @@ mod tests {
                 "the forge was unreachable".to_string(),
             )),
         );
-        assert!(v13_findings(&failed).is_empty());
+        assert!(upstream_releases_findings(&failed).is_empty());
         assert!(
             failed
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::V13 && s.reason.contains("unreachable")),
+                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("unreachable")),
             "skipped: {:?}",
             failed.skipped
         );
-        let none = v13(
+        let none = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
             "- Update to 1.0",
             Some(UpstreamReleases::NoUpstream),
         );
-        assert!(v13_findings(&none).is_empty());
+        assert!(upstream_releases_findings(&none).is_empty());
         assert!(
-            none.skipped
-                .iter()
-                .any(|s| s.rule == Rule::V13 && s.reason.contains("no upstream to ask")),
+            none.skipped.iter().any(
+                |s| s.rule == Rule::UpstreamReleases && s.reason.contains("no upstream to ask")
+            ),
             "skipped: {:?}",
             none.skipped
         );
     }
 
     #[test]
-    fn v13_flagged_releases_cross_only_on_a_flagged_track() {
+    fn upstream_releases_flagged_releases_cross_only_on_a_flagged_track() {
         // A flagged 1.1-rc.1 between a plain 1.0 and 1.2 is not
         // crossed: neither end of the range is flagged itself.
-        let plain = v13(
+        let plain = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
@@ -6652,13 +6835,13 @@ mod tests {
             ])),
         );
         assert!(
-            v13_findings(&plain).is_empty(),
+            upstream_releases_findings(&plain).is_empty(),
             "findings: {:?}",
             plain.findings
         );
         // The same flagged release IS crossed when the new version
         // is flagged too: the range is on the pre-release track.
-        let flagged = v13(
+        let flagged = upstream_releases(
             "1.2-rc.1",
             "1.0",
             "- Update to 1.2-rc.1",
@@ -6675,14 +6858,14 @@ mod tests {
                 },
             ])),
         );
-        let findings = v13_findings(&flagged);
+        let findings = upstream_releases_findings(&flagged);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("1.1-rc.1"));
     }
 
     #[test]
-    fn v13_drops_releases_dated_after_the_new_one() {
-        let report = v13(
+    fn upstream_releases_drops_releases_dated_after_the_new_one() {
+        let report = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
@@ -6694,18 +6877,18 @@ mod tests {
             ])),
         );
         assert!(
-            v13_findings(&report).is_empty(),
+            upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v13_filters_to_the_tag_scheme_of_the_new_version() {
+    fn upstream_releases_filters_to_the_tag_scheme_of_the_new_version() {
         // The `release-1.1` bare tag is crossed only on its own
         // scheme; the new version's tag carries the `v` scheme, so
         // the range crosses nothing.
-        let report = v13(
+        let report = upstream_releases(
             "1.2",
             "1.0",
             "- Update to 1.2",
@@ -6727,14 +6910,14 @@ mod tests {
             ])),
         );
         assert!(
-            v13_findings(&report).is_empty(),
+            upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v13_amended_top_entry_is_the_new_one() {
+    fn upstream_releases_amended_top_entry_is_the_new_one() {
         // Both files share one header pair, so the local top entry
         // carries the target's header: the version moved, no new
         // header exists, and the top entry is the new one.
@@ -6761,13 +6944,13 @@ mod tests {
             ..ValidateOptions::default()
         };
         let report = validate(&local, Some(&target), &options);
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("1.1"));
     }
 
     #[test]
-    fn v13_amended_top_entry_does_not_repeat_itself() {
+    fn upstream_releases_amended_top_entry_does_not_repeat_itself() {
         // Both files share one header pair, so the local top entry
         // is the amended one. Its `- Version 1.1:` heading would
         // read as REPEATED against the target's top entry describing
@@ -6796,14 +6979,14 @@ mod tests {
         };
         let report = validate(&local, Some(&target), &options);
         assert!(
-            v13_findings(&report).is_empty(),
+            upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",
             report.findings
         );
     }
 
     #[test]
-    fn v13_older_reports_on_an_empty_changes_file() {
+    fn upstream_releases_older_reports_on_an_empty_changes_file() {
         // No entries at all: the version comparison still reports
         // the downgrade, at line 0.
         let local = snapshot(&[("foo.spec", &spec_with("1.1")), ("foo.changes", "")]);
@@ -6815,14 +6998,14 @@ mod tests {
             ),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("older than"));
         assert_eq!(findings[0].line, 0);
     }
 
     #[test]
-    fn v13_skips_for_a_new_package() {
+    fn upstream_releases_skips_for_a_new_package() {
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -6836,18 +7019,18 @@ mod tests {
             report
                 .skipped
                 .iter()
-                .any(|s| s.rule == Rule::V13 && s.reason.contains("new package")),
+                .any(|s| s.rule == Rule::UpstreamReleases && s.reason.contains("new package")),
             "skipped: {:?}",
             report.skipped
         );
     }
 
     #[test]
-    fn v13_skips_naming_an_unreadable_version() {
+    fn upstream_releases_skips_naming_an_unreadable_version() {
         // The script raises UNKNOWN here; the port skips per pair,
         // naming the unreadable Version, instead of silently
         // continuing past the pair.
-        let report = v13(
+        let report = upstream_releases(
             "1.0%{?dist}",
             "1.0",
             "- Update to 1.0",
@@ -6857,7 +7040,7 @@ mod tests {
         let skips: Vec<&Skipped> = report
             .skipped
             .iter()
-            .filter(|s| s.rule == Rule::V13)
+            .filter(|s| s.rule == Rule::UpstreamReleases)
             .collect();
         assert_eq!(skips.len(), 1, "skipped: {:?}", report.skipped);
         assert!(
@@ -6873,7 +7056,7 @@ mod tests {
             "{}",
             skips[0].reason
         );
-        assert!(v13_findings(&report).is_empty());
+        assert!(upstream_releases_findings(&report).is_empty());
 
         // A missing Version tag names the same way.
         let local = snapshot(&[
@@ -6897,7 +7080,7 @@ mod tests {
         let skips: Vec<&Skipped> = report
             .skipped
             .iter()
-            .filter(|s| s.rule == Rule::V13)
+            .filter(|s| s.rule == Rule::UpstreamReleases)
             .collect();
         assert_eq!(skips.len(), 1, "skipped: {:?}", report.skipped);
         assert!(
@@ -6911,7 +7094,7 @@ mod tests {
     }
 
     #[test]
-    fn v13_unreadable_version_in_one_pair_does_not_silence_the_other() {
+    fn upstream_releases_unreadable_version_in_one_pair_does_not_silence_the_other() {
         // Two pairs: foo's Version is unreadable, bar's has a delta
         // with a crossed release the entries never name. The foo
         // skip names its Version and the bar MISSING still fires.
@@ -6951,7 +7134,7 @@ mod tests {
         let skips: Vec<&Skipped> = report
             .skipped
             .iter()
-            .filter(|s| s.rule == Rule::V13)
+            .filter(|s| s.rule == Rule::UpstreamReleases)
             .collect();
         assert_eq!(skips.len(), 1, "skipped: {:?}", report.skipped);
         assert!(
@@ -6961,7 +7144,7 @@ mod tests {
             "{}",
             skips[0].reason
         );
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert_eq!(findings[0].file, "bar.changes");
         assert!(
@@ -6977,7 +7160,7 @@ mod tests {
     }
 
     #[test]
-    fn v13_checks_every_pair_against_the_one_fetched_list() {
+    fn upstream_releases_checks_every_pair_against_the_one_fetched_list() {
         // The fetch runs once, for the first spec's upstream; every
         // pair is ranged against that list.
         let local = snapshot(&[
@@ -7015,7 +7198,7 @@ mod tests {
             ..ValidateOptions::default()
         };
         let report = validate(&local, Some(&target), &options);
-        let findings = v13_findings(&report);
+        let findings = upstream_releases_findings(&report);
         let missing: Vec<&Finding> = findings
             .iter()
             .filter(|f| f.message.contains("crossed"))
@@ -7131,8 +7314,8 @@ mod tests {
     }
 
     #[test]
-    fn v13_silent_when_the_version_does_not_change() {
-        let report = v13(
+    fn upstream_releases_silent_when_the_version_does_not_change() {
+        let report = upstream_releases(
             "1.0",
             "1.0",
             "- Update to 1.0",
@@ -7142,9 +7325,12 @@ mod tests {
                 Some("2026-01-01T00:00:00+00:00"),
             )])),
         );
-        assert!(v13_findings(&report).is_empty());
+        assert!(upstream_releases_findings(&report).is_empty());
         assert!(
-            !report.skipped.iter().any(|s| s.rule == Rule::V13),
+            !report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::UpstreamReleases),
             "skipped: {:?}",
             report.skipped
         );
@@ -7209,7 +7395,7 @@ mod tests {
         );
     }
 
-    fn scoped_v5(local_changes: &str, target_changes: &str) -> Vec<Finding> {
+    fn scoped_entry_sequence(local_changes: &str, target_changes: &str) -> Vec<Finding> {
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", local_changes)]);
         let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", target_changes)]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
@@ -7217,7 +7403,7 @@ mod tests {
         scoped
             .findings
             .into_iter()
-            .filter(|f| f.rule == Rule::V5)
+            .filter(|f| f.rule == Rule::EntrySequence)
             .collect()
     }
 
@@ -7232,15 +7418,15 @@ mod tests {
         let target_changes = format!(
             "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
         );
-        let v5 = scoped_v5(&local_changes, &target_changes);
-        assert_eq!(v5.len(), 1, "findings: {v5:?}");
-        assert!(v5[0].message.contains("header does not parse"));
+        let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
+        assert_eq!(entry_sequence.len(), 1, "findings: {entry_sequence:?}");
+        assert!(entry_sequence[0].message.contains("header does not parse"));
     }
 
     #[test]
     fn submission_ignores_timestamp_shaped_old_headers() {
         // The old CET/CEST headers are frozen history: the
-        // submission adds a valid new entry over them and the V5
+        // submission adds a valid new entry over them and the EntrySequence
         // findings on the old entries are not reported.
         let sep = "-".repeat(67);
         let local_changes = format!(
@@ -7249,8 +7435,8 @@ mod tests {
         let target_changes = format!(
             "{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n\n{sep}\nFri Jun  5 13:38:32 CEST 2009 - coolo@novell.com\n\n- Initial package\n"
         );
-        let v5 = scoped_v5(&local_changes, &target_changes);
-        assert!(v5.is_empty(), "findings: {v5:?}");
+        let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
+        assert!(entry_sequence.is_empty(), "findings: {entry_sequence:?}");
     }
 
     #[test]
@@ -7266,15 +7452,15 @@ mod tests {
         let target_changes = format!(
             "{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n"
         );
-        let v5 = scoped_v5(&local_changes, &target_changes);
-        assert_eq!(v5.len(), 1, "findings: {v5:?}");
-        assert!(v5[0].message.contains("header does not parse"));
+        let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
+        assert_eq!(entry_sequence.len(), 1, "findings: {entry_sequence:?}");
+        assert!(entry_sequence[0].message.contains("header does not parse"));
     }
 
     #[test]
     fn submission_reports_nothing_when_nothing_is_added() {
         // Local and target are identical: no entry is added, so a
-        // V5 finding on the old CET header is not part of the
+        // EntrySequence finding on the old CET header is not part of the
         // submission and is not reported — even though validate
         // flags it before scoping.
         let sep = "-".repeat(67);
@@ -7285,17 +7471,20 @@ mod tests {
         let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V5),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence),
             "findings: {:?}",
             report.findings
         );
         let scoped = scope_to_submission(report, &local, Some(&target));
-        let v5: Vec<_> = scoped
+        let entry_sequence: Vec<_> = scoped
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V5)
+            .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
-        assert!(v5.is_empty(), "findings: {v5:?}");
+        assert!(entry_sequence.is_empty(), "findings: {entry_sequence:?}");
     }
 
     #[test]
@@ -7303,8 +7492,8 @@ mod tests {
         // Deleting the newest entry adds nothing — the suffix
         // match yields no added spans — but the file differs from
         // the target, so it is still part of the submission: the
-        // V11 entries-removed finding survives, while the
-        // newest-vs-target V5 does not (that entry is old, and its
+        // ChangesFileFormat entries-removed finding survives, while the
+        // newest-vs-target EntrySequence does not (that entry is old, and its
         // header parses).
         let sep = "-".repeat(67);
         let entry_a = format!(
@@ -7325,7 +7514,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("entries removed")),
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("entries removed")),
             "findings: {:?}",
             report.findings
         );
@@ -7334,12 +7523,15 @@ mod tests {
             scoped
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("entries removed")),
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("entries removed")),
             "findings: {:?}",
             scoped.findings
         );
         assert!(
-            scoped.findings.iter().all(|f| f.rule != Rule::V5),
+            scoped
+                .findings
+                .iter()
+                .all(|f| f.rule != Rule::EntrySequence),
             "findings: {:?}",
             scoped.findings
         );
@@ -7358,7 +7550,8 @@ mod tests {
             scoped
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("empty .changes file")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("empty .changes file")),
             "findings: {:?}",
             scoped.findings
         );
@@ -7369,13 +7562,13 @@ mod tests {
             scoped
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11
+                .any(|f| f.rule == Rule::ChangesFileFormat
                     && f.message.contains("first line is not a separator")),
             "findings: {:?}",
             scoped.findings
         );
         // And the whole-file span itself: a new file whose second
-        // entry carries a CEST header keeps that V5 — with empty
+        // entry carries a CEST header keeps that EntrySequence — with empty
         // spans the timestamp-shaped header would be frozen
         // history, so this pins the span value, not just the
         // scope's existence.
@@ -7386,13 +7579,13 @@ mod tests {
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         let scoped = scope_to_submission(report, &local, Some(&target));
-        let v5: Vec<_> = scoped
+        let entry_sequence: Vec<_> = scoped
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V5)
+            .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
-        assert_eq!(v5.len(), 1, "findings: {:?}", scoped.findings);
-        assert_eq!(v5[0].line, 7, "findings: {:?}", scoped.findings);
+        assert_eq!(entry_sequence.len(), 1, "findings: {:?}", scoped.findings);
+        assert_eq!(entry_sequence[0].line, 7, "findings: {:?}", scoped.findings);
     }
 
     #[test]
@@ -7424,14 +7617,14 @@ mod tests {
         let zero_padded: Vec<_> = report
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V11 && f.message.contains("zero-padded"))
+            .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("zero-padded"))
             .collect();
         assert_eq!(zero_padded.len(), 2, "findings: {:?}", report.findings);
         let scoped = scope_to_submission(report, &local, Some(&target));
         let zero_padded: Vec<_> = scoped
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V11 && f.message.contains("zero-padded"))
+            .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("zero-padded"))
             .collect();
         assert_eq!(zero_padded.len(), 1, "findings: {:?}", scoped.findings);
         assert_eq!(zero_padded[0].line, 2, "findings: {:?}", scoped.findings);
@@ -7439,7 +7632,7 @@ mod tests {
 
     #[test]
     fn submission_keeps_spec_findings_when_it_touches_changes() {
-        // A spec finding (V3: no %changelog line) cannot be
+        // A spec finding (SpecHasChangelog: no %changelog line) cannot be
         // span-checked, so it belongs to the submission when the
         // submission touches a `.changes` file.
         let sep = "-".repeat(67);
@@ -7459,21 +7652,27 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V3),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecHasChangelog),
             "findings: {:?}",
             report.findings
         );
         let scoped = scope_to_submission(report, &local, Some(&target));
         assert!(
-            scoped.findings.iter().any(|f| f.rule == Rule::V3),
+            scoped
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecHasChangelog),
             "findings: {:?}",
             scoped.findings
         );
     }
 
     #[test]
-    fn submission_keeps_v2_and_drops_spec_findings_when_nothing_is_added() {
-        // Identical trees: no `.changes` file differs, so V2 is the
+    fn submission_keeps_submission_carries_entry_and_drops_spec_findings_when_nothing_is_added() {
+        // Identical trees: no `.changes` file differs, so SubmissionCarriesEntry is the
         // report that the submission is empty — scoping keeps it —
         // while the spec finding on the untouched package drops.
         let sep = "-".repeat(67);
@@ -7484,28 +7683,37 @@ mod tests {
         let target = snapshot(&[("foo.spec", SPEC_NO_CHANGELOG), ("foo.changes", &changes)]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V2),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SubmissionCarriesEntry),
             "findings: {:?}",
             report.findings
         );
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V3),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecHasChangelog),
             "findings: {:?}",
             report.findings
         );
         let scoped = scope_to_submission(report, &local, Some(&target));
         assert!(
-            scoped.findings.iter().all(|f| f.rule == Rule::V2),
+            scoped
+                .findings
+                .iter()
+                .all(|f| f.rule == Rule::SubmissionCarriesEntry),
             "findings: {:?}",
             scoped.findings
         );
     }
 
     #[test]
-    fn submission_keeps_v1_when_the_changes_file_is_deleted() {
+    fn submission_keeps_spec_has_changes_file_when_the_changes_file_is_deleted() {
         // Deleting the package's `.changes` file touches the
         // submission even though no local file carries a scope:
-        // V1 (no matching `.changes` file for the spec) survives
+        // SpecHasChangesFile (no matching `.changes` file for the spec) survives
         // instead of the scoped report passing silently.
         let sep = "-".repeat(67);
         let changes = format!(
@@ -7515,13 +7723,19 @@ mod tests {
         let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V1),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecHasChangesFile),
             "findings: {:?}",
             report.findings
         );
         let scoped = scope_to_submission(report, &local, Some(&target));
         assert!(
-            scoped.findings.iter().all(|f| f.rule == Rule::V1),
+            scoped
+                .findings
+                .iter()
+                .all(|f| f.rule == Rule::SpecHasChangesFile),
             "findings: {:?}",
             scoped.findings
         );
@@ -7533,11 +7747,12 @@ mod tests {
     }
 
     #[test]
-    fn submission_keeps_v6_when_the_spec_orphans_an_untouched_changes_file() {
-        // V6 is a spec-file finding by rule even though its file is
+    fn submission_keeps_changes_file_belongs_to_package_when_the_spec_orphans_an_untouched_changes_file(
+    ) {
+        // ChangesFileBelongsToPackage is a spec-file finding by rule even though its file is
         // a `.changes` name: the spec drops nothing here, but the
         // orphaned `foo-doc.changes` is reported when the submission
-        // touches `foo.changes`, like V1/V3/V7/V8.
+        // touches `foo.changes`, like SpecHasChangesFile/SpecHasChangelog/FilesReferencedInSpec/VersionTag.
         let sep = "-".repeat(67);
         let new_entry = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
@@ -7562,7 +7777,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V6 && f.file == "foo-doc.changes"),
+                .any(|f| f.rule == Rule::ChangesFileBelongsToPackage && f.file == "foo-doc.changes"),
             "findings: {:?}",
             report.findings
         );
@@ -7571,7 +7786,7 @@ mod tests {
             scoped
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V6 && f.file == "foo-doc.changes"),
+                .any(|f| f.rule == Rule::ChangesFileBelongsToPackage && f.file == "foo-doc.changes"),
             "findings: {:?}",
             scoped.findings
         );
@@ -7583,7 +7798,7 @@ mod tests {
         // the pair is not strictly descending. The finding is
         // attributed to the lower (old) entry's line, but the upper
         // (added) entry's line is carried structurally, so the
-        // submission refuses. The newest-vs-target V5 fires too:
+        // submission refuses. The newest-vs-target EntrySequence fires too:
         // the local newest is not newer than the target's.
         let sep = "-".repeat(67);
         let local_changes = format!(
@@ -7592,12 +7807,13 @@ mod tests {
         let target_changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
         );
-        let v5 = scoped_v5(&local_changes, &target_changes);
-        assert_eq!(v5.len(), 2, "findings: {v5:?}");
+        let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
+        assert_eq!(entry_sequence.len(), 2, "findings: {entry_sequence:?}");
         assert!(
-            v5.iter()
+            entry_sequence
+                .iter()
                 .any(|f| f.message.contains("not strictly descending")),
-            "findings: {v5:?}"
+            "findings: {entry_sequence:?}"
         );
     }
 
@@ -7606,7 +7822,7 @@ mod tests {
         // The old entry's body is Latin-1 locally and UTF-8 in the
         // target; the whole-file normalization transcodes it, so the
         // old entry matches its target twin and is not added — the
-        // V5 finding on its CET header is frozen history.
+        // EntrySequence finding on its CET header is frozen history.
         let dir = tempfile::tempdir().unwrap();
         let local_dir = dir.path().join("local");
         let target_dir = dir.path().join("target");
@@ -7633,16 +7849,19 @@ mod tests {
         let target = PackageSnapshot::from_dir(&target_dir).unwrap();
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|f| f.rule == Rule::V5),
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntrySequence),
             "findings: {:?}",
             report.findings
         );
         let scoped = scope_to_submission(report, &local, Some(&target));
-        let v5: Vec<_> = scoped
+        let entry_sequence: Vec<_> = scoped
             .findings
             .iter()
-            .filter(|f| f.rule == Rule::V5)
+            .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
-        assert!(v5.is_empty(), "findings: {v5:?}");
+        assert!(entry_sequence.is_empty(), "findings: {entry_sequence:?}");
     }
 }

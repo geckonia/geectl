@@ -29,7 +29,7 @@
 use crate::auth::{alias_for_url, same_api_url, Credentials};
 use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
 use crate::changelog::validate::{
-    v5_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
+    entry_sequence_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
 };
 use crate::checkout_record::{
     encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
@@ -5835,25 +5835,25 @@ fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(
 /// violation in a file the commit does not touch is pre-existing
 /// state, not this commit's entry, and the target-relative rules
 /// are skipped (local-only mode) — the gate validates what this
-/// commit sends, it does not require an entry. V5 is file-global in
+/// commit sends, it does not require an entry. EntrySequence is file-global in
 /// validate, so the gate scopes it to the entries the commit adds:
 /// the staged file's newest entries with no matching entry in the
 /// base file, matched from the end, so a deleted or edited old
-/// entry never hides an added one. A V5 finding in an older entry
+/// entry never hides an added one. An EntrySequence finding in an older entry
 /// is frozen history — old entries change only through the
 /// whole-file normalization, which already ran on the snapshot —
-/// so it does not refuse the commit. A descending-order V5 is the
+/// so it does not refuse the commit. A descending-order EntrySequence is the
 /// exception: check_sequence attributes it to the lower entry's
 /// header line, so when the added entry is the upper one of the
 /// pair the finding lands on the old entry's line — the finding
 /// carries the upper entry's line, and the finding refuses when
-/// that line is added. An unparsable-header V5 is the second
+/// that line is added. An unparsable-header EntrySequence is the second
 /// exception: the message cannot tell a frozen-history timestamp
 /// in a non-UTC zone from a foreign-style header, so the gate
 /// reads the shape off the staged header line — a timestamp shape
 /// stays frozen history, a foreign-style header refuses, since
 /// its minimal repair is sanctioned. Every other finding keeps
-/// the file scope: V11 format already lints only the newest
+/// the file scope: ChangesFileFormat format already lints only the newest
 /// entries, and the file-ending check belongs to the file as a
 /// whole. A deletion carries
 /// no content to validate. The gate runs after the service gate,
@@ -5888,7 +5888,7 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
         };
         files.insert(name.clone(), content);
     }
-    // The V5 scope, per staged file: the line spans of the entries
+    // The EntrySequence scope, per staged file: the line spans of the entries
     // the commit adds, against the base file. A file absent from
     // the base is all added; a base read failure fails the gate
     // instead of guessing the scope.
@@ -5901,7 +5901,7 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     let mut added_spans: std::collections::HashMap<&str, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
     // The staged `.changes` texts, owned: the filter reads the
-    // header line a V5 finding names, and `files` moves into
+    // header line an EntrySequence finding names, and `files` moves into
     // `validate` below.
     let mut staged_texts: std::collections::HashMap<&str, String> =
         std::collections::HashMap::new();
@@ -5937,15 +5937,15 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
             if !staged.contains(finding.file.as_str()) {
                 return false;
             }
-            if finding.rule != Rule::V5 {
+            if finding.rule != Rule::EntrySequence {
                 return true;
             }
-            // A V5 finding refuses only inside an added entry's
+            // An EntrySequence finding refuses only inside an added entry's
             // span. No scope computed for the file keeps the
             // finding: the gate fails closed, never open.
             match added_spans.get(finding.file.as_str()) {
                 None => true,
-                Some(spans) => v5_finding_refuses(
+                Some(spans) => entry_sequence_finding_refuses(
                     finding,
                     spans,
                     staged_texts.get(finding.file.as_str()).map(String::as_str),
@@ -10913,7 +10913,7 @@ mod tests {
 
     #[test]
     fn changelog_gate_refuses_a_cet_header_in_the_added_entry() {
-        // V5 requires UTC on new entries: a CET header on the
+        // EntrySequence requires UTC on new entries: a CET header on the
         // added entry refuses the commit.
         let dir = TempDirGuard::new("changelog-gate-added-cet");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
@@ -10929,7 +10929,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
-        assert!(message.contains("foo.changes:2: V5"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:2: EntrySequence"),
+            "message: {message}"
+        );
     }
 
     #[test]
@@ -10942,13 +10945,16 @@ mod tests {
         let err = run_changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
-        assert!(message.contains("foo.changes:8: V5"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:8: EntrySequence"),
+            "message: {message}"
+        );
     }
 
     #[test]
     fn changelog_gate_passes_a_removal_only_change() {
         // Deleting the newest old entry adds nothing, so the
-        // remaining old entry's V5 finding does not refuse.
+        // remaining old entry's EntrySequence finding does not refuse.
         let dir = TempDirGuard::new("changelog-gate-removal");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (CET_2012, OLD_BODY)]);
         let staged = changes_file_entries(&[(CET_2012, OLD_BODY)]);
@@ -10977,7 +10983,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
-        assert!(message.contains("foo.changes:8: V5"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:8: EntrySequence"),
+            "message: {message}"
+        );
         assert!(
             message.contains("not older than the one at line 2"),
             "message: {message}"
@@ -11006,7 +11015,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
-        assert!(message.contains("foo.changes:13: V5"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:13: EntrySequence"),
+            "message: {message}"
+        );
         assert!(
             message.contains("header does not parse"),
             "message: {message}"
@@ -11032,7 +11044,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
-        assert!(message.contains("foo.changes:13: V5"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:13: EntrySequence"),
+            "message: {message}"
+        );
         assert!(
             message.contains("header does not parse"),
             "message: {message}"
@@ -11070,7 +11085,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
-        assert!(message.contains("foo.changes:8: V5"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:8: EntrySequence"),
+            "message: {message}"
+        );
         assert!(
             message.contains("not older than the one at line 2"),
             "message: {message}"
@@ -11090,46 +11108,50 @@ mod tests {
     }
 
     #[test]
-    fn v5_attribution_is_structured_not_parsed_from_the_message() {
-        // A descending-order V5 whose message carries no English
+    fn entry_sequence_attribution_is_structured_not_parsed_from_the_message() {
+        // A descending-order EntrySequence whose message carries no English
         // descending text at all still attributes to its upper
         // line: the gate reads `upper_line`, never the message.
         // If the gate went back to parsing the message, the
         // reworded finding would not refuse.
         let finding = Finding {
-            rule: Rule::V5,
+            rule: Rule::EntrySequence,
             file: "foo.changes".to_string(),
             line: 8,
             message: "reworded".to_string(),
             upper_line: Some(2),
         };
-        assert!(v5_finding_refuses(&finding, &[(1, 6)], None));
+        assert!(entry_sequence_finding_refuses(&finding, &[(1, 6)], None));
         // And without the structured line, the same reworded
         // message attributes nothing: the message alone carries
         // no attribution.
         let unattributed = Finding {
-            rule: Rule::V5,
+            rule: Rule::EntrySequence,
             file: "foo.changes".to_string(),
             line: 8,
             message: "reworded".to_string(),
             upper_line: None,
         };
-        assert!(!v5_finding_refuses(&unattributed, &[(1, 6)], None));
+        assert!(!entry_sequence_finding_refuses(
+            &unattributed,
+            &[(1, 6)],
+            None
+        ));
         // The same holds for an unparsable header: a reworded
         // finding still refuses when the entry at its line has no
         // parsed header and no timestamp shape — and stays frozen
         // history when the shape is there (CET).
         let foreign = "-------------------------------------------------------------------\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n";
         let finding = Finding {
-            rule: Rule::V5,
+            rule: Rule::EntrySequence,
             file: "foo.changes".to_string(),
             line: 2,
             message: "reworded".to_string(),
             upper_line: None,
         };
-        assert!(v5_finding_refuses(&finding, &[], Some(foreign)));
+        assert!(entry_sequence_finding_refuses(&finding, &[], Some(foreign)));
         let cet = "-------------------------------------------------------------------\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n";
-        assert!(!v5_finding_refuses(&finding, &[], Some(cet)));
+        assert!(!entry_sequence_finding_refuses(&finding, &[], Some(cet)));
     }
 
     const REV1: &str = "1";
@@ -15805,7 +15827,7 @@ mod tests {
     }
 
     /// A violating staged `.changes` entry: a 20-dash separator
-    /// where V11 demands exactly 67.
+    /// where ChangesFileFormat demands exactly 67.
     fn violating_changes() -> String {
         let sep = "-".repeat(20);
         format!(
@@ -15840,7 +15862,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes") && message.contains("V11"),
+            message.contains("foo.changes") && message.contains("ChangesFileFormat"),
             "message: {message}"
         );
         assert!(http.post_calls().is_empty());
@@ -15851,7 +15873,7 @@ mod tests {
     fn commit_obs_refuses_a_meego_style_old_header() {
         // The #993 case end to end: a canonical entry prepended
         // over a Meego-style old entry. The prepend succeeds, but
-        // the changelog gate refuses the commit with V5 on the old
+        // the changelog gate refuses the commit with EntrySequence on the old
         // header line — the strictness is correct (the source
         // validator reads every header the same way), so the
         // refusal names the repair.
@@ -15881,7 +15903,8 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes:7: V5") && message.contains("source validator"),
+            message.contains("foo.changes:7: EntrySequence")
+                && message.contains("source validator"),
             "message: {message}"
         );
         assert!(http.post_calls().is_empty());
@@ -15972,7 +15995,7 @@ mod tests {
 
     #[test]
     fn commit_obs_refuses_an_empty_changes_entry() {
-        // An empty staged `.changes` file: V11 fires at line 0.
+        // An empty staged `.changes` file: ChangesFileFormat fires at line 0.
         let http = checkout_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
@@ -15994,7 +16017,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
-        assert!(message.contains("foo.changes:0: V11"), "message: {message}");
+        assert!(
+            message.contains("foo.changes:0: ChangesFileFormat"),
+            "message: {message}"
+        );
         assert!(http.post_calls().is_empty());
         let _ = dir;
     }
@@ -16079,7 +16105,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes") && message.contains("V11"),
+            message.contains("foo.changes") && message.contains("ChangesFileFormat"),
             "message: {message}"
         );
         // Nothing was pushed: the origin still sits on its initial head.

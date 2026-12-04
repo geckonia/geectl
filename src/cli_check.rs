@@ -29,7 +29,7 @@
 //! basename is matched — and `%{name}`/`%{version}` pin to the spec's
 //! own tags, so a Source: naming one version while another is
 //! committed fails instead of passing on the glob. Other macros stay
-//! wildcards, as in changelog validation's V7 rule, which this leaf
+//! wildcards, as in changelog validation's FilesReferencedInSpec rule, which this leaf
 //! mirrors for the committed package. The package itself (`.spec`, `.changes`), OBS state
 //! (`_`-prefixed files), hidden files, and the build-side files no
 //! spec ever names (`baselibs.conf`, `pre_checkin.sh`, `*.keyring`,

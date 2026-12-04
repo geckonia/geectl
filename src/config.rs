@@ -132,7 +132,7 @@ impl Identity {
 
 /// Whether `name` / `email` form a usable identity: a non-empty
 /// name, and an email address (an `@`, no whitespace) — the same
-/// form `validate` V11 demands of a header author.
+/// form `validate` ChangesFileFormat demands of a header author.
 pub(crate) fn identity_shape_ok(name: &str, email: &str) -> bool {
     !name.trim().is_empty()
         && !email.is_empty()

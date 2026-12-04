@@ -1,12 +1,12 @@
 //! Upstream NEWS extraction from a source tarball.
 //!
 //! The tarball is on disk in the local checkout (the `changelog generate`
-//! / V9 source), so the extraction reads it with the `tar` command
+//! / EntryNeedsDetail source), so the extraction reads it with the `tar` command
 //! instead of a new native dependency: `tar -tf` lists members,
 //! `tar -xOf` extracts one to stdout. Both run under a bounded
 //! timeout; a missing `tar`, a timeout, or an unreadable archive is
 //! an explicit error, never an empty section — a failed lookup must
-//! never read as good news (the caller reports V9 as skipped with
+//! never read as good news (the caller reports EntryNeedsDetail as skipped with
 //! the reason, and `generate` notes the missing news).
 
 use std::io::Read;

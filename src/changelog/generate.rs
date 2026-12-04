@@ -5,7 +5,7 @@
 //! The output is a draft for a human to complete, never a
 //! submission: what the diff cannot supply arrives as explicit
 //! `TODO` slots (`reason:`, `upstream highlights:`), and the entry
-//! is flagged incomplete (V9) when upstream news exists for the new
+//! is flagged incomplete (EntryNeedsDetail) when upstream news exists for the new
 //! version and the draft has no substantive line beyond the version
 //! line. `generate` never files anything; `--write` prepends the
 //! draft into the `.changes` file, and refuses an incomplete draft.
@@ -27,7 +27,7 @@ pub struct Generation {
     /// The full entry text: separator, header, blank line, body,
     /// trailing blank line — ready to prepend.
     pub entry: String,
-    /// V9 applies: upstream news exists and the draft has no
+    /// EntryNeedsDetail applies: upstream news exists and the draft has no
     /// substantive line beyond the version line. `--write` refuses
     /// an incomplete draft.
     pub needs_detail: bool,
@@ -79,7 +79,7 @@ fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String>
                 current = format!("{cont_prefix}{word}");
             } else {
                 // A single word too long for the width: it stays on
-                // a line of its own (the V11 exception).
+                // a line of its own (the ChangesFileFormat exception).
                 lines.push(candidate);
                 current = cont_prefix.to_string();
             }
@@ -122,7 +122,7 @@ fn strip_message_controls(text: &str) -> String {
 /// and blank lines as paragraph breaks inside it. A leading bullet
 /// marker on any line (`- `, `* `, `+ `, or the bare marker alone)
 /// is stripped first — the entry renders with `- ` throughout —
-/// following the NEWS-line precedent below, and because V11
+/// following the NEWS-line precedent below, and because ChangesFileFormat
 /// forbids `* ` at the top level and `+ ` anywhere.
 /// Wrapped at 67 columns like every other bullet. A line left
 /// empty by the strip is skipped, never wrapped into a bare
@@ -416,7 +416,7 @@ pub fn generate(
                     slots += 1;
                 }
             }
-            // G5: license change lines, plus the V10 cross-check is
+            // G5: license change lines, plus the LicenseMatchesSpec cross-check is
             // validation's job.
             if local_spec.license != target_spec.license {
                 let old_license = target_spec.license.as_deref().unwrap_or("(none)");
@@ -469,7 +469,7 @@ pub fn generate(
         }
     } else if version_changed {
         // No NEWS section was found: the human still has to look.
-        // This is a slot, not a V9 flag — upstream may maintain no
+        // This is a slot, not an EntryNeedsDetail flag — upstream may maintain no
         // changelog at all.
         bullets.push(
             "  * TODO: summarize the upstream changes, or state '* No user-visible changes' if the release truly has none"
@@ -492,7 +492,7 @@ pub fn generate(
         ));
     }
 
-    // V9: upstream news exists and the draft has no substantive line
+    // EntryNeedsDetail: upstream news exists and the draft has no substantive line
     // beyond the version line. A custom message is substantive
     // human detail by definition: it satisfies the message part,
     // so the flag clears whenever a message was supplied.
@@ -546,7 +546,7 @@ pub struct PrependedEntry {
 /// Prepend an entry to a `.changes` file's content, verifying the
 /// insertion: the old content survives as its normalized form and
 /// the separator count rises by exactly one. Normalization is the
-/// sanctioned rewrite (V11): trailing whitespace stripped, CRLF→LF,
+/// sanctioned rewrite (ChangesFileFormat): trailing whitespace stripped, CRLF→LF,
 /// legacy encodings transcoded to UTF-8 — so the suffix check runs
 /// on the normalized text, not the raw bytes, and bytes no known
 /// encoding decodes refuse the write instead of being kept as
@@ -574,7 +574,7 @@ pub fn prepend_entry(old_bytes: &[u8], entry: &str) -> Result<PrependedEntry, St
     // A fresh file ends with exactly one newline: the entry's
     // trailing blank line separates it from older entries, and with
     // no older entries there is nothing to separate from — leaving
-    // it would fail the V11 end-of-file check on the file just
+    // it would fail the ChangesFileFormat end-of-file check on the file just
     // written.
     let entry = if old_content.is_empty() && entry.ends_with("\n\n") {
         // Drop the blank line only: the last bullet keeps its
@@ -637,7 +637,7 @@ mod tests {
     }
 
     /// The file just written passes validate's end-of-file check.
-    fn assert_passes_v11_end_of_file(content: &str) {
+    fn assert_passes_changes_file_format_end_of_file(content: &str) {
         use crate::changelog::validate::Rule;
         let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", content)]);
         let report = validate(&local, None, &ValidateOptions::default());
@@ -645,7 +645,8 @@ mod tests {
             !report
                 .findings
                 .iter()
-                .any(|f| f.rule == Rule::V11 && f.message.contains("trailing blank line")),
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("trailing blank line")),
             "findings: {:?}",
             report.findings
         );
@@ -771,7 +772,7 @@ mod tests {
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
         assert_single_trailing_newline(&new.content, "- Old");
-        assert_passes_v11_end_of_file(&new.content);
+        assert_passes_changes_file_format_end_of_file(&new.content);
     }
 
     #[test]
@@ -783,7 +784,7 @@ mod tests {
         let new = prepend_entry(old.as_bytes(), &entry).expect("prepend succeeds");
         assert!(new.content.starts_with(&entry));
         assert_single_trailing_newline(&new.content, "- Old");
-        assert_passes_v11_end_of_file(&new.content);
+        assert_passes_changes_file_format_end_of_file(&new.content);
     }
 
     #[test]
@@ -791,7 +792,7 @@ mod tests {
         // A Meego-style old entry: separator plus a header with no
         // ` - ` separator and no time. Prepend never parses old
         // entries, so the foreign style survives as a suffix — the
-        // commit gate is what judges it (V5), not the prepend.
+        // commit gate is what judges it (EntrySequence), not the prepend.
         let sep = "-".repeat(67);
         let old = format!(
             "{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Old Meego change\n\n"

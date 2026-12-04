@@ -189,7 +189,7 @@ directly.
 
 `changelog` is a validation/generation layer for `.changes` entries. The layer shape is:
 
-`changelog validate`: runs the deterministic rules (V1–V8, V10–V16) on the working copy against its target (local diff before commit, `request diff` after filing), with the V9 too-terse rule as a `needs-detail` heuristic. Exit non-zero naming the failing rule. The rules are deterministic; V9 is a needs-detail heuristic.
+`changelog validate`: runs the deterministic rules (all except EntryNeedsDetail) on the working copy against its target (local diff before commit, `request diff` after filing), with the EntryNeedsDetail too-terse rule as a `needs-detail` heuristic. Exit non-zero naming the failing rule. The rules are deterministic; EntryNeedsDetail is a needs-detail heuristic.
 `changelog generate`: emits the skeleton entry from the diff into the `.changes` file, with explicit slots for the missing pieces (reason, upstream highlights). A version-only entry is left flagged incomplete, whether or not upstream news exists. Flagged incomplete means the entry carries an explicit marker naming what is missing, and `changelog validate` fails it until a human fills the slots.
 Human step: fill reasons and news bullets; the layer re-validates.
 Placement: `validate` runs pre-commit (the working-copy hard gate), pre-file, and after filing against the filed diff.
