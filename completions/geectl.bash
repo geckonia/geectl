@@ -4756,7 +4756,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__repo__subcmd__delete)
-            opts="-h --force --format --debug --debug-body --live --instance --help"
+            opts="-h --force --i-know-this-destroys-shipped-history --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
