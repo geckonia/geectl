@@ -5964,6 +5964,36 @@ pub fn validate_gitea_base(base: &str) -> Result<(), GeectlError> {
     }
 }
 
+/// Validate a scmsync base URL: scheme plus authority only, no path,
+/// query, fragment, or userinfo. Unlike the Gitea client base, an
+/// `http://` scmsync base need not be loopback: the base names where
+/// the OBS backend fetches the repo from, and in a test topology
+/// that is the Gitea container's name on the shared compose network
+/// (`http://geectl-gitea-live:3000`), which the backend resolves
+/// while the host reaches the same instance on loopback. The base
+/// carries no credentials — it is only written into the package
+/// meta for the backend to fetch — so no loopback restriction
+/// applies. Returns the base with trailing slashes stripped.
+pub fn validate_scmsync_base(base: &str) -> Result<String, GeectlError> {
+    let base = base.trim_end_matches('/');
+    let authority = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "scmsync base URL must start with https:// (or http:// for a test instance)",
+            )
+        })?;
+    if !is_bare_authority(authority) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "scmsync base URL must be a bare URL (scheme + host, no path, query, fragment, or userinfo)",
+        ));
+    }
+    Ok(base.to_string())
+}
+
 /// A Gitea owner, repo, organization, or fork name: non-empty,
 /// ASCII alphanumerics plus `-_.`, never `.` or `..`. The server
 /// validates the rest; this refuses only what is never a name.
@@ -6987,6 +7017,30 @@ mod tests {
         let http = FakeHttp::new();
         let client = GiteaClient::with_base(&http, "http://127.0.0.1:3001/", bearer()).unwrap();
         assert_eq!(client.base, "http://127.0.0.1:3001");
+    }
+
+    #[test]
+    fn scmsync_base_validation() {
+        // A container name on the shared compose network is a
+        // valid scmsync base even though it is not loopback: the
+        // backend fetches the repo by that name.
+        assert_eq!(
+            validate_scmsync_base("http://geectl-gitea-live:3000").unwrap(),
+            "http://geectl-gitea-live:3000"
+        );
+        assert!(validate_scmsync_base("https://src.opensuse.org").is_ok());
+        assert!(validate_scmsync_base("http://127.0.0.1:3002").is_ok());
+        // A trailing slash is stripped, not a path.
+        assert_eq!(
+            validate_scmsync_base("http://geectl-gitea-live:3000/").unwrap(),
+            "http://geectl-gitea-live:3000"
+        );
+        assert!(validate_scmsync_base("http://geectl-gitea-live:3000/extra").is_err());
+        assert!(validate_scmsync_base("http://user:pass@geectl-gitea-live:3000").is_err());
+        assert!(validate_scmsync_base("http://geectl-gitea-live:3000?x=1").is_err());
+        assert!(validate_scmsync_base("http://geectl-gitea-live:3000#frag").is_err());
+        assert!(validate_scmsync_base("geectl-gitea-live:3000").is_err());
+        assert!(validate_scmsync_base("https://").is_err());
     }
 
     #[test]

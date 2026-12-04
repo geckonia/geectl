@@ -3857,6 +3857,106 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
     );
 }
 
+/// Flow 1, OBS→Gitea bridge: `remote convert-to-gitea` on a live
+/// OBS package. The leaf creates the Gitea repo, pushes the
+/// package's source to it, wires the package scmsync to it, and
+/// waits for the OBS side to sync the pushed head. The test asserts
+/// the whole live path from the server's own records: the CLI's
+/// result names the repo, branch, pushed head and scmsync URL; the
+/// Gitea `main` head is the pushed head; the OBS package's
+/// `_scmsync.obsinfo` commit is the pushed head. This is the live
+/// coverage for `remote convert-to-gitea` (geckonia/geectl#872);
+/// the parse, dry-run, refusal and sync-confirmation paths are unit
+/// tests there, not live tests here. Skips when the OBS instance,
+/// the Gitea instance, or the bridge is not provisioned.
+/// The conversion passes `--scmsync-base` with the bridge URL:
+/// the provision sets Gitea's ROOT_URL to the loopback URL, which
+/// the OBS backend (inside its container) cannot fetch, so the
+/// leaf wires the scmsync URL from the Gitea container's name on
+/// the shared compose network instead (geckonia/geectl#893).
+#[test]
+fn e2e_flow_remote_convert_to_gitea_converts_package_live() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let obs_client = live_client_authed(&obs_base);
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let package = live_package();
+    let project = create_source_branch(&obs_client, &package);
+    upload_spec_version(&obs_client, &project, &package, "1.0");
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&obs_base), Some(&gitea_base))
+        .args([
+            "--live",
+            "remote",
+            "convert-to-gitea",
+            "--repo",
+            &repo,
+            "--scmsync-base",
+            &scmsync_base,
+            &project,
+            &package,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "remote convert-to-gitea");
+    assert_eq!(
+        value["git_backed"], true,
+        "the conversion must report the package git-backed; output: {value}"
+    );
+    assert_eq!(
+        value["repo"],
+        format!("{owner}/{repo}"),
+        "the result must name the created repo; output: {value}"
+    );
+    assert_eq!(
+        value["branch"], "main",
+        "the result must name the main branch; output: {value}"
+    );
+    let head = value["head"]
+        .as_str()
+        .expect("the result must carry the pushed head");
+    assert_eq!(
+        head.len(),
+        40,
+        "the pushed head must be a full SHA; output: {value}"
+    );
+    let scmsync_url = value["scmsync_url"]
+        .as_str()
+        .expect("the result must carry the scmsync URL");
+    assert!(
+        scmsync_url.contains(&repo) && scmsync_url.ends_with("#main"),
+        "the scmsync URL must name the repo and the main branch; output: {value}"
+    );
+    assert!(
+        scmsync_url.starts_with(&scmsync_base),
+        "the scmsync URL must use the backend-fetchable base, not the loopback clone URL; output: {value}"
+    );
+    let gitea_head = client
+        .branch_head(&owner, &repo, "main")
+        .expect("read the created repo's main head");
+    assert_eq!(
+        gitea_head, head,
+        "the Gitea main head must be the pushed head"
+    );
+    let synced = obs_sync_commit(&obs_base, &project, &package)
+        .expect("the OBS package must report a synced commit after the conversion");
+    assert_eq!(
+        synced, head,
+        "the OBS package must have synced the pushed head"
+    );
+}
+
 /// Flow 2, Gitea arm, negative companion: a `--base` the target
 /// repo does not carry is refused as `InvalidInput` before anything
 /// is created.

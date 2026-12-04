@@ -90,11 +90,13 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
 use crate::gitea::{
-    looks_like_commit_sha, parse_scmsync_url, validate_git_branch_name, validate_gitea_name,
-    GiteaClient, RepoCreateOptions, ScmsyncUrl,
+    looks_like_commit_sha, looks_like_full_commit_sha, parse_scmsync_url, validate_git_branch_name,
+    validate_gitea_name, validate_scmsync_base, GiteaClient, RepoCreateOptions, ScmsyncUrl,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::common::{parse_obsinfo_project_scmsync, parse_obsinfo_tracking_branch};
+use crate::obs::common::{
+    parse_obsinfo_project_scmsync, parse_obsinfo_revision, parse_obsinfo_tracking_branch,
+};
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
@@ -476,6 +478,15 @@ pub enum RemoteCommand {
         /// configured default when unset.
         #[arg(long)]
         gitea_instance: Option<String>,
+        /// The base URL the OBS backend fetches the scmsync repo
+        /// from; the clone URL's base when unset. Set it when the
+        /// backend reaches Gitea by another name than the clone
+        /// URL carries: a test instance wires the Gitea container
+        /// by name (`http://geectl-gitea-live:3000`) while the
+        /// clone URL names loopback, which the backend container
+        /// cannot fetch.
+        #[arg(long)]
+        scmsync_base: Option<String>,
         /// Bypass the opt-in devel-project write guard
         /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for the scmsync meta
         /// write. Without it, an opted-in guard refuses the
@@ -1601,6 +1612,7 @@ pub fn run_remote(
             description,
             private,
             gitea_instance,
+            scmsync_base,
             force,
         } => {
             let gitea = cli_gitea::gitea_client(&http, debug, gitea_instance.as_deref(), live)?;
@@ -1614,6 +1626,7 @@ pub fn run_remote(
                 org.as_deref(),
                 branch.as_deref(),
                 description.as_deref(),
+                scmsync_base.as_deref(),
                 private,
                 force,
                 &dry_run,
@@ -5896,8 +5909,8 @@ fn confirm_convert_sync(
     branch: &str,
     head: &str,
 ) -> Result<(), GeectlError> {
-    let tracking_branch = match client.package_scmsync_with_obsinfo(None, project, package)? {
-        Some((_, body)) => body.as_deref().and_then(parse_obsinfo_tracking_branch),
+    let body = match client.package_scmsync_with_obsinfo(None, project, package)? {
+        Some((_, body)) => body,
         None => {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
@@ -5907,7 +5920,23 @@ fn confirm_convert_sync(
             ));
         }
     };
-    match tracking_branch {
+    // The tracked branch: the `trackingbranch:` line when the
+    // scmsync pins a revision (the SLFO shape), else the
+    // `revision:` line when it names a branch rather than a commit
+    // (the plain `url#branch` shape — the backend writes no
+    // `trackingbranch:` line there, so demanding one refuses every
+    // branch-tracking sync). When neither names a branch, the
+    // branch cannot be confirmed from obsinfo, and the commit
+    // check below is the proof the sync landed on the pushed head.
+    let tracked = body
+        .as_deref()
+        .and_then(parse_obsinfo_tracking_branch)
+        .or_else(|| {
+            body.as_deref()
+                .and_then(parse_obsinfo_revision)
+                .filter(|revision| !looks_like_full_commit_sha(revision))
+        });
+    match tracked {
         Some(tracking) if tracking == branch => {}
         Some(tracking) => {
             return Err(GeectlError::new(
@@ -5917,14 +5946,7 @@ fn confirm_convert_sync(
                 ),
             ));
         }
-        None => {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "the sync landed (head {head}), but {project}/{package} reports no tracking branch"
-                ),
-            ));
-        }
+        None => {}
     }
     // The poll already broke on commit == head, but the confirm
     // re-reads the synced commit so the confirmation is against
@@ -5964,6 +5986,35 @@ const CONVERT_SYNC_POLL: Duration = Duration::from_secs(10);
 /// write the scmsync, and wait for the OBS sync to land. The
 /// caller wraps a failure with the created repo's name, so the
 /// operator knows what to delete.
+/// Build the scmsync URL a conversion wires: the clone URL plus
+/// `#branch` by default, or the backend-fetchable base plus
+/// `owner/repo.git#branch` when `--scmsync-base` names one. The
+/// push still goes to the clone URL; only the wire differs, so a
+/// backend that reaches Gitea by another name than the clone URL
+/// carries (a test instance: the backend container fetches the
+/// Gitea container by name, while the clone URL names loopback)
+/// syncs the pushed head. Pure, so it is unit-testable.
+fn convert_scmsync_url(
+    clone_url: &str,
+    scmsync_base: Option<&str>,
+    branch: &str,
+) -> Result<String, GeectlError> {
+    match scmsync_base {
+        Some(base) => {
+            let base = validate_scmsync_base(base)?;
+            let parsed = parse_scmsync_url(clone_url)?;
+            let url = format!("{base}/{}/{}.git#{branch}", parsed.owner, parsed.repo);
+            parse_scmsync_url(&url)?;
+            Ok(url)
+        }
+        None => {
+            let url = format!("{clone_url}#{branch}");
+            parse_scmsync_url(&url)?;
+            Ok(url)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_to_gitea_push_and_wire(
     client: &ObsClient,
@@ -5972,6 +6023,7 @@ fn convert_to_gitea_push_and_wire(
     package: &str,
     branch: &str,
     clone_url: &str,
+    scmsync_base: Option<&str>,
     token: &str,
     root: &Path,
     force: bool,
@@ -6008,8 +6060,7 @@ fn convert_to_gitea_push_and_wire(
             ),
         ));
     }
-    let scmsync_url = format!("{clone_url}#{branch}");
-    parse_scmsync_url(&scmsync_url)?;
+    let scmsync_url = convert_scmsync_url(clone_url, scmsync_base, branch)?;
     // Build the git repo and push the source. The commit uses the
     // configured identity, or the synthesized pair written into
     // the repo-local config when no identity is configured
@@ -6146,6 +6197,7 @@ fn convert_to_gitea(
     org: Option<&str>,
     branch: Option<&str>,
     description: Option<&str>,
+    scmsync_base: Option<&str>,
     private: bool,
     force: bool,
     dry_run: &DryRun,
@@ -6165,6 +6217,9 @@ fn convert_to_gitea(
         validate_gitea_name(org, "org")?;
     }
     validate_git_branch_name(branch)?;
+    // Refused before anything is created: a base with a path or
+    // userinfo would be string-concatenated into the scmsync URL.
+    let scmsync_base = scmsync_base.map(validate_scmsync_base).transpose()?;
     // The repo the result names: with an org it is `org/repo`,
     // else the bare repo name under the token owner.
     let target = match org {
@@ -6194,6 +6249,11 @@ fn convert_to_gitea(
         dry_run.note(&format!(
             "would: set the package scmsync of {project}/{package} to the new repository {target}#{branch}"
         ));
+        if let Some(base) = &scmsync_base {
+            dry_run.note(&format!(
+                "would: the OBS backend fetches the scmsync repo from {base}"
+            ));
+        }
         dry_run.note("would: wait for the OBS sync to land");
         return Ok(convert_to_gitea_result(
             project,
@@ -6361,6 +6421,7 @@ fn convert_to_gitea(
         package,
         branch,
         &clone_url,
+        scmsync_base.as_deref(),
         token,
         root,
         force,
@@ -12505,6 +12566,8 @@ mod tests {
             "pool",
             "--gitea-instance",
             "alt",
+            "--scmsync-base",
+            "http://geectl-gitea-live:3000",
             "--force",
         ]);
         assert!(matches!(
@@ -12518,6 +12581,7 @@ mod tests {
                 description: Some(ref description),
                 private: true,
                 gitea_instance: Some(ref instance),
+                scmsync_base: Some(ref base),
                 force: true,
             } if project == "home:alice"
                 && package == "foo"
@@ -12526,6 +12590,7 @@ mod tests {
                 && branch == "dev"
                 && description == "A test repo"
                 && instance == "alt"
+                && base == "http://geectl-gitea-live:3000"
         ));
         let parsed = parse(&["geectl", "remote", "convert-to-gitea", "home:alice", "foo"]);
         assert!(matches!(
@@ -12536,6 +12601,7 @@ mod tests {
                 description: None,
                 private: false,
                 gitea_instance: None,
+                scmsync_base: None,
                 force: false,
                 ..
             }
@@ -12552,6 +12618,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -12612,6 +12679,7 @@ mod tests {
             Some("pool"),
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -12632,6 +12700,108 @@ mod tests {
         assert!(text.contains(
             "dry-run: would convert package foo in project home:alice to git-backed pool/foo (branch main)"
         ));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_scmsync_url_defaults_to_the_clone_url() {
+        assert_eq!(
+            convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", None, "main").unwrap(),
+            "http://127.0.0.1:3002/alice/foo.git#main"
+        );
+    }
+
+    #[test]
+    fn convert_scmsync_url_uses_the_base_when_set() {
+        // The backend-fetchable base replaces the clone URL's base;
+        // the owner, repo and branch come from the clone URL.
+        assert_eq!(
+            convert_scmsync_url(
+                "http://127.0.0.1:3002/alice/foo.git",
+                Some("http://geectl-gitea-live:3000"),
+                "main"
+            )
+            .unwrap(),
+            "http://geectl-gitea-live:3000/alice/foo.git#main"
+        );
+    }
+
+    #[test]
+    fn convert_scmsync_url_refuses_a_non_bare_base() {
+        for base in [
+            "http://geectl-gitea-live:3000/extra",
+            "http://user:pass@geectl-gitea-live:3000",
+            "http://geectl-gitea-live:3000?x=1",
+            "http://geectl-gitea-live:3000#frag",
+            "geectl-gitea-live:3000",
+        ] {
+            let err =
+                convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", Some(base), "main")
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("scmsync base URL"),
+                "a non-bare base must be refused naming it; base: {base}; error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_to_gitea_dry_run_with_scmsync_base_names_the_fetch_base() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(true);
+        let (payload, _) = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            None,
+            Some("http://geectl-gitea-live:3000"),
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap();
+        let plan = payload["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 6);
+        assert_eq!(
+            plan[4].as_str().unwrap(),
+            "[dry-run] would: the OBS backend fetches the scmsync repo from http://geectl-gitea-live:3000"
+        );
+        assert_eq!(
+            plan[5].as_str().unwrap(),
+            "[dry-run] would: wait for the OBS sync to land"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_an_invalid_scmsync_base_before_any_read() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            None,
+            Some("http://geectl-gitea-live:3000/extra"),
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("scmsync base URL"),
+            "an invalid base must be refused naming it; error: {err}"
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -12662,6 +12832,7 @@ mod tests {
             "foo",
             None,
             Some("pool"),
+            None,
             None,
             None,
             false,
@@ -12701,6 +12872,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -12713,6 +12885,7 @@ mod tests {
             "home:alice",
             "foo",
             Some("bad repo!"),
+            None,
             None,
             None,
             None,
@@ -12729,6 +12902,7 @@ mod tests {
             "foo",
             None,
             Some("bad org!"),
+            None,
             None,
             None,
             false,
@@ -12758,6 +12932,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -12805,6 +12980,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -12828,6 +13004,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -12868,6 +13045,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -12915,6 +13093,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -12954,6 +13133,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13002,6 +13182,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -13041,6 +13222,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13129,10 +13311,30 @@ mod tests {
     }
 
     #[test]
-    fn confirm_convert_sync_refuses_a_missing_tracking_branch() {
+    fn confirm_convert_sync_accepts_a_branch_tracking_obsinfo_without_a_trackingbranch_line() {
+        // The plain `url#branch` shape: the backend writes
+        // `revision: main` and no `trackingbranch:` line, so the
+        // revision names the tracked branch.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &convert_obsinfo_body("abcdef1234567890abcdef1234567890abcdef12", None),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_revision_branch_mismatch() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/foo\nrevision: other\n",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = confirm_convert_sync(
@@ -13145,9 +13347,30 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("reports no tracking branch"),
+            err.to_string()
+                .contains("tracks branch other instead of main"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn confirm_convert_sync_accepts_a_pinned_revision_without_a_trackingbranch_line() {
+        // A pinned revision with no trackingbranch names no branch,
+        // so the branch check is skipped and the commit check — the
+        // synced commit is the pushed head — is the proof.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/foo\nrevision: abcdef1234567890abcdef1234567890abcdef12\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap();
     }
 
     #[test]
