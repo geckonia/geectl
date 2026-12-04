@@ -1837,7 +1837,11 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let reason = comment.unwrap_or_default();
-                let mut requested = Vec::with_capacity(reviewers.len());
+                // Validate every reviewer before the first mutation:
+                // a team refused after earlier reviewers were already
+                // asked would leave the ask half-applied while the
+                // command reports failure.
+                let mut targets = Vec::with_capacity(reviewers.len());
                 for reviewer in reviewers {
                     if let Some(team) = reviewer.strip_prefix('@') {
                         return Err(GeectlError::new(
@@ -1847,8 +1851,16 @@ impl<'a> PullRequestClient<'a> {
                             ),
                         ));
                     }
-                    let target = ReviewTarget::new(Some(reviewer.as_str()), None, None, None)?;
-                    obs.add_review(&id.to_string(), &target, reason, dry_run)?;
+                    targets.push(ReviewTarget::new(
+                        Some(reviewer.as_str()),
+                        None,
+                        None,
+                        None,
+                    )?);
+                }
+                let mut requested = Vec::with_capacity(reviewers.len());
+                for (reviewer, target) in reviewers.iter().zip(targets.iter()) {
+                    obs.add_review(&id.to_string(), target, reason, dry_run)?;
                     requested.push(reviewer.clone());
                 }
                 if dry_run.enabled() {
