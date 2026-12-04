@@ -1083,6 +1083,7 @@ fn remote_is_mutation(command: &RemoteCommand) -> bool {
             | RemoteCommand::SetProjectMeta { .. }
             | RemoteCommand::SetPackageMeta { .. }
             | RemoteCommand::UpdatePackageMetaFromSpec { .. }
+            | RemoteCommand::ConvertToGitea { .. }
             | RemoteCommand::DeletePackage { .. }
             | RemoteCommand::DeleteLink { .. }
             | RemoteCommand::DeleteFile { .. }
@@ -9289,6 +9290,7 @@ mod tests {
                 "P",
                 "K",
             ]),
+            parse(&["geectl", "remote", "convert-to-gitea", "P", "K"]),
             parse(&["geectl", "remote", "delete-package", "P", "K"]),
             parse(&["geectl", "remote", "delete-link", "P", "K"]),
             parse(&["geectl", "remote", "delete-file", "P", "K", "f"]),
@@ -9313,7 +9315,7 @@ mod tests {
         ];
         assert_eq!(
             mutations.len(),
-            23,
+            24,
             "the mutations list must cover every variant `remote_is_mutation` enumerates"
         );
         for command in [
