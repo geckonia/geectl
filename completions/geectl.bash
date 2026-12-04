@@ -8658,13 +8658,21 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance__subcmd__maintenance__subcmd__branch)
-            opts="-h --package --attribute --update-project-attribute --target-project --format --debug --debug-body --live --instance --help"
+            opts="-h --package --backend --release --attribute --update-project-attribute --target-project --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --release)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

@@ -319,7 +319,7 @@ the update.
 
 ```mermaid
 flowchart TD
-    A["Resolve pool repo + maintained branch: gitea pool-resolve"] --> B["Branch: branch create (Gitea fork + OBS test project)"]
+    A["Resolve pool repo + maintained branch: gitea pool-resolve"] --> B["Branch: maintenance-branch --backend gitea (Gitea fork + OBS maintenance branch project)"]
     B --> C["Check out; edit; precommit gate"]
     C --> D["Commit + push to the fork"]
     D --> E["File the PR: maintenance submit --backend gitea"]
@@ -333,11 +333,13 @@ flowchart TD
 geectl gitea pool-resolve <package> leap-16.0
 # -> repo: pool/<package>, branch: slfo-1.2
 
-# 2. Branch it: Gitea fork + OBS test project.
-geectl --live branch create --project <project> --package <package> --git-branch slfo-1.2
+# 2. Branch it: fork the pool repo and create the OBS maintenance
+#    branch package tracking the fork. Without --target-project the
+#    branch project is home:<user>:branches:OBS_Maintained:<package>.
+geectl --live maintenance maintenance-branch --backend gitea --package <package> --release leap-16.0
 
 # 3. Check out, edit, run the precommit gate.
-geectl --live checkout home:<user>:branches:<project> <package>
+geectl --live checkout home:<user>:branches:OBS_Maintained:<package> <package>
 geectl --live local-build precommit .
 
 # 4. Commit and push to the fork.
@@ -352,7 +354,7 @@ geectl --live maintenance submit --backend gitea \
 
 # 6. Link the OBS build results on the pull request.
 geectl --live gitea build-comment \
-  --project home:<user>:branches:<project> --package <package> \
+  --project home:<user>:branches:OBS_Maintained:<package> --package <package> \
   gitea:pool/<package>#<n>
 
 # 7. Merge the pull request; the maintenance incident files
@@ -376,7 +378,7 @@ the other arm's flags: the OBS arm's `--source-project`,
 `--source-package`, `--target-project` and `--description` do not
 apply here, and the Gitea arm's `--repo`, `--head`, `--base` and
 `--title` do not apply on the OBS arm. `--head` is the fork branch
-the change comes from, as reported by the `branch create` output.
+the change comes from, as reported by the `maintenance-branch` output.
 
 ## 6. New package -> Gitea
 

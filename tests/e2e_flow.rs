@@ -1453,6 +1453,22 @@ fn create_repo_typed(
         .expect("a non-dry-run create returns the repo")
 }
 
+/// Create the `pool` org on the live Gitea instance when it does
+/// not exist yet: the maintenance-branch leg resolves the pool repo
+/// for the release, and the org is the pool's home. A re-run
+/// without teardown finds the org and leaves it alone. The test
+/// user is an admin (provision.sh), so org creation is allowed.
+fn ensure_pool_org(http: &UreqClient, base: &str) {
+    match http.get(&format!("{base}/api/v1/orgs/pool")) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            http.post_json(&format!("{base}/api/v1/orgs"), r#"{"username": "pool"}"#)
+                .expect("create the pool org on the Gitea instance");
+        }
+        Err(err) => panic!("GET the pool org on the Gitea instance: {err}"),
+    }
+}
+
 /// The address of a repository on the live instance, for the raw
 /// setup helpers — base URL + owner + repo in one value, so the
 /// helpers stay under clippy's argument limit.
@@ -3201,6 +3217,147 @@ fn e2e_flow_maintenance_submit_gitea_pr_targets_maintained_branch_and_merges() {
         .expect("read the merged pull request back");
     assert_eq!(merged.state, "closed", "the pull request must be closed");
     assert!(merged.merged, "the pull request must read back merged");
+}
+
+/// Flow 2, Gitea arm: `maintenance maintenance-branch --backend
+/// gitea` sets up a git-backed maintenance branch: the pool repo
+/// is forked and the OBS maintenance branch package tracks the
+/// fork via scmsync. The pool repo is created on the test Gitea
+/// instance (org `pool`, branch `slfo-1.2` for `leap-16.0`); the
+/// CLI runs with both forges' env. Server state is asserted on
+/// both sides: the fork exists on Gitea, and the OBS package meta
+/// in the maintenance branch project carries the fork's scmsync
+/// URL. No sync is waited for: the OBS backend cannot fetch the
+/// loopback Gitea URL, so the scmsync proof is the meta, not a
+/// completed sync — the bridge legs cover syncing. Skips without
+/// both URLs.
+#[test]
+fn e2e_flow_maintenance_branch_gitea_forks_pool_and_tracks_maintenance_branch() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let package = live_package();
+    ensure_pool_org(&http, &gitea_base);
+    let _pool_guard = LiveRepo::new(&client, "pool", &package);
+    client
+        .repo_create(
+            &package,
+            &RepoCreateOptions {
+                private: false,
+                description: None,
+                default_branch: Some("main".to_string()),
+                org: Some("pool".to_string()),
+            },
+            &DryRun::new(false),
+        )
+        .expect("create the pool repo on the Gitea instance")
+        .expect("a non-dry-run create returns the repo");
+    let addr = RepoAddr {
+        base: &gitea_base,
+        owner: "pool",
+        repo: &package,
+    };
+    create_commit_raw(&http, &addr, "README.md", "e2e-flow test\n", "main", None);
+    create_commit_raw(
+        &http,
+        &addr,
+        "slfo.txt",
+        "codestream branch\n",
+        "main",
+        Some("slfo-1.2"),
+    );
+    let pool_head = client
+        .branch_head("pool", &package, "slfo-1.2")
+        .expect("read the pool branch head");
+    let _fork_guard = LiveRepo::new(&client, &owner, &package);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&obs_base), Some(&gitea_base))
+        .args([
+            "--live",
+            "maintenance",
+            "maintenance-branch",
+            "--backend",
+            "gitea",
+            "--package",
+            &package,
+            "--release",
+            "leap-16.0",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance maintenance-branch");
+    assert_eq!(value["backend"], "gitea", "output: {value}");
+    assert_eq!(value["owner"], owner, "output: {value}");
+    assert_eq!(value["repo"], package, "output: {value}");
+    assert_eq!(value["branch"], "slfo-1.2", "output: {value}");
+    assert_eq!(value["head"], pool_head, "output: {value}");
+    let expected_scmsync = format!("{gitea_base}/{owner}/{package}#slfo-1.2");
+    assert_eq!(value["scmsync"], expected_scmsync, "output: {value}");
+    let target_project = format!("home:{}:branches:OBS_Maintained:{package}", live_username());
+    assert_eq!(value["target_project"], target_project, "output: {value}");
+    assert_eq!(value["target_package"], package, "output: {value}");
+    let fork = client
+        .repo_get(&owner, &package)
+        .expect("read the fork back from the Gitea instance");
+    assert_eq!(
+        fork.parent
+            .as_ref()
+            .expect("the fork must name its parent")
+            .full_name,
+        format!("pool/{package}"),
+        "the fork must come from the pool repo"
+    );
+    let meta = package_meta(&obs_base, &target_project, &package);
+    assert!(
+        meta.contains(&format!("<scmsync>{expected_scmsync}</scmsync>")),
+        "the OBS package meta must carry the fork's scmsync URL; meta: {meta}"
+    );
+}
+
+/// Flow 2, Gitea arm, dry-run companion: the maintenance-branch
+/// plan names the fork and the maintenance branch package without
+/// touching either forge — no pool repo is needed, so the plan is
+/// asserted without one. Skips without both URLs: the CLI still
+/// resolves both clients' credentials before planning.
+#[test]
+fn e2e_flow_maintenance_branch_gitea_dry_run_plans_without_a_pool_repo() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let package = live_package();
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&obs_base), Some(&gitea_base))
+        .args([
+            "maintenance",
+            "maintenance-branch",
+            "--backend",
+            "gitea",
+            "--package",
+            &package,
+            "--release",
+            "leap-16.0",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance maintenance-branch");
+    assert_eq!(value["backend"], "gitea", "output: {value}");
+    assert_eq!(value["dry_run"], true, "output: {value}");
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([format!(
+            "[dry-run] would: set up git-backed maintenance branch for package {package} (leap-16.0, branch slfo-1.2): Gitea fork pool/{package} + OBS package in the default maintenance branch project/{package}"
+        )]),
+        "output: {value}"
+    );
 }
 
 /// Flow 2, Gitea→OBS bridge: a maintenance merge on Gitea lands

@@ -30,7 +30,9 @@
 
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::{parse_gitea_repo, PrCreateOptions};
+use crate::gitea::{
+    parse_gitea_repo, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PrCreateOptions,
+};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
@@ -147,12 +149,25 @@ pub struct BranchArgs {
     /// The package to branch into its maintenance branch project.
     #[arg(long)]
     package: String,
+    /// Which forge the maintenance branch sets up on: `obs` for
+    /// the server-side branch into the maintenance branch project,
+    /// `gitea` for the git-backed setup (fork the pool repo, create
+    /// the maintenance branch package tracking the fork). Default
+    /// `obs`: the Gitea arm is opt-in.
+    #[arg(long, default_value = "obs")]
+    backend: String,
+    /// The Leap release the Gitea arm sets the branch up for
+    /// (`leap-16.0`, `leap-16.1`, or a codestream branch). Gitea
+    /// only; required there. The pool repo and the maintained branch
+    /// come from the release, not from the caller.
+    #[arg(long)]
+    release: Option<String>,
     /// The attribute marking a project as maintaining the package
-    /// (`NAMESPACE:NAME`, default `OBS:Maintained`).
+    /// (`NAMESPACE:NAME`, default `OBS:Maintained`). OBS only.
     #[arg(long)]
     attribute: Option<String>,
     /// The attribute pointing a project at its update project
-    /// (`NAMESPACE:NAME`, default `OBS:UpdateProject`).
+    /// (`NAMESPACE:NAME`, default `OBS:UpdateProject`). OBS only.
     #[arg(long)]
     update_project_attribute: Option<String>,
     /// Override the server-derived branch project
@@ -336,27 +351,108 @@ fn render_row<const N: usize>(cells: &[String; N], widths: &[usize; N]) -> Strin
     joined.trim_end().to_string()
 }
 
+/// The `maintenance maintenance-branch` backend: the OBS arm
+/// branches server-side, the Gitea arm forks the pool repo and
+/// creates the maintenance branch package tracking the fork.
+#[derive(Debug)]
+enum BranchBackend {
+    Obs,
+    Gitea { release: String },
+}
+
+/// Build the branch backend from the branch flags: the backend
+/// names the forge explicitly, and the required flags are enforced
+/// per arm, after the backend is known. The other arm's flags are
+/// refused when set: a `--backend obs` branch with `--release`
+/// names no forge, and the refusal names the flag. Runs before any
+/// credential resolution, so an invalid flag fails as InvalidInput
+/// without credentials and without a network read.
+fn branch_backend(args: &BranchArgs) -> Result<BranchBackend, GeectlError> {
+    let backend: PullRequestBackend = args.backend.parse().map_err(|_| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "unknown maintenance backend: {:?} (expected \"obs\" or \"gitea\")",
+                args.backend
+            ),
+        )
+    })?;
+    match backend {
+        PullRequestBackend::Obs => {
+            if args.release.is_some() {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    "--release does not apply to an OBS maintenance branch: it belongs to a Gitea maintenance branch",
+                ));
+            }
+            Ok(BranchBackend::Obs)
+        }
+        PullRequestBackend::Gitea => {
+            if args.attribute.is_some() {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    "--attribute does not apply to a Gitea maintenance branch: it belongs to an OBS maintenance branch",
+                ));
+            }
+            if args.update_project_attribute.is_some() {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    "--update-project-attribute does not apply to a Gitea maintenance branch: it belongs to an OBS maintenance branch",
+                ));
+            }
+            let release = required_flag(
+                &args.release,
+                "--release",
+                "set up a Gitea maintenance branch",
+            )?;
+            Ok(BranchBackend::Gitea {
+                release: release.to_string(),
+            })
+        }
+    }
+}
+
 fn maintenance_branch(
     args: BranchArgs,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
+    let backend = branch_backend(&args)?;
+    let dry_run = dry_run_for(live, debug);
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    match backend {
+        BranchBackend::Obs => maintenance_branch_obs(args, debug, live, instance, &http, &dry_run),
+        BranchBackend::Gitea { release } => {
+            maintenance_branch_gitea(args, debug, live, instance, &http, &dry_run, &release)
+        }
+    }
+}
+
+/// The OBS arm of `maintenance maintenance-branch`: branch the
+/// maintained package into its maintenance branch project.
+fn maintenance_branch_obs(
+    args: BranchArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    http: &dyn HttpClient,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
     let options = branch_options(
         args.attribute.as_deref(),
         args.update_project_attribute.as_deref(),
         args.target_project.as_deref(),
     )?;
-    let dry_run = dry_run_for(live, debug);
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, !live, instance)?;
-    match client.maintenance_branch(&args.package, &options, &dry_run)? {
+    let client = obs_client(http, debug, !live, instance)?;
+    match client.maintenance_branch(&args.package, &options, dry_run)? {
         // Dry-run: the guard returned None and recorded the plan —
         // the plan is the payload.
         None => {
             let plan = dry_run.plan();
             let payload = json!({
                 "package": args.package,
+                "backend": "obs",
                 "dry_run": true,
                 "plan": plan,
             });
@@ -365,6 +461,45 @@ fn maintenance_branch(
         Some(result) => {
             let payload = branch_result_json(&args.package, &result);
             let text = render_branch_result_text(&args.package, &result);
+            Ok((payload, text))
+        }
+    }
+}
+
+/// The Gitea arm of `maintenance maintenance-branch`: fork the
+/// pool repo for the release and create the maintenance branch
+/// package tracking the fork. Only the selected arm's clients are
+/// built: the OBS arm's attribute options are never read here.
+fn maintenance_branch_gitea(
+    args: BranchArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    http: &dyn HttpClient,
+    dry_run: &DryRun,
+    release: &str,
+) -> Result<(Value, String), GeectlError> {
+    let options = GiteaMaintenanceBranchOptions {
+        target_project: args.target_project.clone(),
+    };
+    let obs = obs_client(http, debug, !live, instance)?;
+    let gitea = crate::cli_gitea::gitea_client(http, debug, instance, live)?;
+    match gitea.maintenance_branch(&obs, &args.package, release, &options, dry_run)? {
+        // Dry-run: the guard returned None and recorded the plan —
+        // the plan is the payload.
+        None => {
+            let plan = dry_run.plan();
+            let payload = json!({
+                "package": args.package,
+                "backend": "gitea",
+                "dry_run": true,
+                "plan": plan,
+            });
+            Ok((payload, render_dry_run_text(&args.package, &plan)))
+        }
+        Some(result) => {
+            let payload = gitea_branch_result_json(&args.package, &result);
+            let text = render_gitea_branch_result_text(&args.package, &result);
             Ok((payload, text))
         }
     }
@@ -638,12 +773,47 @@ fn submit_text(
 fn branch_result_json(package: &str, result: &MaintenanceBranchResult) -> Value {
     json!({
         "package": package,
+        "backend": "obs",
         "dry_run": false,
         "target_project": result.target_project,
         "target_package": result.target_package,
         "source_project": result.source_project,
         "source_package": result.source_package,
     })
+}
+
+/// A live Gitea branch result as JSON: the fork, the maintained
+/// branch it tracks, and the OBS maintenance branch package.
+fn gitea_branch_result_json(package: &str, result: &GiteaMaintenanceBranchResult) -> Value {
+    json!({
+        "package": package,
+        "backend": "gitea",
+        "dry_run": false,
+        "owner": result.owner,
+        "repo": result.repo,
+        "branch": result.branch,
+        "head": result.head,
+        "scmsync": result.scmsync,
+        "target_project": result.target_project,
+        "target_package": result.target_package,
+    })
+}
+
+/// Render a live Gitea branch result as `key: value` lines, one
+/// fact per line. The package and the live mode come first, so a
+/// pasted transcript names what was branched and that it was live;
+/// the fork and its scmsync follow, then the OBS package tracking
+/// it — the same order as the `branch create` rendering.
+fn render_gitea_branch_result_text(package: &str, result: &GiteaMaintenanceBranchResult) -> String {
+    [
+        format!("package: {package}"),
+        "dry_run: false".to_string(),
+        format!("fork: {}/{}#{}", result.owner, result.repo, result.branch),
+        format!("scmsync: {}", result.scmsync),
+        format!("target_project: {}", result.target_project),
+        format!("target_package: {}", result.target_package),
+    ]
+    .join("\n")
 }
 
 /// Render a dry-run branch result as text: the coordinate header,
@@ -779,6 +949,7 @@ mod tests {
         ]) {
             MaintenanceCommand::MaintenanceBranch(args) => {
                 assert_eq!(args.package, "foo");
+                assert_eq!(args.backend, "obs");
                 assert_eq!(
                     args.target_project.as_deref(),
                     Some("home:alice:branches:custom")
@@ -786,6 +957,142 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn maintenance_branch_gitea_parses_backend_and_release() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "maintenance-branch",
+            "--package",
+            "foo",
+            "--backend",
+            "gitea",
+            "--release",
+            "leap-16.0",
+        ]) {
+            MaintenanceCommand::MaintenanceBranch(args) => {
+                assert_eq!(args.package, "foo");
+                assert_eq!(args.backend, "gitea");
+                assert_eq!(args.release.as_deref(), Some("leap-16.0"));
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    /// A `BranchArgs` naming a valid OBS branch: each backend
+    /// error test varies one field from it.
+    fn obs_branch_args() -> BranchArgs {
+        BranchArgs {
+            package: "foo".to_string(),
+            backend: "obs".to_string(),
+            release: None,
+            attribute: None,
+            update_project_attribute: None,
+            target_project: None,
+        }
+    }
+
+    /// A `BranchArgs` naming a valid Gitea branch: each backend
+    /// error test varies one field from it.
+    fn gitea_branch_args() -> BranchArgs {
+        BranchArgs {
+            package: "foo".to_string(),
+            backend: "gitea".to_string(),
+            release: Some("leap-16.0".to_string()),
+            attribute: None,
+            update_project_attribute: None,
+            target_project: None,
+        }
+    }
+
+    #[test]
+    fn branch_backend_builds_both_arms() {
+        assert!(matches!(
+            branch_backend(&obs_branch_args()).unwrap(),
+            BranchBackend::Obs
+        ));
+        match branch_backend(&gitea_branch_args()).unwrap() {
+            BranchBackend::Gitea { release } => assert_eq!(release, "leap-16.0"),
+            BranchBackend::Obs => panic!("wrong backend"),
+        }
+    }
+
+    #[test]
+    fn branch_backend_refuses_the_other_arms_flags() {
+        // A Gitea flag on an OBS branch, and OBS flags on a Gitea
+        // branch: refused as UnsupportedFlagForBackend, naming the
+        // flag.
+        let mut args = obs_branch_args();
+        args.release = Some("leap-16.0".to_string());
+        let err = branch_backend(&args).expect_err("a Gitea flag on an OBS branch must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--release"));
+        let mut args = gitea_branch_args();
+        args.attribute = Some("OBS:Maintained".to_string());
+        let err = branch_backend(&args).expect_err("an OBS flag on a Gitea branch must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--attribute"));
+        let mut args = gitea_branch_args();
+        args.update_project_attribute = Some("OBS:UpdateProject".to_string());
+        let err = branch_backend(&args).expect_err("an OBS flag on a Gitea branch must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--update-project-attribute"));
+    }
+
+    #[test]
+    fn branch_backend_requires_the_gitea_release_and_names_an_unknown_backend() {
+        let mut args = gitea_branch_args();
+        args.release = None;
+        let err = branch_backend(&args).expect_err("a missing --release must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--release"));
+        let mut args = obs_branch_args();
+        args.backend = "bogus".to_string();
+        let err = branch_backend(&args).expect_err("an unknown --backend must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("unknown maintenance backend"));
+        assert!(err.to_string().contains("bogus"));
+    }
+
+    #[test]
+    fn gitea_branch_result_text_renders_every_field() {
+        let result = GiteaMaintenanceBranchResult {
+            owner: "fbui".to_string(),
+            repo: "foo".to_string(),
+            branch: "slfo-1.2".to_string(),
+            head: "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa".to_string(),
+            scmsync: "https://src.opensuse.org/fbui/foo#slfo-1.2".to_string(),
+            target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            target_package: "foo".to_string(),
+        };
+        let text = render_gitea_branch_result_text("foo", &result);
+        assert_eq!(
+            text,
+            "package: foo\ndry_run: false\nfork: fbui/foo#slfo-1.2\nscmsync: https://src.opensuse.org/fbui/foo#slfo-1.2\ntarget_project: home:scarabeus_iv:branches:OBS_Maintained:foo\ntarget_package: foo"
+        );
+        let payload = gitea_branch_result_json("foo", &result);
+        assert_eq!(payload["backend"], "gitea");
+        assert_eq!(
+            payload["head"],
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"
+        );
+        // Agreement: every identifying field in the JSON appears in
+        // the text — except the head SHA, which is JSON-only: the
+        // text names the fork, the payload pins the commit.
+        for key in [
+            "owner",
+            "repo",
+            "branch",
+            "scmsync",
+            "target_project",
+            "target_package",
+        ] {
+            let field = payload[key].as_str().unwrap();
+            assert!(text.contains(field), "{field} missing from text");
         }
     }
 
