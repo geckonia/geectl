@@ -13103,7 +13103,7 @@ mod tests {
         assert_eq!(plan.len(), 5);
         assert_eq!(
             plan[0].as_str().unwrap(),
-            "[dry-run] would: create Gitea repository foo under the token owner's account (public; default branch main)"
+            "[dry-run] would: create Gitea repository foo (public; default branch main)"
         );
         assert_eq!(
             plan[1].as_str().unwrap(),
