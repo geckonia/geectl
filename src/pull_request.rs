@@ -1931,7 +1931,7 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let reason = comment.unwrap_or_default();
-                if reason.is_empty() {
+                if reason.trim().is_empty() {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
                         "a review needs a reason; an empty comment asks for a review that says nothing",
@@ -1968,8 +1968,8 @@ impl<'a> PullRequestClient<'a> {
                 // asked. Only pending (`new`) reviews count: a review
                 // that was accepted or declined is history, and
                 // asking again after it is a fresh ask. This dedupes
-                // sequential repeats and retries only: two runs that
-                // read the request at the same moment can still each
+                // sequential repeats and retries only: two runs whose
+                // read-then-add sequences overlap can still each
                 // add a row, because OBS has no conditional add.
                 // Live only: a dry run performs no server read.
                 let mut to_ask: Vec<(&str, &ReviewTarget)> =
@@ -7965,13 +7965,22 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn request_review_obs_empty_reason_is_refused() {
-        let http = FakeHttp::new();
-        let obs = obs_client(&http);
-        let err = act_client(Some(&obs), None)
-            .request_review(&obs_ref(), &["bob".to_string()], None, &DryRun::new(false))
-            .expect_err("an OBS ask without a reason must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(http.post_calls().is_empty());
+        // Missing, empty, and whitespace-only reasons are all
+        // refused: a reason that says nothing is not a reason.
+        for comment in [None, Some(""), Some(" ")] {
+            let http = FakeHttp::new();
+            let obs = obs_client(&http);
+            let err = act_client(Some(&obs), None)
+                .request_review(
+                    &obs_ref(),
+                    &["bob".to_string()],
+                    comment,
+                    &DryRun::new(false),
+                )
+                .expect_err("an OBS ask without a reason must fail");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(http.post_calls().is_empty());
+        }
     }
 
     #[test]
