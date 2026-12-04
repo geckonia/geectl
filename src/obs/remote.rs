@@ -5,7 +5,9 @@ use super::common::{parse_obsinfo_commit, parse_obsinfo_scmsync};
 use super::element_text;
 use super::elements;
 use super::filter_history;
-use super::maintenance::{refuse_devel_project_target, refuse_maintained_product_target};
+use super::maintenance::{
+    refuse_delete_of_devel_package, refuse_devel_project_target, refuse_maintained_product_target,
+};
 use super::meta_envelope;
 use super::meta_roles;
 use super::parse_search_matches;
@@ -2791,16 +2793,24 @@ impl<'a> ObsClient<'a> {
     /// the API agree; they differ only in mechanism (osc refuses, the
     /// API closes).
     ///
-    /// `force` bypasses the guard AND is forwarded as `force=1` to
-    /// the API, which also bypasses the server's weak-dependency
-    /// guard (`check_weak_dependencies!`: refuse when other packages
-    /// use this one as their devel package). That is osc's `force`
-    /// semantics, and it is the only way a delete with blocking
-    /// requests proceeds — the caller has verified the requests are
-    /// abandonable. A review by the package on an open request is NOT
-    /// covered by the guard: the delete only obsoletes that review
-    /// (`obsolete_reviews_for_self`) without changing the request's
-    /// state.
+    /// `force` bypasses the open-requests guard AND is forwarded
+    /// as `force=1` to the API, which also bypasses the server's
+    /// weak-dependency guard (`check_weak_dependencies!`: refuse
+    /// when other packages use this one as their devel package).
+    /// That is osc's `force` semantics, and it is the only way a
+    /// delete with blocking requests proceeds — the caller has
+    /// verified the requests are abandonable. A review by the
+    /// package on an open request is NOT covered by the guard: the
+    /// delete only obsoletes that review (`obsolete_reviews_for_self`)
+    /// without changing the request's state.
+    ///
+    /// `force` does not bypass the devel guard: the delete is
+    /// refused while any package records this package as its devel
+    /// package, naming the dependents — the server's weak-dependency
+    /// guard is bypassed by `force=1`, so this guard is what stands
+    /// between a forced delete and a broken dependent link. The way
+    /// out is to move the devel link first with change_devel
+    /// (source = the new devel project, target = the package).
     ///
     /// `message` is forwarded as `comment` to the API, recorded on
     /// the delete like osc's `-m` — the same parameter
@@ -2865,6 +2875,11 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The devel guard: a package that is the devel package of
+        // another package is refused, with or without `force` —
+        // deleting it breaks the dependent's link to it, and `force`
+        // cannot substitute for moving the link first.
+        refuse_delete_of_devel_package(self, project, package)?;
         let mut query: Vec<(&str, &str)> = Vec::new();
         if options.force {
             query.push(("force", "1"));
@@ -4698,6 +4713,56 @@ impl<'a> ObsClient<'a> {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS package search response for devel project {project:?}"),
+            )
+        })
+    }
+
+    /// Search packages developed in package `package` of project
+    /// `project` (`GET
+    /// /search/package?match=devel/@project='...' and
+    /// devel/@package='...'`): every package whose meta names
+    /// `project`/`package` as its devel package — the packages that
+    /// break when the devel package is deleted. Requires
+    /// credentials; an unexpected response is an error, never an
+    /// empty list. Both names are project/package names, validated
+    /// as such; both go into single-quoted XPath string literals,
+    /// where a quote would break out of the literal (XPath has no
+    /// string escape).
+    ///
+    /// The delete guard reads this to refuse deleting a package
+    /// that is the devel package of another package.
+    pub fn search_packages_by_devel_package(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<PackageMatch>, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("searching packages by devel package requires OBS credentials {OBS_CREDENTIALS_HINT}")
+            ));
+        }
+        let match_expr = format!("devel/@project='{project}' and devel/@package='{package}'");
+        let url = build_url(
+            &self.base,
+            &["search", "package"],
+            &[("match", &match_expr)],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_package_search(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS package search response for devel package {project}/{package}"
+                ),
             )
         })
     }
@@ -12302,6 +12367,11 @@ mod tests {
         assert_eq!(parse_revision(""), None);
     }
 
+    /// The devel-package search URL `delete_package` builds for
+    /// `home:scarabeus_iv/foo`, written out in full: the test pins
+    /// the exact URL the client sends.
+    const DEVEL_SEARCH_URL: &str = "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20devel%2F%40package%3D%27foo%27";
+
     #[test]
     fn delete_package_deletes_when_no_open_requests() {
         let http = FakeHttp::new();
@@ -12311,6 +12381,7 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo",
                 "<status code=\"ok\" />",
@@ -12324,8 +12395,9 @@ mod tests {
                 &DryRun::new(false)
             )
             .is_ok());
-        // The pre-check search ran first, then the DELETE.
-        assert_eq!(http.get_calls().len(), 1);
+        // The pre-check search ran first, then the devel search,
+        // then the DELETE.
+        assert_eq!(http.get_calls().len(), 2);
         let deleted = http.delete_calls();
         assert_eq!(deleted.len(), 1);
         assert_eq!(
@@ -12420,13 +12492,73 @@ mod tests {
     }
 
     #[test]
+    fn delete_package_refuses_when_target_is_a_devel_package() {
+        // The package is the devel package of openSUSE:Factory/foo:
+        // the delete is refused and no DELETE is made, so the
+        // dependent's leaf is not broken.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .package_requests_search_url("home:scarabeus_iv", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package></collection>")
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &DeletePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // The error names the dependent and the way out.
+        assert!(err.context.contains("openSUSE:Factory/foo"));
+        assert!(err.context.contains("change_devel"));
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_package_refuses_a_devel_package_even_with_force() {
+        // Force skips the open-requests search (no canned GET for
+        // it exists, so a search would fail) but not the devel
+        // guard: the delete is still refused.
+        let http = FakeHttp::new().with_get(DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &DeletePackageOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("openSUSE:Factory/foo"));
+        assert!(err.context.contains("change_devel"));
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
     fn delete_package_force_bypasses_precheck_and_forwards_force() {
-        // Force skips the search entirely (no canned GET exists, so a
-        // search would fail) and forwards force=1 to the API.
-        let http = FakeHttp::new().with_delete(
-            "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
-            "<status code=\"ok\" />",
-        );
+        // Force skips the open-requests search entirely (no canned
+        // GET for it exists, so a search would fail) but still runs
+        // the devel search, and forwards force=1 to the API.
+        let http = FakeHttp::new()
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
+                "<status code=\"ok\" />",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(obs
             .delete_package(
@@ -12439,7 +12571,8 @@ mod tests {
                 &DryRun::new(false)
             )
             .is_ok());
-        assert!(http.get_calls().is_empty());
+        // The only GET is the devel search.
+        assert_eq!(http.get_calls(), vec![(DEVEL_SEARCH_URL.to_string(), true)]);
         assert_eq!(http.delete_calls().len(), 1);
         assert_eq!(
             http.delete_calls()[0].0,
@@ -12452,10 +12585,12 @@ mod tests {
         // The message is the server's `comment` parameter, like
         // osc's `-m` — and it rides alongside force when both
         // are set.
-        let http = FakeHttp::new().with_delete(
-            "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=cleanup",
-            "<status code=\"ok\" />",
-        );
+        let http = FakeHttp::new()
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=cleanup",
+                "<status code=\"ok\" />",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let options = DeletePackageOptions {
             force: true,
@@ -12475,10 +12610,12 @@ mod tests {
         // `&`, `=`, `+`, and a space in the message must reach the
         // server as one `comment` value, not as extra query pairs:
         // the query encoder percent-encodes them all.
-        let http = FakeHttp::new().with_delete(
-            "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=a%26b%3Dc%2Bd%20e",
-            "<status code=\"ok\" />",
-        );
+        let http = FakeHttp::new()
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
+            .with_delete(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=a%26b%3Dc%2Bd%20e",
+                "<status code=\"ok\" />",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let options = DeletePackageOptions {
             force: true,
@@ -12721,6 +12858,7 @@ mod tests {
             .unwrap();
         let http = FakeHttp::new()
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo",
                 "<status code=\"not_found\" />",
@@ -15719,6 +15857,49 @@ mod tests {
         let client = ObsClient::new(&http);
         assert!(client
             .search_packages_by_devel_project("devel:languages:python", None)
+            .is_err());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_sends_the_devel_match_authed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20devel%2F%40package%3D%27foo%27",
+            PACKAGE_SEARCH_FIXTURE,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_package("devel:languages:python", "foo")
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].name, "foo");
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20devel%2F%40package%3D%27foo%27"
+                    .to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_rejects_bad_names_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client.search_packages_by_devel_package("", "foo").is_err());
+        assert!(client
+            .search_packages_by_devel_package("devel:languages:python", "foo/bar")
+            .is_err());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_requires_credentials() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(client
+            .search_packages_by_devel_package("devel:languages:python", "foo")
             .is_err());
         assert!(http.get_calls().is_empty());
     }

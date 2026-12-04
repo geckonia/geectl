@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-remote-delete-package 1  "geectl-remote-delete-package 0.3.3" 
 .SH NAME
-geectl\-remote\-delete\-package \- Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused
+geectl\-remote\-delete\-package \- Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without `\-\-force`: move the devel link first with change_devel
 .SH SYNOPSIS
 \fBgeectl remote delete\-package\fR [\fB\-\-force\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
-Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused
+Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without `\-\-force`: move the devel link first with change_devel
 .SH OPTIONS
 .TP
 \fB\-\-force\fR

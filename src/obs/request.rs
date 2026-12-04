@@ -12666,6 +12666,8 @@ description</description>
         "https://api.opensuse.org/source/home:scarabeus_iv:branches:games";
     const CLEANUP_LIST_URL: &str =
         "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:games";
+    const CLEANUP_DEVEL_SEARCH_URL: &str =
+        "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27";
     const CLEANUP_MARKER: &str = "geectl-branch: fork=fbui/descent3#master source=games/descent3 target=home:scarabeus_iv:branches:games/descent3";
 
     /// An accepted (or, with `state`, open) submit request from
@@ -12714,6 +12716,10 @@ description</description>
             )
             .with_get(
                 &cleanup_search_url(CLEANUP_PROJECT, CLEANUP_PACKAGE),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                CLEANUP_DEVEL_SEARCH_URL,
                 "<collection matches=\"0\"></collection>",
             )
     }
@@ -12873,6 +12879,49 @@ description</description>
             result.outcomes[0].package,
             CleanupStep::Failed { .. }
         ));
+        assert!(matches!(
+            result.outcomes[0].project,
+            CleanupStep::Skipped { .. }
+        ));
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn cleanup_accepted_request_reports_a_devel_package_as_failed() {
+        // The branch package is the devel package of games/descent3:
+        // the delete is refused, so the cleanup reports the package
+        // failed and leaves the branch in place instead of breaking
+        // the dependent's link.
+        let http = FakeHttp::new()
+            .with_get(
+                CLEANUP_SHOW_URL,
+                &cleanup_request_xml(CLEANUP_PROJECT, CLEANUP_PACKAGE, "accepted"),
+            )
+            .with_get(
+                &cleanup_meta_url(CLEANUP_PROJECT),
+                &cleanup_meta(Some(&cleanup_description(CLEANUP_MARKER))),
+            )
+            .with_get(
+                &cleanup_search_url(CLEANUP_PROJECT, CLEANUP_PACKAGE),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                CLEANUP_DEVEL_SEARCH_URL,
+                "<collection matches=\"1\"><package name=\"descent3\" project=\"games\"><title>descent3</title></package></collection>",
+            );
+        let client = forward_client(&http);
+        let result = client
+            .cleanup_accepted_request("1398492", &DryRun::new(false))
+            .unwrap();
+        assert_eq!(result.outcomes.len(), 1);
+        // The reason names the dependent and the way out.
+        match &result.outcomes[0].package {
+            CleanupStep::Failed { reason } => {
+                assert!(reason.contains("games/descent3"));
+                assert!(reason.contains("change_devel"));
+            }
+            other => panic!("expected a failed package step, got {other:?}"),
+        }
         assert!(matches!(
             result.outcomes[0].project,
             CleanupStep::Skipped { .. }

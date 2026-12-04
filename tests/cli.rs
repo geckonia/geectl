@@ -9717,6 +9717,12 @@ fn serve_obs_gitea_merge_cleanup(
                 (200, parent_meta.to_string())
             } else if target.contains("/_meta") {
                 (200, base_candidate_meta.clone())
+            } else if target.contains("search/package") && target.contains("devel%2F%40project") {
+                // The devel-delete guard's dependent search: no package
+                // in the stub's world records the branch as its devel
+                // package, so it reads empty — the generic branches
+                // below answer a different query with a match.
+                (200, empty_collection.to_string())
             } else if target.contains("search/package") && target.contains("scarabeus_iv") {
                 (200, home_search_xml.to_string())
             } else if target.contains("search/package") {

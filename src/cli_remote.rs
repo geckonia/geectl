@@ -771,7 +771,9 @@ pub enum RemoteCommand {
     /// Delete a package. A mutation: dry-run is the default (only
     /// the plan is printed); `--live` performs the deletion.
     /// Without `--force` a package with open submit requests is
-    /// refused.
+    /// refused. A package that is the devel package of another
+    /// package is refused, with or without `--force`: move the
+    /// devel link first with change_devel.
     DeletePackage {
         /// The project the package lives in.
         project: String,
