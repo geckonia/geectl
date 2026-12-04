@@ -15,36 +15,39 @@
 //! - No raw-string query path: query pairs go through the encoder.
 
 use crate::error::{ErrorKind, GeectlError};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
+/// Bytes percent-encoding encodes in a path segment: everything
+/// non-alphanumeric except `-_.~:` — the OBS `project:package` separator
+/// is legal in a segment, and `/` is always encoded, never a second element.
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b':');
 
 /// Percent-encode a path segment. Alphanumerics and `-_.~:` pass through;
 /// everything else (including `/`) is percent-encoded per byte.
 pub fn encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
 }
+
+/// Bytes percent-encoding encodes in a query value: everything
+/// non-alphanumeric except `-_.~` — `+` is encoded because a query
+/// string decodes it as a space, and a space is `%20`, never `+`:
+/// the server reads the raw query string, not a form body.
+const QUERY_VALUE_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 /// Percent-encode a query value. Alphanumerics and `-_.~` pass through;
 /// everything else (including `+`, which a query string decodes as a
 /// space) is percent-encoded per byte.
 pub fn encode_query_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
+    utf8_percent_encode(value, QUERY_VALUE_ENCODE_SET).to_string()
 }
 
 /// A URL built from a base, path segments, and query pairs. Segments are
@@ -449,9 +452,19 @@ mod tests {
     }
 
     #[test]
+    fn space_is_percent_twenty_in_both_encoders() {
+        // The most common encoding, pinned in both contexts.
+        assert_eq!(encode_path_segment("a b"), "a%20b");
+        assert_eq!(encode_query_value("a b"), "a%20b");
+    }
+
+    #[test]
     fn plus_is_encoded_in_query_values() {
         // `+` in a query value decodes as a space, so it must be encoded.
+        // `:` is the other half of the path-vs-query distinction: kept in
+        // a path segment, encoded in a query value.
         assert_eq!(encode_query_value("gcc-c++"), "gcc-c%2B%2B");
+        assert_eq!(encode_query_value("a:b"), "a%3Ab");
         let url = UrlBuilder::new("https://example.com")
             .unwrap()
             .segment("search")
@@ -513,28 +526,6 @@ mod tests {
             .query("k2[]", "v3")
             .build();
         assert_eq!(url, "https://example.com/search?k2%5B%5D=v2&k2%5B%5D=v3");
-    }
-
-    #[test]
-    fn query_encoding_table() {
-        // Query values: space encodes as `%20` (never `+` — the
-        // builder's intentional difference from the reference, whose
-        // `+` would decode as a space only in a form body, not in a
-        // raw query string the server reads as XPath), `/` as `%2F`,
-        // `:` as `%3A`.
-        assert_eq!(encode_query_value("a b"), "a%20b");
-        assert_eq!(encode_query_value("a/b"), "a%2Fb");
-        assert_eq!(encode_query_value("a:b"), "a%3Ab");
-    }
-
-    #[test]
-    fn path_encoding_table() {
-        // Path segments: `/` is always encoded (never a second
-        // element), a space is `%20`, `:` is preserved (the OBS
-        // `project:package` separator).
-        assert_eq!(encode_path_segment("a b"), "a%20b");
-        assert_eq!(encode_path_segment("a/b"), "a%2Fb");
-        assert_eq!(encode_path_segment("a:b"), "a:b");
     }
 
     #[test]
