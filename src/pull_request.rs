@@ -24,6 +24,7 @@ use crate::obs::{
     CveId, DryRun, ForwardLine, FreshnessOutcome, InstanceBuildResults, MaintenanceIncidentPayload,
     ObsClient, ScmHead, ScmHeadResolver, SrFiling, SrPayload,
 };
+use crate::obs_name::valid_obs_name;
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
     GitTargetVerification, GiteaAuth, WorkingCopy,
@@ -399,6 +400,71 @@ pub struct ReviewComment {
     /// The line the diff comment is on.
     #[serde(default)]
     pub diff_line: Option<u64>,
+}
+
+/// The staging build coordinates for a Gitea pull request: the OBS
+/// staging project the staging bot builds the pull request in, and
+/// the package it builds there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingCoordinates {
+    /// The OBS staging project
+    /// (`home:autogits_obs_staging_bot:<org>:PR:<n>`).
+    pub project: String,
+    /// The package built in the staging project.
+    pub package: String,
+}
+
+/// The staging bot's login: only a comment by this bot names the
+/// staging project — a comment by anyone else carrying the same
+/// link must not redirect the read at an arbitrary project.
+const STAGING_BOT_LOGIN: &str = "autogits_obs_staging_bot";
+
+/// The badge-link prefix the staging bot posts: the comment body is
+/// exactly `![Build results](https://br.opensuse.org/status/<project>/<package>)`,
+/// so the link target names the staging project and the package.
+const STAGING_BADGE_URL_PREFIX: &str = "https://br.opensuse.org/status/";
+
+/// Parse the staging build coordinates out of one comment body: the
+/// staging bot's build-results badge link. `None` when the body
+/// carries no such link; an error when the link is there but names
+/// no usable project/package — a changed bot format is an error,
+/// never a guessed coordinate. The bot's prose outcome comment
+/// (`Build successful, for more information go in ...`) is never
+/// parsed: it is English prose, and the build state is read typed
+/// from OBS.
+fn parse_staging_badge_link(body: &str) -> Result<Option<StagingCoordinates>, GeectlError> {
+    let Some(start) = body.find(STAGING_BADGE_URL_PREFIX) else {
+        return Ok(None);
+    };
+    let rest = &body[start + STAGING_BADGE_URL_PREFIX.len()..];
+    let end = rest
+        .find(|c: char| c == ')' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let path = &rest[..end];
+    let mut segments = path.split('/');
+    let invalid = || {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected staging-bot badge link: {STAGING_BADGE_URL_PREFIX}{path} does not name a staging project and package"
+            ),
+        )
+    };
+    let (Some(project), Some(package), None) = (segments.next(), segments.next(), segments.next())
+    else {
+        return Err(invalid());
+    };
+    if project.is_empty()
+        || package.is_empty()
+        || !valid_obs_name(project)
+        || !valid_obs_name(package)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(StagingCoordinates {
+        project: project.to_string(),
+        package: package.to_string(),
+    }))
 }
 
 /// One pull request, read the same way on both backends. Fields a
@@ -1686,6 +1752,59 @@ impl<'a> PullRequestClient<'a> {
                     })
                     .collect())
             }
+        }
+    }
+
+    /// Resolve a Gitea pull request to its staging build coordinates:
+    /// the OBS staging project and package the staging bot builds the
+    /// pull request in, read from the bot's build-results badge link
+    /// on the pull request. An OBS ref is refused: the staging read
+    /// is a Gitea pull-request read. No badge link is `NotFound`:
+    /// the bot has not staged the pull request — a user-namespace
+    /// repo has no staging — never a guessed project. A bot comment
+    /// with no badge link is a server error: the bot's format
+    /// changed, and the gap belongs to the bots. The latest badge
+    /// link wins, so a re-stage supersedes an older one.
+    pub fn staging_coordinates(
+        &self,
+        reference: &PullRequestRef,
+    ) -> Result<StagingCoordinates, GeectlError> {
+        if let PullRequestRef::Obs(id) = reference {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                format!(
+                    "pr-build-status and pr-staging read a Gitea pull request; {id} is an OBS submit request"
+                ),
+            ));
+        }
+        let comments = self.comments(reference)?;
+        let mut saw_bot_comment = false;
+        let mut latest: Option<(u64, StagingCoordinates)> = None;
+        for comment in &comments {
+            if comment.author != STAGING_BOT_LOGIN {
+                continue;
+            }
+            saw_bot_comment = true;
+            if let Some(coords) = parse_staging_badge_link(&comment.body)? {
+                if latest.as_ref().is_none_or(|(id, _)| comment.id > *id) {
+                    latest = Some((comment.id, coords));
+                }
+            }
+        }
+        match latest {
+            Some((_, coords)) => Ok(coords),
+            None if saw_bot_comment => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the staging bot commented on {reference} but none of its comments carries a build-results badge link ({STAGING_BADGE_URL_PREFIX}<project>/<package>): the bot's format changed"
+                ),
+            )),
+            None => Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!(
+                    "no staging-bot build comment on {reference}: the staging bot has not staged this pull request"
+                ),
+            )),
         }
     }
 
@@ -6577,6 +6696,106 @@ please fix this</comment></comments>"#,
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].author, "plusky");
         assert_eq!(comments[0].body, "One nit.");
+    }
+
+    /// The staging-bot comment bodies below are verbatim live text
+    /// (perl/perl-Font-TTF#1, perl/perl-Filter#2, 2026-12-04): the
+    /// badge link names the staging project and package, the prose
+    /// outcome names the project only.
+    fn staging_comments_json() -> String {
+        r#"[{"id": 7, "user": {"login": "plusky"}, "body": "One nit.", "created_at": "2026-12-04T06:00:00Z"}, {"id": 10, "user": {"login": "autogits_obs_staging_bot"}, "body": "![Build results](https://br.opensuse.org/status/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF)\n", "created_at": "2026-12-04T07:04:32+01:00"}, {"id": 11, "user": {"login": "autogits_obs_staging_bot"}, "body": "Build successful, for more information go in https://build.opensuse.org/project/show/home:autogits_obs_staging_bot:perl:PR:1305.\n", "created_at": "2026-12-04T07:05:00+01:00"}]"#
+            .to_string()
+    }
+
+    fn staging_comments_http(json: &str) -> FakeHttp {
+        FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/issues/122/comments?page=1&limit=50",
+            json,
+        )
+    }
+
+    #[test]
+    fn staging_coordinates_resolves_from_the_badge_link() {
+        let http = staging_comments_http(&staging_comments_json());
+        let gitea = gitea_client(&http);
+        let coords = act_client(None, Some(&gitea))
+            .staging_coordinates(&gitea_ref())
+            .unwrap();
+        assert_eq!(coords.project, "home:autogits_obs_staging_bot:perl:PR:1305");
+        assert_eq!(coords.package, "perl-Font-TTF");
+    }
+
+    #[test]
+    fn staging_coordinates_latest_badge_link_wins() {
+        let json = r#"[{"id": 10, "user": {"login": "autogits_obs_staging_bot"}, "body": "![Build results](https://br.opensuse.org/status/home:autogits_obs_staging_bot:perl:PR:1300/perl-Cache-FastMmap)\n", "created_at": "2026-12-04T06:00:00Z"}, {"id": 12, "user": {"login": "autogits_obs_staging_bot"}, "body": "![Build results](https://br.opensuse.org/status/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF)\n", "created_at": "2026-12-04T07:04:32+01:00"}]"#;
+        let http = staging_comments_http(json);
+        let gitea = gitea_client(&http);
+        let coords = act_client(None, Some(&gitea))
+            .staging_coordinates(&gitea_ref())
+            .unwrap();
+        assert_eq!(coords.project, "home:autogits_obs_staging_bot:perl:PR:1305");
+    }
+
+    #[test]
+    fn staging_coordinates_ignores_a_badge_link_from_another_author() {
+        let json = r#"[{"id": 10, "user": {"login": "plusky"}, "body": "![Build results](https://br.opensuse.org/status/home:evil:PR:1/perl-Font-TTF)\n", "created_at": "2026-12-04T07:04:32+01:00"}]"#;
+        let http = staging_comments_http(json);
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .staging_coordinates(&gitea_ref())
+            .expect_err("a badge link from a user must not resolve staging");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("has not staged"));
+    }
+
+    #[test]
+    fn staging_coordinates_bot_prose_without_a_badge_link_is_a_server_error() {
+        // The prose outcome alone never resolves: it is English
+        // prose, and a bot comment set with no badge link means the
+        // bot's format changed.
+        let json = r#"[{"id": 11, "user": {"login": "autogits_obs_staging_bot"}, "body": "Build successful, for more information go in https://build.opensuse.org/project/show/home:autogits_obs_staging_bot:perl:PR:1305.\n", "created_at": "2026-12-04T07:05:00+01:00"}]"#;
+        let http = staging_comments_http(json);
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .staging_coordinates(&gitea_ref())
+            .expect_err("prose alone must not resolve staging");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("format changed"));
+    }
+
+    #[test]
+    fn staging_coordinates_no_bot_comment_is_not_found() {
+        let json = r#"[{"id": 7, "user": {"login": "plusky"}, "body": "One nit.", "created_at": "2026-12-04T06:00:00Z"}]"#;
+        let http = staging_comments_http(json);
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .staging_coordinates(&gitea_ref())
+            .expect_err("no bot comment must not resolve staging");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(err.to_string().contains("has not staged"));
+    }
+
+    #[test]
+    fn staging_coordinates_malformed_badge_link_is_a_server_error() {
+        let json = r#"[{"id": 10, "user": {"login": "autogits_obs_staging_bot"}, "body": "![Build results](https://br.opensuse.org/status/only-one-segment)\n", "created_at": "2026-12-04T07:04:32+01:00"}]"#;
+        let http = staging_comments_http(json);
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .staging_coordinates(&gitea_ref())
+            .expect_err("a malformed badge link must fail, never guess");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("does not name a staging project"));
+    }
+
+    #[test]
+    fn staging_coordinates_obs_ref_is_refused() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .staging_coordinates(&obs_ref())
+            .expect_err("an OBS ref must be refused");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("is an OBS submit request"));
     }
 
     #[test]
