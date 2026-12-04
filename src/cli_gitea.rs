@@ -47,15 +47,17 @@ use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
-    ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
-    GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership,
-    PoolResolution, RepoCreateOptions, ShippedHistoryGuardBypass,
+    parse_scmsync_url, require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome,
+    CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
+    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo,
+    Maintainership, PoolResolution, RepoCreateOptions, ShippedHistoryGuardBypass,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
 use crate::obs::DryRun;
-use crate::obs::{package_show_url, MaintenanceBranchOptions, ObsClient, ResultsQuery};
+use crate::obs::{
+    package_show_url, MaintenanceBranchOptions, ObsClient, ResultsQuery, FACTORY_PROJECT,
+};
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
 use crate::url::normalize_authority;
 use clap::{Args, Subcommand};
@@ -97,13 +99,17 @@ pub enum GiteaCommand {
     RepoCreate(RepoCreateArgs),
     /// Delete a repository. A mutation: dry-run is the default (only
     /// the plan is printed); `--live` performs the deletion. The
-    /// library refuses without `--force`, even live. A pool repo is
-    /// refused while its package is shipped on any product outside
-    /// Factory or in any branch, with or without `--force`: retire
-    /// the release branches and drop the package from Factory and
-    /// every maintained product first, or pass
-    /// `--i-know-this-destroys-shipped-history` to acknowledge the
-    /// deletion destroys shipped history.
+    /// library refuses without `--force`, even live. Two guards
+    /// refuse with or without `--force`: the product ship status
+    /// guard refuses a pool repo while its package is still in
+    /// openSUSE:Factory or shipped on a maintained product, and a
+    /// repo that is the scmsync source for a package that is a devel
+    /// source for Factory, in Factory, or shipped in a product; the
+    /// release branches guard refuses a pool repo that still carries
+    /// release branches. Retire the release branches and drop the
+    /// package from Factory and every maintained product first, or
+    /// pass `--i-know-this-destroys-shipped-history` to acknowledge
+    /// the deletion destroys shipped history.
     RepoDelete {
         /// The repository owner.
         owner: String,
@@ -518,9 +524,12 @@ pub fn run_gitea(
             destroy_shipped_history,
         } => {
             let bypass = ShippedHistoryGuardBypass::from_flag(destroy_shipped_history);
-            // The OBS-side deletion guard: a pool repo on the
-            // production instance whose package is still in Factory
-            // or in a maintained instance is refused. Live only — a
+            // The OBS-side deletion guards: on the production
+            // instance, a pool repo whose package is still in
+            // Factory or in a maintained instance is refused, and
+            // a repo that is the scmsync source for a package that
+            // is a devel source for Factory, in Factory, or
+            // shipped in a product is refused. Live only — a
             // dry-run plan deletes nothing, so it runs no guard —
             // and only with force, since without it `repo_delete`
             // refuses before deleting and there is nothing to
@@ -528,22 +537,29 @@ pub fn run_gitea(
             // `repo_delete`. The owner comparison is
             // case-insensitive (Gitea resolves `Pool/<package>` to
             // the pool repo), and the OBS reads use the canonical
-            // repo name from `repo_get`, so a case-variant name
-            // reads the right package and a missing repo is
-            // NotFound, not a guard refusal. The guards read
-            // production OBS only: the Gitea host never moves with
-            // `--instance` (account-only), so the flag must not
-            // redirect the OBS reads to another instance — a
-            // staging absence would read as 'not shipped'. The
-            // production check normalizes the base the way the
-            // scmsync host check does, so a non-canonical but
-            // equivalent base still matches.
+            // repo name and clone URL from `repo_get`, so a
+            // case-variant name reads the right package and a
+            // missing repo is NotFound, not a guard refusal. The
+            // guards read production OBS only: the Gitea host
+            // never moves with `--instance` (account-only), so
+            // the flag must not redirect the OBS reads to
+            // another instance — a staging absence would read
+            // as 'not shipped'. The production check normalizes
+            // the base the way the scmsync host check does, so a
+            // non-canonical but equivalent base still matches.
             if !dry_run.enabled() && force && is_production_gitea_base(client.base()) {
                 let existing = client.repo_get(&owner, &repo)?;
                 let obs = obs_client_for_delete(&http, debug)?;
                 if owner.eq_ignore_ascii_case("pool") {
                     refuse_pool_repo_delete_if_shipped(&obs, &existing.name, bypass)?;
                 }
+                refuse_delete_of_scmsync_source_repo(
+                    &obs,
+                    &existing.clone_url,
+                    &existing.owner.login,
+                    &existing.name,
+                    bypass,
+                )?;
             }
             let deleted = client.repo_delete(&owner, &repo, force, bypass, &dry_run)?;
             let payload = json!({
@@ -993,6 +1009,144 @@ fn refuse_pool_repo_delete_if_shipped(
             ErrorKind::InvalidInput,
             format!(
                 "refusing to delete pool/{package}: {}; or pass --i-know-this-destroys-shipped-history to acknowledge the deletion destroys shipped history",
+                blockers.join("; ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The OBS packages synced from a Gitea repo: the two-arm
+/// discovery `resolve_forward_package` uses — the scmsync-prefix
+/// search finds packages whose meta carries `<scmsync>`, and the
+/// name search finds Factory packages, whose meta carries none —
+/// with each hit verified against its own scmsync, so a prefix
+/// collision (`foo` vs `foobar`) or a same-named repo on another
+/// host cannot implicate a package that does not sync from this
+/// repo. Any branch counts: deleting the repo kills every branch
+/// a package tracks, so there is no branch matching here. A hit
+/// whose scmsync does not parse is skipped, not an error: it
+/// cannot be verified as this repo. A hit whose `_scmsync.obsinfo`
+/// is present but unusable is skipped the same way. Any other read
+/// error aborts the lookup. Sorted, so the guard's refusal names
+/// the same package every run.
+fn resolve_scmsync_source_packages(
+    obs: &ObsClient,
+    repo_url: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<Vec<(String, String)>, GeectlError> {
+    let expected_authority = parse_scmsync_url(repo_url)?.authority;
+    let mut candidates = obs.search_packages_by_scmsync(repo_url)?;
+    for found in obs.search_packages_by_name(repo)? {
+        if !candidates
+            .iter()
+            .any(|hit| hit.project == found.project && hit.name == found.name)
+        {
+            candidates.push(found);
+        }
+    }
+    let mut matched: Vec<(String, String)> = Vec::new();
+    for candidate in &candidates {
+        let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
+        let Some(scmsync) =
+            obs.package_scmsync_for_forward(meta.scmsync, &candidate.project, &candidate.name)?
+        else {
+            continue;
+        };
+        let Ok(parsed) = parse_scmsync_url(&scmsync) else {
+            continue;
+        };
+        if !parsed.owner.eq_ignore_ascii_case(owner) || !parsed.repo.eq_ignore_ascii_case(repo) {
+            continue;
+        }
+        if !parsed.authority.eq_ignore_ascii_case(&expected_authority) {
+            continue;
+        }
+        let found = (candidate.project.clone(), candidate.name.clone());
+        if !matched.contains(&found) {
+            matched.push(found);
+        }
+    }
+    matched.sort();
+    Ok(matched)
+}
+
+/// Refuse deleting a Gitea repo that is the scmsync source for a
+/// package that is a devel source for Factory, in Factory, or
+/// shipped in a product: deleting the repo breaks the package's
+/// source, and the OBS package cannot be edited directly once it
+/// is scmsync-managed, so the package is stuck until the link is
+/// moved. The pool case is covered too: a pool repo's package is
+/// still in Factory or in a maintained instance, so it refuses
+/// with the same semantics as
+/// `refuse_pool_repo_delete_if_shipped` (which still runs for pool
+/// repos, alongside this). The override allows it; a failed read
+/// refuses even with the override present, because the override
+/// cannot acknowledge what cannot be read. Requires OBS
+/// credentials — without them the reads fail closed.
+fn refuse_delete_of_scmsync_source_repo(
+    obs: &ObsClient,
+    repo_url: &str,
+    owner: &str,
+    repo: &str,
+    bypass: ShippedHistoryGuardBypass,
+) -> Result<(), GeectlError> {
+    // Every blocking reason is collected and named in one
+    // refusal: a package that blocks on several checks, and
+    // several packages that block at all, are all named, not
+    // just the first check that failed. A read failure still
+    // fails closed immediately, with or without the override.
+    let mut blockers: Vec<String> = Vec::new();
+    for (project, package) in resolve_scmsync_source_packages(obs, repo_url, owner, repo)? {
+        // In Factory: present means not dropped. A 404 is absence;
+        // any other read failure fails closed.
+        match obs.package_meta_authenticated(FACTORY_PROJECT, &package) {
+            Ok(_) => {
+                if !bypass.bypasses() {
+                    blockers.push(format!(
+                        "it is the scmsync source for {project}/{package}, which is still in openSUSE:Factory; drop it from Factory first"
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        // A devel source for Factory: a Factory package records
+        // this package as its devel. Only Factory matches count.
+        let devel_for: Vec<String> = obs
+            .search_packages_by_devel_package(&project, &package)?
+            .into_iter()
+            .filter(|hit| hit.project == FACTORY_PROJECT)
+            .map(|hit| format!("{FACTORY_PROJECT}/{}", hit.name))
+            .collect();
+        if !devel_for.is_empty() && !bypass.bypasses() {
+            blockers.push(format!(
+                "it is the scmsync source for {project}/{package}, which is the devel source for {}; move the devel link first with change_devel",
+                devel_for.join(", ")
+            ));
+        }
+        // Shipped in a product: any maintained instance means
+        // shipped on a maintained product outside Factory.
+        let instances = obs.maintained_instances(&package, &MaintenanceBranchOptions::new())?;
+        if !instances.is_empty() && !bypass.bypasses() {
+            let mut products: Vec<String> = instances
+                .iter()
+                .map(|instance| instance.source_project.clone())
+                .collect();
+            products.sort();
+            products.dedup();
+            blockers.push(format!(
+                "it is the scmsync source for {project}/{package}, which is still shipped on {}; retire it from those products first",
+                products.join(", ")
+            ));
+        }
+    }
+    if !blockers.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to delete {owner}/{repo}: {}; or pass --i-know-this-destroys-shipped-history to acknowledge the deletion destroys shipped history",
                 blockers.join("; ")
             ),
         ));
@@ -1695,6 +1849,7 @@ mod tests {
         GiteaTeamOrg, GiteaTree, GiteaTreeEntry,
     };
     use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::url::build_url;
     use clap::Parser;
 
     fn parse(args: &[&str]) -> GiteaCommand {
@@ -2187,6 +2342,428 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    fn scmsync_search_url(repo_url: &str) -> String {
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", &format!("starts-with(scmsync,'{repo_url}')"))],
+        )
+    }
+
+    fn name_search_url(name: &str) -> String {
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", &format!("@name='{name}'"))],
+        )
+    }
+
+    fn devel_package_search_url(project: &str, package: &str) -> String {
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[(
+                "match",
+                &format!("devel/@project='{project}' and devel/@package='{package}'"),
+            )],
+        )
+    }
+
+    fn package_meta_url(project: &str, package: &str) -> String {
+        format!("https://api.opensuse.org/source/{project}/{package}/_meta")
+    }
+
+    fn obsinfo_url(project: &str, package: &str) -> String {
+        format!("https://api.opensuse.org/source/{project}/{package}/_scmsync.obsinfo")
+    }
+
+    fn scmsync_meta(project: &str, package: &str, scmsync: &str) -> String {
+        format!(
+            "<package name=\"{package}\" project=\"{project}\"><title>{package}</title><description>d</description><scmsync>{scmsync}</scmsync></package>"
+        )
+    }
+
+    fn search_hits(hits: &[(&str, &str)]) -> String {
+        let mut out = format!("<collection matches=\"{}\">", hits.len());
+        for (project, package) in hits {
+            out.push_str(&format!(
+                "<package name=\"{package}\" project=\"{project}\"/>"
+            ));
+        }
+        out.push_str("</collection>");
+        out
+    }
+
+    fn obsinfo_body(url: &str) -> String {
+        format!(
+            "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: {url}\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n"
+        )
+    }
+
+    /// The scmsync-source delete guard, against a FakeHttp
+    /// ObsClient: a repo whose package is in Factory, a devel
+    /// source for Factory, or shipped in a maintained instance.
+    const SCMSYNC_REPO_URL: &str = "https://src.opensuse.org/scarabeusiv/gitea";
+    const SCMSYNC_URL: &str = "https://src.opensuse.org/scarabeusiv/gitea#main";
+
+    fn scmsync_guard_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                &scmsync_search_url(SCMSYNC_REPO_URL),
+                &search_hits(&[("devel:tools", "gitea")]),
+            )
+            .with_get(&name_search_url("gitea"), &search_hits(&[]))
+            .with_get(
+                &package_meta_url("devel:tools", "gitea"),
+                &scmsync_meta("devel:tools", "gitea", SCMSYNC_URL),
+            )
+    }
+
+    fn scmsync_guard(
+        http: &FakeHttp,
+        bypass: ShippedHistoryGuardBypass,
+    ) -> Result<(), GeectlError> {
+        refuse_delete_of_scmsync_source_repo(
+            &obs_client(http),
+            SCMSYNC_REPO_URL,
+            "scarabeusiv",
+            "gitea",
+            bypass,
+        )
+    }
+
+    #[test]
+    fn scmsync_source_guard_refuses_when_package_in_factory() {
+        let http = scmsync_guard_http()
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete scarabeusiv/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("devel:tools/gitea"), "message: {message}");
+        assert!(message.contains("openSUSE:Factory"), "message: {message}");
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_refuses_when_package_is_devel_source_for_factory() {
+        let http = scmsync_guard_http()
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::NotFound)
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete scarabeusiv/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("devel:tools/gitea"), "message: {message}");
+        assert!(message.contains("devel source for"), "message: {message}");
+        assert!(
+            message.contains("openSUSE:Factory/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("change_devel"), "message: {message}");
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_refuses_when_package_shipped_in_maintained_instance() {
+        let http = scmsync_guard_http()
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::NotFound)
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(&maintained_instances_url("gitea"), maintained_report());
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete scarabeusiv/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("still shipped on"), "message: {message}");
+        assert!(
+            message.contains("openSUSE:Leap:15.6:Update"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_names_every_blocker_for_one_package() {
+        // In Factory and shipped on a maintained product: one
+        // refusal names both, not just the first check.
+        let http = scmsync_guard_http()
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(&maintained_instances_url("gitea"), maintained_report());
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete scarabeusiv/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("devel:tools/gitea"), "message: {message}");
+        assert!(message.contains("openSUSE:Factory"), "message: {message}");
+        assert!(
+            message.contains("openSUSE:Leap:15.6:Update"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_names_every_blocking_package() {
+        // Two packages sync from the repo, both still in
+        // Factory: one refusal names both, not just the first.
+        let http = FakeHttp::new()
+            .with_get(
+                &scmsync_search_url(SCMSYNC_REPO_URL),
+                &search_hits(&[("devel:tools", "gitea"), ("home:alice", "gitea")]),
+            )
+            .with_get(&name_search_url("gitea"), &search_hits(&[]))
+            .with_get(
+                &package_meta_url("devel:tools", "gitea"),
+                &scmsync_meta("devel:tools", "gitea", SCMSYNC_URL),
+            )
+            .with_get(
+                &package_meta_url("home:alice", "gitea"),
+                &scmsync_meta("home:alice", "gitea", SCMSYNC_URL),
+            )
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_get(
+                &devel_package_search_url("home:alice", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete scarabeusiv/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("devel:tools/gitea"), "message: {message}");
+        assert!(message.contains("home:alice/gitea"), "message: {message}");
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_passes_when_dropped_and_unmaintained() {
+        // A devel consumer outside Factory does not refuse: only
+        // Factory matches count.
+        let http = scmsync_guard_http()
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::NotFound)
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[("openSUSE:Backports:SLE-15-SP6", "gitea")]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_passes_when_no_package_syncs_from_repo() {
+        let http = FakeHttp::new()
+            .with_get(&scmsync_search_url(SCMSYNC_REPO_URL), &search_hits(&[]))
+            .with_get(&name_search_url("gitea"), &search_hits(&[]));
+        scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_skips_prefix_collision_hits() {
+        // The prefix search matches `gitea2` too; its own scmsync
+        // names another repo, so it is skipped, and `gitea` itself
+        // is dropped, not a devel source, unmaintained.
+        let http = FakeHttp::new()
+            .with_get(
+                &scmsync_search_url(SCMSYNC_REPO_URL),
+                &search_hits(&[("devel:tools", "gitea"), ("devel:tools", "gitea2")]),
+            )
+            .with_get(&name_search_url("gitea"), &search_hits(&[]))
+            .with_get(
+                &package_meta_url("devel:tools", "gitea"),
+                &scmsync_meta("devel:tools", "gitea", SCMSYNC_URL),
+            )
+            .with_get(
+                &package_meta_url("devel:tools", "gitea2"),
+                &scmsync_meta(
+                    "devel:tools",
+                    "gitea2",
+                    "https://src.opensuse.org/scarabeusiv/gitea2#main",
+                ),
+            )
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::NotFound)
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_finds_factory_package_via_obsinfo() {
+        // The name arm finds the Factory package, whose meta
+        // carries no `<scmsync>`; the obsinfo fallback verifies
+        // it, and the Factory check then refuses.
+        let http = FakeHttp::new()
+            .with_get(&scmsync_search_url(SCMSYNC_REPO_URL), &search_hits(&[]))
+            .with_get(
+                &name_search_url("gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &obsinfo_url("openSUSE:Factory", "gitea"),
+                &obsinfo_body(SCMSYNC_REPO_URL),
+            )
+            .with_get(
+                &devel_package_search_url("openSUSE:Factory", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete scarabeusiv/gitea"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("openSUSE:Factory/gitea"),
+            "message: {message}"
+        );
+        assert!(message.contains("openSUSE:Factory"), "message: {message}");
+    }
+
+    #[test]
+    fn scmsync_source_guard_override_allows_in_factory_package() {
+        // The override allows the refusal, but the reads still
+        // run: the devel search and the maintained read are
+        // stubbed too.
+        let http = scmsync_guard_http()
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        scmsync_guard(&http, ShippedHistoryGuardBypass::Bypass).unwrap();
+    }
+
+    #[test]
+    fn scmsync_source_guard_factory_read_error_fails_closed_even_with_override() {
+        let http =
+            scmsync_guard_http().with_get_error(&factory_meta_url("gitea"), ErrorKind::ServerError);
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Bypass).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn scmsync_source_guard_refuses_pool_repo_with_factory_package() {
+        // The pool case, through the scmsync arm: a package synced
+        // from pool/systemd that is still in Factory refuses with
+        // the same semantics as the pool guard.
+        let pool_url = "https://src.opensuse.org/pool/systemd";
+        let http = FakeHttp::new()
+            .with_get(
+                &scmsync_search_url(pool_url),
+                &search_hits(&[("openSUSE:Leap:15.6:Update", "systemd")]),
+            )
+            .with_get(&name_search_url("systemd"), &search_hits(&[]))
+            .with_get(
+                &package_meta_url("openSUSE:Leap:15.6:Update", "systemd"),
+                &scmsync_meta(
+                    "openSUSE:Leap:15.6:Update",
+                    "systemd",
+                    "https://src.opensuse.org/pool/systemd#slfo-1.2",
+                ),
+            )
+            .with_get(&factory_meta_url("systemd"), &factory_meta("systemd"))
+            .with_get(
+                &devel_package_search_url("openSUSE:Leap:15.6:Update", "systemd"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("systemd"),
+                "<collection></collection>",
+            );
+        let err = refuse_delete_of_scmsync_source_repo(
+            &obs_client(&http),
+            pool_url,
+            "pool",
+            "systemd",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete pool/systemd"),
+            "message: {message}"
+        );
+        assert!(message.contains("openSUSE:Factory"), "message: {message}");
     }
 
     #[test]
