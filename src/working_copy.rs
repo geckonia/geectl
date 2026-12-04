@@ -41,8 +41,8 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::classify_git_failure;
 use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
 use crate::gitea::{
-    looks_like_commit_sha, looks_like_full_commit_sha, percent_decode, scmsync_tracking_branch,
-    validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient,
+    looks_like_commit_sha, looks_like_full_commit_sha, looks_like_full_sha1, percent_decode,
+    scmsync_tracking_branch, validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient,
 };
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
@@ -2942,8 +2942,10 @@ fn checkout_git(
         if !pin.starts_with(url_sha) {
             // A `--rev` naming the URL's pin must parse: an
             // abbreviated pin cannot be passed back as `--rev`,
-            // so the remedy is to drop `--rev` instead.
-            let remedy = if looks_like_full_commit_sha(url_sha) {
+            // and neither can a 64-hex SHA-256 pin — the `--rev`
+            // parse accepts a 40-hex SHA only — so the remedy is
+            // to drop `--rev` instead.
+            let remedy = if looks_like_full_sha1(url_sha) {
                 format!("pass --rev {url_sha} or no --rev")
             } else {
                 "pass no --rev to take the URL's pin".to_string()
@@ -17903,6 +17905,145 @@ mod tests {
             err.to_string()
                 .contains("disagrees with the scmsync URL's pinned commit"),
             "refusal names the disagreement: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_rev_disagreement_with_a_sha256_pin_does_not_suggest_rev() {
+        // The meta scmsync URL pins a commit by a 64-hex SHA-256
+        // pin and the obsinfo agrees with it — but `--rev` names a
+        // different commit: the checkout refuses, and the remedy
+        // must not suggest passing the pin back as `--rev`, which
+        // the `--rev` parse rejects (40-hex only).
+        let dir = TempDirGuard::new("git-checkout-pin-rev-sha256-mismatch");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let sha256_pin = format!("{}{}", main_head, &main_head[..24]);
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{sha256_pin}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {sha256_pin}\nurl: {}\nrevision: {sha256_pin}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {sha256_pin}\nurl: {}\nrevision: {sha256_pin}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let pin = RevisionSpec::Sha(new_head.clone());
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&pin),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("disagrees with the scmsync URL's pinned commit"),
+            "refusal names the disagreement: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("pass no --rev to take the URL's pin"),
+            "remedy drops --rev for a SHA-256 pin: {err}"
+        );
+        assert!(
+            !err.to_string().contains("pass --rev"),
+            "remedy must not suggest --rev for a SHA-256 pin: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checkout_git_rev_disagreement_with_a_full_pin_suggests_passing_rev() {
+        // The meta scmsync URL pins a commit by a full 40-hex SHA
+        // and the obsinfo agrees with it — but `--rev` names a
+        // different commit: the checkout refuses, and the remedy
+        // suggests passing the pin back as `--rev`, which the
+        // `--rev` parse accepts.
+        let dir = TempDirGuard::new("git-checkout-pin-rev-full-suggests-rev");
+        let origin = git_origin(&dir.path);
+        let main_head = origin.head.clone();
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{}?trackingbranch=main#{main_head}</scmsync></package>",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
+                    origin.url
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let pin = RevisionSpec::Sha(new_head.clone());
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&pin),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("disagrees with the scmsync URL's pinned commit"),
+            "refusal names the disagreement: {err}"
+        );
+        let remedy = format!("pass --rev {main_head} or no --rev");
+        assert!(
+            err.to_string().contains(&remedy),
+            "remedy suggests --rev for a full SHA-1 pin: {err}"
         );
         let _ = origin;
     }
