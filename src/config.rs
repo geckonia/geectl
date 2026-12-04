@@ -101,9 +101,9 @@ pub struct Config {
     /// refused: a zero cap would evict everything at every build.
     pub build_cache_cap_gib: Option<u64>,
     /// Relabel local-build bind mounts for SELinux (`relabel=shared`
-    /// / `:z`): off by default. Relabeling changes the host paths'
-    /// labels, so it is opt-in — a host without SELinux enforcing
-    /// needs none of it, and a host with it opts in once.
+    /// / `:z`): unset means the host enforcing state — on when the
+    /// host enforces SELinux, off otherwise. An explicit value wins
+    /// either way. Relabeling changes the host paths' labels.
     pub build_selinux_relabel: Option<bool>,
 }
 
