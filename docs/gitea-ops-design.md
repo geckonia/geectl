@@ -47,6 +47,7 @@ carries a comment's own text.
 | `pull-request decline <REF> [--comment …]` | Refuse the pull request |
 | `pull-request withdraw <REF> [--comment …]` | Withdraw the agent's own pull request |
 | `pull-request reopen <REF>` | Reopen a closed pull request |
+| `pull-request request-review <REF> --reviewer … [--comment …]` | Ask reviewers to review: one or several, `@team` for a team |
 | `pull-request cancel-review-request <REF> --reviewer … \| --all [--exclude …]` | Cancel review requests: single, all, all-but-excluded |
 | `pull-request submit <ARGS>` | File a pull request on either backend and return the handle |
 
@@ -240,6 +241,7 @@ threading; `None` on Gitea).
 | `decline(ref, comment)` | `decline_request` | `PATCH .../issues/{n}` closing the pull request |
 | `withdraw(ref, comment)` | `revoke_request` | `PATCH .../issues/{n}` closing the pull request |
 | `reopen(ref)` | `change_state` to `new` | `PATCH .../issues/{n}` reopening the pull request |
+| `request_review(ref, reviewer…, comment?)` | `addreview` by user, with the comment as the reason | `POST .../pulls/{n}/requested_reviewers` |
 | `cancel_review_request(ref, reviewer \| --all [--exclude])` | The review-state operation takes `new`, `accepted`, and `declined`; cancel is a Gitea-side operation | `DELETE .../pulls/{n}/requested_reviewers` |
 | `labels_add` / `labels_remove` | The label operations are library operations | `POST .../issues/{n}/labels`, `DELETE .../issues/{n}/labels/{id}` |
 
@@ -267,6 +269,17 @@ the branch home the pull request came from is cleaned up like the OBS arm's.
 because their OBS sides differ: decline refuses the pull request, revoke
 withdraws the agent's own; both close the pull request on Gitea.
 `reopen` moves an OBS request back to `new`.
+
+`request_review` asks users and teams: the Gitea POST records the
+request for any reviewer — asking a user other than the token owner
+is the normal case, and the live cancel round-trip proves it by
+asking a freshly created user and reading the pending
+`REQUEST_REVIEW` entry back. The token-owner-only rule is the
+search filter (`review_requested=true` filters review requests for
+the authenticated user only), not this POST. On OBS each reviewer
+is asked with `addreview` by user, so a `@team` is refused there
+and the comment is the required reason; on Gitea the POST carries
+no comment, so `--comment` is refused there.
 
 `cancel_review_request` checks the pending set before the DELETE: the
 server answers 204 regardless of the pending set, so repeat

@@ -7,8 +7,9 @@
 //! the same values in a human-readable form.
 //!
 //! Reads are always live; the act leaves (`approve`,
-//! `request-changes`, `comment`, `edit`, `cancel-review-request`,
-//! `merge`, `decline`, `withdraw`, `reopen`, `submit`, `cleanup`) are
+//! `request-changes`, `comment`, `edit`, `request-review`,
+//! `cancel-review-request`, `merge`, `decline`, `withdraw`,
+//! `reopen`, `submit`, `cleanup`) are
 //! dry-run by default and mutate only with the global `--live`.
 //! `submit` files from the working copy in the current directory:
 //! an OBS submit request from an OBS-native checkout, a Gitea pull
@@ -119,6 +120,12 @@ pub enum PullRequestCommand {
         /// `gitea:<owner>/<repo>#<number>`.
         reference: String,
     },
+    /// Ask reviewers to review a pull request. Dry-run by
+    /// default; mutates only with `--live`. On OBS the review
+    /// is asked of each reviewer by user, with `--comment` as
+    /// the required reason; on Gitea the ask is the
+    /// `requested_reviewers` POST, which carries no comment.
+    RequestReview(RequestReviewArgs),
     /// Cancel pending review requests on a pull request. Dry-run
     /// by default; mutates only with `--live`. On OBS the cancel
     /// fails closed.
@@ -338,6 +345,24 @@ pub struct EditArgs {
     /// `--title` and `--body` is required.
     #[arg(long, allow_hyphen_values = true)]
     body: Option<String>,
+}
+
+/// Arguments for `pull-request request-review`.
+#[derive(Debug, Args)]
+pub struct RequestReviewArgs {
+    /// The pull-request handle: `obs:<id>` or
+    /// `gitea:<owner>/<repo>#<number>`.
+    reference: String,
+    /// The reviewers to ask, repeatable; `@team` names a team
+    /// (Gitea only).
+    #[arg(long)]
+    reviewer: Vec<String>,
+    /// The reason the review is asked for (OBS only; the
+    /// Gitea ask carries no comment). Values starting with
+    /// `-` are taken literally: a reason may open with a
+    /// `- ` bullet.
+    #[arg(long, allow_hyphen_values = true)]
+    comment: Option<String>,
 }
 
 /// Arguments for `pull-request cancel-review-request`.
@@ -590,6 +615,38 @@ pub fn run_pull_request(
                     Ok((
                         comments_payload(&reference, &comments)?,
                         comments_text(&reference, &comments),
+                    ))
+                }),
+            }
+        }
+        PullRequestCommand::RequestReview(args) => {
+            let reference: PullRequestRef = args.reference.parse()?;
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            match &reference {
+                PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
+                    let client = PullRequestClient::new(Some(obs), None);
+                    let requested = client.request_review(
+                        &reference,
+                        &args.reviewer,
+                        args.comment.as_deref(),
+                        &dry_run,
+                    )?;
+                    Ok((
+                        request_review_payload(&reference, &requested, &dry_run)?,
+                        request_review_text(&reference, &args.reviewer, &requested, &dry_run),
+                    ))
+                }),
+                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
+                    let client = PullRequestClient::new(None, Some(gitea));
+                    let requested = client.request_review(
+                        &reference,
+                        &args.reviewer,
+                        args.comment.as_deref(),
+                        &dry_run,
+                    )?;
+                    Ok((
+                        request_review_payload(&reference, &requested, &dry_run)?,
+                        request_review_text(&reference, &args.reviewer, &requested, &dry_run),
                     ))
                 }),
             }
@@ -2552,6 +2609,48 @@ fn cancel_text(
                 cancelled.join(", ")
             ),
             None => format!("cancelled review requests on {reference}"),
+        }
+    }
+}
+
+/// The payload for a review request: the reference, the asked
+/// names (`null` in dry-run), and `dry_run`, plus the plan in dry-run.
+fn request_review_payload(
+    reference: &PullRequestRef,
+    requested: &Option<Vec<String>>,
+    dry_run: &DryRun,
+) -> Result<Value, GeectlError> {
+    let mut payload = json!({
+        "reference": reference.to_string(),
+        "requested": match requested {
+            Some(requested) => Value::Array(
+                requested.iter().map(|name| Value::String(name.clone())).collect(),
+            ),
+            None => Value::Null,
+        },
+        "dry_run": dry_run.enabled(),
+    });
+    add_plan(&mut payload, dry_run);
+    Ok(payload)
+}
+
+/// The text for a review request: the reference first, then the
+/// asked names in live mode, or the requested names in dry-run.
+fn request_review_text(
+    reference: &PullRequestRef,
+    reviewers: &[String],
+    requested: &Option<Vec<String>>,
+    dry_run: &DryRun,
+) -> String {
+    if dry_run.enabled() {
+        format!(
+            "dry-run: would ask {} to review {reference}",
+            reviewers.join(", ")
+        )
+    } else {
+        match requested {
+            Some(requested) => format!("asked {} to review {reference}", requested.join(", ")),
+            None => format!("asked reviewers to review {reference}"),
         }
     }
 }
