@@ -233,6 +233,59 @@ fn live_url() -> Option<String> {
     }
 }
 
+/// Validate a Gitea base URL: trim whitespace, strip trailing
+/// slashes, require a bare base (no path, query, or fragment), and
+/// require a loopback host. Returns the cleaned URL, or the reason it
+/// is invalid. Pure, so it is unit-testable; `gitea_url` turns the
+/// error into a panic at the boundary.
+fn validate_gitea_base(raw: &str) -> Result<String, String> {
+    // Trim, strip trailing slashes, and trim again: a space before a
+    // trailing slash (`...:3002 /`) would otherwise survive the strip
+    // and leave a trailing space in the base.
+    let url = raw.trim().trim_end_matches('/').trim().to_string();
+    // The scheme is checked first: the bare-base check below sees the
+    // `//` in any `scheme://` URL, so a non-http URL such as
+    // `https://127.0.0.1:3002` would otherwise be reported as a
+    // bare-base violation instead of a scheme violation.
+    if !url.starts_with("http://") {
+        return Err(format!(
+            "must be an http:// URL (the Gitea instance is plain HTTP on loopback); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    // Credentials go through the auth provider, never the URL: a base
+    // carrying userinfo is rejected outright, before any other check
+    // could report it.
+    let after_scheme = url.strip_prefix("http://").unwrap_or(&url);
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return Err(format!(
+            "must not contain userinfo (credentials go through the auth provider, not the URL); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    // The base must be bare (scheme + authority only): the tests
+    // append paths themselves (`{base}/api/v1/...`), so a base with a
+    // path, query, or fragment would double the path or silently drop
+    // it. Reject at the boundary with a clear message, not a confusing
+    // loopback-assert failure downstream.
+    if after_scheme.contains(['/', '?', '#']) {
+        return Err(format!(
+            "must be a bare base URL (http://127.0.0.1:3002), with no path, query, or fragment; got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    if !is_loopback_url(&url) {
+        return Err(format!(
+            "must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    Ok(url)
+}
+
 /// The live Gitea instance's base URL, from the environment.
 ///
 /// Returns `None` (skip the test) when `GEECTL_GITEA_URL` is unset
@@ -258,13 +311,10 @@ fn gitea_url() -> Option<String> {
             return None;
         }
     };
-    let url = url.trim_end_matches('/').to_string();
-    assert!(
-        is_loopback_url(&url),
-        "GEECTL_GITEA_URL must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
-        sanitize_url_for_error(&url)
-    );
-    Some(url)
+    match validate_gitea_base(&url) {
+        Ok(url) => Some(url),
+        Err(reason) => panic!("GEECTL_GITEA_URL {reason}"),
+    }
 }
 
 /// The Gitea container name on the shared compose network: the
@@ -895,24 +945,25 @@ fn create_kind_project_colon(client: &ObsClient<'_>, base: &str, kind: &str) -> 
     project
 }
 
-/// Create a package in `project` that syncs its sources from
-/// `branch` of `repo` on the Gitea instance the OBS backend
-/// reaches at `scmsync_base`. Returns the package name. The
+/// Create a package named `package` in `project` that syncs its
+/// sources from `branch` of `repo` on the Gitea instance the OBS
+/// backend reaches at `scmsync_base`. The caller names the package,
+/// so the spec committed to the repo can carry the same name. The
 /// instance is destroyed after the run, so the leftover project
 /// never piles up.
 fn create_scmsync_package_in(
     client: &ObsClient<'_>,
     project: &str,
+    package: &str,
     scmsync_base: &str,
     owner: &str,
     repo: &str,
     branch: &str,
-) -> String {
-    let package = live_package();
+) {
     client
         .create_package_with_options(
             project,
-            &package,
+            package,
             "geectl e2e-flow test",
             "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
             &CreatePackageOptions {
@@ -922,7 +973,6 @@ fn create_scmsync_package_in(
             &DryRun::new(false),
         )
         .expect("create scmsync package on the live instance");
-    package
 }
 
 /// Create a uniquely-named scratch project plus a package in it
@@ -946,7 +996,10 @@ fn create_scmsync_package(
             &DryRun::new(false),
         )
         .expect("create project on the live instance");
-    let package = create_scmsync_package_in(client, &project, scmsync_base, owner, repo, branch);
+    let package = live_package();
+    create_scmsync_package_in(
+        client, &project, &package, scmsync_base, owner, repo, branch,
+    );
     (project, package)
 }
 
@@ -2519,6 +2572,14 @@ fn e2e_flow_gitea_factory_base_is_refused() {
             &format!("{base}/{owner}/{repo}.git"),
             clone_dir.to_str().expect("temp dir is UTF-8"),
         ])
+        // A proxy would send the loopback clone off-host: scrub the
+        // proxy variables, mirroring live_geectl_both.
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
         .output()
         .expect("run git clone");
     assert!(
@@ -3296,14 +3357,16 @@ fn e2e_flow_maintenance_gitea_leaf_branch_syncs_to_obs_maintenance_package() {
         .expect("read the maintained branch head");
     let maintenance_project = create_kind_project(&obs_client, &obs_base, "maintenance");
     set_project_attribute(&obs_base, &maintenance_project, "OBS", "MaintenanceProject");
-    let scmsync_package = create_scmsync_package_in(
+    create_scmsync_package_in(
         &obs_client,
         &maintenance_project,
+        &package,
         &scmsync_base,
         &owner,
         &repo,
         "maintenance",
     );
+    let scmsync_package = package.clone();
     wait_for_scmsync_commit(
         &obs_base,
         &maintenance_project,
@@ -3458,6 +3521,26 @@ mod tests {
         assert!(validate_live_base("http://127.0.0.1.evil.com:3000").is_err());
         assert!(validate_live_base("http://user:pass@127.0.0.1:3000").is_err());
         assert!(validate_live_base("http://127.0.0.1:3000/path").is_err());
+    }
+
+    #[test]
+    fn validate_gitea_base_accepts_loopback_bases() {
+        assert_eq!(
+            validate_gitea_base("http://127.0.0.1:3002").unwrap(),
+            "http://127.0.0.1:3002"
+        );
+        assert_eq!(
+            validate_gitea_base("http://localhost:3002/").unwrap(),
+            "http://localhost:3002"
+        );
+    }
+
+    #[test]
+    fn validate_gitea_base_rejects_non_loopback_and_userinfo() {
+        assert!(validate_gitea_base("https://127.0.0.1:3002").is_err());
+        assert!(validate_gitea_base("http://127.0.0.1.evil.com:3002").is_err());
+        assert!(validate_gitea_base("http://user:pass@127.0.0.1:3002").is_err());
+        assert!(validate_gitea_base("http://127.0.0.1:3002/path").is_err());
     }
 
     #[test]
