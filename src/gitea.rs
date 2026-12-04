@@ -2474,9 +2474,21 @@ impl<'a> GiteaClient<'a> {
         }
         // The generate response does not name the default branch:
         // Gitea leaves it empty on the 201, so read the repo back
-        // to get the branch the template's files landed on.
+        // to get the branch the template's files landed on. The
+        // generate already created the repo — the 201 was parsed
+        // and the name, owner and privacy verified above — so a
+        // failed read-back still leaves that repo behind, and the
+        // error says so: a probe from the caller cannot prove it
+        // when the same read keeps failing.
         let created = if created.default_branch.is_empty() {
-            self.repo_get(owner, name)?
+            self.repo_get(owner, name).map_err(|err| {
+                GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "the generated repository {owner}/{name} could not be read back after creation: {err}; delete the repository and re-run"
+                    ),
+                )
+            })?
         } else {
             created
         };
