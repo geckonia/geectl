@@ -10207,6 +10207,7 @@ impl<'a> LocalBuild<'a> {
         }
         let mut ran = Vec::new();
         for (index, (service, outdir)) in selected.iter().zip(outdirs.iter()).enumerate() {
+            check_service_srcdir(source_dir, service)?;
             fs::create_dir(outdir).map_err(|e| {
                 GeectlError::new(
                     ErrorKind::InternalError,
@@ -11284,6 +11285,173 @@ fn service_selected(mode: &str, callmode: Option<&str>) -> bool {
 fn service_plain_output(mode: &str, callmode: Option<&str>) -> bool {
     matches!(mode, "manual" | "disabled" | "trylocal" | "localonly")
         || matches!(callmode, Some("local") | Some("trylocal") | Some("all"))
+}
+
+/// Whether a srcdir value is absolute in the service's Linux
+/// container: a leading `/`, tested lexically on the value.
+/// `Path::is_absolute` follows host semantics — on a Windows host
+/// a Linux-absolute `/work/...` is not absolute — so the check
+/// would fall through to the existence test and falsely refuse a
+/// value the docs say to skip.
+fn is_container_absolute(value: &str) -> bool {
+    value.starts_with('/')
+}
+
+/// Whether a srcdir value escapes its directory in the container:
+/// a `..` component on a `/` split, tested lexically for the same
+/// host reason: `Path::components` follows host separator
+/// semantics, so a Windows host would read `..\name` as a parent
+/// escape the container sees as one filename.
+fn has_container_parent_escape(value: &str) -> bool {
+    value.split('/').any(|component| component == "..")
+}
+
+/// Whether a service's `srcdir` inputs exist in the source
+/// directory, checked immediately before the service is invoked
+/// — after the previous services' outputs were placed, so a
+/// tarball an earlier service produced is visible, and a tarball
+/// an earlier service renamed is seen under its new name. A
+/// `srcdir` names the input the service reads (cargo_vendor and
+/// cargo_audit read the tarball it names); the service treats the
+/// value as a glob and reports a missing input only as its own
+/// cryptic failure ("Unsupported format found" today,
+/// `infer::get_from_path` ENOENT on the version the issue was
+/// filed against), naming neither the expected path nor what the
+/// chain actually produced. The check refuses here instead, with
+/// a named error: the service, the expected path, and the
+/// tarballs the source directory actually holds, so the operator
+/// sees the rename. Absolute values, parent escapes, and globs
+/// are not checked, deliberately: an absolute path names a file
+/// in the container's filesystem, which the host cannot resolve,
+/// so the service's own failure is the backstop there; a parent
+/// escape cannot be verified against the container's workdir; and
+/// a glob needs the service's own matcher, so a glob srcdir stays
+/// exposed to the stale-path failure — prefer a literal srcdir. The
+/// container view is tested lexically and without following
+/// symlinks: the service resolves in a Linux container while the
+/// host may not be Linux, so a host-side `exists()` would answer
+/// for the wrong filesystem.
+fn check_service_srcdir(source_dir: &Path, service: &SelectedService) -> Result<(), GeectlError> {
+    for param in &service.params {
+        if param.name != "srcdir" {
+            continue;
+        }
+        // Verbatim: the value reaches the service binary verbatim
+        // (service_argv), so the check reads it verbatim too — a
+        // trimmed value would pass here while the service fails
+        // on the padded name.
+        let value = param.value.as_str();
+        if value.is_empty() {
+            continue;
+        }
+        if is_container_absolute(value)
+            || value.contains(['*', '?', '['])
+            || has_container_parent_escape(value)
+        {
+            continue;
+        }
+        match fs::symlink_metadata(source_dir.join(value)) {
+            Ok(metadata) => {
+                let file_type = metadata.file_type();
+                if file_type.is_symlink() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "service {} names srcdir {:?}, which is a symlink in the source directory {}; the service resolves in the container and cannot follow a host-side link",
+                            service.name,
+                            value,
+                            source_dir.display(),
+                        ),
+                    ));
+                }
+                if file_type.is_file() || file_type.is_dir() {
+                    continue;
+                }
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "service {} names srcdir {:?}, which is neither a plain file nor a directory in the source directory {}",
+                        service.name,
+                        value,
+                        source_dir.display(),
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "service {} names srcdir {:?}, but no such file exists in the source directory {}; the directory holds {}; refusing rather than rewriting the srcdir to the produced name, which is a different version's tarball",
+                        service.name,
+                        value,
+                        source_dir.display(),
+                        present_tarballs(source_dir)?,
+                    ),
+                ));
+            }
+            Err(err) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!(
+                        "cannot check srcdir {:?} in source directory {}: {err}",
+                        value,
+                        source_dir.display(),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tarballs a source directory holds, for the missing-srcdir
+/// refusal: sorted names, at most eight, so the error names the
+/// file the chain actually produced without echoing a whole
+/// directory listing. "no tarball" when the directory holds none;
+/// "and N more" when more than eight exist. Case-insensitive and
+/// regular-files-only, like `refuse_obscpio_and_tarball`: a
+/// `FOO.TAR.GZ` is a tarball there, and a directory named like
+/// one is not. A listing failure is an error, not an empty list.
+fn present_tarballs(source_dir: &Path) -> Result<String, GeectlError> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in fs::read_dir(source_dir).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot list source directory {}: {e}", source_dir.display()),
+        )
+    })? {
+        let entry = entry.map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot list source directory {}: {e}", source_dir.display()),
+            )
+        })?;
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        if TARBALL_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    let total = names.len();
+    names.truncate(8);
+    if names.is_empty() {
+        Ok("no tarball".to_string())
+    } else if total > names.len() {
+        Ok(format!(
+            "{}, and {} more",
+            names.join(", "),
+            total - names.len()
+        ))
+    } else {
+        Ok(names.join(", "))
+    }
 }
 
 /// The binary argv for one service: the distribution binary path,
@@ -25798,6 +25966,240 @@ exit 0
                     "--outdir",
                     "/work/.geectl-service-download_url-1-0",
                 ]
+            );
+        }
+
+        /// The current release tarball name, derived from the
+        /// manifest: the bump-version verification fails when the
+        /// current version string appears literally.
+        fn current_tarball() -> String {
+            format!("geectl-{}.tar.zst", env!("CARGO_PKG_VERSION"))
+        }
+
+        fn srcdir_service(name: &str, value: &str) -> SelectedService {
+            SelectedService {
+                name: name.to_string(),
+                effective_mode: "manual".to_string(),
+                params: vec![ServiceParam {
+                    name: "srcdir".to_string(),
+                    value: value.to_string(),
+                }],
+            }
+        }
+
+        #[test]
+        fn check_service_srcdir_missing_names_expected_and_produced() {
+            let dir = TempDir::new();
+            fs::write(dir.path().join("geectl-0.3.2.tar.zst"), b"fake").unwrap();
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = format!("{err}");
+            assert!(
+                message.contains("cargo_vendor")
+                    && message.contains(&current_tarball())
+                    && message.contains("geectl-0.3.2.tar.zst"),
+                "missing-srcdir refusal names the service, the expected path and the produced tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_missing_in_empty_dir_names_no_tarball() {
+            let dir = TempDir::new();
+            let service = srcdir_service("cargo_audit", &current_tarball());
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                format!("{err}").contains("no tarball"),
+                "empty source directory reports no tarball: {err}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_present_file_and_directory_pass() {
+            let dir = TempDir::new();
+            fs::write(dir.path().join(current_tarball()), b"fake").unwrap();
+            fs::create_dir(
+                dir.path()
+                    .join(format!("geectl-{}", env!("CARGO_PKG_VERSION"))),
+            )
+            .unwrap();
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            assert!(check_service_srcdir(dir.path(), &service).is_ok());
+            let bare = srcdir_service(
+                "cargo_vendor",
+                &format!("geectl-{}", env!("CARGO_PKG_VERSION")),
+            );
+            assert!(check_service_srcdir(dir.path(), &bare).is_ok());
+        }
+
+        #[test]
+        fn check_service_srcdir_skips_absolute_glob_parent_and_other_params() {
+            let dir = TempDir::new();
+            let tarball = current_tarball();
+            let absolute = format!("/work/{tarball}");
+            let parent = format!("../{tarball}");
+            for value in [&absolute[..], "*.tar.zst", &parent[..]] {
+                let service = srcdir_service("cargo_vendor", value);
+                assert!(
+                    check_service_srcdir(dir.path(), &service).is_ok(),
+                    "unverifiable srcdir {value} is skipped, not refused"
+                );
+            }
+            let other = SelectedService {
+                name: "recompress".to_string(),
+                effective_mode: "manual".to_string(),
+                params: vec![ServiceParam {
+                    name: "file".to_string(),
+                    value: "*.tar".to_string(),
+                }],
+            };
+            assert!(check_service_srcdir(dir.path(), &other).is_ok());
+        }
+
+        #[test]
+        fn check_service_srcdir_symlink_to_outside_is_refused() {
+            use std::os::unix::fs::symlink;
+            let outside = TempDir::new();
+            let target = outside.path().join("geectl-0.3.2.tar");
+            fs::write(&target, b"fake").unwrap();
+            let dir = TempDir::new();
+            // Absolute target outside the source directory: the
+            // host-side exists() follows it and passes, while the
+            // service in the container cannot.
+            symlink(&target, dir.path().join("link.tar.zst")).unwrap();
+            let service = srcdir_service("cargo_vendor", "link.tar.zst");
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                format!("{err}").contains("symlink"),
+                "symlink srcdir refusal names the link: {err}"
+            );
+            // Relative parent escape to the sibling tempdir: same
+            // refusal, not the host-side pass.
+            let outside_name = outside
+                .path()
+                .file_name()
+                .expect("tempdir has a name")
+                .to_string_lossy()
+                .into_owned();
+            symlink(
+                format!("../{outside_name}/geectl-0.3.2.tar"),
+                dir.path().join("escape.tar.zst"),
+            )
+            .unwrap();
+            let service = srcdir_service("cargo_vendor", "escape.tar.zst");
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                format!("{err}").contains("symlink"),
+                "parent-escape symlink refusal names the link: {err}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_verbatim_value_is_checked_not_trimmed() {
+            let dir = TempDir::new();
+            let tarball = current_tarball();
+            fs::write(dir.path().join(&tarball), b"fake").unwrap();
+            // Padded with spaces: the trimmed name exists, but the
+            // service receives the value verbatim, so the check
+            // must refuse the padded name, not pass on the trim.
+            let padded = format!(" {tarball} ");
+            let service = srcdir_service("cargo_vendor", &padded);
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            // Whitespace-only: the old trim skipped it silently,
+            // while the service would fail on the verbatim value.
+            let blank = srcdir_service("cargo_vendor", " ");
+            let err = check_service_srcdir(dir.path(), &blank).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+
+        #[test]
+        fn check_service_srcdir_container_paths_are_lexical() {
+            assert!(is_container_absolute("/work/geectl.tar.zst"));
+            assert!(!is_container_absolute("geectl.tar.zst"));
+            assert!(!is_container_absolute("C:/work/geectl.tar.zst"));
+            assert!(has_container_parent_escape("../geectl.tar.zst"));
+            assert!(has_container_parent_escape("sub/../geectl.tar.zst"));
+            assert!(!has_container_parent_escape("..\\geectl.tar.zst"));
+            assert!(!has_container_parent_escape("geectl.tar.zst"));
+        }
+
+        #[test]
+        fn check_service_srcdir_missing_lists_uppercase_tarball() {
+            let dir = TempDir::new();
+            fs::write(dir.path().join("GEECtl-0.3.2.TAR.ZST"), b"fake").unwrap();
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert!(
+                format!("{err}").contains("GEECtl-0.3.2.TAR.ZST"),
+                "refusal lists the uppercase tarball: {err}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_missing_ignores_directory_named_like_tarball() {
+            let dir = TempDir::new();
+            fs::create_dir(dir.path().join("fake.tar.gz")).unwrap();
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            assert!(
+                format!("{err}").contains("no tarball"),
+                "a directory named like a tarball is not listed: {err}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_missing_notes_truncated_listing() {
+            let dir = TempDir::new();
+            for index in 0..9 {
+                fs::write(dir.path().join(format!("a{index}.tar.zst")), b"fake").unwrap();
+            }
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            let err = check_service_srcdir(dir.path(), &service).unwrap_err();
+            let message = format!("{err}");
+            assert!(
+                message.contains("and 1 more"),
+                "nine tarballs list eight plus a remainder note: {message}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_stat_error_is_surfaced() {
+            let dir = TempDir::new();
+            // A file as the source directory: the join is not a
+            // path the stat can resolve (ENOTDIR), so the check
+            // surfaces the IO error instead of misreporting the
+            // file as missing.
+            let file = dir.path().join("not-a-dir");
+            fs::write(&file, b"fake").unwrap();
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            let err = check_service_srcdir(&file, &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(
+                format!("{err}").contains("cannot check srcdir"),
+                "stat failure names the check: {err}"
+            );
+        }
+
+        #[test]
+        fn check_service_srcdir_listing_error_is_surfaced() {
+            use std::os::unix::fs::symlink;
+            let dir = TempDir::new();
+            // A dangling symlink as the source directory: the
+            // srcdir itself is missing, so the refusal lists the
+            // directory — and the listing fails, which is an
+            // error, not an empty list.
+            let dangling = dir.path().join("dangling");
+            symlink(dir.path().join("no-such-target"), &dangling).unwrap();
+            let service = srcdir_service("cargo_vendor", &current_tarball());
+            let err = check_service_srcdir(&dangling, &service).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InternalError);
+            assert!(
+                format!("{err}").contains("cannot list source directory"),
+                "listing failure names the directory: {err}"
             );
         }
 
