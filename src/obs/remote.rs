@@ -4736,8 +4736,11 @@ impl<'a> ObsClient<'a> {
     /// where a quote would break out of the literal (XPath has no
     /// string escape).
     ///
-    /// The delete guard reads this to refuse deleting a package
-    /// that is the devel package of another package.
+    /// The delete guards read this to refuse deleting a package
+    /// that is the devel package of another package: the
+    /// devel-delete guard (#869) and the stricter delete guard,
+    /// which refuses deleting a repo that is the scmsync source
+    /// for a Factory devel source.
     pub fn search_packages_by_devel_package(
         &self,
         project: &str,
