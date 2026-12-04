@@ -6279,12 +6279,18 @@ fn convert_to_gitea(
         Some(org) => format!("{org}/{repo}"),
         None => repo.to_string(),
     };
+    // The create line names where the repo lands: the org path
+    // when given, else the repo under the token owner's account.
+    let create_target = match org {
+        Some(org) => format!("{org}/{repo}"),
+        None => format!("{repo} under the token owner's account"),
+    };
     let description = description
         .map(str::to_string)
         .unwrap_or_else(|| format!("Converted from OBS {project}/{package}"));
     if dry_run.enabled() {
         dry_run.note(&format!(
-            "would: create Gitea repository {target} ({}; default branch {branch})",
+            "would: create Gitea repository {create_target} ({}; default branch {branch})",
             if private { "private" } else { "public" }
         ));
         dry_run.note(&format!(
@@ -13103,7 +13109,7 @@ mod tests {
         assert_eq!(plan.len(), 5);
         assert_eq!(
             plan[0].as_str().unwrap(),
-            "[dry-run] would: create Gitea repository foo (public; default branch main)"
+            "[dry-run] would: create Gitea repository foo under the token owner's account (public; default branch main)"
         );
         assert_eq!(
             plan[1].as_str().unwrap(),
