@@ -21,8 +21,8 @@ use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
-use crate::rpmvercmp::rpmvercmp;
 use crate::xml::xml_escape;
+use sandogasa_rpmvercmp::rpmvercmp;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -3578,7 +3578,7 @@ impl<'a> SrFiling<'a> {
     /// Refuse a version downgrade at file time: the filed Version
     /// — the source package's spec — must not be older than the
     /// target package's current Version, compared with RPM version
-    /// comparison semantics ([`rpmvercmp`]), not string comparison:
+    /// comparison semantics (`rpmvercmp`, the `sandogasa-rpmvercmp` crate), not string comparison:
     /// `1.0.1-rc.1` files over `1.0.1` (a further segment is newer
     /// to rpm), while `1.0~rc1` refuses under `1.0` (a tilde sorts
     /// before the release). The guard compares only when both sides
