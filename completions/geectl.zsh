@@ -3251,6 +3251,23 @@ _arguments "${_arguments_options[@]}" : \
 ':release -- The release\: a Leap release (`leap-16.0`, `leap-16.1`) or a codestream branch (`slfo-1.2`, `factory`):_default' \
 && ret=0
 ;;
+(pool-create)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The OBS project to create the package in]:PROJECT:_default' \
+'--title=[The package title]:TITLE:_default' \
+'--description=[The package description]:DESCRIPTION:_default' \
+'--org=[The organization the new repository is created in; the pool org when unset]:ORG:_default' \
+'--template=[The template repository, as \`owner/repo\`; the pool template when unset]:TEMPLATE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':package -- The package to create\: the pool repository is `pool/<package>` (or `<org>/<package>` with `--org`), and the OBS package carries the same name:_default' \
+&& ret=0
+;;
 (raw-file)
 _arguments "${_arguments_options[@]}" : \
 '--ref=[The branch, tag, or commit to read from; the default branch when omitted]:GIT_REF:_default' \
@@ -3424,6 +3441,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (pool-resolve)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pool-create)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5057,6 +5078,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(pool-create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (raw-file)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6011,6 +6036,7 @@ _geectl__subcmd__gitea_commands() {
 'branch-get:Show one branch\: name, head commit, protection' \
 'branch-head:Print the head commit SHA of a branch. Content command\: the text IS the SHA, with no header' \
 'pool-resolve:Resolve a package + a Leap release to the pool repo and branch it lives on\: the repo is always \`pool/<package>\`, and the branch is the release'\''s codestream branch (Leap 16.0 lives on \`slfo-1.2\`, Leap 16.1 on \`slfo-1.3\`), verified to exist on the pool repo. A codestream or \`factory\` name is its own branch. A release with no branch on the repo is an error naming the branches the repo does carry' \
+'pool-create:Create a package from the pool template\: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git-backed. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The repository lands in the pool org (\`--org\` says otherwise) and the OBS package tracks the new repository'\''s default branch — the template'\''s default branch, read back from the created repository. The OBS sync lands asynchronously\: the leaf does not wait for it; verify with \`remote package-scmsync\`' \
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
@@ -6068,6 +6094,7 @@ _geectl__subcmd__gitea__subcmd__help_commands() {
 'branch-get:Show one branch\: name, head commit, protection' \
 'branch-head:Print the head commit SHA of a branch. Content command\: the text IS the SHA, with no header' \
 'pool-resolve:Resolve a package + a Leap release to the pool repo and branch it lives on\: the repo is always \`pool/<package>\`, and the branch is the release'\''s codestream branch (Leap 16.0 lives on \`slfo-1.2\`, Leap 16.1 on \`slfo-1.3\`), verified to exist on the pool repo. A codestream or \`factory\` name is its own branch. A release with no branch on the repo is an error naming the branches the repo does carry' \
+'pool-create:Create a package from the pool template\: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git-backed. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The repository lands in the pool org (\`--org\` says otherwise) and the OBS package tracks the new repository'\''s default branch — the template'\''s default branch, read back from the created repository. The OBS sync lands asynchronously\: the leaf does not wait for it; verify with \`remote package-scmsync\`' \
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
@@ -6120,6 +6147,11 @@ _geectl__subcmd__gitea__subcmd__help__subcmd__help_commands() {
 _geectl__subcmd__gitea__subcmd__help__subcmd__maintainers_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea help maintainers commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__pool-create_commands] )) ||
+_geectl__subcmd__gitea__subcmd__help__subcmd__pool-create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea help pool-create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__gitea__subcmd__help__subcmd__pool-resolve_commands] )) ||
 _geectl__subcmd__gitea__subcmd__help__subcmd__pool-resolve_commands() {
@@ -6190,6 +6222,11 @@ _geectl__subcmd__gitea__subcmd__help__subcmd__whoami_commands() {
 _geectl__subcmd__gitea__subcmd__maintainers_commands() {
     local commands; commands=()
     _describe -t commands 'geectl gitea maintainers commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__gitea__subcmd__pool-create_commands] )) ||
+_geectl__subcmd__gitea__subcmd__pool-create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl gitea pool-create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__gitea__subcmd__pool-resolve_commands] )) ||
 _geectl__subcmd__gitea__subcmd__pool-resolve_commands() {
@@ -6617,6 +6654,7 @@ _geectl__subcmd__help__subcmd__gitea_commands() {
 'branch-get:Show one branch\: name, head commit, protection' \
 'branch-head:Print the head commit SHA of a branch. Content command\: the text IS the SHA, with no header' \
 'pool-resolve:Resolve a package + a Leap release to the pool repo and branch it lives on\: the repo is always \`pool/<package>\`, and the branch is the release'\''s codestream branch (Leap 16.0 lives on \`slfo-1.2\`, Leap 16.1 on \`slfo-1.3\`), verified to exist on the pool repo. A codestream or \`factory\` name is its own branch. A release with no branch on the repo is an error naming the branches the repo does carry' \
+'pool-create:Create a package from the pool template\: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git-backed. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The repository lands in the pool org (\`--org\` says otherwise) and the OBS package tracks the new repository'\''s default branch — the template'\''s default branch, read back from the created repository. The OBS sync lands asynchronously\: the leaf does not wait for it; verify with \`remote package-scmsync\`' \
 'raw-file:Print one file from a repository verbatim. Content command\: the text IS the file content, with no header. \`--ref\` reads from a branch, tag, or commit instead of the default branch. A missing file is \`NotFound\`, never empty content — the 404 is the existence answer' \
 'repo-tree:List a repository tree\: the entries at a commit or tree SHA, and the tree'\''s own SHA — the stable identity of the tree contents. \`--recursive\` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA' \
 'commit-statuses:List a commit'\''s statuses\: the CI states reported for that commit' \
@@ -6663,6 +6701,11 @@ _geectl__subcmd__help__subcmd__gitea__subcmd__commit-statuses_commands() {
 _geectl__subcmd__help__subcmd__gitea__subcmd__maintainers_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help gitea maintainers commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__pool-create_commands] )) ||
+_geectl__subcmd__help__subcmd__gitea__subcmd__pool-create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help gitea pool-create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__gitea__subcmd__pool-resolve_commands] )) ||
 _geectl__subcmd__help__subcmd__gitea__subcmd__pool-resolve_commands() {

@@ -1009,6 +1009,55 @@ fn create_scmsync_package(
     (project, package)
 }
 
+/// An organization name unique to this run. Shorter than
+/// `unique_repo_name`: Gitea caps usernames at 39 characters, and
+/// `geectl-live-<pid>-<nanos>` can exceed it. The counter keeps
+/// two calls in the same second apart.
+fn unique_org_name() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time is after the epoch")
+        .as_secs();
+    format!(
+        "geectl-org-{}-{secs}-{}",
+        std::process::id(),
+        SUFFIX_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Create an organization through the raw API and return its name.
+/// Org creation is not a phase-1 operation, so the setup stays raw;
+/// the assertions then go through the typed operations.
+fn create_org_raw(http: &UreqClient, base: &str) -> String {
+    let org = unique_org_name();
+    let body = serde_json::json!({ "username": org }).to_string();
+    let created = http
+        .post_json(&format!("{base}/api/v1/orgs"), &body)
+        .expect("POST /api/v1/orgs on the Gitea instance");
+    let created: serde_json::Value =
+        serde_json::from_str(&created).expect("POST /api/v1/orgs returns valid JSON");
+    assert_eq!(
+        created["username"].as_str(),
+        Some(org.as_str()),
+        "POST /api/v1/orgs did not return the created organization; body: {created}"
+    );
+    org
+}
+
+/// Create a template repository in an organization through the
+/// raw API. The setup stays raw: the test needs the template to
+/// exist before the CLI run under test.
+fn create_template_repo_raw(http: &UreqClient, base: &str, org: &str, name: &str) {
+    let body = serde_json::json!({
+        "name": name,
+        "private": false,
+        "template": true,
+    })
+    .to_string();
+    http.post_json(&format!("{base}/api/v1/orgs/{org}/repos"), &body)
+        .expect("POST /api/v1/orgs/{org}/repos on the Gitea instance");
+}
+
 /// A temp dir under the system temp dir, removed on drop: the
 /// isolated HOME/XDG_CONFIG_HOME for a live CLI run.
 struct LiveTempDir(std::path::PathBuf);
@@ -2433,6 +2482,124 @@ fn e2e_flow_gitea_pr_targets_devel_branch_and_merges() {
         .expect("read the merged pull request back");
     assert_eq!(merged.state, "closed", "the pull request must be closed");
     assert!(merged.merged, "the pull request must read back merged");
+}
+
+/// Flow 6 (new package from the pool template): `gitea
+/// pool-create` generates the pool repo from the template and
+/// creates the OBS package tracking it. The template fixture is a
+/// template repo in a uniquely-named org (the test Gitea has no
+/// pool org), and the OBS package lands in a scratch project. The
+/// assertions are the generated repo carrying the template's Git
+/// Content files and the OBS package's meta carrying the scmsync
+/// URL the leaf reported. The OBS sync is asynchronous and is not
+/// waited for. Skips when either live instance is missing.
+#[test]
+fn e2e_flow_pool_create_from_template() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let Some(gbase) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gbase);
+    let obs = live_client_authed(&base);
+    // The template fixture: a template repo in a uniquely-named
+    // org, carrying the pool template's Git Content files on its
+    // default branch.
+    let org = create_org_raw(&http, &gbase);
+    create_template_repo_raw(&http, &gbase, &org, "new_package");
+    let template_branch = client
+        .repo_get(&org, "new_package")
+        .expect("typed repo_get reads the template repository")
+        .default_branch;
+    let addr = RepoAddr {
+        base: &gbase,
+        owner: &org,
+        repo: "new_package",
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        ".gitattributes",
+        "*.tar filter=lfs diff=lfs merge=lfs -text\n",
+        &template_branch,
+        None,
+    );
+    create_commit_raw(
+        &http,
+        &addr,
+        ".gitignore",
+        "*.obscpio\n",
+        &template_branch,
+        None,
+    );
+    // The OBS scratch project the package lands in.
+    let project = format!("geectl-tmp-pool-create-{}", unique_suffix());
+    obs.create_project(
+        &project,
+        "geectl e2e-flow test",
+        "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+        &DryRun::new(false),
+    )
+    .expect("create project on the live instance");
+    let package = live_package();
+    let _repo_guard = LiveRepo::new(&client, &org, &package);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), Some(&gbase))
+        .args([
+            "--live",
+            "gitea",
+            "pool-create",
+            &package,
+            "--project",
+            &project,
+            "--title",
+            "geectl e2e-flow test",
+            "--description",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            "--org",
+            &org,
+            "--template",
+            &format!("{org}/new_package"),
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "gitea pool-create");
+    assert_eq!(value["package"], package);
+    assert_eq!(value["project"], project);
+    assert_eq!(value["git_backed"], true);
+    assert_eq!(value["branch"], template_branch);
+    assert_eq!(value["repository"]["full_name"], format!("{org}/{package}"));
+    let scmsync_url = value["scmsync_url"]
+        .as_str()
+        .expect("the pool-create output carries a scmsync URL");
+    // The generated repo carries the template's Git Content
+    // files on the branch the leaf reported.
+    let attributes = client
+        .raw_file(&org, &package, ".gitattributes", None)
+        .expect("the generated repo carries the template .gitattributes");
+    assert!(
+        attributes.contains("filter=lfs"),
+        "the generated .gitattributes must carry the template's LFS lines; got {attributes:?}"
+    );
+    let ignore = client
+        .raw_file(&org, &package, ".gitignore", None)
+        .expect("the generated repo carries the template .gitignore");
+    assert!(
+        ignore.contains("*.obscpio"),
+        "the generated .gitignore must carry the template's lines; got {ignore:?}"
+    );
+    // And the OBS package's meta carries the scmsync URL the leaf
+    // reported — the package is git-backed from creation.
+    let meta = obs
+        .package_meta_authenticated(&project, &package)
+        .expect("read the created package meta");
+    assert_eq!(
+        meta.scmsync.as_deref(),
+        Some(scmsync_url),
+        "the OBS package must track the generated repository"
+    );
 }
 
 /// Flow 1, Gitea→OBS bridge: a merge on Gitea lands on the OBS

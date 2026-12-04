@@ -41,7 +41,8 @@ use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::gitea::{
     ForkRepoOptions, GiteaAccess, GiteaAccessMode, GiteaClient, GiteaPullRequestState,
-    PrCreateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, TeamCreateOptions,
+    PrCreateOptions, RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass,
+    TeamCreateOptions,
 };
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::DryRun;
@@ -1082,6 +1083,97 @@ fn gitea_repo_create_in_org_round_trip() {
     assert!(
         org_repos.iter().any(|r| r.full_name == created.full_name),
         "the organization's repository list must contain the created repo"
+    );
+    let deleted = repo_guard.delete();
+    assert_eq!(deleted, repo);
+}
+
+#[test]
+fn gitea_repo_create_from_template_round_trip() {
+    // The template-based variant of repo_create: the generated
+    // repo carries the template's default-branch files, and takes
+    // the template's default branch.
+    let Some(base) = gitea_url() else {
+        eprintln!("skipping Gitea live test: GEECTL_GITEA_URL is not set");
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let org = create_org_raw(&http, &base);
+    let template = "new_package";
+    create_template_repo_raw(&http, &base, &org, template);
+    let branch = client
+        .repo_get(&org, template)
+        .expect("typed repo_get reads the template repository")
+        .default_branch;
+    // The template's Git Content files: the LFS attributes and
+    // the ignore list the pool template carries.
+    let addr = RepoAddr {
+        base: &base,
+        owner: &org,
+        repo: template,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        ".gitattributes",
+        "*.tar filter=lfs diff=lfs merge=lfs -text\n",
+        &branch,
+        None,
+    );
+    create_commit_raw(&http, &addr, ".gitignore", "*.obscpio\n", &branch, None);
+    let repo = unique_repo_name();
+    let repo_guard = LiveRepo::new(&client, &org, &repo);
+    let created = client
+        .repo_create_from_template(
+            &org,
+            template,
+            &org,
+            &repo,
+            &RepoCreateFromTemplateOptions {
+                private: false,
+                description: Some("generated from the template".to_string()),
+            },
+            &DryRun::new(false),
+        )
+        .expect("typed repo_create_from_template generates the repository")
+        .expect("a non-dry-run generate returns the repo");
+    assert_eq!(created.full_name, format!("{org}/{repo}"));
+    assert_eq!(created.owner.login, org);
+    assert_eq!(created.name, repo);
+    // The generated repo takes the template's default branch, and
+    // carries its files on it.
+    assert_eq!(created.default_branch, branch);
+    let attributes = client
+        .raw_file(&org, &repo, ".gitattributes", None)
+        .expect("the generated repo carries the template .gitattributes");
+    assert!(
+        attributes.contains("filter=lfs"),
+        "the generated .gitattributes must carry the template's LFS lines; got {attributes:?}"
+    );
+    let ignore = client
+        .raw_file(&org, &repo, ".gitignore", None)
+        .expect("the generated repo carries the template .gitignore");
+    assert!(
+        ignore.contains("*.obscpio"),
+        "the generated .gitignore must carry the template's lines; got {ignore:?}"
+    );
+    // Generating the same name again is a collision, not a second
+    // repo.
+    let err = client
+        .repo_create_from_template(
+            &org,
+            template,
+            &org,
+            &repo,
+            &RepoCreateFromTemplateOptions::default(),
+            &DryRun::new(false),
+        )
+        .expect_err("generating a repository of an existing name must fail");
+    assert_eq!(
+        err.kind(),
+        ErrorKind::AlreadyExists,
+        "generating a repository of an existing name must be AlreadyExists; got {err:?}"
     );
     let deleted = repo_guard.delete();
     assert_eq!(deleted, repo);
@@ -3127,6 +3219,20 @@ fn create_org_repo_raw(http: &UreqClient, base: &str, org: &str, name: &str) {
     let body = serde_json::json!({
         "name": name,
         "private": false,
+    })
+    .to_string();
+    http.post_json(&format!("{base}/api/v1/orgs/{org}/repos"), &body)
+        .expect("POST /api/v1/orgs/{org}/repos on the Gitea instance");
+}
+
+/// Create a template repository in an organization through the
+/// raw API. The setup stays raw: the test needs the template to
+/// exist before the typed operation under test runs.
+fn create_template_repo_raw(http: &UreqClient, base: &str, org: &str, name: &str) {
+    let body = serde_json::json!({
+        "name": name,
+        "private": false,
+        "template": true,
     })
     .to_string();
     http.post_json(&format!("{base}/api/v1/orgs/{org}/repos"), &body)

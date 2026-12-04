@@ -7084,6 +7084,7 @@ fn gitea_help_lists_the_subcommands() {
         "repo-create",
         "repo-delete",
         "repo-fork",
+        "pool-create",
         "branch-list",
         "branch-get",
         "branch-head",

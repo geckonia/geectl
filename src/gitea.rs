@@ -1188,6 +1188,36 @@ struct RepoCreateRequest {
     default_branch: Option<String>,
 }
 
+/// Options for `repo_create_from_template`: the repo is public
+/// and takes the template's default branch unless told otherwise.
+/// There is no `git_content` option and no default branch: the
+/// template's files are the point of the call, so they are always
+/// included, and the new repo takes the template's default branch.
+#[derive(Debug, Clone, Default)]
+pub struct RepoCreateFromTemplateOptions {
+    /// A short description; omitted when unset.
+    pub description: Option<String>,
+    /// Create a private repository; public by default.
+    pub private: bool,
+}
+
+/// The body of the generate POST
+/// (`/api/v1/repos/{template_owner}/{template_repo}/generate`):
+/// the owner and the name always; the privacy flag and the
+/// git-content flag always (`git_content` is always true — the
+/// template's files are the point); the description only when
+/// set. No default branch: the new repo takes the template's
+/// default branch, and the response names it.
+#[derive(Debug, Serialize)]
+struct GenerateRepoRequest {
+    owner: String,
+    name: String,
+    private: bool,
+    git_content: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
 /// Options for the Gitea-side repo-settings write (`repo_edit`):
 /// the fields the unified meta write sets — the description and
 /// the website. Only the fields that are set change on the
@@ -2331,6 +2361,108 @@ impl<'a> GiteaClient<'a> {
                 ));
             }
         }
+        if created.private != options.private {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the created repository {name}: the server answered with private={}, not {}",
+                    created.private, options.private
+                ),
+            ));
+        }
+        Ok(Some(created))
+    }
+
+    /// Create a repository from a template (`POST
+    /// /api/v1/repos/{template_owner}/{template_repo}/generate`)
+    /// and return the created repo. The template-based variant of
+    /// `repo_create`: the new repo is created under `owner` with
+    /// the template's default-branch files — `.gitattributes` /
+    /// `.gitignore` for the pool template — because `git_content`
+    /// is always true. A template without files still creates an
+    /// empty repo, never a repo missing its template files. No
+    /// default branch is requested: the new repo takes the
+    /// template's default branch, and the response names it — the
+    /// caller reads the branch from the created repo instead of
+    /// assuming one. DryRun-guarded like `repo_create`: the guard
+    /// runs before any server read, and the result is `None` in
+    /// dry-run. The response is checked against what was asked
+    /// for — the name, the owner, and the privacy flag. A template
+    /// that is not a template, or that does not exist, fails on
+    /// the generate call itself.
+    pub fn repo_create_from_template(
+        &self,
+        template_owner: &str,
+        template_repo: &str,
+        owner: &str,
+        name: &str,
+        options: &RepoCreateFromTemplateOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaRepository>, GeectlError> {
+        validate_gitea_name(template_owner, "template owner")?;
+        validate_gitea_name(template_repo, "template repo")?;
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(name, "repo")?;
+        let target = format!("{owner}/{name}");
+        if !dry_run.allow(&format!(
+            "create repository {target} from template {template_owner}/{template_repo} (with git content)"
+        )) {
+            return Ok(None);
+        }
+        let request = GenerateRepoRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            private: options.private,
+            git_content: true,
+            description: options.description.clone(),
+        };
+        let body = serde_json::to_string(&request).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot serialize the Gitea repo-generate request: {err}"),
+            )
+        })?;
+        let url = build_url(
+            &self.base,
+            &[
+                "api",
+                "v1",
+                "repos",
+                template_owner,
+                template_repo,
+                "generate",
+            ],
+            &[],
+        );
+        let response = self.http.post_json_with(&url, &body, &self.credentials)?;
+        let created =
+            parse_repository_body(&response, &format!("for the created repository {name}"))?;
+        // The same rule as `repo_create`: Gitea logins are
+        // case-insensitive, so the created name and owner are
+        // compared case-insensitively too. A server that answers
+        // with another name or owner did not do what was asked for.
+        if !created.name.eq_ignore_ascii_case(name) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the created repository {name}: the server answered for {}",
+                    created.full_name
+                ),
+            ));
+        }
+        if !created.owner.login.eq_ignore_ascii_case(owner) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea repository response for the created repository {name}: the server answered with owner {}, not {owner}",
+                    created.owner.login
+                ),
+            ));
+        }
+        // The create is verified against what was asked for: a
+        // server that silently created a public repo must not
+        // report success — the privacy flag is the caller's
+        // instruction, not a hint.
         if created.private != options.private {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
@@ -7823,6 +7955,184 @@ mod tests {
             vec!["[dry-run] would: create repository pool/new-package".to_string()]
         );
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_create_from_template_posts_the_generate_body_and_parses_the_created_repo() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/pool/new_package/generate",
+            &repo_json_branch("pool", "new-package", None, "main", false),
+        );
+        let options = RepoCreateFromTemplateOptions {
+            private: false,
+            description: Some("sources for a new package".to_string()),
+        };
+        let created = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a non-dry-run generate returns the repo");
+        assert_eq!(created.full_name, "pool/new-package");
+        // The new repo takes the template's default branch: no
+        // branch is requested, and the response names it.
+        assert_eq!(created.default_branch, "main");
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/new_package/generate".to_string(),
+                r#"{"owner":"pool","name":"new-package","private":false,"git_content":true,"description":"sources for a new package"}"#.to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn repo_create_from_template_posts_the_default_options_body() {
+        // Default options: only the owner, name, privacy flag and
+        // git-content flag are sent — `description` is omitted
+        // when unset, never sent as null.
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/pool/new_package/generate",
+            &repo_json_branch("pool", "new-package", None, "main", false),
+        );
+        let created = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a non-dry-run generate returns the repo");
+        assert_eq!(created.full_name, "pool/new-package");
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/new_package/generate".to_string(),
+                r#"{"owner":"pool","name":"new-package","private":false,"git_content":true}"#
+                    .to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn repo_create_from_template_dry_run_records_plan_and_creates_nothing() {
+        let http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let result = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: create repository pool/new-package from template pool/new_package (with git content)".to_string()]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_create_from_template_validates_names_before_any_call() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .repo_create_from_template(
+                "up/stream",
+                "new_package",
+                "pool",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "up/stream",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_create_from_template_response_naming_another_repo_is_a_server_error() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/pool/new_package/generate",
+            &repo_json_branch("pool", "other-package", None, "main", false),
+        );
+        let err = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_create_from_template_response_with_another_owner_is_a_server_error() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/pool/new_package/generate",
+            &repo_json_branch("geectl", "new-package", None, "main", false),
+        );
+        let err = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_create_from_template_response_with_another_privacy_is_a_server_error() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/pool/new_package/generate",
+            &repo_json_branch("pool", "new-package", None, "main", false),
+        );
+        let options = RepoCreateFromTemplateOptions {
+            private: true,
+            ..Default::default()
+        };
+        let err = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     /// A repo JSON body with the given description and website,

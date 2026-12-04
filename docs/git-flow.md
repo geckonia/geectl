@@ -213,9 +213,9 @@ in full.
 flowchart TD
     A["New package"] --> B{"Entry point?"}
     B -->|"OBS"| C["Create the package on OBS: remote create-package"]
-    B -->|"Gitea"| D["Create the repo: gitea repo-create"]
+    B -->|"Gitea"| D["Create the package from the pool template: gitea pool-create"]
     C --> E["Upload the sources; submit to devel, then Factory"]
-    D --> F["Create the OBS package with --scmsync; first change via section 2"]
+    D --> F["Verify git-backed; first change via section 2"]
 ```
 
 ### 3a. New package via OBS
@@ -382,22 +382,48 @@ the change comes from, as reported by the `maintenance-branch` output.
 
 ## 6. New package -> Gitea
 
-A new package entering through git: create the repo, push the
-sources, point an OBS package at the repo through scmsync, and the
-first change goes through the git flow (section 2). The repo lives
-in a shared org, not a personal namespace: a repo under one owner's
-account has a single owner who can unblock it, while the OBS devel
-project has many maintainers. The `--org` flag creates the repo in
-the named org; without it the repo lands under the token owner's
-account, the bottlenecked variant.
+A new package entering through git: create it from the pool
+template, and the first change goes through the git flow
+(section 2). The repo lives in the pool org, a shared org, not a
+personal namespace: a repo under one owner's account has a single
+owner who can unblock it, while the OBS devel project has many
+maintainers. `pool-create` generates the pool repo from the
+`pool/new_package` template with its Git Content files
+(`.gitattributes` / `.gitignore` for LFS), creates the OBS
+package tracking the new repo's default branch, and verifies the
+package reports as git-backed. The OBS sync lands asynchronously:
+the leaf does not wait for it. Release branches (`factory`,
+`slfo-*`) are cut from the repo's default branch afterwards, and
+the package re-pointed at them; the leaf wires the default
+branch only.
 
 ```mermaid
 flowchart TD
-    A["Create the repo in a shared org: gitea repo-create --org <org>"] --> B["Push the package sources to the repo"]
-    B --> C["Create the OBS package with --scmsync"]
-    C --> D["Verify: remote package-scmsync reports git_backed"]
-    D --> E["First change via section 2"]
+    A["Create the package from the pool template: gitea pool-create"] --> B["Verify: remote package-scmsync reports git_backed"]
+    B --> C["First change via section 2"]
 ```
+
+```sh
+# 1. Create the package from the pool template: the pool repo is
+#    generated from pool/new_package with its Git Content files,
+#    and the OBS package is created tracking the new repo's
+#    default branch.
+geectl --live gitea pool-create <package> \
+  --project <project> \
+  --title "<title>" --description "<description>"
+
+# 2. Verify the package reports as git-backed.
+geectl remote package-scmsync <project> <package>
+# -> git_backed: true, repo: pool/<package>, branch: <branch>
+
+# 3. The first change goes through the git flow (section 2).
+```
+
+For a package whose repo does not live in the pool org, create
+the repo and the OBS package by hand instead: a plain repo with
+`gitea repo-create --org <org>`, the sources pushed to it with
+git, and the OBS package created with `--scmsync` pointing at
+the repo URL with the branch after `#`:
 
 ```sh
 # 1. Create the repository in a shared org. Without --org the repo
@@ -408,10 +434,7 @@ geectl --live gitea repo-create --org <org> <package>
 # 2. Push the package sources (spec, .changes, sources) to the new
 #    repo. The repo is a plain Gitea repo; push with git.
 
-# 3. Create the OBS package tracking the repo: the scmsync URL is
-#    the repo URL with the branch after '#'. For a pool package the
-#    repo lives in the pool org (created there outside geectl) and
-#    the URL is https://src.opensuse.org/pool/<package>#<branch>.
+# 3. Create the OBS package tracking the repo.
 geectl --live remote create-package \
   --title "<title>" --description "<description>" \
   --scmsync https://src.opensuse.org/<owner>/<package>#<branch> \
@@ -420,8 +443,6 @@ geectl --live remote create-package \
 # 4. Verify the package reports as git-backed.
 geectl remote package-scmsync <project> <package>
 # -> git_backed: true, repo: <owner>/<package>, branch: <branch>
-
-# 5. The first change goes through the git flow (section 2).
 ```
 
 ### Convert an existing devel package
