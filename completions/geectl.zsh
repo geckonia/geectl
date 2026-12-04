@@ -380,6 +380,25 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package whose meta is updated:_default' \
 && ret=0
 ;;
+(convert-to-gitea)
+_arguments "${_arguments_options[@]}" : \
+'--repo=[The Gitea repository name; the package name when unset. Created under the token owner'\''s account]:REPO:_default' \
+'--branch=[The branch the source lands on; \`main\` when unset. The repo is created with this default branch, and the package tracks it]:BRANCH:_default' \
+'--description=[A short description for the new repository]:DESCRIPTION:_default' \
+'--gitea-instance=[The Gitea instance alias for the repo and the push; the configured default when unset]:GITEA_INSTANCE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--private[Create a private repository; public by default]' \
+'--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for the scmsync meta write. Without it, an opted-in guard refuses the conversion of a package living in its devel project]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to convert:_default' \
+&& ret=0
+;;
 (search-packages)
 _arguments "${_arguments_options[@]}" : \
 '--devel-project=[Only show packages developed in this project]:DEVEL_PROJECT:_default' \
@@ -1038,6 +1057,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (update-package-meta-from-spec)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(convert-to-gitea)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4372,6 +4395,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(convert-to-gitea)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (search-packages)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -6949,6 +6976,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'package-scmsync:Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta'\''s \`<scmsync>\` when present, else the \`_scmsync.obsinfo\` URL — so a package whose meta carries no \`<scmsync>\` can still report as git-backed. No scmsync anywhere is \`git_backed\: false\`, not an error\: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise' \
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
+'convert-to-gitea:Convert an existing OBS package to a git-backed (Gitea) package\: create the Gitea repo, push the package'\''s source to it, and wire the package to sync from it (scmsync), so the package becomes git-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git-backed, not a move off OBS. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the conversion. Refuses when the package is already git-backed or linked' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
 'devel-packages:List the packages a devel project develops' \
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
@@ -7012,6 +7040,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__aggregate-package_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__cat_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote cat commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__convert-to-gitea_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__convert-to-gitea_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote convert-to-gitea commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__count-scmsync-projects_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__count-scmsync-projects_commands() {
@@ -8016,6 +8049,7 @@ _geectl__subcmd__remote_commands() {
 'package-scmsync:Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta'\''s \`<scmsync>\` when present, else the \`_scmsync.obsinfo\` URL — so a package whose meta carries no \`<scmsync>\` can still report as git-backed. No scmsync anywhere is \`git_backed\: false\`, not an error\: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise' \
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
+'convert-to-gitea:Convert an existing OBS package to a git-backed (Gitea) package\: create the Gitea repo, push the package'\''s source to it, and wire the package to sync from it (scmsync), so the package becomes git-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git-backed, not a move off OBS. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the conversion. Refuses when the package is already git-backed or linked' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
 'devel-packages:List the packages a devel project develops' \
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
@@ -8081,6 +8115,11 @@ _geectl__subcmd__remote__subcmd__aggregate-package_commands() {
 _geectl__subcmd__remote__subcmd__cat_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote cat commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__convert-to-gitea_commands] )) ||
+_geectl__subcmd__remote__subcmd__convert-to-gitea_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote convert-to-gitea commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__count-scmsync-projects_commands] )) ||
 _geectl__subcmd__remote__subcmd__count-scmsync-projects_commands() {
@@ -8175,6 +8214,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'package-scmsync:Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks. The meta'\''s \`<scmsync>\` when present, else the \`_scmsync.obsinfo\` URL — so a package whose meta carries no \`<scmsync>\` can still report as git-backed. No scmsync anywhere is \`git_backed\: false\`, not an error\: the caller routes to OBS. Reads the authenticated route when credentials are configured, the public route otherwise' \
 'set-package-meta:Set a package'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'update-package-meta-from-spec:Update a package'\''s meta from its spec file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the update. The spec file is found by listing the package files when exactly one \`*.spec\` exists; otherwise name it with \`--spec\`' \
+'convert-to-gitea:Convert an existing OBS package to a git-backed (Gitea) package\: create the Gitea repo, push the package'\''s source to it, and wire the package to sync from it (scmsync), so the package becomes git-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git-backed, not a move off OBS. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the conversion. Refuses when the package is already git-backed or linked' \
 'search-packages:Search packages by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side). With \`--devel-project\`, only packages developed in that project; without a term, every package the devel project develops' \
 'devel-packages:List the packages a devel project develops' \
 'search-projects:Search projects by name. Substring matches on name, title, and description by default; \`--exact\` keeps only exact-name matches (the filter runs client-side)' \
@@ -8239,6 +8279,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__aggregate-package_commands() {
 _geectl__subcmd__remote__subcmd__help__subcmd__cat_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help cat commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__convert-to-gitea_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__convert-to-gitea_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help convert-to-gitea commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__count-scmsync-projects_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__count-scmsync-projects_commands() {

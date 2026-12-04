@@ -1352,7 +1352,7 @@ pub struct GiteaAuth<'a> {
 /// value — leaking the token there, and a bogus token would break a
 /// public clone on a host that needs none. Empty when no token is
 /// configured: a public operation carries no header at all.
-fn token_env<'a>(
+pub(crate) fn token_env<'a>(
     auth: &GiteaAuth<'a>,
     header: &'a mut String,
     key: &'a mut String,
@@ -1411,6 +1411,25 @@ pub(crate) fn git_identity(dir: &Path) -> Result<Option<Identity>, GeectlError> 
         return Ok(None);
     }
     Ok(Some(identity))
+}
+
+/// The effective commit identity for `dir`: the resolved git
+/// identity when one is configured, else the synthesized pair
+/// written into the repo-local config — the same pair the
+/// working copy uses for synthesized commits, so a fresh repo
+/// with no identity anywhere still commits. Only the fallback
+/// writes config, and only repo-locally: a configured identity
+/// is never overwritten.
+pub(crate) fn ensure_commit_identity(dir: &Path) -> Result<Identity, GeectlError> {
+    if let Some(identity) = git_identity(dir)? {
+        return Ok(identity);
+    }
+    git(dir, "config", &["user.name", SYNTH_NAME], &[])?;
+    git(dir, "config", &["user.email", SYNTH_EMAIL], &[])?;
+    Ok(Identity {
+        name: SYNTH_NAME.to_string(),
+        email: SYNTH_EMAIL.to_string(),
+    })
 }
 
 /// Read one `user.*` git config value from one scope, without
@@ -2018,7 +2037,7 @@ fn check_listing_names(listing: &DirectoryListing) -> Result<(), GeectlError> {
 /// Refuse file names that are not plain file names, or that
 /// collide case-insensitively: the names a checkout downloads,
 /// whether from one listing or resolved across link levels.
-fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
+pub(crate) fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     for &name in names {
         if !valid_obs_filename(name) || name.contains('\\') {
@@ -2301,7 +2320,7 @@ pub fn checkout_project(
 /// used. `expected_md5` is `None` when the listing carries no md5:
 /// the download is still pinned, just not verified.
 #[allow(clippy::too_many_arguments)]
-fn download_verified(
+pub(crate) fn download_verified(
     client: &ObsClient,
     project: &str,
     package: &str,
