@@ -1,7 +1,7 @@
 //! The `changelog` validation/generation layer for `.changes` entries.
 //!
-//! Validation is deterministic, with no LLM: V1–V8 and V10–V16 are
-//! exact checks, V9 a `needs-detail` heuristic. Generation emits the
+//! Validation is deterministic, with no LLM: all rules except EntryNeedsDetail are
+//! exact checks, EntryNeedsDetail a `needs-detail` heuristic. Generation emits the
 //! diff-derived skeleton entry (version line, patch and dependency
 //! lists, license lines) plus the upstream NEWS section extracted
 //! from the source tarball — extraction only, never distillation.

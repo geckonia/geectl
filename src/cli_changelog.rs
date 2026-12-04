@@ -3,7 +3,7 @@
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
 //! against a target project/package on the instance (public reads,
-//! no credentials). `validate` runs the V1–V16 rules; `--submission`
+//! no credentials). `validate` runs the sixteen rules; `--submission`
 //! scopes the report to the entries the submission adds over the
 //! target, so frozen history never refuses. `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
@@ -16,7 +16,7 @@
 //! `generate` is a content command (design rule 4): the text IS the
 //! entry, verbatim. On findings, `validate` exits 24
 //! (`validation_failed`) and the error context lists one
-//! `file:line: V#: message` line per finding, plus the skipped
+//! `file:line: <rule>: message` line per finding, plus the skipped
 //! rules — the same shape the skill's `changes-lint.sh` prints.
 
 use crate::changelog::changes::normalize_changes_content;
@@ -43,18 +43,18 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
-    /// against the V1–V16 rules. Local-only by default; with
+    /// against the sixteen rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
-    /// rules (V2, V4, V5 newest-vs-target, V11 older entries, V13
+    /// rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest-vs-target, ChangesFileFormat older entries, UpstreamReleases
     /// release coverage) run against the target's current files.
-    /// V13 fetches the upstream release list for the local spec's
+    /// UpstreamReleases fetches the upstream release list for the local spec's
     /// forge or registry, only when a spec's Version moved up to a
     /// non-snapshot release; a failed fetch skips the rule with a
-    /// reason instead of failing the validate. V14 compares the
+    /// reason instead of failing the validate. EntryAuthorMatchesSubmitter compares the
     /// newest entry's author with the resolved submitter identity
     /// (the `changelog identity` chain); with no identity resolved
-    /// the rule is skipped with a reason. V15 checks spec-only
-    /// changes are covered by the new entries (target only); V16
+    /// the rule is skipped with a reason. SpecChangeCoverage checks spec-only
+    /// changes are covered by the new entries (target only); EntryClaimsMatchDiff
     /// checks the new entries' claims against the diff (target
     /// only). Exits non-zero naming the failing rule.
     Validate {
@@ -75,7 +75,7 @@ pub enum ChangelogCommand {
         /// Validate the package as it stands at this git ref (the
         /// head of a PR branch, or the state before a rebase)
         /// instead of the working tree. The NEWS lookup needs the
-        /// tarball on disk, so it is skipped with a ref — V9 still
+        /// tarball on disk, so it is skipped with a ref — EntryNeedsDetail still
         /// runs, without the news note.
         #[arg(long)]
         git_ref: Option<String>,
@@ -95,7 +95,7 @@ pub enum ChangelogCommand {
     /// draft: what the diff cannot supply arrives as explicit
     /// `TODO` slots for a human to fill. `--write` prepends the
     /// draft into the package's `.changes` file, and refuses an
-    /// incomplete draft (V9 needs-detail).
+    /// incomplete draft (EntryNeedsDetail needs-detail).
     Generate {
         /// The package directory (default: the current directory).
         #[arg(default_value = ".")]
@@ -229,7 +229,7 @@ pub fn run_changelog(
 /// A `.changes` file is normalized at load like `from_dir`, a `.spec`
 /// file is read lossily, every other file is present by name only.
 /// Returns the snapshot and the ref's `_service` content, when the
-/// ref carries one — the V13 upstream lookup reads it instead of
+/// ref carries one — the UpstreamReleases upstream lookup reads it instead of
 /// the file on disk. A ref starting with `-` is refused: it would
 /// parse as a git option. The ref is resolved once to its commit
 /// SHA before anything is read, so a branch moving mid-run cannot
@@ -510,7 +510,7 @@ fn load_local(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
 /// Fetch the target's current files: the file list, plus the text of
 /// every `.spec` file and the normalized text of every `.changes`
 /// file (fetched as bytes: a legacy-encoded target is not valid
-/// UTF-8, and `cat` would error on it instead of reaching V11). A
+/// UTF-8, and `cat` would error on it instead of reaching ChangesFileFormat). A
 /// target that does not exist is `None` (a new package), never an
 /// error; any other failure propagates — a failed lookup must never
 /// read as good news.
@@ -541,7 +541,7 @@ fn fetch_target(
             let content = client.cat(project, package, &file.name, None)?;
             snapshot.files.insert(file.name, content);
         } else {
-            // The name alone is enough for the file-list rules (V4);
+            // The name alone is enough for the file-list rules (PatchesMentionedInChangelog);
             // a binary file must never be read as text.
             snapshot.files.insert(file.name, String::new());
         }
@@ -552,7 +552,7 @@ fn fetch_target(
 /// The upstream NEWS section for the local version, when the
 /// tarball is on disk and carries one. The second return value is
 /// the lookup failure, when the lookup failed (as opposed to finding
-/// no section) — the generate path reports it in its payload. V9 no
+/// no section) — the generate path reports it in its payload. EntryNeedsDetail no
 /// longer distinguishes the no-news cases: the finding message only
 /// says whether news was found.
 fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Option<String>) {
@@ -574,7 +574,7 @@ fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Opt
     }
 }
 
-/// What the first spec names for the V13 fetch: the fetch runs
+/// What the first spec names for the UpstreamReleases fetch: the fetch runs
 /// once, for the first spec's upstream, and every pair is ranged
 /// against that list.
 #[derive(Debug)]
@@ -599,7 +599,7 @@ fn first_upstream(local: &PackageSnapshot, service_text: Option<&str>) -> FirstU
     }
 }
 
-/// The upstream release list for the V13 rule, when the local
+/// The upstream release list for the UpstreamReleases rule, when the local
 /// spec names a forge or registry. Runs only when a target is
 /// given and some pair needs a release list: a same-version,
 /// downgrade, or snapshot validate resolves without one, so no
@@ -638,7 +638,7 @@ fn lookup_releases_with(
     }
 }
 
-/// The resolved submitter identity for the V14 author check, or
+/// The resolved submitter identity for the EntryAuthorMatchesSubmitter author check, or
 /// `None` when no level yields one. A lookup failure never fails
 /// the validate: the rule is skipped with a reason instead, and the
 /// failure is named on the debug channel.
@@ -658,7 +658,7 @@ fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) 
         Ok(identity) => identity,
         Err(err) => {
             debug.emit(&format!(
-                "changelog: identity lookup failed ({err}); V14 skipped"
+                "changelog: identity lookup failed ({err}); EntryAuthorMatchesSubmitter skipped"
             ));
             None
         }
@@ -713,7 +713,7 @@ fn run_validate(
         _ => None,
     };
     // The NEWS lookup needs the tarball on disk, so a ref
-    // validates without it — V9 still runs, without the news note.
+    // validates without it — EntryNeedsDetail still runs, without the news note.
     let (news, news_error) = match &git_ref {
         Some(_) => {
             debug.emit(
@@ -723,7 +723,7 @@ fn run_validate(
         }
         None => lookup_news(dir, &local),
     };
-    // The lookup failure is not a V9 skip: V9 runs whether or not
+    // The lookup failure is not an EntryNeedsDetail skip: EntryNeedsDetail runs whether or not
     // news was found. Name it on the debug channel so a corrupt or
     // undecodable tarball is visible instead of silent.
     if let Some(reason) = news_error {
@@ -1042,7 +1042,7 @@ fn parse_author(author: &str) -> Result<String, GeectlError> {
             "--author takes 'Name <email>', got a value with no <email>",
         ));
     };
-    // The same form `validate` V11 demands of a header author: a
+    // The same form `validate` ChangesFileFormat demands of a header author: a
     // non-empty name, and an email with no whitespace.
     let email = rest.strip_suffix('>').unwrap_or(rest);
     if name.trim().is_empty()
@@ -1337,7 +1337,7 @@ fn run_generate(
         return Err(GeectlError::new(
             ErrorKind::ValidationFailed,
             format!(
-                "refusing to write an incomplete entry (V9 needs-detail): {} — fill in the TODO slots and distill the highlights first:\n{}",
+                "refusing to write an incomplete entry (EntryNeedsDetail needs-detail): {} — fill in the TODO slots and distill the highlights first:\n{}",
                 reasons.join("; "),
                 generation.entry
             ),
@@ -1932,7 +1932,7 @@ mod tests {
 
     #[test]
     fn run_validate_logs_a_failed_news_lookup_on_the_debug_channel() {
-        // A corrupt tarball reads as a plain V9 finding; the lookup
+        // A corrupt tarball reads as a plain EntryNeedsDetail finding; the lookup
         // failure itself is named on the debug channel, not silent.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1948,7 +1948,7 @@ mod tests {
         std::fs::write(dir.path().join("foo-2.0.tar.gz"), b"not a tarball at all").unwrap();
         let (debug, lines) = Debug::captured(true, false);
         let err = run_validate(dir.path(), None, None, 1, None, false, &debug, None)
-            .expect_err("a bare update is a V9 finding");
+            .expect_err("a bare update is an EntryNeedsDetail finding");
         assert!(err.context.contains("finding(s)"), "{}", err.context);
         let lines = lines.lock().unwrap();
         assert!(
