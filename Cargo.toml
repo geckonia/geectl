@@ -41,6 +41,7 @@ md5 = "0.8"
 percent-encoding = "2.3"
 pulldown-cmark = "0.13"
 regex = "1"
+rpm = { version = "0.30.2", default-features = false }
 sandogasa-rpmvercmp = "0.29.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
