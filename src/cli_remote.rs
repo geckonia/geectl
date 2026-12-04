@@ -1002,17 +1002,17 @@ pub enum RemoteCommand {
 /// disagree about whether a command uses credentials. The
 /// fallthrough is `false`: an unlisted command uses the
 /// credentials, so a future read that depends on them fails
-/// closed rather than planning anonymously. PackageMeta is
-/// not among them: it takes the authenticated route when
-/// credentials are configured, the public route otherwise (see
-/// `package_meta_for_read`), so it resolves strictly like any
+/// closed rather than planning anonymously. PackageMeta and
+/// ProjectMeta are not among them: they take the authenticated
+/// route when credentials are configured, the public route
+/// otherwise (see `package_meta_for_read` and
+/// `project_meta_for_read`), so they resolve strictly like any
 /// other credential-using read.
 fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
     match command {
         RemoteCommand::Cat { .. }
         | RemoteCommand::Download { .. }
         | RemoteCommand::ListPackages { .. }
-        | RemoteCommand::ProjectMeta { .. }
         | RemoteCommand::LinkTarget { .. }
         | RemoteCommand::ExpandLink { .. }
         | RemoteCommand::DevelProject { .. }
@@ -1068,6 +1068,24 @@ fn package_meta_for_read(
         client.package_meta_authenticated(project, package)
     } else {
         client.package_meta(project, package)
+    }
+}
+
+/// Read a project's meta for `remote project-meta`: the
+/// authenticated route when the client carries credentials, the
+/// public route otherwise. The public route caches a 404 for a
+/// project created after an earlier read of the same name, so a
+/// credentialed caller must never rely on it — and it answers 404
+/// for a hidden (access-disabled) project even though it exists,
+/// so a create-if-missing caller that trusted it would PUT bare
+/// meta over it. The authenticated read also carries the
+/// `<scmsync>` element the public route omits. This is the
+/// `remote project-meta` half of the `package_meta_for_read` split.
+fn project_meta_for_read(client: &ObsClient, project: &str) -> Result<ProjectMeta, GeectlError> {
+    if client.has_auth() {
+        client.project_meta_authenticated(project)
+    } else {
+        client.project_meta(project)
     }
 }
 
@@ -1281,7 +1299,7 @@ pub fn run_remote(
             Ok((payload, text))
         }
         RemoteCommand::ProjectMeta { project } => {
-            let meta = client.project_meta(&project)?;
+            let meta = project_meta_for_read(&client, &project)?;
             let payload = project_meta_json(&meta);
             Ok((payload, render_project_meta(&meta)))
         }
@@ -8279,6 +8297,66 @@ mod tests {
                 .iter()
                 .any(|(url, _)| url == "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"),
             "the credential-free package-meta read must not use the authenticated route: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn project_meta_read_uses_the_authenticated_route_with_credentials() {
+        // With credentials configured the read takes the authenticated
+        // route, never the public one: the public route keeps answering
+        // 404 for a project created after an earlier read of the same
+        // name, and answers 404 for a hidden (access-disabled) project
+        // even though it exists. The authenticated body also carries
+        // the `<scmsync>` the public route omits.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Home</title><scmsync>https://example.org/alice#main</scmsync></project>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let meta = project_meta_for_read(&client, "home:alice").unwrap();
+        assert_eq!(meta.name, "home:alice");
+        assert_eq!(meta.title.as_deref(), Some("Home"));
+        assert_eq!(
+            meta.scmsync.as_deref(),
+            Some("https://example.org/alice#main")
+        );
+        assert!(http.get_calls().contains(&(
+            "https://api.opensuse.org/source/home:alice/_meta".to_string(),
+            true
+        )));
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/_meta"),
+            "the credentialed project-meta read must not use the public route: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn project_meta_read_uses_the_public_route_without_credentials() {
+        // Without credentials the read stays on the public route: the
+        // credential-free read of a public project keeps working.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Home</title></project>",
+        );
+        let client = ObsClient::new(&http);
+        let meta = project_meta_for_read(&client, "home:alice").unwrap();
+        assert_eq!(meta.name, "home:alice");
+        assert_eq!(meta.title.as_deref(), Some("Home"));
+        assert!(http.get_calls().contains(&(
+            "https://api.opensuse.org/public/source/home:alice/_meta".to_string(),
+            false
+        )));
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/_meta"),
+            "the credential-free project-meta read must not use the authenticated route: {:?}",
             http.get_calls()
         );
     }
