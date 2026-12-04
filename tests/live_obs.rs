@@ -86,7 +86,7 @@ use geectl::config::Config;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
-    AddRolePayload, AggregateOptions, BranchOptions, BuildLogQuery, ChangeDevelPayload,
+    AddRolePayload, AggregateOptions, BranchOptions, BuildFlag, BuildLogQuery, ChangeDevelPayload,
     CopyOptions, CopyProjectOptions, CreatePackageOptions, DeletePackageOptions, DeletePayload,
     DeleteProjectOptions, DeleteTarget, DevelGuardBypass, DownloadMaster, DryRun, FilePatchStatus,
     HistoryEntry, LinkOptions, LinkRevision, MaintenanceBranchOptions, MaintenanceIncidentPayload,
@@ -6828,6 +6828,128 @@ fn live_remove_repository_round_trips() {
             .expect("repository list after removing a missing repository")
             .is_empty(),
         "the list stays empty after removing a missing repository"
+    );
+}
+
+/// Disable a repository for one package through the library,
+/// verified by reading the package meta back: the disable lands as
+/// a repository-scoped build flag, the project keeps the
+/// repository, and a second package in the same project is
+/// unaffected. Disabling again reports no change, re-enabling
+/// removes the flag, and disabling a repository the project does
+/// not carry is refused.
+#[test]
+fn live_disable_repository_for_package_round_trips() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let authed = live_client_authed(&base);
+    let package = live_package();
+    let other_package = live_package();
+    let source_project = create_source_branch(&authed, &package);
+    authed
+        .create_package(
+            &source_project,
+            &other_package,
+            "geectl live test package",
+            "Created by the geectl live test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create the second package on the live instance");
+    let path_target = create_path_target(&authed, &base);
+    let repository = Repository {
+        name: "standard".to_string(),
+        arch: vec!["x86_64".to_string()],
+        paths: vec![(path_target, "standard".to_string())],
+        rebuild: None,
+        block: None,
+        linkedbuild: None,
+        downloads: vec![],
+        release_targets: vec![],
+        hostsystem: vec![],
+    };
+    assert!(
+        authed
+            .add_repository(&source_project, &repository, false, &DryRun::new(false))
+            .expect("add a repository on the live instance"),
+        "adding a new repository reports a change"
+    );
+    let dry_run = DryRun::new(false);
+    let bypass = DevelGuardBypass::Enforce;
+    assert!(
+        authed
+            .disable_package_repository(&source_project, &package, "standard", &dry_run, bypass)
+            .expect("disable a repository for the package on the live instance"),
+        "disabling a repository reports a change"
+    );
+    let meta = authed
+        .package_meta_authenticated(&source_project, &package)
+        .expect("read the package meta on the live instance");
+    assert_eq!(
+        meta.build,
+        vec![BuildFlag {
+            enabled: false,
+            repository: Some("standard".to_string()),
+            arch: None,
+        }],
+        "the disable must read back as a repository-scoped build flag"
+    );
+    let client = live_client(&base);
+    assert_eq!(
+        client
+            .list_repositories(&source_project)
+            .expect("repository list after disabling a repository for one package")
+            .len(),
+        1,
+        "the project keeps the repository: only the package is affected"
+    );
+    let other_meta = authed
+        .package_meta_authenticated(&source_project, &other_package)
+        .expect("read the second package meta on the live instance");
+    assert!(
+        other_meta.build.is_empty(),
+        "the second package in the same project must stay unaffected; got {:?}",
+        other_meta.build
+    );
+    assert!(
+        !authed
+            .disable_package_repository(&source_project, &package, "standard", &dry_run, bypass)
+            .expect("disabling an already-disabled repository is not an error"),
+        "disabling again reports no change"
+    );
+    assert!(
+        authed
+            .enable_package_repository(&source_project, &package, "standard", &dry_run, bypass)
+            .expect("re-enable a repository for the package on the live instance"),
+        "re-enabling a disabled repository reports a change"
+    );
+    let meta = authed
+        .package_meta_authenticated(&source_project, &package)
+        .expect("read the package meta after re-enabling");
+    assert!(
+        meta.build.is_empty(),
+        "re-enabling must remove the flag; got {:?}",
+        meta.build
+    );
+    assert!(
+        !authed
+            .enable_package_repository(&source_project, &package, "standard", &dry_run, bypass)
+            .expect("enabling a repository that is not disabled is not an error"),
+        "enabling again reports no change"
+    );
+    let err = authed
+        .disable_package_repository(
+            &source_project,
+            &package,
+            "does-not-exist",
+            &dry_run,
+            bypass,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        ErrorKind::InvalidInput,
+        "disabling a repository the project does not carry is refused"
     );
 }
 

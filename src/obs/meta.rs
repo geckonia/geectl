@@ -8,6 +8,7 @@ use super::tag_attr;
 use super::tag_attr_names;
 use super::valid_obs_filename;
 use super::validate_repository_settings;
+use super::BuildFlag;
 use super::DevelGuardBypass;
 use super::DryRun;
 use super::NamedRole;
@@ -932,6 +933,147 @@ impl<'a> ObsClient<'a> {
         )
     }
 
+    /// Disable the repository named `name` for the builds of package
+    /// `package` in project `project`: the package meta gains a
+    /// repository-scoped `<disable>` build flag for it (`PUT
+    /// /source/<project>/<package>/_meta` with the meta edited in
+    /// place), so the package stops building in that repository
+    /// while the repository stays in the project and every other
+    /// package is unaffected. The repository must be one of the
+    /// project's repositories: a name the project does not carry is
+    /// refused, naming the repositories it does carry, so a typo
+    /// cannot silently disable nothing. Disabling a repository that
+    /// is already disabled writes nothing and reports no change.
+    /// Requires credentials; without them the call fails loudly
+    /// before any request. In dry-run the disable is recorded in
+    /// the plan and nothing is written — the guard runs before the
+    /// credentials check, like `set_package_meta`.
+    ///
+    /// An agent disables a repository for one package when a gate
+    /// needs the package built against one base only: the other base
+    /// is disabled in the package meta instead of being removed
+    /// from the project, which would drop it for every package.
+    ///
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses a meta write into the package's devel project.
+    pub fn disable_package_repository(
+        &self,
+        project: &str,
+        package: &str,
+        name: &str,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<bool, GeectlError> {
+        self.set_package_repository_flag(project, package, name, false, dry_run, bypass)
+    }
+
+    /// Re-enable the repository named `name` for the builds of
+    /// package `package` in project `project`: the repository-scoped
+    /// `<disable>` build flag for it is removed from the package
+    /// meta (`PUT /source/<project>/<package>/_meta` with the meta
+    /// edited in place), so the package builds in that repository
+    /// again. The inverse of
+    /// [`ObsClient::disable_package_repository`]: the same
+    /// repository-name validation, the same no-change report when
+    /// the repository is not disabled, the same guard, dry-run, and
+    /// credential terms.
+    pub fn enable_package_repository(
+        &self,
+        project: &str,
+        package: &str,
+        name: &str,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<bool, GeectlError> {
+        self.set_package_repository_flag(project, package, name, true, dry_run, bypass)
+    }
+
+    /// The shared core of [`ObsClient::disable_package_repository`]
+    /// and [`ObsClient::enable_package_repository`]: validate the
+    /// names, run the devel-project guard, record the dry-run plan,
+    /// require credentials, refuse a repository the project does not
+    /// carry, then read the package meta once and write it back from
+    /// the same snapshot. Returns true when the build flags
+    /// changed; a repository already in the desired state writes
+    /// nothing and reports no change.
+    fn set_package_repository_flag(
+        &self,
+        project: &str,
+        package: &str,
+        name: &str,
+        enable: bool,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<bool, GeectlError> {
+        for (label, value) in [
+            ("project", project),
+            ("package", package),
+            ("repository", name),
+        ] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        let operation = if enable {
+            "repo-enable"
+        } else {
+            "repo-disable"
+        };
+        refuse_devel_project_target(self, project, package, operation, bypass)?;
+        let verb = if enable { "enable" } else { "disable" };
+        if !dry_run.allow(&format!(
+            "{verb} repository {name} for package {project}/{package}"
+        )) {
+            return Ok(false);
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "cannot {verb} a repository for package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
+            ));
+        }
+        let (_, project_meta) = self.read_project_meta(project)?;
+        if !project_meta
+            .repositories
+            .iter()
+            .any(|repository| repository.name == name)
+        {
+            let mut available: Vec<&str> = project_meta
+                .repositories
+                .iter()
+                .map(|repository| repository.name.as_str())
+                .collect();
+            available.sort();
+            let available = if available.is_empty() {
+                "the project has no repositories".to_string()
+            } else {
+                format!("available repositories: {}", available.join(", "))
+            };
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("repository {name:?} is not in project {project}: {available}"),
+            ));
+        }
+        let (body, mut meta) = self.read_package_meta(project, package)?;
+        let (build, changed) = if enable {
+            enable_build_flag_for(&meta.build, name)
+        } else {
+            disable_build_flag_for(&meta.build, name)
+        };
+        if !changed {
+            return Ok(false);
+        }
+        meta.build = build;
+        self.write_package_meta(project, package, &body, &meta)?;
+        Ok(true)
+    }
+
     /// Update the package meta of `package` in `project` from its
     /// spec file (`updatepacmetafromspec`): the spec's `Summary`
     /// becomes the title, its `Url` the URL, and its `%description`
@@ -1316,6 +1458,103 @@ impl<'a> ObsClient<'a> {
             ))
         }
     }
+}
+
+/// The build-flag list after disabling repository `name` for one
+/// package, and whether it changed: the repository-scoped `<disable>`
+/// for it is added, and any `<enable>` for it is removed first.
+///
+/// The backend scores a matching flag by specificity
+/// (`BSUtil::enabled`: a disable scores 1, +2 when it names an
+/// architecture, +4 when it names a repository; an enable scores 0,
+/// +2, +4 the same way; the higher score wins, a tie goes to the
+/// disable), so an arch-scoped enable for the repository would
+/// otherwise keep it enabled on that architecture despite the
+/// repository-wide disable: every enable for the repository goes,
+/// whatever its architecture. Arch-scoped disables for it stay:
+/// they point the same way. A repository-wide disable already
+/// covers the repository, so no flag is added then; a global one
+/// does too, unless a repository-less arch-scoped enable beats it
+/// on that architecture — then the repository-wide disable is
+/// added, because it outscores the enable.
+fn disable_build_flag_for(flags: &[BuildFlag], name: &str) -> (Vec<BuildFlag>, bool) {
+    let mut out: Vec<BuildFlag> = flags
+        .iter()
+        .filter(|flag| !(flag.enabled && flag.repository.as_deref() == Some(name)))
+        .cloned()
+        .collect();
+    let removed = out.len() != flags.len();
+    let already_disabled = out.iter().any(|flag| {
+        !flag.enabled && flag.repository.as_deref() == Some(name) && flag.arch.is_none()
+    });
+    // A global disable covers the repository only when no
+    // repository-less arch-scoped enable beats it on that
+    // architecture (an enable scores 2, the global disable 1) —
+    // and only when the enable itself wins there: an arch disable
+    // on the same architecture, repository-less (3) or for this
+    // repository (7), outscores it, so the repository is already
+    // disabled everywhere and no flag is added.
+    let has_repo_less_arch_enable = out.iter().any(|flag| {
+        flag.enabled
+            && flag.repository.is_none()
+            && flag.arch.is_some()
+            && !out.iter().any(|other| {
+                !other.enabled
+                    && other.arch.as_deref() == flag.arch.as_deref()
+                    && (other.repository.is_none() || other.repository.as_deref() == Some(name))
+            })
+    });
+    let globally_disabled = !has_repo_less_arch_enable
+        && out
+            .iter()
+            .any(|flag| !flag.enabled && flag.repository.is_none() && flag.arch.is_none());
+    if already_disabled || globally_disabled {
+        return (out, removed);
+    }
+    out.push(BuildFlag {
+        enabled: false,
+        repository: Some(name.to_string()),
+        arch: None,
+    });
+    (out, true)
+}
+
+/// The build-flag list after re-enabling repository `name` for one
+/// package, and whether it changed: every `<disable>` for it is
+/// removed, whatever its architecture, and a repository-scoped
+/// `<enable>` for it is added only when a fully-global
+/// repository-less disable would otherwise still cover it — the
+/// backend scores that enable (4) above the global disable (1), so
+/// the carve-out holds. An arch-scoped repository-less disable
+/// does not count: it is scoped to the architecture, not to this
+/// repository, so no carve-out is added for it.
+/// Without a fully-global disable, removing the disables is the
+/// whole enable: the default is to build.
+fn enable_build_flag_for(flags: &[BuildFlag], name: &str) -> (Vec<BuildFlag>, bool) {
+    let mut out: Vec<BuildFlag> = flags
+        .iter()
+        .filter(|flag| !(!flag.enabled && flag.repository.as_deref() == Some(name)))
+        .cloned()
+        .collect();
+    let removed = out.len() != flags.len();
+    let covered_by_global = out
+        .iter()
+        .any(|flag| !flag.enabled && flag.repository.is_none() && flag.arch.is_none());
+    if !covered_by_global {
+        return (out, removed);
+    }
+    let already_enabled = out.iter().any(|flag| {
+        flag.enabled && flag.repository.as_deref() == Some(name) && flag.arch.is_none()
+    });
+    if already_enabled {
+        return (out, removed);
+    }
+    out.push(BuildFlag {
+        enabled: true,
+        repository: Some(name.to_string()),
+        arch: None,
+    });
+    (out, true)
 }
 
 #[cfg(test)]
@@ -2688,6 +2927,467 @@ mod tests {
             )
             .is_ok());
         assert!(http.put_calls().is_empty());
+    }
+
+    fn package_repo_http(package_meta: &str) -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                package_meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            )
+    }
+
+    fn build_flag(enabled: bool, repository: Option<&str>, arch: Option<&str>) -> BuildFlag {
+        BuildFlag {
+            enabled,
+            repository: repository.map(str::to_string),
+            arch: arch.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn disable_package_repository_puts_the_flag_and_reports_a_change() {
+        let http = package_repo_http(PACKAGE_META);
+        let client = project_client(&http);
+        assert!(client
+            .disable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .expect("disable a repository for the package"));
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta"
+        );
+        assert!(puts[0]
+            .1
+            .contains("<build><disable repository=\"openSUSE_Tumbleweed\"/></build>"));
+        assert!(puts[0].1.contains("<lock><enable/></lock>"));
+    }
+
+    #[test]
+    fn disable_package_repository_already_disabled_writes_nothing() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"/></build></package>",
+        );
+        let http = package_repo_http(&with_build);
+        let client = project_client(&http);
+        assert!(!client
+            .disable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .expect("disabling an already-disabled repository is not an error"));
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn disable_package_repository_unknown_repository_is_an_error() {
+        let http = package_repo_http(PACKAGE_META);
+        let client = project_client(&http);
+        let err = client
+            .disable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "does-not-exist",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("does-not-exist"));
+        assert!(err.to_string().contains("openSUSE_Tumbleweed"));
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn disable_package_repository_dry_run_writes_nothing() {
+        let http = FakeHttp::new();
+        let client = project_client(&http);
+        assert!(!client
+            .disable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &DryRun::new(true),
+                DevelGuardBypass::Enforce,
+            )
+            .expect("dry-run disable is not an error"));
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn disable_package_repository_rejects_invalid_input_and_missing_credentials_without_http() {
+        let http = FakeHttp::new();
+        let client = project_client(&http);
+        let dry_run = DryRun::new(false);
+        assert_eq!(
+            client
+                .disable_package_repository(
+                    "bad/project",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &dry_run,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            client
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "bad/name",
+                    &dry_run,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let no_auth = ObsClient::with_base(&http, "https://api.opensuse.org").unwrap();
+        assert_eq!(
+            no_auth
+                .disable_package_repository(
+                    "home:scarabeus_iv",
+                    "foo",
+                    "openSUSE_Tumbleweed",
+                    &dry_run,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ConfigError
+        );
+    }
+
+    #[test]
+    fn enable_package_repository_removes_the_flag_and_reports_a_change() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"/></build></package>",
+        );
+        let http = package_repo_http(&with_build);
+        let client = project_client(&http);
+        assert!(client
+            .enable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .expect("enable a disabled repository for the package"));
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(!puts[0].1.contains("<build>"));
+        assert!(puts[0].1.contains("<lock><enable/></lock>"));
+    }
+
+    #[test]
+    fn enable_package_repository_not_disabled_writes_nothing() {
+        let http = package_repo_http(PACKAGE_META);
+        let client = project_client(&http);
+        assert!(!client
+            .enable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .expect("enabling a repository that is not disabled is not an error"));
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn enable_package_repository_unknown_repository_is_an_error() {
+        let http = package_repo_http(PACKAGE_META);
+        let client = project_client(&http);
+        let err = client
+            .enable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "does-not-exist",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn disable_build_flag_for_adds_the_flag_and_removes_the_enable() {
+        let (flags, changed) = disable_build_flag_for(
+            &[build_flag(true, Some("openSUSE_Tumbleweed"), None)],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![build_flag(false, Some("openSUSE_Tumbleweed"), None)]
+        );
+        let (flags, changed) = disable_build_flag_for(&[], "openSUSE_Tumbleweed");
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![build_flag(false, Some("openSUSE_Tumbleweed"), None)]
+        );
+    }
+
+    #[test]
+    fn disable_build_flag_for_is_a_no_op_when_already_disabled() {
+        let (flags, changed) = disable_build_flag_for(
+            &[build_flag(false, Some("openSUSE_Tumbleweed"), None)],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(!changed);
+        assert_eq!(
+            flags,
+            vec![build_flag(false, Some("openSUSE_Tumbleweed"), None)]
+        );
+        // A global disable already covers the repository.
+        let (flags, changed) =
+            disable_build_flag_for(&[build_flag(false, None, None)], "openSUSE_Tumbleweed");
+        assert!(!changed);
+        assert_eq!(flags, vec![build_flag(false, None, None)]);
+        // A global disable plus an enable for the repository: the
+        // enable is removed and the global disable covers it.
+        let (flags, changed) = disable_build_flag_for(
+            &[
+                build_flag(false, None, None),
+                build_flag(true, Some("openSUSE_Tumbleweed"), None),
+            ],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(flags, vec![build_flag(false, None, None)]);
+        // A repository-wide disable plus a global disable and a
+        // repository-less arch-scoped enable: the repository-wide
+        // disable already covers the repository, so the enable
+        // does not force a new flag.
+        let (flags, changed) = disable_build_flag_for(
+            &[
+                build_flag(false, Some("openSUSE_Tumbleweed"), None),
+                build_flag(false, None, None),
+                build_flag(true, None, Some("x86_64")),
+            ],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(!changed);
+        assert_eq!(
+            flags,
+            vec![
+                build_flag(false, Some("openSUSE_Tumbleweed"), None),
+                build_flag(false, None, None),
+                build_flag(true, None, Some("x86_64")),
+            ]
+        );
+    }
+
+    #[test]
+    fn disable_build_flag_for_is_a_no_op_when_the_arch_enable_is_itself_beaten() {
+        // A repository-less arch-scoped enable that loses to an
+        // arch disable on the same architecture does not beat the
+        // global disable: the repository is already disabled
+        // everywhere, so no repository-wide disable is added.
+        let flags = vec![
+            build_flag(false, None, None),
+            build_flag(true, None, Some("x86_64")),
+            build_flag(false, None, Some("x86_64")),
+        ];
+        let (out, changed) = disable_build_flag_for(&flags, "openSUSE_Tumbleweed");
+        assert!(!changed);
+        assert_eq!(out, flags);
+        // The same holds when the enable loses to a repository-
+        // scoped arch disable for the repository itself.
+        let flags = vec![
+            build_flag(false, None, None),
+            build_flag(true, None, Some("x86_64")),
+            build_flag(false, Some("openSUSE_Tumbleweed"), Some("x86_64")),
+        ];
+        let (out, changed) = disable_build_flag_for(&flags, "openSUSE_Tumbleweed");
+        assert!(!changed);
+        assert_eq!(out, flags);
+    }
+
+    #[test]
+    fn disable_build_flag_for_covers_every_architecture() {
+        // An arch-scoped disable alone leaves the repository enabled
+        // elsewhere, so the repository-wide disable is still added.
+        let (flags, changed) = disable_build_flag_for(
+            &[build_flag(
+                false,
+                Some("openSUSE_Tumbleweed"),
+                Some("aarch64"),
+            )],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![
+                build_flag(false, Some("openSUSE_Tumbleweed"), Some("aarch64")),
+                build_flag(false, Some("openSUSE_Tumbleweed"), None),
+            ]
+        );
+        // An arch-scoped enable for the repository is removed: under
+        // the backend's scoring it would otherwise keep the
+        // repository enabled on that architecture.
+        let (flags, changed) = disable_build_flag_for(
+            &[build_flag(
+                true,
+                Some("openSUSE_Tumbleweed"),
+                Some("x86_64"),
+            )],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![build_flag(false, Some("openSUSE_Tumbleweed"), None)]
+        );
+    }
+
+    #[test]
+    fn enable_build_flag_for_removes_the_flag_and_carves_out_a_global_disable() {
+        let (flags, changed) = enable_build_flag_for(
+            &[build_flag(false, Some("openSUSE_Tumbleweed"), None)],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert!(flags.is_empty());
+        let (flags, changed) = enable_build_flag_for(&[], "openSUSE_Tumbleweed");
+        assert!(!changed);
+        assert!(flags.is_empty());
+        // A global disable still covers the repository, so enabling
+        // it needs an explicit repository-scoped enable.
+        let (flags, changed) =
+            enable_build_flag_for(&[build_flag(false, None, None)], "openSUSE_Tumbleweed");
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![
+                build_flag(false, None, None),
+                build_flag(true, Some("openSUSE_Tumbleweed"), None),
+            ]
+        );
+        // A global disable plus the repository's own disable: the
+        // disable is removed and the enable is added.
+        let (flags, changed) = enable_build_flag_for(
+            &[
+                build_flag(false, None, None),
+                build_flag(false, Some("openSUSE_Tumbleweed"), None),
+            ],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![
+                build_flag(false, None, None),
+                build_flag(true, Some("openSUSE_Tumbleweed"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn enable_build_flag_for_removes_arch_scoped_disables() {
+        let (flags, changed) = enable_build_flag_for(
+            &[build_flag(
+                false,
+                Some("openSUSE_Tumbleweed"),
+                Some("aarch64"),
+            )],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert!(flags.is_empty());
+    }
+
+    #[test]
+    fn enable_build_flag_for_ignores_an_arch_scoped_global_disable() {
+        // An arch-scoped repository-less disable disables every
+        // repository on that architecture, not this one: enabling
+        // the repository adds no carve-out for it, and the
+        // disable-then-enable round trip returns to the flags as
+        // they were.
+        let start = vec![build_flag(false, None, Some("aarch64"))];
+        let (flags, changed) = enable_build_flag_for(&start, "openSUSE_Tumbleweed");
+        assert!(!changed);
+        assert_eq!(flags, start);
+        let (flags, changed) = disable_build_flag_for(&start, "openSUSE_Tumbleweed");
+        assert!(changed);
+        let (flags, changed) = enable_build_flag_for(&flags, "openSUSE_Tumbleweed");
+        assert!(changed);
+        assert_eq!(flags, start);
+    }
+
+    #[test]
+    fn disable_build_flag_for_adds_the_flag_despite_an_arch_scoped_global_enable() {
+        // A global disable plus a repository-less arch-scoped
+        // enable: the enable outscores the global disable on that
+        // architecture, so the repository-wide disable is added —
+        // reporting no change would leave the repository enabled
+        // there.
+        let (flags, changed) = disable_build_flag_for(
+            &[
+                build_flag(false, None, None),
+                build_flag(true, None, Some("x86_64")),
+            ],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![
+                build_flag(false, None, None),
+                build_flag(true, None, Some("x86_64")),
+                build_flag(false, Some("openSUSE_Tumbleweed"), None),
+            ]
+        );
+        // A repository-scoped arch disable for a *different*
+        // repository does not suppress the enable: it disables
+        // that other repository on the architecture, not this one,
+        // so the repository-wide disable is still added.
+        let (flags, changed) = disable_build_flag_for(
+            &[
+                build_flag(false, None, None),
+                build_flag(true, None, Some("x86_64")),
+                build_flag(false, Some("other-repo"), Some("x86_64")),
+            ],
+            "openSUSE_Tumbleweed",
+        );
+        assert!(changed);
+        assert_eq!(
+            flags,
+            vec![
+                build_flag(false, None, None),
+                build_flag(true, None, Some("x86_64")),
+                build_flag(false, Some("other-repo"), Some("x86_64")),
+                build_flag(false, Some("openSUSE_Tumbleweed"), None),
+            ]
+        );
     }
 
     #[test]
