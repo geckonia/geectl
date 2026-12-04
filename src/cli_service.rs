@@ -67,7 +67,9 @@ pub enum ServiceCommand {
     /// performs the trigger. The trigger only queues the run: the
     /// server runs the services asynchronously, so a successful
     /// trigger says the run was queued. Check the outcome with
-    /// `service state`.
+    /// `service state`. A git-backed package with no `_service` file
+    /// triggers the scmsync re-sync instead: native scmsync never
+    /// re-syncs on its own, so the trigger is the sync mechanism.
     Trigger {
         /// The project the package lives in.
         project: String,
