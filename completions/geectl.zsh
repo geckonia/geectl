@@ -7594,7 +7594,7 @@ _geectl__subcmd__help__subcmd__service_commands() {
     local commands; commands=(
 'list:List the services defined in a package'\''s \`_service\` file' \
 'state:Show the last service run state of a package' \
-'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with \`service state\`. A git-backed package with no \`_service\` file triggers the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism. The re-sync records no service state, so its outcome is the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head, not \`service state\`' \
+'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. How the outcome is checked depends on what ran\: \`service state\` for a service run, or the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head for a git-backed package with no \`_service\` file. That trigger is the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism, and the re-sync records no service state' \
     )
     _describe -t commands 'geectl help service commands' commands "$@"
 }
@@ -9210,7 +9210,7 @@ _geectl__subcmd__service_commands() {
     local commands; commands=(
 'list:List the services defined in a package'\''s \`_service\` file' \
 'state:Show the last service run state of a package' \
-'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with \`service state\`. A git-backed package with no \`_service\` file triggers the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism. The re-sync records no service state, so its outcome is the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head, not \`service state\`' \
+'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. How the outcome is checked depends on what ran\: \`service state\` for a service run, or the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head for a git-backed package with no \`_service\` file. That trigger is the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism, and the re-sync records no service state' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl service commands' commands "$@"
@@ -9220,7 +9220,7 @@ _geectl__subcmd__service__subcmd__help_commands() {
     local commands; commands=(
 'list:List the services defined in a package'\''s \`_service\` file' \
 'state:Show the last service run state of a package' \
-'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with \`service state\`. A git-backed package with no \`_service\` file triggers the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism. The re-sync records no service state, so its outcome is the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head, not \`service state\`' \
+'trigger:Trigger a server-side run of a package'\''s services. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the trigger. The trigger only queues the run\: the server runs the services asynchronously, so a successful trigger says the run was queued. How the outcome is checked depends on what ran\: \`service state\` for a service run, or the \`_scmsync.obsinfo\` \`commit\:\` line matching the pushed head for a git-backed package with no \`_service\` file. That trigger is the scmsync re-sync instead\: native scmsync never re-syncs on its own, so the trigger is the sync mechanism, and the re-sync records no service state' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl service help commands' commands "$@"

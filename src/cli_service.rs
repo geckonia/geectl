@@ -66,13 +66,13 @@ pub enum ServiceCommand {
     /// dry-run is the default (only the plan is printed); `--live`
     /// performs the trigger. The trigger only queues the run: the
     /// server runs the services asynchronously, so a successful
-    /// trigger says the run was queued. Check the outcome with
-    /// `service state`. A git-backed package with no `_service` file
-    /// triggers the scmsync re-sync instead: native scmsync never
-    /// re-syncs on its own, so the trigger is the sync mechanism.
-    /// The re-sync records no service state, so its outcome is the
-    /// `_scmsync.obsinfo` `commit:` line matching the pushed head,
-    /// not `service state`.
+    /// trigger says the run was queued. How the outcome is checked
+    /// depends on what ran: `service state` for a service run, or
+    /// the `_scmsync.obsinfo` `commit:` line matching the pushed
+    /// head for a git-backed package with no `_service` file. That
+    /// trigger is the scmsync re-sync instead: native scmsync never
+    /// re-syncs on its own, so the trigger is the sync mechanism,
+    /// and the re-sync records no service state.
     Trigger {
         /// The project the package lives in.
         project: String,
@@ -358,7 +358,7 @@ fn render_trigger(
     if let Some(trigger) = triggered {
         if trigger.scmsync {
             lines.push(format!(
-                "state: check the sync with `geectl remote cat {project} {package} _scmsync.obsinfo` — the commit: line must match the pushed head"
+                "sync: check the sync with `geectl remote cat {project} {package} _scmsync.obsinfo` — the commit: line must match the pushed head"
             ));
         } else {
             lines.push(format!(
@@ -635,9 +635,7 @@ mod tests {
             "K",
         );
         assert!(text.contains("triggered: yes (queued)"));
-        assert!(
-            text.contains("state: check the sync with `geectl remote cat P K _scmsync.obsinfo`")
-        );
+        assert!(text.contains("sync: check the sync with `geectl remote cat P K _scmsync.obsinfo`"));
         assert!(text.contains("the commit: line must match the pushed head"));
         assert!(!text.contains("service state P K"));
     }
@@ -763,6 +761,7 @@ mod tests {
             "triggered": true,
             "queued": true,
             "code": "ok",
+            "scmsync": false,
         });
         let text = render_trigger(
             &triggered,
@@ -792,6 +791,11 @@ mod tests {
                 payload["code"].as_str().expect("code is a string")
             )),
             "trigger text misses code:\n{text}"
+        );
+        assert!(
+            !payload["scmsync"].as_bool().expect("scmsync is a bool")
+                && text.contains("state: check the run with `geectl service state P K`"),
+            "trigger text misses the service-state outcome for scmsync=false:\n{text}"
         );
     }
 }

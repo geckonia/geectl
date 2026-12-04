@@ -592,23 +592,35 @@ impl ObsClient<'_> {
                 // services to name on a package without a file.
                 // A read error defers in dry-run (best-effort plan,
                 // like the check below) and fails closed live.
-                let scmsync = service.is_none()
-                    && match self.package_is_scmsync(project, package) {
-                        Ok(scmsync) => scmsync,
+                let scmsync = if service.is_none() {
+                    match self.package_is_scmsync(project, package) {
+                        Ok(scmsync) => Some(scmsync),
                         Err(err) if dry_run.enabled() => {
                             self.debug.emit(&format!(
                                 "trigger_service {project}/{package}: scmsync check unreadable in dry-run, planning without it: {err}"
                             ));
-                            true
+                            // Unknown, not scmsync: the dry-run plan
+                            // proceeds without the check, and no trigger
+                            // is built in dry-run, so no path value is
+                            // carried.
+                            None
                         }
                         Err(err) => return Err(err),
-                    };
-                scmsync_path = scmsync;
-                if !scmsync {
-                    return Err(GeectlError::new(
-                        ErrorKind::NotFound,
-                        format!("package {project}/{package} has no _service file"),
-                    ));
+                    }
+                } else {
+                    // A named service never takes this path: there
+                    // are no services to name on a package without
+                    // a file, so the check is not even read.
+                    Some(false)
+                };
+                if let Some(scmsync) = scmsync {
+                    scmsync_path = scmsync;
+                    if !scmsync {
+                        return Err(GeectlError::new(
+                            ErrorKind::NotFound,
+                            format!("package {project}/{package} has no _service file"),
+                        ));
+                    }
                 }
             }
             Ok(Some(services)) => {
