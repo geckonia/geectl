@@ -8001,7 +8001,8 @@ mod tests {
     }
 
     #[test]
-    fn repo_create_from_template_reads_the_repo_back_when_generate_leaves_the_default_branch_empty() {
+    fn repo_create_from_template_reads_the_repo_back_when_generate_leaves_the_default_branch_empty()
+    {
         // The generate 201 does not name the default branch: Gitea
         // leaves it empty, so the created repo is read back to get
         // the branch the template's files landed on.
