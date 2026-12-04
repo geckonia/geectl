@@ -998,7 +998,13 @@ fn create_scmsync_package(
         .expect("create project on the live instance");
     let package = live_package();
     create_scmsync_package_in(
-        client, &project, &package, scmsync_base, owner, repo, branch,
+        client,
+        &project,
+        &package,
+        scmsync_base,
+        owner,
+        repo,
+        branch,
     );
     (project, package)
 }
@@ -1412,9 +1418,13 @@ impl Drop for LiveRepo<'_> {
             // Best effort: the test already failed if this runs
             // during unwinding, and a delete failure must not
             // panic out of a destructor.
-            let _ = self
-                .client
-                .repo_delete(&self.owner, &self.repo, true, &DryRun::new(false));
+            let _ = self.client.repo_delete(
+                &self.owner,
+                &self.repo,
+                true,
+                geectl::gitea::ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            );
         }
     }
 }
@@ -1435,6 +1445,7 @@ fn create_repo_typed(
                 private: false,
                 description: None,
                 default_branch: Some(default_branch.to_string()),
+                org: None,
             },
             &DryRun::new(false),
         )
