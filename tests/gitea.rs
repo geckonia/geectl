@@ -2566,6 +2566,84 @@ fn gitea_pull_request_cancel_review_round_trip() {
 }
 
 #[test]
+fn gitea_pull_request_review_request_round_trip() {
+    let Some(base) = gitea_url() else {
+        eprintln!("skipping Gitea live test: GEECTL_GITEA_URL is not set");
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &gitea_user(), &repo);
+    let (_, _, number) = setup_pull_request(&http, &client, &base, &repo);
+    let user = gitea_user();
+    let reviewer = unique_user_name();
+    create_user_raw(&http, &base, &reviewer);
+    let reference = PullRequestRef::Gitea {
+        owner: user.clone(),
+        repo: repo.clone(),
+        number,
+    };
+    let pr = PullRequestClient::new(None, Some(&client));
+    // The ask is for a user other than the token owner: the POST
+    // records it — the token-owner-only rule is the search filter,
+    // not this POST.
+    let requested = pr
+        .request_review(
+            &reference,
+            std::slice::from_ref(&reviewer),
+            None,
+            &DryRun::new(false),
+        )
+        .expect("typed request_review asks the reviewer")
+        .expect("a live request returns the asked names");
+    assert_eq!(requested, vec![reviewer.clone()]);
+    let pending = client
+        .pr_reviews(&user, &repo, number)
+        .expect("typed pr_reviews reads the reviews");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "REQUEST_REVIEW");
+    assert_eq!(
+        pending[0]
+            .user
+            .as_ref()
+            .expect("a pending review names its user")
+            .login,
+        reviewer
+    );
+    // A dry run asks nobody: the pending set is unchanged.
+    let dry = pr
+        .request_review(
+            &reference,
+            &["nobody".to_string()],
+            None,
+            &DryRun::new(true),
+        )
+        .expect("a dry-run request plans");
+    assert!(dry.is_none());
+    let still_pending = client
+        .pr_reviews(&user, &repo, number)
+        .expect("typed pr_reviews reads the reviews");
+    assert_eq!(still_pending.len(), 1);
+    // Cancel the ask again through the typed cancel.
+    let cancelled = pr
+        .cancel_review_request(
+            &reference,
+            std::slice::from_ref(&reviewer),
+            false,
+            &[],
+            &DryRun::new(false),
+        )
+        .expect("typed cancel_review_request cancels the review")
+        .expect("a live cancel returns the cancelled names");
+    assert_eq!(cancelled, vec![reviewer]);
+    let after = client
+        .pr_reviews(&user, &repo, number)
+        .expect("typed pr_reviews reads the reviews");
+    assert!(after.is_empty(), "the cancelled review must be gone");
+}
+
+#[test]
 fn gitea_pull_request_cancel_team_review_round_trip() {
     let Some(base) = gitea_url() else {
         eprintln!("skipping Gitea live test: GEECTL_GITEA_URL is not set");
@@ -2967,8 +3045,9 @@ fn closing_client<'a>(
 }
 
 /// Request a review from users and teams through the raw API.
-/// There is no typed request-review operation, so the setup
-/// stays raw; the assertions go through the typed operations.
+/// The cancel tests keep the raw setup so the cancel assertions
+/// start from a server-side ask; the typed operation covers the
+/// same POST and has its own round-trip test.
 fn request_review_raw(
     http: &UreqClient,
     at: &RepoAddr,

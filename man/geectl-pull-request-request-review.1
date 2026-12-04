@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-pull-request-request-review 1  "geectl-pull-request-request-review 0.3.3" 
+.SH NAME
+geectl\-pull\-request\-request\-review \- Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; on Gitea the ask is the `requested_reviewers` POST, which carries no comment
+.SH SYNOPSIS
+\fBgeectl pull\-request request\-review\fR [\fB\-\-reviewer\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
+.SH DESCRIPTION
+Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; on Gitea the ask is the `requested_reviewers` POST, which carries no comment
+.SH OPTIONS
+.TP
+\fB\-\-reviewer\fR \fI<REVIEWER>\fR
+The reviewers to ask, repeatable; `@team` names a team (Gitea only)
+.TP
+\fB\-\-comment\fR \fI<COMMENT>\fR
+The reason the review is asked for (OBS only; the Gitea ask carries no comment). Values starting with `\-` are taken literally: a reason may open with a `\- ` bullet
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREFERENCE\fR>
+The pull\-request handle: `obs:<id>` or `gitea:<owner>/<repo>#<number>`
+.SH VERSION
+v0.3.3
