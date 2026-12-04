@@ -50,13 +50,14 @@ use crate::gitea::{
     require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
     ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
     GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership,
-    PoolResolution, RepoCreateOptions,
+    PoolResolution, RepoCreateOptions, ShippedHistoryGuardBypass,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
 use crate::obs::DryRun;
-use crate::obs::{package_show_url, ResultsQuery};
+use crate::obs::{package_show_url, MaintenanceBranchOptions, ObsClient, ResultsQuery};
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
+use crate::url::normalize_authority;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -96,7 +97,13 @@ pub enum GiteaCommand {
     RepoCreate(RepoCreateArgs),
     /// Delete a repository. A mutation: dry-run is the default (only
     /// the plan is printed); `--live` performs the deletion. The
-    /// library refuses without `--force`, even live.
+    /// library refuses without `--force`, even live. A pool repo is
+    /// refused while its package is shipped on any product outside
+    /// Factory or in any branch, with or without `--force`: retire
+    /// the release branches and drop the package from Factory and
+    /// every maintained product first, or pass
+    /// `--i-know-this-destroys-shipped-history` to acknowledge the
+    /// deletion destroys shipped history.
     RepoDelete {
         /// The repository owner.
         owner: String,
@@ -105,6 +112,13 @@ pub enum GiteaCommand {
         /// Confirm the deletion.
         #[arg(long)]
         force: bool,
+        /// Acknowledge the deletion destroys shipped history: the
+        /// deliberate override for the pool-repo deletion guard.
+        /// `--force` alone never bypasses the guard; this flag is
+        /// the separate acknowledgment that the deletion destroys
+        /// shipped history / the audit trail.
+        #[arg(long = "i-know-this-destroys-shipped-history")]
+        destroy_shipped_history: bool,
     },
     /// Fork a repository into the token owner's account (or an
     /// organization with `--organization`). A mutation: dry-run is
@@ -497,12 +511,46 @@ pub fn run_gitea(
                 plan,
             ))
         }
-        GiteaCommand::RepoDelete { owner, repo, force } => {
-            let deleted = client.repo_delete(&owner, &repo, force, &dry_run)?;
+        GiteaCommand::RepoDelete {
+            owner,
+            repo,
+            force,
+            destroy_shipped_history,
+        } => {
+            let bypass = ShippedHistoryGuardBypass::from_flag(destroy_shipped_history);
+            // The OBS-side deletion guard: a pool repo on the
+            // production instance whose package is still in Factory
+            // or in a maintained instance is refused. Live only — a
+            // dry-run plan deletes nothing, so it runs no guard —
+            // and only with force, since without it `repo_delete`
+            // refuses before deleting and there is nothing to
+            // guard. The git-side branch check lives in
+            // `repo_delete`. The owner comparison is
+            // case-insensitive (Gitea resolves `Pool/<package>` to
+            // the pool repo), and the OBS reads use the canonical
+            // repo name from `repo_get`, so a case-variant name
+            // reads the right package and a missing repo is
+            // NotFound, not a guard refusal. The guards read
+            // production OBS only: the Gitea host never moves with
+            // `--instance` (account-only), so the flag must not
+            // redirect the OBS reads to another instance — a
+            // staging absence would read as 'not shipped'. The
+            // production check normalizes the base the way the
+            // scmsync host check does, so a non-canonical but
+            // equivalent base still matches.
+            if !dry_run.enabled() && force && is_production_gitea_base(client.base()) {
+                let existing = client.repo_get(&owner, &repo)?;
+                let obs = obs_client_for_delete(&http, debug)?;
+                if owner.eq_ignore_ascii_case("pool") {
+                    refuse_pool_repo_delete_if_shipped(&obs, &existing.name, bypass)?;
+                }
+            }
+            let deleted = client.repo_delete(&owner, &repo, force, bypass, &dry_run)?;
             let payload = json!({
                 "owner": owner,
                 "repo": repo,
                 "force": force,
+                "destroy_shipped_history": destroy_shipped_history,
                 "deleted": deleted,
             });
             let result_line = match &deleted {
@@ -838,6 +886,118 @@ fn cleanup_fork_entry_line(entry: &CleanupForkEntry, dry_run: &DryRun) -> String
             )
         }
     }
+}
+
+/// Whether a Gitea base URL names the production instance
+/// (`DEFAULT_GITEA_URL`): the authorities are normalized the
+/// same way the scmsync host check does — userinfo and the
+/// scheme's default port stripped, compared
+/// case-insensitively — so a non-canonical but equivalent base
+/// (`https://SRC.OPENSUSE.ORG`,
+/// `https://src.opensuse.org:443`) still matches, and any
+/// other host never does.
+fn is_production_gitea_base(base: &str) -> bool {
+    let scheme = if base.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let authority = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .unwrap_or(base);
+    // A base is a host, not a path: anything after the first `/`
+    // is not part of the authority.
+    let authority = match authority.split_once('/') {
+        Some((host, _)) => host,
+        None => authority,
+    };
+    let default_authority = DEFAULT_GITEA_URL
+        .strip_prefix("https://")
+        .or_else(|| DEFAULT_GITEA_URL.strip_prefix("http://"))
+        .unwrap_or(DEFAULT_GITEA_URL);
+    normalize_authority(authority, scheme)
+        .eq_ignore_ascii_case(&normalize_authority(default_authority, scheme))
+}
+
+/// An `ObsClient` for the production OBS base with the
+/// production scope's environment credentials. The deletion
+/// guards read production OBS state, so the base is pinned:
+/// `--instance` selects the Gitea account only, never the
+/// host, and must not redirect the guard reads to another
+/// OBS. The live delete resolves strictly
+/// (`discards=false`): a half-configured pair fails fast
+/// here, and a run with nothing configured yields no
+/// credentials, so the guard reads fail closed themselves
+/// when they need them. Both deletion guards use this — the
+/// `gitea` group otherwise talks to Gitea alone.
+fn obs_client_for_delete<'a>(
+    http: &'a dyn HttpClient,
+    debug: &Debug,
+) -> Result<ObsClient<'a>, GeectlError> {
+    let (obs_url, credentials) = crate::cli_arms::resolve_production_obs_for_plan(false)?;
+    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
+        .map(|client| client.with_debug(debug.clone()))
+}
+
+/// Refuse deleting a pool repo whose package is still shipped: still
+/// in openSUSE:Factory (not dropped), or in any maintained instance
+/// (a maintained product outside Factory). The git-side branch check
+/// lives in `repo_delete`; this is the OBS side. The override allows
+/// it; a failed read refuses even with the override present, because
+/// the override cannot acknowledge what cannot be read. Requires OBS
+/// credentials — without them the reads fail closed.
+fn refuse_pool_repo_delete_if_shipped(
+    obs: &ObsClient,
+    package: &str,
+    bypass: ShippedHistoryGuardBypass,
+) -> Result<(), GeectlError> {
+    // Every blocking reason is collected and named in one
+    // refusal: a package that is both in Factory and shipped
+    // on maintained products names both, not just the first
+    // check that failed. A read failure still fails closed
+    // immediately, with or without the override.
+    let mut blockers: Vec<String> = Vec::new();
+    // Dropped from Factory: present means not dropped. A 404 is
+    // absence; any other read failure fails closed.
+    match obs.package_meta_authenticated("openSUSE:Factory", package) {
+        Ok(_) => {
+            if !bypass.bypasses() {
+                blockers.push(
+                    "it is still in openSUSE:Factory; drop it from Factory first".to_string(),
+                );
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // Maintained instances: any instance means shipped on a
+    // maintained product outside Factory. Leap 16 has no :Update
+    // project, so its products are the git branches (checked in
+    // `repo_delete`); this covers the 15.x :Update products.
+    let instances = obs.maintained_instances(package, &MaintenanceBranchOptions::new())?;
+    if !instances.is_empty() && !bypass.bypasses() {
+        let mut products: Vec<String> = instances
+            .iter()
+            .map(|instance| instance.source_project.clone())
+            .collect();
+        products.sort();
+        products.dedup();
+        blockers.push(format!(
+            "it is still shipped on {}; retire it from those products first",
+            products.join(", ")
+        ));
+    }
+    if !blockers.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to delete pool/{package}: {}; or pass --i-know-this-destroys-shipped-history to acknowledge the deletion destroys shipped history",
+                blockers.join("; ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A `GiteaClient` for the configured Gitea instance (config file /
@@ -1534,6 +1694,7 @@ mod tests {
         GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions,
         GiteaTeamOrg, GiteaTree, GiteaTreeEntry,
     };
+    use crate::obs::test_support::{basic_credentials, FakeHttp};
     use clap::Parser;
 
     fn parse(args: &[&str]) -> GiteaCommand {
@@ -1847,6 +2008,206 @@ mod tests {
         assert_eq!(payload["target_url"], json!("https://ci.example.org/1"));
         assert_eq!(payload["description"], json!("Build succeeded"));
         assert_eq!(payload["creator"], json!(null));
+    }
+
+    /// The OBS-side pool-repo deletion guard, against a FakeHttp
+    /// ObsClient: Factory presence and maintained instances.
+    fn obs_client(http: &FakeHttp) -> ObsClient<'_> {
+        ObsClient::with_credentials(http, basic_credentials()).unwrap()
+    }
+
+    fn factory_meta_url(package: &str) -> String {
+        format!("https://api.opensuse.org/source/openSUSE:Factory/{package}/_meta")
+    }
+
+    fn maintained_instances_url(package: &str) -> String {
+        format!(
+            "https://api.opensuse.org/source?cmd=branch&attribute=OBS%3AMaintained&update_project_attribute=OBS%3AUpdateProject&package={package}&dryrun=1"
+        )
+    }
+
+    fn factory_meta(package: &str) -> String {
+        format!(
+            "<package name=\"{package}\" project=\"openSUSE:Factory\"><title>{package}</title><description>d</description></package>"
+        )
+    }
+
+    fn maintained_report() -> &'static str {
+        "<collection><package project=\"openSUSE:Leap:15.6:Update\" package=\"foo\"><devel project=\"devel:languages:python\" package=\"foo\" /><target project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo.openSUSE:Leap:15.6:Update\" /></package></collection>"
+    }
+
+    #[test]
+    fn pool_delete_guard_refuses_when_in_factory() {
+        let http = FakeHttp::new()
+            .with_get(&factory_meta_url("foo"), &factory_meta("foo"))
+            .with_post(
+                &maintained_instances_url("foo"),
+                "<collection></collection>",
+            );
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete pool/foo"),
+            "message: {message}"
+        );
+        assert!(message.contains("openSUSE:Factory"), "message: {message}");
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_delete_guard_passes_when_dropped_and_unmaintained() {
+        let http = FakeHttp::new()
+            .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
+            .with_post(
+                &maintained_instances_url("foo"),
+                "<collection></collection>",
+            );
+        refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pool_delete_guard_refuses_when_in_maintained_instance() {
+        let http = FakeHttp::new()
+            .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
+            .with_post(&maintained_instances_url("foo"), maintained_report());
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete pool/foo"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("openSUSE:Leap:15.6:Update"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_delete_guard_names_every_blocker() {
+        // In Factory and shipped on a maintained product: one
+        // refusal names both, not just the first check.
+        let http = FakeHttp::new()
+            .with_get(&factory_meta_url("foo"), &factory_meta("foo"))
+            .with_post(&maintained_instances_url("foo"), maintained_report());
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete pool/foo"),
+            "message: {message}"
+        );
+        assert!(message.contains("openSUSE:Factory"), "message: {message}");
+        assert!(
+            message.contains("openSUSE:Leap:15.6:Update"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_delete_guard_override_allows_factory_and_maintained() {
+        let http = FakeHttp::new()
+            .with_get(&factory_meta_url("foo"), &factory_meta("foo"))
+            .with_post(&maintained_instances_url("foo"), maintained_report());
+        refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Bypass,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pool_delete_guard_factory_read_error_fails_closed_even_with_override() {
+        let http = FakeHttp::new().with_get_error(&factory_meta_url("foo"), ErrorKind::ServerError);
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Bypass,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pool_delete_guard_maintained_read_error_fails_closed() {
+        let http = FakeHttp::new()
+            .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
+            .with_post_error(&maintained_instances_url("foo"), ErrorKind::ServerError);
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pool_delete_guard_maintained_read_error_fails_closed_even_with_override() {
+        let http = FakeHttp::new()
+            .with_get_error(&factory_meta_url("foo"), ErrorKind::NotFound)
+            .with_post_error(&maintained_instances_url("foo"), ErrorKind::ServerError);
+        let err = refuse_pool_repo_delete_if_shipped(
+            &obs_client(&http),
+            "foo",
+            ShippedHistoryGuardBypass::Bypass,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn production_gitea_base_matches_the_canonical_url() {
+        assert!(is_production_gitea_base("https://src.opensuse.org"));
+    }
+
+    #[test]
+    fn production_gitea_base_matches_case_and_default_port_variants() {
+        assert!(is_production_gitea_base("https://SRC.OPENSUSE.ORG"));
+        assert!(is_production_gitea_base("https://src.opensuse.org:443"));
+        assert!(is_production_gitea_base("https://src.opensuse.org/"));
+        assert!(is_production_gitea_base("https://user@src.opensuse.org"));
+    }
+
+    #[test]
+    fn production_gitea_base_rejects_other_hosts_and_ports() {
+        assert!(!is_production_gitea_base("https://src.opensuse.org:8443"));
+        assert!(!is_production_gitea_base("https://src.opensuse.org:80"));
+        assert!(!is_production_gitea_base("http://127.0.0.1:3001"));
+        assert!(!is_production_gitea_base("https://example.org"));
     }
 
     #[test]

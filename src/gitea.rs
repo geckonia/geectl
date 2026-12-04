@@ -1529,6 +1529,102 @@ pub(crate) fn pool_branch_for_release(release: &str) -> Result<String, GeectlErr
     }
 }
 
+/// True when `branch` is a release branch: a codestream branch
+/// (`slfo-*` with a real suffix, or `factory`). The same notion of
+/// "codestream branch" `pool_branch_for_release` accepts as its own
+/// branch — a Leap release's codestream (`slfo-1.2` for leap-16.0,
+/// `slfo-1.3` for leap-16.1) is one, and so is any future codestream.
+/// The bare `slfo-` prefix names no codestream and is not a release
+/// branch. A default branch (`main`, `master`) or a feature branch
+/// is not a release branch: it is not a product, so it does not
+/// block deletion.
+pub(crate) fn is_release_branch(branch: &str) -> bool {
+    branch == "factory" || (branch.starts_with("slfo-") && branch != "slfo-")
+}
+
+/// Whether the pool-repo deletion guard's shipped-history refusal
+/// may be overridden: a named value instead of a bare `bool`, so a
+/// call site cannot mistake the guard override for another force
+/// (confirming the deletion, replacing a link). `Enforce` is the
+/// default: the guard refuses a pool-repo delete while the repo
+/// still carries release branches. `Bypass` is the deliberate
+/// `--i-know-this-destroys-shipped-history` acknowledgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShippedHistoryGuardBypass {
+    /// Enforce the guard: refuse the delete while the pool repo
+    /// still carries release branches.
+    #[default]
+    Enforce,
+    /// Bypass the guard: the operator passed
+    /// `--i-know-this-destroys-shipped-history`, acknowledging the
+    /// deletion destroys shipped history / the audit trail.
+    Bypass,
+}
+
+impl ShippedHistoryGuardBypass {
+    /// From the `--i-know-this-destroys-shipped-history` flag: set
+    /// means bypass, unset means enforce. The single conversion
+    /// point from the CLI bool to the named value; library code
+    /// never converts a bool itself.
+    pub fn from_flag(destroy_shipped_history: bool) -> Self {
+        if destroy_shipped_history {
+            Self::Bypass
+        } else {
+            Self::Enforce
+        }
+    }
+
+    /// True when the guard is bypassed.
+    pub fn bypasses(self) -> bool {
+        matches!(self, Self::Bypass)
+    }
+}
+
+/// Refuse deleting a pool repository that still carries release
+/// branches: the branches are the products the package is shipped
+/// on, so deleting the repo kills every branch of a package that is
+/// still shipped — including a dead/EOL product, which is kept for
+/// audit/reference. Only the pool org carries release branches, so
+/// a non-pool repo passes through. The branches are named sorted.
+/// `force` does not bypass it (the caller already confirmed the
+/// deletion with `force`); the way out is to retire the release
+/// branches first, or pass the deliberate
+/// `--i-know-this-destroys-shipped-history` override. A failed
+/// branch-list read is an error, never a silent allow — it refuses
+/// even with the override present, because the override cannot
+/// acknowledge what cannot be read.
+pub(crate) fn refuse_delete_of_pool_repo_with_release_branches(
+    client: &GiteaClient,
+    owner: &str,
+    repo: &str,
+    bypass: ShippedHistoryGuardBypass,
+) -> Result<(), GeectlError> {
+    // Gitea resolves the owner case-insensitively (`Pool/systemd`
+    // is the pool repo), so the pool check must be too — an
+    // exact-case comparison lets `Pool/<package>` skip the guard.
+    if !owner.eq_ignore_ascii_case("pool") {
+        return Ok(());
+    }
+    let mut live: Vec<String> = client
+        .branch_list(owner, repo)?
+        .into_iter()
+        .map(|branch| branch.name)
+        .filter(|name| is_release_branch(name))
+        .collect();
+    live.sort();
+    live.dedup();
+    if live.is_empty() || bypass.bypasses() {
+        return Ok(());
+    }
+    Err(GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "refusing to delete {owner}/{repo}: it still carries release branches {}; retire the release branches first, or pass --i-know-this-destroys-shipped-history to acknowledge the deletion destroys shipped history",
+            live.join(", ")
+        ),
+    ))
+}
+
 impl<'a> GiteaClient<'a> {
     /// Build a client for the configured Gitea instance
     /// (`DEFAULT_GITEA_URL`) with the given Bearer credentials.
@@ -1936,6 +2032,16 @@ impl<'a> GiteaClient<'a> {
         }
     }
 
+    /// The Gitea instance base URL this client talks to (the
+    /// configured URL, or [`DEFAULT_GITEA_URL`]). The CLI uses it to
+    /// scope the OBS-side deletion checks to the production
+    /// instance: a pool repo on another instance is not a
+    /// production package, so the Factory / maintained-instances
+    /// reads do not apply to it.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
     /// Delete a repository (`DELETE /api/v1/repos/{owner}/{repo}`)
     /// and return the deleted name. DryRun-guarded like
     /// `delete_package`: the guard runs before the read, and the
@@ -1947,11 +2053,19 @@ impl<'a> GiteaClient<'a> {
     /// refused client-side (`InvalidInput` naming force) before any
     /// server read, like `delete_package` refusing without force
     /// while open requests exist. A dry-run plan needs no force.
+    ///
+    /// `destroy_shipped_history` is the pool-repo deletion guard's
+    /// override (see [`refuse_delete_of_pool_repo_with_release_branches`]):
+    /// `force` alone never bypasses the guard — it is the routine
+    /// deletion confirmation — while the override is the deliberate
+    /// acknowledgment that the deletion destroys shipped history.
+    /// A failed guard read refuses even with the override present.
     pub fn repo_delete(
         &self,
         owner: &str,
         repo: &str,
         force: bool,
+        destroy_shipped_history: ShippedHistoryGuardBypass,
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
         validate_gitea_name(owner, "owner")?;
@@ -1968,6 +2082,17 @@ impl<'a> GiteaClient<'a> {
             ));
         }
         let existing = self.repo_get(owner, repo)?;
+        // The pool-repo deletion guard: a pool repo that still
+        // carries release branches is refused, with or without
+        // `force` — deleting it kills every branch of a package
+        // that is still shipped. The override allows it; a failed
+        // branch-list read refuses even with the override.
+        refuse_delete_of_pool_repo_with_release_branches(
+            self,
+            owner,
+            repo,
+            destroy_shipped_history,
+        )?;
         let url = build_url(&self.base, &["api", "v1", "repos", owner, repo], &[]);
         self.http.delete(&url, &self.credentials)?;
         Ok(Some(existing.name))
@@ -10289,7 +10414,13 @@ mod tests {
         // Planning a delete needs no force: the refusal guards the
         // live delete, not the plan.
         let result = client(&http)
-            .repo_delete("pool", "systemd", false, &dry_run)
+            .repo_delete(
+                "pool",
+                "systemd",
+                false,
+                ShippedHistoryGuardBypass::Enforce,
+                &dry_run,
+            )
             .unwrap();
         assert_eq!(result, None);
         assert_eq!(
@@ -10311,7 +10442,13 @@ mod tests {
             &repo_json("pool", "systemd", None),
         );
         let err = client(&http)
-            .repo_delete("pool", "systemd", false, &DryRun::new(false))
+            .repo_delete(
+                "pool",
+                "systemd",
+                false,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -10320,22 +10457,40 @@ mod tests {
 
     #[test]
     fn repo_delete_gets_first_then_deletes_and_returns_the_name() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
         let http = FakeHttp::new()
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd",
                 &repo_json("pool", "systemd", None),
             )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+                &branch_list_json(&[branch_json("main", sha, "init", false)]),
+            )
             .with_delete("https://src.opensuse.org/api/v1/repos/pool/systemd", "");
         let result = client(&http)
-            .repo_delete("pool", "systemd", true, &DryRun::new(false))
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            )
             .unwrap();
         assert_eq!(result, Some("systemd".to_string()));
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://src.opensuse.org/api/v1/repos/pool/systemd".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://src.opensuse.org/api/v1/repos/pool/systemd".to_string(),
+                    true
+                ),
+                (
+                    "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50"
+                        .to_string(),
+                    true
+                ),
+            ]
         );
         assert_eq!(
             http.delete_calls(),
@@ -10353,10 +10508,214 @@ mod tests {
             ErrorKind::NotFound,
         );
         let err = client(&http)
-            .repo_delete("pool", "systemd", true, &DryRun::new(false))
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn is_release_branch_recognises_codestream_and_factory() {
+        assert!(is_release_branch("slfo-1.2"));
+        assert!(is_release_branch("slfo-1.3"));
+        assert!(is_release_branch("factory"));
+        assert!(!is_release_branch("slfo-"));
+        assert!(!is_release_branch("main"));
+        assert!(!is_release_branch("master"));
+        assert!(!is_release_branch("change-review-state"));
+        assert!(!is_release_branch("leap-16.0"));
+    }
+
+    #[test]
+    fn repo_delete_refuses_pool_repo_with_release_branches_even_with_force() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd",
+                &repo_json("pool", "systemd", None),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+                &branch_list_json(&[
+                    branch_json("slfo-1.2", sha, "sync", false),
+                    branch_json("factory", sha, "sync", false),
+                ]),
+            )
+            .with_delete("https://src.opensuse.org/api/v1/repos/pool/systemd", "");
+        let err = client(&http)
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing to delete pool/systemd"),
+            "message: {message}"
+        );
+        assert!(message.contains("slfo-1.2"), "message: {message}");
+        assert!(message.contains("factory"), "message: {message}");
+        assert!(
+            message.contains("--i-know-this-destroys-shipped-history"),
+            "message: {message}"
+        );
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_delete_refuses_pool_repo_with_case_variant_owner() {
+        // Gitea resolves the owner case-insensitively, so
+        // `Pool/systemd` and `POOL/systemd` are the pool repo and
+        // the guard must run for both — an exact-case owner check
+        // would skip them.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        for owner in ["Pool", "POOL"] {
+            let repo_url = format!("https://src.opensuse.org/api/v1/repos/{owner}/systemd");
+            let branches_url = format!("{repo_url}/branches?page=1&limit=50");
+            let http = FakeHttp::new()
+                .with_get(&repo_url, &repo_json("pool", "systemd", None))
+                .with_get(
+                    &branches_url,
+                    &branch_list_json(&[branch_json("slfo-1.2", sha, "sync", false)]),
+                )
+                .with_delete(&repo_url, "");
+            let err = client(&http)
+                .repo_delete(
+                    owner,
+                    "systemd",
+                    true,
+                    ShippedHistoryGuardBypass::Enforce,
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("refusing to delete {owner}/systemd")),
+                "message: {message}"
+            );
+            assert!(message.contains("slfo-1.2"), "message: {message}");
+            assert!(http.delete_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn repo_delete_override_allows_pool_repo_with_release_branches() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd",
+                &repo_json("pool", "systemd", None),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+                &branch_list_json(&[branch_json("slfo-1.2", sha, "sync", false)]),
+            )
+            .with_delete("https://src.opensuse.org/api/v1/repos/pool/systemd", "");
+        let result = client(&http)
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Bypass,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result, Some("systemd".to_string()));
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_delete_passes_pool_repo_without_release_branches() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd",
+                &repo_json("pool", "systemd", None),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+                &branch_list_json(&[branch_json("main", sha, "init", false)]),
+            )
+            .with_delete("https://src.opensuse.org/api/v1/repos/pool/systemd", "");
+        let result = client(&http)
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result, Some("systemd".to_string()));
+        assert_eq!(http.delete_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_delete_branch_list_error_fails_closed_even_with_override() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd",
+                &repo_json("pool", "systemd", None),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches?page=1&limit=50",
+                ErrorKind::ServerError,
+            )
+            .with_delete("https://src.opensuse.org/api/v1/repos/pool/systemd", "");
+        let err = client(&http)
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Bypass,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_delete_non_pool_repo_with_release_branches_passes() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/scarabeusiv/systemd",
+                &repo_json("scarabeusiv", "systemd", None),
+            )
+            .with_delete(
+                "https://src.opensuse.org/api/v1/repos/scarabeusiv/systemd",
+                "",
+            );
+        let result = client(&http)
+            .repo_delete(
+                "scarabeusiv",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Enforce,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(result, Some("systemd".to_string()));
+        assert_eq!(http.delete_calls().len(), 1);
+        // The guard never lists branches for a non-pool repo.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/scarabeusiv/systemd".to_string(),
+                true
+            )]
+        );
     }
 
     #[test]

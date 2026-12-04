@@ -17,7 +17,7 @@
 //! discards predicate differing.
 
 use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
-use crate::config::{self, DEFAULT_GITEA_URL};
+use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
 use crate::error::GeectlError;
 use crate::person::PersonBackend;
 use crate::pull_request::PullRequestBackend;
@@ -68,6 +68,28 @@ pub fn resolve_obs_for_plan(
     let (base, instances, resolve) = obs_base_and_credentials(instance)?;
     let credentials = gate_obs_credentials(discards, &instances, resolve)?;
     Ok((base, credentials))
+}
+
+/// The production OBS base and credentials for the deletion
+/// guards: the guards read production OBS state (Factory,
+/// maintained instances) for a production Gitea repo, so the
+/// `--instance` flag must not redirect them — it selects the
+/// Gitea account only, never the host, and a staging absence
+/// would read as 'not shipped' and allow destroying shipped
+/// production history. The base is pinned to
+/// [`DEFAULT_OBS_URL`] and the credentials resolve unflagged
+/// for it (the matching alias's variables when one names the
+/// production URL, else the plain variables); without them the
+/// reads fail closed themselves. The absent-vs-misconfigured
+/// gate is the same as [`resolve_obs_for_plan`].
+pub fn resolve_production_obs_for_plan(
+    discards: bool,
+) -> Result<(String, Credentials), GeectlError> {
+    let path = config::config_path()?;
+    let file_config = config::load_config_at(&path)?;
+    let resolve = EnvObsAuth::credentials_for_call(DEFAULT_OBS_URL, None, &file_config.instances);
+    let credentials = gate_obs_credentials(discards, &file_config.instances, resolve)?;
+    Ok((DEFAULT_OBS_URL.to_string(), credentials))
 }
 
 /// The absent-vs-misconfigured credential gate over an
@@ -367,5 +389,42 @@ mod tests {
             matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
             "{credentials:?}"
         );
+    }
+
+    #[test]
+    fn resolve_production_obs_for_plan_pins_the_base_and_plain_credentials() {
+        // The deletion guards read production OBS state: the base
+        // is pinned to the production URL even though a
+        // non-production alias is configured, and the credentials
+        // resolve unflagged for it (the plain pair, not the
+        // alias's).
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("production-pin");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        let (base, credentials) = resolve_production_obs_for_plan(false).unwrap();
+        assert_eq!(base, DEFAULT_OBS_URL);
+        assert!(
+            matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
+            "{credentials:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_production_obs_for_plan_without_credentials_yields_none() {
+        // Nothing configured anywhere: the base is still pinned,
+        // and the credentials are none — the guard reads fail
+        // closed themselves instead of erroring here.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("production-pin-none");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let (base, credentials) = resolve_production_obs_for_plan(false).unwrap();
+        assert_eq!(base, DEFAULT_OBS_URL);
+        assert!(matches!(credentials, Credentials::None));
     }
 }
