@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-pull-request-pr-build-status 1  "geectl-pull-request-pr-build-status 0.3.3" 
+.SH NAME
+geectl\-pull\-request\-pr\-build\-status \- Report the build status of a Gitea pull request\*(Aqs staged build: the judged verdict for the package the staging bot builds in the staging project. A read, always live. An OBS handle is refused: the staging read is a Gitea pull\-request read
+.SH SYNOPSIS
+\fBgeectl pull\-request pr\-build\-status\fR [\fB\-\-deadline\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
+.SH DESCRIPTION
+Report the build status of a Gitea pull request\*(Aqs staged build: the judged verdict for the package the staging bot builds in the staging project. A read, always live. An OBS handle is refused: the staging read is a Gitea pull\-request read
+.SH OPTIONS
+.TP
+\fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR [default: 0]
+Deadline in seconds: the wait fails with a timeout past it while the verdict is PENDING. Zero judges once and returns the outcome even when it is PENDING
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREFERENCE\fR>
+The pull\-request handle: `gitea:<owner>/<repo>#<number>`. An OBS handle is refused: the staging read is a Gitea pull\-request read
+.SH VERSION
+v0.3.3

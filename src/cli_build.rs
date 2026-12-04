@@ -2274,7 +2274,7 @@ pub(crate) fn results_payload(results: &BuildResults) -> Value {
 
 /// The `verdict` JSON payload: the verdict, its human line, and
 /// the classified cells.
-fn verdict_payload(project: &str, package: &str, outcome: &VerdictOutcome) -> Value {
+pub(crate) fn verdict_payload(project: &str, package: &str, outcome: &VerdictOutcome) -> Value {
     json!({
         "project": project,
         "package": package,
@@ -2311,7 +2311,7 @@ fn verdict_payload(project: &str, package: &str, outcome: &VerdictOutcome) -> Va
 }
 
 /// The `verdict` text: the verdict line.
-fn render_verdict_text(outcome: &VerdictOutcome) -> String {
+pub(crate) fn render_verdict_text(outcome: &VerdictOutcome) -> String {
     format!("VERDICT: {}", outcome.line)
 }
 

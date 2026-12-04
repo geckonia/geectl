@@ -54,13 +54,13 @@ use crate::http::{Timeout, UreqClient};
 use crate::local_build::LocalBuild;
 use crate::obs::{
     AcceptCleanupOutcome, DryRun, FreshnessOutcome, ObsClient, RequestAction, RequestState,
-    ReviewTarget,
+    ReviewTarget, VerdictScope,
 };
 use crate::pull_request::{
-    ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome, PullRequest,
-    PullRequestBackend, PullRequestClient, PullRequestEndpoint, PullRequestRef, PullRequestSearch,
-    PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion, SkippedSearchItem,
-    SubmitFiling, SubmitTarget, Submitted,
+    ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome,
+    PrBuildStatus, PrStaging, PullRequest, PullRequestBackend, PullRequestClient,
+    PullRequestEndpoint, PullRequestRef, PullRequestSearch, PullRequestStatus, PullRequestSummary,
+    ReviewComment, ReviewOpinion, SkippedSearchItem, SubmitFiling, SubmitTarget, Submitted,
 };
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
@@ -118,6 +118,21 @@ pub enum PullRequestCommand {
     Comments {
         /// The pull-request handle: `obs:<id>` or
         /// `gitea:<owner>/<repo>#<number>`.
+        reference: String,
+    },
+    /// Report the build status of a Gitea pull request's staged
+    /// build: the judged verdict for the package the staging bot
+    /// builds in the staging project. A read, always live. An OBS
+    /// handle is refused: the staging read is a Gitea pull-request
+    /// read.
+    PrBuildStatus(PrBuildStatusArgs),
+    /// Report the staging-project state of a Gitea pull request:
+    /// the staging project and package the staging bot builds the
+    /// pull request in, with the project's build-results matrix. A
+    /// read, always live. An OBS handle is refused: the staging
+    /// read is a Gitea pull-request read.
+    PrStaging {
+        /// The pull-request handle: `gitea:<owner>/<repo>#<number>`.
         reference: String,
     },
     /// Ask reviewers to review a pull request. Dry-run by
@@ -345,6 +360,20 @@ pub struct EditArgs {
     /// `--title` and `--body` is required.
     #[arg(long, allow_hyphen_values = true)]
     body: Option<String>,
+}
+
+/// Arguments for `pull-request pr-build-status`.
+#[derive(Debug, Args)]
+pub struct PrBuildStatusArgs {
+    /// The pull-request handle: `gitea:<owner>/<repo>#<number>`.
+    /// An OBS handle is refused: the staging read is a Gitea
+    /// pull-request read.
+    reference: String,
+    /// Deadline in seconds: the wait fails with a timeout past
+    /// it while the verdict is PENDING. Zero judges once and
+    /// returns the outcome even when it is PENDING.
+    #[arg(long, default_value_t = 0)]
+    deadline_secs: u64,
 }
 
 /// Arguments for `pull-request request-review`.
@@ -618,6 +647,34 @@ pub fn run_pull_request(
                     ))
                 }),
             }
+        }
+        PullRequestCommand::PrBuildStatus(args) => {
+            let reference: PullRequestRef = args.reference.parse()?;
+            refuse_obs_ref(&reference, "pr-build-status")?;
+            with_both(debug, instance, |obs, gitea| {
+                let client = PullRequestClient::new(Some(obs), Some(gitea));
+                let status = client.build_status(
+                    &reference,
+                    &VerdictScope::default(),
+                    args.deadline_secs,
+                )?;
+                Ok((
+                    build_status_payload(&reference, &status)?,
+                    build_status_text(&reference, &status),
+                ))
+            })
+        }
+        PullRequestCommand::PrStaging { reference } => {
+            let reference: PullRequestRef = reference.parse()?;
+            refuse_obs_ref(&reference, "pr-staging")?;
+            with_both(debug, instance, |obs, gitea| {
+                let client = PullRequestClient::new(Some(obs), Some(gitea));
+                let staging = client.staging(&reference)?;
+                Ok((
+                    staging_payload(&reference, &staging)?,
+                    staging_text(&reference, &staging),
+                ))
+            })
         }
         PullRequestCommand::RequestReview(args) => {
             let reference: PullRequestRef = args.reference.parse()?;
@@ -1003,6 +1060,34 @@ fn with_gitea<T>(
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
     f(&client)
+}
+
+/// Refuse an OBS handle for a Gitea-only staging read before
+/// any credential resolution, so the refusal is reachable
+/// without credentials — the library refuses again, as
+/// enforcement.
+fn refuse_obs_ref(reference: &PullRequestRef, verb: &str) -> Result<(), GeectlError> {
+    if let PullRequestRef::Obs(id) = reference {
+        return Err(GeectlError::new(
+            ErrorKind::UnsupportedFlagForBackend,
+            format!("{verb} reads a Gitea pull request; {id} is an OBS submit request"),
+        ));
+    }
+    Ok(())
+}
+
+/// Run `f` with both arms' clients: the staging reads resolve
+/// the coordinates on the Gitea arm and read the build on the
+/// OBS arm. Both arms need credentials — reads are always live.
+fn with_both<T>(
+    debug: &Debug,
+    instance: Option<&str>,
+    f: impl FnOnce(&ObsClient, &GiteaClient) -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let obs = obs_client_from(&http, debug, false, instance)?;
+    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
+    f(&obs, &gitea)
 }
 
 /// File a submission from the working copy in the current
@@ -2613,6 +2698,60 @@ fn cancel_text(
     }
 }
 
+/// The payload for a build status: the reference, the staging
+/// project and package, and the judged verdict — the verdict
+/// payload's fields, as `build verdict` carries them.
+fn build_status_payload(
+    reference: &PullRequestRef,
+    status: &PrBuildStatus,
+) -> Result<Value, GeectlError> {
+    let mut payload = crate::cli_build::verdict_payload(
+        &status.coordinates.project,
+        &status.coordinates.package,
+        &status.outcome,
+    );
+    if let Value::Object(map) = &mut payload {
+        map.insert(
+            "reference".to_string(),
+            Value::String(reference.to_string()),
+        );
+    }
+    Ok(payload)
+}
+
+/// The text for a build status: one header line echoing the
+/// reference and the staging coordinates, then the verdict line.
+fn build_status_text(reference: &PullRequestRef, status: &PrBuildStatus) -> String {
+    format!(
+        "build status for {reference} (staging {}/{}):\n{}",
+        status.coordinates.project,
+        status.coordinates.package,
+        crate::cli_build::render_verdict_text(&status.outcome),
+    )
+}
+
+/// The payload for a staging read: the reference, the staging
+/// project and package, and the project's build-results matrix.
+fn staging_payload(reference: &PullRequestRef, staging: &PrStaging) -> Result<Value, GeectlError> {
+    Ok(json!({
+        "reference": reference.to_string(),
+        "project": staging.coordinates.project,
+        "package": staging.coordinates.package,
+        "results": crate::cli_build::results_payload(&staging.results),
+    }))
+}
+
+/// The text for a staging read: one header line echoing the
+/// reference and the staging coordinates, then the results table.
+fn staging_text(reference: &PullRequestRef, staging: &PrStaging) -> String {
+    format!(
+        "staging project for {reference}: {}/{}\n{}",
+        staging.coordinates.project,
+        staging.coordinates.package,
+        crate::cli_build::render_results_text(&staging.results),
+    )
+}
+
 /// The payload for a review request: the reference, the asked
 /// names (`null` in dry-run), and `dry_run`, plus the plan in dry-run.
 fn request_review_payload(
@@ -3023,8 +3162,13 @@ mod tests {
     use crate::http::HttpClient;
     use crate::local_build::RootMarker;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
-    use crate::obs::{parse_request, FreshnessOutcome, SrPayload};
-    use crate::pull_request::{git_submit_parts, resolve_git_submit_target, SubmittedProvenance};
+    use crate::obs::{
+        parse_request, BuildResult, BuildResults, BuildVerdict, FreshnessOutcome,
+        PackageBuildStatus, SrPayload, VerdictOutcome,
+    };
+    use crate::pull_request::{
+        git_submit_parts, resolve_git_submit_target, StagingCoordinates, SubmittedProvenance,
+    };
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
   <action type="submit">
@@ -3637,6 +3781,124 @@ mod tests {
             text.contains("comment 7 by plusky at 2026-11-22T19:52:58Z on open\u{2026}[2JSUSE:Factory/vim src/vim\u{2026}.c:42: please fix this"),
             "text: {text}"
         );
+    }
+
+    fn fixture_staging_coordinates() -> StagingCoordinates {
+        StagingCoordinates {
+            project: "home:autogits_obs_staging_bot:perl:PR:1305".to_string(),
+            package: "perl-Font-TTF".to_string(),
+        }
+    }
+
+    fn fixture_failed_outcome() -> VerdictOutcome {
+        VerdictOutcome {
+            verdict: BuildVerdict::Failed,
+            line: "FAILED \u{2014} home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF: unresolvable: openSUSE_Factory/x86_64".to_string(),
+            green: vec![],
+            red: vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "nothing provides libfoo".to_string(),
+            )],
+            pending: vec![],
+            pre_existing: vec![],
+            not_judged: vec![],
+        }
+    }
+
+    fn fixture_staging_results() -> BuildResults {
+        BuildResults {
+            state: Some("abc".to_string()),
+            results: vec![BuildResult {
+                project: "home:autogits_obs_staging_bot:perl:PR:1305".to_string(),
+                repository: "openSUSE_Factory".to_string(),
+                arch: "x86_64".to_string(),
+                code: "published".to_string(),
+                state: "published".to_string(),
+                dirty: false,
+                details: None,
+                statuses: vec![PackageBuildStatus {
+                    package: "perl-Font-TTF".to_string(),
+                    code: "succeeded".to_string(),
+                    details: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn build_status_payload_carries_the_reference_and_verdict() {
+        let reference = gitea_reference();
+        let status = PrBuildStatus {
+            coordinates: fixture_staging_coordinates(),
+            outcome: fixture_failed_outcome(),
+        };
+        let payload = build_status_payload(&reference, &status).unwrap();
+        assert_eq!(payload["reference"], "gitea:openSUSE/geectl#122");
+        assert_eq!(
+            payload["project"],
+            "home:autogits_obs_staging_bot:perl:PR:1305"
+        );
+        assert_eq!(payload["package"], "perl-Font-TTF");
+        assert_eq!(payload["verdict"], "FAILED");
+        assert_eq!(payload["red"][0]["code"], "unresolvable");
+        assert_eq!(payload["red"][0]["label"], "openSUSE_Factory/x86_64");
+        assert_eq!(payload["red"][0]["detail"], "nothing provides libfoo");
+    }
+
+    #[test]
+    fn build_status_text_opens_with_the_reference_and_verdict() {
+        let reference = gitea_reference();
+        let status = PrBuildStatus {
+            coordinates: fixture_staging_coordinates(),
+            outcome: fixture_failed_outcome(),
+        };
+        let text = build_status_text(&reference, &status);
+        assert!(
+            text.starts_with(
+                "build status for gitea:openSUSE/geectl#122 (staging home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF):\nVERDICT: FAILED"
+            ),
+            "text: {text}"
+        );
+    }
+
+    #[test]
+    fn staging_payload_carries_the_reference_and_matrix() {
+        let reference = gitea_reference();
+        let staging = PrStaging {
+            coordinates: fixture_staging_coordinates(),
+            results: fixture_staging_results(),
+        };
+        let payload = staging_payload(&reference, &staging).unwrap();
+        assert_eq!(payload["reference"], "gitea:openSUSE/geectl#122");
+        assert_eq!(
+            payload["project"],
+            "home:autogits_obs_staging_bot:perl:PR:1305"
+        );
+        assert_eq!(payload["package"], "perl-Font-TTF");
+        assert_eq!(payload["results"]["state"], "abc");
+        assert_eq!(
+            payload["results"]["results"][0]["statuses"][0]["code"],
+            "succeeded"
+        );
+    }
+
+    #[test]
+    fn staging_text_opens_with_the_reference_and_table() {
+        let reference = gitea_reference();
+        let staging = PrStaging {
+            coordinates: fixture_staging_coordinates(),
+            results: fixture_staging_results(),
+        };
+        let text = staging_text(&reference, &staging);
+        assert!(
+            text.starts_with(
+                "staging project for gitea:openSUSE/geectl#122: home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF\n"
+            ),
+            "text: {text}"
+        );
+        assert!(text.contains("perl-Font-TTF"), "text: {text}");
+        assert!(text.contains("succeeded"), "text: {text}");
     }
 
     #[test]

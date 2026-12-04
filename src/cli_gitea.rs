@@ -1752,7 +1752,12 @@ fn pool_create_wire_and_verify(
     // The branch head proves the template's git content landed:
     // an empty repo has no head to read.
     let head = gitea.branch_head(&created.owner.login, &created.name, &branch)?;
-    let scmsync_url = format!("{clone_url}#{branch}");
+    // The established scmsync form (branch, maintenance-branch)
+    // names the repo without the clone URL's `.git` suffix.
+    let scmsync_url = format!(
+        "{}#{branch}",
+        clone_url.strip_suffix(".git").unwrap_or(clone_url)
+    );
     parse_scmsync_url(&scmsync_url)?;
     // Create the OBS package tracking the new repo. An existing
     // package is refused (no force: a re-run after a partial
@@ -2332,7 +2337,7 @@ mod tests {
 
     #[test]
     fn pool_create_live_creates_repo_and_package_and_verifies() {
-        let scmsync = "https://example.com/pool/new-package.git#main";
+        let scmsync = "https://example.com/pool/new-package#main";
         let http = FakeHttp::new()
             .with_get_error(
                 "https://example.com/api/v1/repos/pool/new-package",
@@ -2373,10 +2378,11 @@ mod tests {
         assert_eq!(payload["scmsync_url"], scmsync);
         assert_eq!(payload["dry_run"], false);
         assert!(text.contains(
-            "created package new-package in project home:alice from template pool/new_package: repository pool/new-package (branch main, head 0123456789ab), tracking https://example.com/pool/new-package.git#main"
+            "created package new-package in project home:alice from template pool/new_package: repository pool/new-package (branch main, head 0123456789ab), tracking https://example.com/pool/new-package#main"
         ));
         // The package PUT carries the scmsync URL the generate
-        // produced: the repo's clone URL with the default branch.
+        // produced: the repo's clone URL with the default branch,
+        // without the `.git` suffix.
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
         assert_eq!(
