@@ -327,6 +327,12 @@ pub struct ServiceTrigger {
     pub service: Option<String>,
     /// The status code from the server's answer (`"ok"`).
     pub code: String,
+    /// Whether the trigger took the scmsync re-sync path: the
+    /// package carries no `_service` file and is git-backed, so
+    /// the run is a re-sync, not a service run. The re-sync
+    /// records no service state, so its outcome is the
+    /// `_scmsync.obsinfo` `commit:` line, not `service_state`.
+    pub scmsync: bool,
 }
 
 impl ObsClient<'_> {
@@ -486,7 +492,10 @@ impl ObsClient<'_> {
     /// server's `<status code>`. The trigger only queues the run:
     /// the server runs the services asynchronously, so success says
     /// the run was queued, not that it finished; the outcome is read
-    /// with `service_state`. Requires credentials; without them the
+    /// with `service_state` — except on the scmsync path below, where
+    /// the re-sync records no service state and the outcome is the
+    /// `_scmsync.obsinfo` `commit:` line matching the pushed head.
+    /// Requires credentials; without them the
     /// call fails loudly before any mutation — live, the credentials
     /// check runs before the `_service` check, so a live trigger
     /// without credentials fails as a configuration error instead
@@ -508,6 +517,9 @@ impl ObsClient<'_> {
     /// the sync mechanism for the git flow: native scmsync never
     /// re-syncs on its own (no polling, webhook-driven only), so
     /// the trigger is how an agent forces the sync after a merge.
+    /// The re-sync records no service state: `service_state` stays
+    /// empty for such a package, so the outcome is the obsinfo
+    /// `commit:` line, not `service_state`.
     /// A missing package is [`ErrorKind::NotFound`]; any other server
     /// refusal is the transport's error, never success. The
     /// `_service` check runs before the dry-run guard, so a dry-run
@@ -564,6 +576,10 @@ impl ObsClient<'_> {
             ));
         }
         // The `_service` check runs before the dry-run guard, so a missing file or mistyped name fails the plan; an unreadable file defers the check in dry-run and fails live.
+        // Whether the trigger took the scmsync re-sync path (no
+        // `_service` file, git-backed package): the outcome read
+        // differs there, so the trigger carries it.
+        let mut scmsync_path = false;
         match self.list_services_for_trigger(project, package) {
             Ok(None) => {
                 // No `_service` file. The backend routes runservice
@@ -587,6 +603,7 @@ impl ObsClient<'_> {
                         }
                         Err(err) => return Err(err),
                     };
+                scmsync_path = scmsync;
                 if !scmsync {
                     return Err(GeectlError::new(
                         ErrorKind::NotFound,
@@ -642,6 +659,7 @@ impl ObsClient<'_> {
             service: service.map(str::to_string),
             code: parse_status_code(&body)
                 .expect("the status answer parsed ok, so it carries a code"),
+            scmsync: scmsync_path,
         }))
     }
 }
@@ -1607,6 +1625,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             Some(ServiceTrigger {
                 service: None,
                 code: "ok".to_string(),
+                scmsync: false,
             })
         );
         // The stored file is read first (authed reads: the client
@@ -1641,6 +1660,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             Some(ServiceTrigger {
                 service: Some("download_url".to_string()),
                 code: "ok".to_string(),
+                scmsync: false,
             })
         );
         // The stored file is read first (authed reads: the client
@@ -1741,6 +1761,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             Some(ServiceTrigger {
                 service: None,
                 code: "ok".to_string(),
+                scmsync: true,
             })
         );
         // The meta read answers from `<scmsync>`, so no obsinfo
@@ -1774,6 +1795,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             Some(ServiceTrigger {
                 service: None,
                 code: "ok".to_string(),
+                scmsync: true,
             })
         );
         assert_eq!(

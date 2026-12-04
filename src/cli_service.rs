@@ -70,6 +70,9 @@ pub enum ServiceCommand {
     /// `service state`. A git-backed package with no `_service` file
     /// triggers the scmsync re-sync instead: native scmsync never
     /// re-syncs on its own, so the trigger is the sync mechanism.
+    /// The re-sync records no service state, so its outcome is the
+    /// `_scmsync.obsinfo` `commit:` line matching the pushed head,
+    /// not `service state`.
     Trigger {
         /// The project the package lives in.
         project: String,
@@ -146,6 +149,7 @@ pub fn run_service(
                 "triggered": triggered.is_some(),
                 "queued": triggered.is_some(),
                 "code": triggered.as_ref().map(|trigger| trigger.code.as_str()),
+                "scmsync": triggered.as_ref().map(|trigger| trigger.scmsync),
                 "dry_run": dry_run.enabled(),
             });
             if dry_run.enabled() {
@@ -320,7 +324,9 @@ fn render_service_state(state: &Option<ServiceState>) -> String {
 /// service was named), and the server's status code when the trigger
 /// went out. A live trigger only queues the run, so `triggered`
 /// reads `yes (queued)` and points at `service state` for the
-/// outcome; `--service` only validates the name — the whole service
+/// outcome — or at the `_scmsync.obsinfo` `commit:` line when the
+/// trigger took the scmsync re-sync path; `--service` only validates
+/// the name — the whole service
 /// set runs — so a named trigger carries a warning line. In dry-run
 /// the plan lines follow the `dry_run` line.
 fn render_trigger(
@@ -349,10 +355,16 @@ fn render_trigger(
         lines.push(format!("code: {}", trigger.code));
     }
     lines.push(format!("dry_run: {}", dry_run.enabled()));
-    if triggered.is_some() {
-        lines.push(format!(
-            "state: check the run with `geectl service state {project} {package}`"
-        ));
+    if let Some(trigger) = triggered {
+        if trigger.scmsync {
+            lines.push(format!(
+                "state: check the sync with `geectl remote cat {project} {package} _scmsync.obsinfo` — the commit: line must match the pushed head"
+            ));
+        } else {
+            lines.push(format!(
+                "state: check the run with `geectl service state {project} {package}`"
+            ));
+        }
     }
     if dry_run.enabled() {
         lines.extend(dry_run.plan());
@@ -574,6 +586,7 @@ mod tests {
         let triggered = Some(ServiceTrigger {
             service: Some("download_url".to_string()),
             code: "ok".to_string(),
+            scmsync: false,
         });
         let text = render_trigger(
             &triggered,
@@ -596,6 +609,7 @@ mod tests {
             &Some(ServiceTrigger {
                 service: None,
                 code: "ok".to_string(),
+                scmsync: false,
             }),
             &None,
             &dry_run,
@@ -607,6 +621,25 @@ mod tests {
         assert!(!text.contains("warning:"));
         assert!(text.contains("code: ok"));
         assert!(text.contains("state: check the run with `geectl service state P K`"));
+        // A scmsync trigger points at the obsinfo commit, not
+        // `service state`: the re-sync records no service state.
+        let text = render_trigger(
+            &Some(ServiceTrigger {
+                service: None,
+                code: "ok".to_string(),
+                scmsync: true,
+            }),
+            &None,
+            &dry_run,
+            "P",
+            "K",
+        );
+        assert!(text.contains("triggered: yes (queued)"));
+        assert!(
+            text.contains("state: check the sync with `geectl remote cat P K _scmsync.obsinfo`")
+        );
+        assert!(text.contains("the commit: line must match the pushed head"));
+        assert!(!text.contains("service state P K"));
     }
 
     #[test]
@@ -723,6 +756,7 @@ mod tests {
         let triggered = Some(ServiceTrigger {
             service: Some("download_url".to_string()),
             code: "ok".to_string(),
+            scmsync: false,
         });
         let payload = json!({
             "service": "download_url",

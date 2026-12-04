@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-service-trigger 1  "geectl-service-trigger 0.3.3" 
 .SH NAME
-geectl\-service\-trigger \- Trigger a server\-side run of a package\*(Aqs services. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the trigger. The trigger only queues the run: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with `service state`. A git\-backed package with no `_service` file triggers the scmsync re\-sync instead: native scmsync never re\-syncs on its own, so the trigger is the sync mechanism
+geectl\-service\-trigger \- Trigger a server\-side run of a package\*(Aqs services. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the trigger. The trigger only queues the run: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with `service state`. A git\-backed package with no `_service` file triggers the scmsync re\-sync instead: native scmsync never re\-syncs on its own, so the trigger is the sync mechanism. The re\-sync records no service state, so its outcome is the `_scmsync.obsinfo` `commit:` line matching the pushed head, not `service state`
 .SH SYNOPSIS
 \fBgeectl service trigger\fR [\fB\-\-service\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
-Trigger a server\-side run of a package\*(Aqs services. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the trigger. The trigger only queues the run: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with `service state`. A git\-backed package with no `_service` file triggers the scmsync re\-sync instead: native scmsync never re\-syncs on its own, so the trigger is the sync mechanism
+Trigger a server\-side run of a package\*(Aqs services. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the trigger. The trigger only queues the run: the server runs the services asynchronously, so a successful trigger says the run was queued. Check the outcome with `service state`. A git\-backed package with no `_service` file triggers the scmsync re\-sync instead: native scmsync never re\-syncs on its own, so the trigger is the sync mechanism. The re\-sync records no service state, so its outcome is the `_scmsync.obsinfo` `commit:` line matching the pushed head, not `service state`
 .SH OPTIONS
 .TP
 \fB\-\-service\fR \fI<SERVICE>\fR
