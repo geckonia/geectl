@@ -8001,6 +8001,42 @@ mod tests {
     }
 
     #[test]
+    fn repo_create_from_template_reads_the_repo_back_when_generate_leaves_the_default_branch_empty() {
+        // The generate 201 does not name the default branch: Gitea
+        // leaves it empty, so the created repo is read back to get
+        // the branch the template's files landed on.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/pool/new_package/generate",
+                &repo_json_branch("pool", "new-package", None, "", false),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/new-package",
+                &repo_json_branch("pool", "new-package", None, "main", false),
+            );
+        let created = client(&http)
+            .repo_create_from_template(
+                "pool",
+                "new_package",
+                "pool",
+                "new-package",
+                &RepoCreateFromTemplateOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a non-dry-run generate returns the repo");
+        assert_eq!(created.full_name, "pool/new-package");
+        assert_eq!(created.default_branch, "main");
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/new-package".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
     fn repo_create_from_template_posts_the_default_options_body() {
         // Default options: only the owner, name, privacy flag and
         // git-content flag are sent — `description` is omitted
