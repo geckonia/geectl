@@ -47,17 +47,20 @@ use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_scmsync_url, require_credentials_for_url, CleanupForkEntry, CleanupForkOutcome,
-    CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
-    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo,
-    Maintainership, PoolResolution, RepoCreateOptions, ShippedHistoryGuardBypass,
+    parse_gitea_repo, parse_scmsync_url, require_credentials_for_url, validate_gitea_name,
+    CleanupForkEntry, CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch,
+    GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree,
+    GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership, PoolResolution,
+    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
 use crate::obs::DryRun;
 use crate::obs::{
-    package_show_url, MaintenanceBranchOptions, ObsClient, ResultsQuery, FACTORY_PROJECT,
+    package_show_url, CreatePackageOptions, MaintenanceBranchOptions, ObsClient, ResultsQuery,
+    FACTORY_PROJECT,
 };
+use crate::obs_name::valid_obs_name;
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
 use crate::url::normalize_authority;
 use clap::{Args, Subcommand};
@@ -172,6 +175,18 @@ pub enum GiteaCommand {
         /// or a codestream branch (`slfo-1.2`, `factory`).
         release: String,
     },
+    /// Create a package from the pool template: generate the pool
+    /// repository from the template (with its Git Content files),
+    /// create the OBS package tracking it, and verify the package
+    /// reports as git-backed. A mutation: dry-run is the default
+    /// (only the plan is printed); `--live` performs the creation.
+    /// The repository lands in the pool org (`--org` says
+    /// otherwise) and the OBS package tracks the new repository's
+    /// default branch — the template's default branch, read back
+    /// from the created repository. The OBS sync lands
+    /// asynchronously: the leaf does not wait for it; verify with
+    /// `remote package-scmsync`.
+    PoolCreate(PoolCreateArgs),
     /// Print one file from a repository verbatim. Content
     /// command: the text IS the file content, with no header.
     /// `--ref` reads from a branch, tag, or commit instead of
@@ -278,6 +293,7 @@ impl GiteaCommand {
             | GiteaCommand::RepoDelete { .. }
             | GiteaCommand::RepoFork(_)
             | GiteaCommand::CleanupForks { .. }
+            | GiteaCommand::PoolCreate(_)
             | GiteaCommand::BuildComment(_) => true,
             GiteaCommand::RepoGet { .. }
             | GiteaCommand::RepoList(_)
@@ -328,6 +344,32 @@ pub struct RepoCreateArgs {
     /// under the token owner's account.
     #[arg(long)]
     org: Option<String>,
+}
+
+/// Arguments for `gitea pool-create`.
+#[derive(Debug, Args)]
+pub struct PoolCreateArgs {
+    /// The package to create: the pool repository is
+    /// `pool/<package>` (or `<org>/<package>` with `--org`), and
+    /// the OBS package carries the same name.
+    package: String,
+    /// The OBS project to create the package in.
+    #[arg(long)]
+    project: String,
+    /// The package title.
+    #[arg(long)]
+    title: String,
+    /// The package description.
+    #[arg(long)]
+    description: String,
+    /// The organization the new repository is created in; the
+    /// pool org when unset.
+    #[arg(long)]
+    org: Option<String>,
+    /// The template repository, as `owner/repo`; the pool
+    /// template when unset.
+    #[arg(long)]
+    template: Option<String>,
 }
 
 /// Arguments for `gitea repo-fork`.
@@ -669,6 +711,10 @@ pub fn run_gitea(
                 ),
             ))
         }
+        GiteaCommand::PoolCreate(args) => {
+            let obs = obs_client(&http, debug, live, instance)?;
+            pool_create(&client, &obs, &args, &dry_run)
+        }
         GiteaCommand::RawFile {
             owner,
             repo,
@@ -952,6 +998,30 @@ fn obs_client_for_delete<'a>(
     debug: &Debug,
 ) -> Result<ObsClient<'a>, GeectlError> {
     let (obs_url, credentials) = crate::cli_arms::resolve_production_obs_for_plan(false)?;
+    ObsClient::with_base_and_credentials(http, &obs_url, credentials)
+        .map(|client| client.with_debug(debug.clone()))
+}
+
+/// An `ObsClient` for the call's OBS base (`--instance` when
+/// flagged, else config file / env / default) with the environment
+/// OBS credentials for that URL, reporting on the debug channel.
+/// Credentials resolve through the shared absent-vs-misconfigured
+/// gate (`cli_arms::resolve_obs_for_plan`): a dry run with nothing
+/// configured for any scope at all resolves to `None`, and a live
+/// call always resolves strictly — a half-configured pair fails
+/// fast here, even in dry-run, and with `--instance`, a missing
+/// credential for the flagged instance fails fast here too. The
+/// operations fail closed themselves when they need credentials.
+/// Only `pool-create` uses this — the `gitea` group otherwise
+/// talks to Gitea alone (the deletion guards use the
+/// production-pinned client above).
+fn obs_client<'a>(
+    http: &'a dyn HttpClient,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<ObsClient<'a>, GeectlError> {
+    let (obs_url, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))
 }
@@ -1493,6 +1563,279 @@ fn render_pool_resolution(resolved: &PoolResolution) -> String {
     )
 }
 
+/// The pool org and template the pool-create leaf uses when the
+/// caller names neither: the package's repo lands in `pool`, from
+/// the `pool/new_package` template.
+const DEFAULT_POOL_ORG: &str = "pool";
+const DEFAULT_POOL_TEMPLATE: &str = "pool/new_package";
+
+/// Create a package from the pool template: generate the pool
+/// repository from the template (with its Git Content files),
+/// create the OBS package tracking it, and verify the package
+/// reports as git-backed. The repo is created in `org` (the pool
+/// org by default) from `template` (the pool template by
+/// default); the OBS package is created in `project` with the
+/// given title and description. The package tracks the new
+/// repository's default branch — the template's default branch,
+/// read back from the created repository, never assumed. The
+/// branch head is read back too: it proves the template's git
+/// content landed (an empty repo has no head to read). The OBS
+/// sync lands asynchronously: the leaf does not wait for it —
+/// the package is git-backed by its meta from creation, and the
+/// first sync is observable with `remote package-scmsync`. In
+/// dry-run only the plan is recorded — no server is read — and
+/// the result carries the planned values with the outcome fields
+/// null. When a step after the repo creation fails, the created
+/// repo stays behind, and the error names it: delete it and
+/// re-run.
+fn pool_create(
+    gitea: &GiteaClient<'_>,
+    obs: &ObsClient<'_>,
+    args: &PoolCreateArgs,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    let org = args.org.as_deref().unwrap_or(DEFAULT_POOL_ORG);
+    let template = args.template.as_deref().unwrap_or(DEFAULT_POOL_TEMPLATE);
+    let (template_owner, template_repo) = parse_gitea_repo(template)?;
+    validate_gitea_name(org, "org")?;
+    validate_gitea_name(&args.package, "package")?;
+    if !valid_obs_name(&args.project) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS project name: {:?}", args.project),
+        ));
+    }
+    if dry_run.enabled() {
+        dry_run.note(&format!(
+            "would: create Gitea repository {org}/{} from template {template} (with git content)",
+            args.package
+        ));
+        dry_run.note(&format!(
+            "would: create OBS package {}/{} tracking the new repository's default branch",
+            args.project, args.package
+        ));
+        dry_run.note("would: verify the package reports as git-backed");
+        return Ok(pool_create_result(
+            &args.package,
+            &args.project,
+            template,
+            org,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some(dry_run.plan()),
+        ));
+    }
+    // The repo pre-check: a repo of this name under the org
+    // already existing is a refusal naming it, not a 409 from the
+    // generate. Only a NotFound proceeds — any other read failure
+    // fails closed.
+    match gitea.repo_get(org, &args.package) {
+        Ok(_) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "Gitea repository {org}/{} already exists; delete it, or pick another package name",
+                    args.package
+                ),
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // Generate the repo: the create verifies the response (name,
+    // owner, privacy) like repo-create does.
+    let created = gitea
+        .repo_create_from_template(
+            &template_owner,
+            &template_repo,
+            org,
+            &args.package,
+            &RepoCreateFromTemplateOptions {
+                description: Some(args.description.clone()),
+                private: false,
+            },
+            dry_run,
+        )?
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("Gitea repository {org}/{} was not created", args.package),
+            )
+        })?;
+    // Everything after the repo creation is one fallible unit: a
+    // failure names the created repo, so the operator knows what
+    // to delete (and re-run).
+    let (branch, head, scmsync_url) = pool_create_wire_and_verify(
+        gitea,
+        obs,
+        &created,
+        &args.project,
+        &args.package,
+        &args.title,
+        &args.description,
+        dry_run,
+    )
+    .map_err(|err| {
+        GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {}: {err}; delete the repository and re-run",
+                created.full_name
+            ),
+        )
+    })?;
+    Ok(pool_create_result(
+        &args.package,
+        &args.project,
+        template,
+        org,
+        Some(&created),
+        Some(&branch),
+        Some(&head),
+        Some(&scmsync_url),
+        false,
+        None,
+    ))
+}
+
+/// Generate-side follow-through for `pool_create`: read the new
+/// repo's default branch and head (the git content landed), build
+/// the scmsync URL from the server's clone URL, create the OBS
+/// package tracking it, and verify the package's meta carries
+/// that URL. Returns the branch, head, and scmsync URL.
+#[allow(clippy::too_many_arguments)]
+fn pool_create_wire_and_verify(
+    gitea: &GiteaClient<'_>,
+    obs: &ObsClient<'_>,
+    created: &GiteaRepository,
+    project: &str,
+    package: &str,
+    title: &str,
+    description: &str,
+    dry_run: &DryRun,
+) -> Result<(String, String, String), GeectlError> {
+    let branch = created.default_branch.clone();
+    // The clone URL is server data: pin it to this client's
+    // Gitea host and reject `?`/`#` — a `#` would truncate the
+    // scmsync URL built from it, and a `?` query could carry a
+    // trackingbranch that overrides the branch. The parse also
+    // refuses a non-http(s) scheme, so no `ext::` transport
+    // reaches the scmsync URL.
+    let clone_url = &created.clone_url;
+    if clone_url.contains('?') || clone_url.contains('#') {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected Gitea clone URL for the created repository: {clone_url:?}"),
+        ));
+    }
+    let parsed = parse_scmsync_url(clone_url)?;
+    let scheme = if gitea.base_url().starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    if !parsed
+        .authority
+        .eq_ignore_ascii_case(&normalize_authority(gitea.authority(), scheme))
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "the Gitea clone URL {clone_url:?} is on another host; this client is configured for {}",
+                gitea.base_url()
+            ),
+        ));
+    }
+    // The branch head proves the template's git content landed:
+    // an empty repo has no head to read.
+    let head = gitea.branch_head(&created.owner.login, &created.name, &branch)?;
+    let scmsync_url = format!("{clone_url}#{branch}");
+    parse_scmsync_url(&scmsync_url)?;
+    // Create the OBS package tracking the new repo. An existing
+    // package is refused (no force: a re-run after a partial
+    // failure is refused at the repo pre-check first).
+    let options = CreatePackageOptions {
+        scmsync: Some(scmsync_url.clone()),
+        force: false,
+    };
+    obs.create_package_with_options(project, package, title, description, &options, dry_run)?;
+    // Verify the package's meta carries the scmsync URL that was
+    // written: a package whose meta names another repo is a
+    // server error, not a git-backed package.
+    let meta = obs.package_meta_authenticated(project, package)?;
+    match meta.scmsync.as_deref() {
+        Some(url) if url == scmsync_url => {}
+        Some(url) => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "package {project}/{package} carries scmsync {url:?}, not the created repository {scmsync_url:?}"
+                ),
+            ));
+        }
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "package {project}/{package} carries no scmsync after creation; expected {scmsync_url:?}"
+                ),
+            ));
+        }
+    }
+    Ok((branch, head, scmsync_url))
+}
+
+/// The `pool-create` result: the package, project, template, and
+/// org asked for; the created repository, branch, head, and
+/// scmsync URL when live; null outcome fields in dry-run.
+#[allow(clippy::too_many_arguments)]
+fn pool_create_result(
+    package: &str,
+    project: &str,
+    template: &str,
+    org: &str,
+    repository: Option<&GiteaRepository>,
+    branch: Option<&str>,
+    head: Option<&str>,
+    scmsync_url: Option<&str>,
+    dry_run: bool,
+    plan: Option<Vec<String>>,
+) -> (Value, String) {
+    let payload = json!({
+        "package": package,
+        "project": project,
+        "template": template,
+        "org": org,
+        "git_backed": !dry_run,
+        "repository": repository.map(gitea_repository_json),
+        "branch": branch,
+        "head": head,
+        "scmsync_url": scmsync_url,
+    });
+    let result_line = if dry_run {
+        format!(
+            "dry-run: would create package {package} in project {project} from template {template}: repository {org}/{package}, tracking the new repository's default branch"
+        )
+    } else {
+        let branch = branch.unwrap_or("?");
+        let head = head.unwrap_or("?");
+        let scmsync_url = scmsync_url.unwrap_or("?");
+        format!(
+            "created package {package} in project {project} from template {template}: repository {org}/{package} (branch {branch}, head {head:.12}), tracking {scmsync_url}"
+        )
+    };
+    mutation_result(
+        payload,
+        format!("package: {package} project: {project}"),
+        result_line,
+        dry_run,
+        plan,
+    )
+}
+
 /// One tree entry as JSON: the path, mode, kind, size, and SHA.
 fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
     json!({
@@ -1876,6 +2219,234 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn pool_create_command_parses() {
+        match parse(&[
+            "geectl",
+            "gitea",
+            "pool-create",
+            "new-package",
+            "--project",
+            "home:alice",
+            "--title",
+            "New package",
+            "--description",
+            "A new package",
+        ]) {
+            GiteaCommand::PoolCreate(args) => {
+                assert_eq!(args.package, "new-package");
+                assert_eq!(args.project, "home:alice");
+                assert_eq!(args.title, "New package");
+                assert_eq!(args.description, "A new package");
+                assert_eq!(args.org, None);
+                assert_eq!(args.template, None);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    fn pool_args() -> PoolCreateArgs {
+        PoolCreateArgs {
+            package: "new-package".to_string(),
+            project: "home:alice".to_string(),
+            title: "New package".to_string(),
+            description: "A new package".to_string(),
+            org: None,
+            template: None,
+        }
+    }
+
+    fn pool_clients<'a>(http: &'a FakeHttp) -> (ObsClient<'a>, GiteaClient<'a>) {
+        let obs = ObsClient::with_credentials(http, basic_credentials()).unwrap();
+        let gitea = GiteaClient::with_base(
+            http,
+            "https://example.com",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        (obs, gitea)
+    }
+
+    /// The generate response for the created repo: the clone URL
+    /// the scmsync URL is built from, and the template's default
+    /// branch `main`.
+    fn pool_created_repo_body() -> String {
+        r#"{"id": 7, "owner": {"login": "pool"}, "name": "new-package", "full_name": "pool/new-package", "description": "A new package", "empty": false, "private": false, "fork": false, "parent": null, "html_url": "https://example.com/pool/new-package", "ssh_url": "gitea@example.com:pool/new-package.git", "clone_url": "https://example.com/pool/new-package.git", "default_branch": "main", "created_at": "2026-11-21T00:00:00Z"}"#.to_string()
+    }
+
+    fn pool_branch_body() -> String {
+        r#"{"name": "main", "commit": {"id": "0123456789abcdef0123456789abcdef01234567", "message": "template files"}, "protected": false}"#.to_string()
+    }
+
+    fn pool_project_meta() -> String {
+        r#"<project name="home:alice"><title>home</title><description>home</description></project>"#
+            .to_string()
+    }
+
+    fn pool_package_meta(scmsync: &str) -> String {
+        format!(
+            r#"<package name="new-package" project="home:alice"><title>New package</title><description>A new package</description><scmsync>{scmsync}</scmsync></package>"#
+        )
+    }
+
+    #[test]
+    fn pool_create_dry_run_records_the_plan_and_reads_nothing() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = pool_clients(&http);
+        let dry_run = DryRun::new(true);
+        let (payload, text) = pool_create(&gitea, &obs, &pool_args(), &dry_run).unwrap();
+        assert_eq!(payload["package"], "new-package");
+        assert_eq!(payload["project"], "home:alice");
+        assert_eq!(payload["template"], "pool/new_package");
+        assert_eq!(payload["org"], "pool");
+        assert_eq!(payload["git_backed"], false);
+        assert_eq!(payload["repository"], Value::Null);
+        assert_eq!(payload["branch"], Value::Null);
+        assert_eq!(payload["head"], Value::Null);
+        assert_eq!(payload["scmsync_url"], Value::Null);
+        assert_eq!(payload["dry_run"], true);
+        let plan = payload["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(
+            plan[0].as_str().unwrap(),
+            "[dry-run] would: create Gitea repository pool/new-package from template pool/new_package (with git content)"
+        );
+        assert_eq!(
+            plan[1].as_str().unwrap(),
+            "[dry-run] would: create OBS package home:alice/new-package tracking the new repository's default branch"
+        );
+        assert_eq!(
+            plan[2].as_str().unwrap(),
+            "[dry-run] would: verify the package reports as git-backed"
+        );
+        assert!(text.contains(
+            "dry-run: would create package new-package in project home:alice from template pool/new_package"
+        ));
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_live_creates_repo_and_package_and_verifies() {
+        let scmsync = "https://example.com/pool/new-package.git#main";
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches/main",
+                &pool_branch_body(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &pool_package_meta(scmsync),
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let (payload, text) = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
+        assert_eq!(payload["package"], "new-package");
+        assert_eq!(payload["project"], "home:alice");
+        assert_eq!(payload["git_backed"], true);
+        assert_eq!(payload["repository"]["full_name"], "pool/new-package");
+        assert_eq!(payload["branch"], "main");
+        assert_eq!(payload["head"], "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(payload["scmsync_url"], scmsync);
+        assert_eq!(payload["dry_run"], false);
+        assert!(text.contains(
+            "created package new-package in project home:alice from template pool/new_package: repository pool/new-package (branch main, head 0123456789ab), tracking https://example.com/pool/new-package.git#main"
+        ));
+        // The package PUT carries the scmsync URL the generate
+        // produced: the repo's clone URL with the default branch.
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/new-package/_meta"
+        );
+        assert!(puts[0].1.contains(&format!("<scmsync>{scmsync}</scmsync>")));
+    }
+
+    #[test]
+    fn pool_create_refuses_an_existing_pool_repo() {
+        let http = FakeHttp::new().with_get(
+            "https://example.com/api/v1/repos/pool/new-package",
+            &pool_created_repo_body(),
+        );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_refuses_a_bad_template_coordinate() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = pool_clients(&http);
+        let mut args = pool_args();
+        args.template = Some("pool".to_string());
+        let err = pool_create(&gitea, &obs, &args, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_refuses_a_verify_mismatch() {
+        // The package's meta names another repo after creation:
+        // the verify fails closed instead of reporting git-backed.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches/main",
+                &pool_branch_body(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &pool_package_meta("https://example.com/pool/other-package.git#main"),
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]

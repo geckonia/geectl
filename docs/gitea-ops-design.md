@@ -106,6 +106,7 @@ bare SHA.
 | `gitea repo-list [--owner …] [--org …]` | List repos: a user's, an org's, or the token owner's |
 | `gitea repo-search <QUERY>` | Search repos by keyword: the keyword matches the name and the description |
 | `gitea repo-create <NAME> [--private] [--description …] [--default-branch …]` | Create a repo |
+| `gitea pool-create <PACKAGE> [--project …] [--title …] [--description …] [--org …] [--template …]` | Create a package from the pool template: generate the pool repo with its Git Content files, create the OBS package tracking its default branch, verify git-backed |
 | `gitea repo-delete <OWNER/REPO>` | Delete a repo; a dry run reports the plan, a live delete needs `--force` to confirm and then reads the repo to confirm owner and name |
 | `gitea repo-fork <OWNER/REPO> [--organization …] [--new-name …]` | Fork a repo |
 | `gitea branch-list <OWNER/REPO>` | List the branches a repo carries |
@@ -333,6 +334,7 @@ the devel branch. The CLI `submit` verb is `pull-request submit`.
 | `repo_list(owner?, org?)` | `GET /api/v1/orgs/{org}/repos`, `/api/v1/users/{user}/repos`, `/api/v1/user/repos` | Find the agent's forks or an org's repos before acting on one |
 | `repo_search(query)` | `GET /api/v1/repos/search?q=...&includeDesc=true` | Find a repo by keyword (name and description) before acting on one — the Gitea counterpart of the OBS keyword search |
 | `repo_create(name, options)` | `POST /api/v1/user/repos` | Create the repo a new git-backed package's sources live in |
+| `repo_create_from_template(template_owner, template_repo, owner, name, options)` | `POST /api/v1/repos/{template_owner}/{template_repo}/generate` | Create a repo from a template with its git content — the pool-template new-package creation; the new repo takes the template's default branch |
 | `repo_delete(owner, repo)` | `DELETE /api/v1/repos/{owner}/{repo}` | Delete a fork after the OBS branch is gone, or for cleanup |
 | `branch_get(owner, repo, branch)` / `branch_list(owner, repo)` | `GET /api/v1/repos/{owner}/{repo}/branches[/{branch}]` | Verify a branch exists before naming it in a scmsync URL; list what a fork carries |
 | `branch_head(owner, repo, branch)` | Branch read, `commit.id` | Read the head commit SHA of a branch |
@@ -345,6 +347,10 @@ narrowed per repo, so it reads every page and returns the full list.
 Reads that take a branch take it as a typed parameter. The maintainership
 read takes the file from the repo's default branch; a missing file answers
 `NotFound`.
+
+### The pool-template creation composite
+
+`gitea pool-create` composes the generate with the OBS package creation: it generates `pool/<package>` from the `pool/new_package` template (git content always on — the template's `.gitattributes` / `.gitignore` are the point), reads the new repo's default branch and head back (the head proves the git content landed), creates the OBS package tracking `{clone_url}#{branch}`, and verifies the package meta carries that URL. The package tracks the template's default branch; release branches are cut afterwards. The OBS sync lands asynchronously and is not waited for. A repo of the name already existing is refused before anything is created; a failure after the repo creation names the created repo.
 
 ### The fork composite
 

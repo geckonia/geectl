@@ -363,6 +363,7 @@ without evaluating trust.
 - `geectl gitea branch-get <OWNER> <REPO> <BRANCH>` — Show one branch: name, head commit, protection.
 - `geectl gitea branch-head <OWNER> <REPO> <BRANCH>` — Print the head commit SHA of a branch.
 - `geectl gitea pool-resolve <PACKAGE> <RELEASE>` — Resolve a package + a Leap release to the pool repo and branch it lives on: the repo is always `pool/<package>`, and the branch is the release's codestream branch (Leap 16.0 lives on `slfo-1.2`, Leap 16.1 on `slfo-1.3`), verified to exist on the pool repo; a codestream or `factory` name is its own branch.
+- `geectl gitea pool-create <PACKAGE> --project <PROJECT> --title <TITLE> --description <DESCRIPTION>` — Create a package from the pool template: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git-backed; key flags: --project <PROJECT>, --title <TITLE>, --description <DESCRIPTION>, --org <ORG>, --template <OWNER/REPO>. The repository lands in the pool org and the OBS package tracks the new repository's default branch (the template's default branch, read back from the created repository). The OBS sync lands asynchronously; verify with `remote package-scmsync`.
 - `geectl gitea raw-file <OWNER> <REPO> <PATH>` — Print one file from a repository verbatim; key flags: --ref <REF>
 - `geectl gitea repo-tree <OWNER> <REPO> <SHA>` — List a repository tree: the entries at a commit or tree SHA, and the tree's own SHA; key flags: --recursive
 - `geectl gitea commit-statuses <OWNER> <REPO> <SHA>` — List a commit's statuses: the CI states reported for that commit.
@@ -493,6 +494,7 @@ geectl gitea team-list --org pool
 geectl gitea team-list-members 7
 geectl gitea team-member-get 7 fbui
 geectl gitea repo-create vim --private
+geectl gitea pool-create vim --project home:scarabeus_iv --title "Vim" --description "Vim text editor"
 
 # Pull requests (OBS + Gitea as one surface)
 geectl pull-request show obs:1234567
