@@ -34,7 +34,7 @@ Allow this new hard dependency to be missing from Factory when filing: repeatabl
 The repo to open the pull request in (`owner/repo`). Gitea only; the parent of the checkout\*(Aqs origin remote (the fork\*(Aqs parent, never the fork) when unset. When the checkout\*(Aqs origin is the target repo itself, the head comes from the checkout\*(Aqs `fork` remote, which must name a fork of the target
 .TP
 \fB\-\-head\fR \fI<HEAD>\fR
-The branch the change comes from. Gitea only; the checkout\*(Aqs current branch when unset
+The branch the change comes from. Gitea only; the checkout\*(Aqs current branch when unset. With \-\-repo and \-\-base given and no working copy, the head must be qualified as owner:branch — a bare head is refused
 .TP
 \fB\-\-base\fR \fI<BASE>\fR
 The branch the pull request targets. Gitea only; the branch the checkout tracks (its scmsync branch) when unset, else the target repo\*(Aqs default branch. The `factory` branch does not take pull requests

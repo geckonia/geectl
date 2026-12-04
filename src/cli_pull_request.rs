@@ -202,7 +202,9 @@ pub enum PullRequestCommand {
 /// are enforced per arm, after the checkout's backend is known:
 /// `--target-project` and `--changes-entry` on OBS, plus
 /// `--description` or `--title`/`--body`; `--base` and `--title`
-/// on Gitea.
+/// on Gitea. When `--repo`, `--head` and `--base` are all given,
+/// the Gitea filing needs no checkout at all and works from any
+/// directory.
 #[derive(Debug, Args)]
 pub struct SubmitArgs {
     /// The project the request targets: the devel project, or
@@ -253,7 +255,9 @@ pub struct SubmitArgs {
     #[arg(long)]
     repo: Option<String>,
     /// The branch the change comes from. Gitea only; the
-    /// checkout's current branch when unset.
+    /// checkout's current branch when unset. With --repo and --base
+    /// given and no working copy, the head must be qualified as
+    /// owner:branch — a bare head is refused.
     #[arg(long)]
     head: Option<String>,
     /// The branch the pull request targets. Gitea only; the
@@ -1108,12 +1112,21 @@ fn submit(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let filing = submit_filing(&args);
+    // With --repo, --head and --base all given, the flags name
+    // everything the Gitea filing needs, so submit files from
+    // the flags alone and never opens a working copy: a plain
+    // git clone files a pull request. With any of them missing,
+    // the checkout supplies the rest, and a directory without a
+    // geectl checkout record is refused as before.
+    if submit_has_complete_git_flags(&filing) {
+        return submit_git_from_flags(&filing, debug, live, instance, &dry_run);
+    }
     let wc = if live {
         working_copy::open(&current_dir()?)
     } else {
         working_copy::open_read(&current_dir()?)
     }?;
-    let filing = submit_filing(&args);
     match wc.backend {
         Backend::Obs => {
             // The flags are validated before any credential
@@ -1161,7 +1174,7 @@ fn submit(
             // first phase validates the flags and the origin host
             // against the base. The parts are rebuilt inside
             // `submit_from_checkout`; this call only validates.
-            let _ = crate::pull_request::git_submit_parts(&wc, &filing, &base)?;
+            let _ = crate::pull_request::git_submit_parts(Some(&wc), &filing, &base)?;
             // The token is resolved once, alias-aware, and shared
             // by the API client and the pre-filing fetch, so the
             // two can never disagree (a plain-vars client against
@@ -1210,6 +1223,67 @@ fn submit(
             ))
         }
     }
+}
+
+/// Whether the filing names the whole Gitea target: `--repo`,
+/// `--head` and `--base` all given. Only then does submit file
+/// from the flags alone, with no working copy.
+fn submit_has_complete_git_flags(filing: &SubmitFiling) -> bool {
+    filing.repo.is_some() && filing.head.is_some() && filing.base.is_some()
+}
+
+/// Open a Gitea pull request from the flags alone, with no
+/// working copy: the `--repo`/`--head`/`--base` filing, planned
+/// or filed like the checkout path's Git arm but without the
+/// checkout — no origin fetch, no SSH key (nothing fetches),
+/// and no submitted-PR record (there is no checkout record to
+/// write it to). The flags are validated before any credential
+/// resolution, as on the checkout path.
+fn submit_git_from_flags(
+    filing: &SubmitFiling,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    let (base, instances) = gitea_instance()?;
+    // The base validates before any credential is resolved:
+    // a configured base with a path is the base's own error,
+    // not a misleading "no token configured".
+    validate_gitea_base(&base)?;
+    // The flags are validated before any credential resolution,
+    // as on the checkout path: the target build's first phase
+    // validates the flags and the origin host against the base.
+    // The parts are rebuilt inside `submit_git_from_flags`;
+    // this call only validates — including the bare-head refusal,
+    // so a live filing with a bare head and no token reports the
+    // bare head, not the missing token.
+    let _ = crate::pull_request::git_submit_parts(None, filing, &base)?;
+    // The token serves the client alone: there is no fetch, so
+    // no SSH key rides along. In dry-run, with none configured,
+    // the plan builds the planning client instead — the same
+    // rule as the checkout path's dry-run plan, which prints
+    // without credentials. A half-configured or malformed token
+    // fails here, in dry-run too.
+    let token = gitea_token_for(&base, &instances, instance, live)?;
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let gitea = match &token {
+        Some(token) => GiteaClient::with_base(
+            &http,
+            &base,
+            Credentials::Bearer {
+                token: token.clone(),
+            },
+        ),
+        None => GiteaClient::with_base_planning(&http, &base),
+    }?
+    .with_debug(debug.clone());
+    let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
+    let outcome = client.submit_git_from_flags(filing, dry_run)?;
+    Ok((
+        submit_payload(&outcome.submitted, dry_run)?,
+        submit_text(&outcome.target, &outcome.submitted, dry_run),
+    ))
 }
 
 /// The submit flags as the backend-neutral filing the library
@@ -5086,7 +5160,7 @@ mod tests {
         let (_dir, wc) = git_parts_checkout(Some("devel"));
         let args = gitea_submit_args();
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         assert_eq!(parts.repo, None);
         assert_eq!(
             parts.origin,
@@ -5104,7 +5178,7 @@ mod tests {
         args.repo = Some("pool/foo".to_string());
         args.base = Some("main".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         assert_eq!(parts.repo, Some(("pool".to_string(), "foo".to_string())));
         // Phase one reads the origin even with an explicit `--repo`:
         // phase two qualifies the head with it.
@@ -5117,12 +5191,103 @@ mod tests {
     }
 
     #[test]
+    fn git_submit_parts_without_a_working_copy_builds_from_flags() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("openSUSE/geectl".to_string());
+        args.head = Some("scarabeus_iv:main".to_string());
+        args.base = Some("main".to_string());
+        let parts =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+        assert_eq!(
+            parts.repo,
+            Some(("openSUSE".to_string(), "geectl".to_string()))
+        );
+        assert!(parts.origin.is_none());
+        assert!(parts.fork.is_none());
+        assert_eq!(parts.head, "scarabeus_iv:main");
+        assert_eq!(parts.base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn git_submit_parts_without_a_working_copy_refuses_a_missing_head() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("openSUSE/geectl".to_string());
+        args.base = Some("main".to_string());
+        let err =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--head is required"));
+    }
+
+    #[test]
+    fn git_submit_parts_without_a_working_copy_refuses_a_bare_head() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("openSUSE/geectl".to_string());
+        args.head = Some("main".to_string());
+        args.base = Some("main".to_string());
+        let err =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("bare --head"));
+    }
+
+    #[test]
+    fn git_submit_parts_without_a_working_copy_refuses_a_missing_base() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("openSUSE/geectl".to_string());
+        args.head = Some("scarabeus_iv:main".to_string());
+        let err =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--base is required"));
+    }
+
+    #[test]
+    fn git_submit_parts_without_a_working_copy_refuses_a_factory_base() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("openSUSE/geectl".to_string());
+        args.head = Some("scarabeus_iv:main".to_string());
+        args.base = Some("factory".to_string());
+        let err =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("the factory branch does not take pull requests"));
+    }
+
+    #[test]
+    fn git_submit_parts_without_a_working_copy_refuses_an_obs_flag() {
+        let mut args = gitea_submit_args();
+        args.repo = Some("openSUSE/geectl".to_string());
+        args.head = Some("scarabeus_iv:main".to_string());
+        args.base = Some("main".to_string());
+        args.target_project = Some("openSUSE:Factory".to_string());
+        let err =
+            git_submit_parts(None, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--target-project"));
+    }
+
+    #[test]
+    fn submit_has_complete_git_flags_needs_all_three() {
+        let mut args = gitea_submit_args();
+        assert!(!submit_has_complete_git_flags(&submit_filing(&args)));
+        args.repo = Some("pool/foo".to_string());
+        assert!(!submit_has_complete_git_flags(&submit_filing(&args)));
+        args.head = Some("someone:branch".to_string());
+        assert!(!submit_has_complete_git_flags(&submit_filing(&args)));
+        args.base = Some("leap-16.0".to_string());
+        assert!(submit_has_complete_git_flags(&submit_filing(&args)));
+    }
+
+    #[test]
     fn git_submit_parts_refuses_an_explicit_factory_base() {
         let (_dir, wc) = git_parts_checkout(None);
         let mut args = gitea_submit_args();
         args.base = Some("factory".to_string());
-        let err =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string()
@@ -5140,8 +5305,8 @@ mod tests {
         let (_dir, wc) = git_parts_checkout(None);
         let mut args = gitea_submit_args();
         args.base = Some("Factory".to_string());
-        let err =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string()
@@ -5154,8 +5319,8 @@ mod tests {
     fn git_submit_parts_refuses_a_factory_scmsync_branch() {
         let (_dir, wc) = git_parts_checkout(Some("factory"));
         let args = gitea_submit_args();
-        let err =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string()
@@ -5169,8 +5334,8 @@ mod tests {
         let (_dir, wc) = git_parts_checkout(None);
         let mut args = gitea_submit_args();
         args.title = None;
-        let err =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap_err();
+        let err = git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org")
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("--title is required"),
@@ -5183,7 +5348,7 @@ mod tests {
         let (_dir, wc) = git_parts_checkout(None);
         let args = gitea_submit_args();
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         assert_eq!(parts.base, None);
     }
 
@@ -5208,7 +5373,7 @@ mod tests {
         );
         let args = gitea_submit_args();
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         assert_eq!(
             parts.fork,
             Some(("scarabeus_iv".to_string(), "foo".to_string()))
@@ -5373,7 +5538,7 @@ mod tests {
         let mut args = gitea_submit_args();
         args.repo = Some("pool/repo".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/pool/repo",
             &resolve_repo_json("pool", "repo", "devel", None),
@@ -5403,7 +5568,7 @@ mod tests {
         let mut args = gitea_submit_args();
         args.repo = Some("pool/repo".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/pool/repo",
             &resolve_repo_json("pool", "repo", "Factory", None),
@@ -5423,7 +5588,7 @@ mod tests {
         let (_dir, wc) = git_parts_checkout(None);
         let args = gitea_submit_args();
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
             &resolve_repo_json("scarabeus_iv", "foo", "main", Some(("pool", "foo"))),
@@ -5447,7 +5612,7 @@ mod tests {
         let (_dir, wc) = git_parts_checkout(None);
         let args = gitea_submit_args();
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
             &resolve_repo_json("scarabeus_iv", "foo", "main", Some(("pool", "foo"))),
@@ -5479,7 +5644,7 @@ mod tests {
         let mut args = gitea_submit_args();
         args.repo = Some("scarabeus_iv/foo".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
             &resolve_repo_json("scarabeus_iv", "foo", "devel", Some(("pool", "foo"))),
@@ -5519,7 +5684,7 @@ mod tests {
         let mut args = gitea_submit_args();
         args.repo = Some("pool/foo".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/pool/foo",
             &resolve_repo_json("pool", "foo", "devel", None),
@@ -5556,7 +5721,7 @@ mod tests {
         let mut args = gitea_submit_args();
         args.repo = Some("pool/foo".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/pool/foo",
             &resolve_repo_json("pool", "foo", "devel", None),
@@ -5578,7 +5743,7 @@ mod tests {
         args.repo = Some("pool/repo".to_string());
         args.head = Some("other:feature".to_string());
         let parts =
-            git_submit_parts(&wc, &submit_filing(&args), "https://src.opensuse.org").unwrap();
+            git_submit_parts(Some(&wc), &submit_filing(&args), "https://src.opensuse.org").unwrap();
         let http = ResolveHttp::with_get(
             "https://src.opensuse.org/api/v1/repos/pool/repo",
             &resolve_repo_json("pool", "repo", "devel", None),

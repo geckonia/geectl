@@ -8843,7 +8843,7 @@ fn explicit_origin_error(err: GeectlError) -> GeectlError {
 /// 404s without a token: an anonymous read 404s for a private
 /// repository too, so the 404 cannot say the origin is not a fork
 /// or the base does not exist — only that the check needs a token.
-fn unverifiable_without_token() -> GeectlError {
+pub(crate) fn unverifiable_without_token() -> GeectlError {
     GeectlError::new(
         ErrorKind::ConfigError,
         "cannot verify the submit target without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",

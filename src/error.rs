@@ -26,6 +26,12 @@ pub enum ErrorKind {
     /// The server returned an error (5xx, or a 4xx that is the server's
     /// fault, not the caller's).
     ServerError,
+    /// The server redirected the request (3xx) and automatic
+    /// redirects are disabled: a distinct, actionable state — the
+    /// resource moved, so the caller resolves it another way (a
+    /// renamed repo, resolved by listing) or requests the redirect
+    /// target directly — not a server error.
+    Redirect,
     /// The server refused a search because the result exceeds its
     /// configured limit (HTTP 403 with a result-limit body). A
     /// distinct, actionable state: the caller narrows the search,
@@ -164,6 +170,7 @@ impl ErrorKind {
             ErrorKind::NotFound => "not_found",
             ErrorKind::AuthFailed => "auth_failed",
             ErrorKind::ServerError => "server_error",
+            ErrorKind::Redirect => "redirect",
             ErrorKind::ResultLimitExceeded => "result_limit_exceeded",
             ErrorKind::SearchTooBroad => "search_too_broad",
             ErrorKind::InvalidInput => "invalid_input",
@@ -212,6 +219,7 @@ impl ErrorKind {
             ErrorKind::NotFound => "the requested resource does not exist",
             ErrorKind::AuthFailed => "authentication failed",
             ErrorKind::ServerError => "the server returned an error",
+            ErrorKind::Redirect => "the server redirected the request",
             ErrorKind::ResultLimitExceeded => {
                 "the search returned more results than the server allows"
             }
@@ -274,6 +282,9 @@ impl ErrorKind {
                 "check the credentials (environment variables or mounted secret file) and retry"
             }
             ErrorKind::ServerError => "retry later; if it persists, the server is at fault",
+            ErrorKind::Redirect => {
+                "automatic redirects are disabled; request the redirect target directly"
+            }
             ErrorKind::ResultLimitExceeded => {
                 "narrow the search (fewer states, a project or package filter), or fetch ids only via the /search/.../id endpoint"
             }
@@ -391,6 +402,7 @@ impl ErrorKind {
             ErrorKind::AuthFailed => 4,
             ErrorKind::Timeout => 5,
             ErrorKind::ServerError => 6,
+            ErrorKind::Redirect => 45,
             ErrorKind::ResultLimitExceeded => 23,
             ErrorKind::SearchTooBroad => 39,
             ErrorKind::NetworkError => 7,
@@ -439,6 +451,7 @@ impl ErrorKind {
             ErrorKind::NotFound,
             ErrorKind::AuthFailed,
             ErrorKind::ServerError,
+            ErrorKind::Redirect,
             ErrorKind::ResultLimitExceeded,
             ErrorKind::SearchTooBroad,
             ErrorKind::InvalidInput,
@@ -707,7 +720,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 42);
+        assert_eq!(ErrorKind::all().len(), 43);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
