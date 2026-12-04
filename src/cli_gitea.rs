@@ -1646,28 +1646,36 @@ fn pool_create(
         Err(err) => return Err(err),
     }
     // Generate the repo: the create verifies the response (name,
-    // owner, privacy) like repo-create does.
-    let created = gitea
-        .repo_create_from_template(
-            &template_owner,
-            &template_repo,
-            org,
-            &args.package,
-            &RepoCreateFromTemplateOptions {
-                description: Some(args.description.clone()),
-                private: false,
-            },
-            dry_run,
-        )?
-        .ok_or_else(|| {
+    // owner, privacy) like repo-create does. A failure here may
+    // still have created the repo — a lost response, a failed
+    // read-back — so probe for it and name it when it exists: the
+    // generate error alone never says, and a retry is refused at
+    // the pre-check with nothing telling the operator why.
+    let created = match gitea.repo_create_from_template(
+        &template_owner,
+        &template_repo,
+        org,
+        &args.package,
+        &RepoCreateFromTemplateOptions {
+            description: Some(args.description.clone()),
+            private: false,
+        },
+        dry_run,
+    ) {
+        Ok(created) => created.ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::InternalError,
                 format!("Gitea repository {org}/{} was not created", args.package),
             )
-        })?;
+        })?,
+        Err(err) => return Err(pool_create_generate_error(gitea, org, &args.package, err)),
+    };
     // Everything after the repo creation is one fallible unit: a
-    // failure names the created repo, so the operator knows what
-    // to delete (and re-run).
+    // failure names every leftover, so the operator knows what to
+    // delete (and re-run) — the repo always, and the OBS package
+    // too when the failure came at or after its creation. Naming
+    // only the repo loops forever then: the re-run refuses at the
+    // package's own existence check.
     let (branch, head, scmsync_url) = pool_create_wire_and_verify(
         gitea,
         obs,
@@ -1678,14 +1686,8 @@ fn pool_create(
         &args.description,
         dry_run,
     )
-    .map_err(|err| {
-        GeectlError::new(
-            err.kind(),
-            format!(
-                "creation failed after creating Gitea repository {}: {err}; delete the repository and re-run",
-                created.full_name
-            ),
-        )
+    .map_err(|failure| {
+        pool_create_wire_error(obs, &args.project, &args.package, &created, failure)
     })?;
     Ok(pool_create_result(
         &args.package,
@@ -1699,6 +1701,189 @@ fn pool_create(
         false,
         None,
     ))
+}
+
+/// A `pool_create` generate failure with the leftover named when
+/// the repo was created after all: a lost response or a failed
+/// read-back leaves the repo behind, and the generate error alone
+/// never says so. A 409 names the target repo and the remedy — the
+/// 409 itself names only the template's generate endpoint, and
+/// only a concurrent create between the pre-check and the generate
+/// reaches it. Any other error probes the repo: found, the error
+/// names it; missing (a bad template created nothing), the
+/// original error stands; a failed probe names the repo that may
+/// have been created rather than masking the original error. A
+/// read-back failure is returned as-is: it already proves the repo
+/// was created and already carries the remedy, so wrapping it
+/// would double the remedy — or, on a failed probe, hedge a proven
+/// creation.
+fn pool_create_generate_error(
+    gitea: &GiteaClient<'_>,
+    org: &str,
+    package: &str,
+    err: GeectlError,
+) -> GeectlError {
+    if err.kind() == ErrorKind::AlreadyExists {
+        return GeectlError::new(
+            err.kind(),
+            format!(
+                "Gitea repository {org}/{package} already exists: {err}; delete the repository and re-run"
+            ),
+        );
+    }
+    // A read-back failure already proves the repo was created and
+    // already carries the remedy — return it as-is, never wrap it
+    // again or downgrade it to "may have been created". The probe
+    // below cannot prove more than the read-back already did, and
+    // wrapping would double the remedy in the Ok arm and hedge the
+    // proven creation in the Err arm. Message composition only: if
+    // the phrase ever changes, the fallback is the previous
+    // doubled/hedged wording, never an unnamed leftover — both
+    // arms below still name the repo.
+    if err
+        .context
+        .contains("could not be read back after creation")
+    {
+        return err;
+    }
+    match gitea.repo_get(org, package) {
+        Ok(existing) => GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {}: {err}; delete the repository and re-run",
+                existing.full_name
+            ),
+        ),
+        // A probe that finds no repo proves nothing was created,
+        // so the original error stands; any other probe failure
+        // leaves the outcome unknown, and the repo may exist.
+        Err(probe_err) if probe_err.kind() == ErrorKind::NotFound => err,
+        Err(_) => GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed for Gitea repository {org}/{package} and the repository could not be probed: {err}; the repository may have been created — delete it if it exists and re-run"
+            ),
+        ),
+    }
+}
+
+/// A `pool_create` wire-and-verify failure: the error plus whether
+/// the OBS package is known created, or may have been created. The
+/// flags are set at the wrap sites — `package_created` where a
+/// successful meta read proves the package exists (the create
+/// returned ok before the verification read, or the read returned
+/// a meta that mismatches), `package_maybe_created` where the
+/// create itself failed ambiguously — never inferred from the
+/// error text downstream, so a wording change cannot silently
+/// drop the package from the message.
+struct PoolCreateWireFailure {
+    err: GeectlError,
+    package_created: bool,
+    package_maybe_created: bool,
+}
+
+impl PoolCreateWireFailure {
+    fn new(err: GeectlError) -> Self {
+        Self {
+            err,
+            package_created: false,
+            package_maybe_created: false,
+        }
+    }
+
+    fn package_created(err: GeectlError) -> Self {
+        Self {
+            err,
+            package_created: true,
+            package_maybe_created: false,
+        }
+    }
+
+    fn maybe_created(err: GeectlError) -> Self {
+        Self {
+            err,
+            package_created: false,
+            package_maybe_created: true,
+        }
+    }
+}
+
+impl From<GeectlError> for PoolCreateWireFailure {
+    fn from(err: GeectlError) -> Self {
+        Self::new(err)
+    }
+}
+
+/// A `pool_create` wire-and-verify failure with every leftover
+/// named: the repo exists past generate, and the OBS package
+/// exists too when the failure came at or after its creation —
+/// probe for it. Naming only the repo loops forever then, because
+/// the re-run refuses at the package's own existence check. A
+/// failed probe keeps the repo-only message rather than masking
+/// the original error — unless the failure itself already proves
+/// the package was created (the `package_created` flag set at the
+/// verification-read wrap site: the create returned ok before the
+/// read), in which case the package is named with no probe read
+/// spent on it; and when the create itself failed ambiguously (the
+/// `package_maybe_created` flag) and the probe cannot settle it
+/// either, the package is named as one that may exist.
+fn pool_create_wire_error(
+    obs: &ObsClient<'_>,
+    project: &str,
+    package: &str,
+    created: &GiteaRepository,
+    failure: PoolCreateWireFailure,
+) -> GeectlError {
+    let PoolCreateWireFailure {
+        err,
+        package_created,
+        package_maybe_created,
+    } = failure;
+    // A proven-created package is named with no probe read spent
+    // on it; otherwise the probe decides. A probe that finds no
+    // package proves nothing was created, so the repo-only message
+    // stands; any other probe failure leaves the outcome unknown,
+    // and a package the ambiguous create may have left behind is
+    // named as one that may exist rather than dropped.
+    if package_created {
+        return GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {} and OBS package {project}/{package}: {err}; delete the repository and the package and re-run",
+                created.full_name
+            ),
+        );
+    }
+    match obs.package_meta_authenticated(project, package) {
+        Ok(_) => GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {} and OBS package {project}/{package}: {err}; delete the repository and the package and re-run",
+                created.full_name
+            ),
+        ),
+        Err(probe_err) if probe_err.kind() == ErrorKind::NotFound => GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {}: {err}; delete the repository and re-run",
+                created.full_name
+            ),
+        ),
+        Err(_) if package_maybe_created => GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {}: {err}; the OBS package {project}/{package} may have been created — delete the repository and the package if it exists and re-run",
+                created.full_name
+            ),
+        ),
+        Err(_) => GeectlError::new(
+            err.kind(),
+            format!(
+                "creation failed after creating Gitea repository {}: {err}; delete the repository and re-run",
+                created.full_name
+            ),
+        ),
+    }
 }
 
 /// Generate-side follow-through for `pool_create`: read the new
@@ -1716,8 +1901,23 @@ fn pool_create_wire_and_verify(
     title: &str,
     description: &str,
     dry_run: &DryRun,
-) -> Result<(String, String, String), GeectlError> {
+) -> Result<(String, String, String), PoolCreateWireFailure> {
     let branch = created.default_branch.clone();
+    // A repo with no default branch has no branch to read a head
+    // from. The template most likely carries no commits — but the
+    // server may simply not have reported a default branch yet, so
+    // the message says only what is known. Say so directly — the
+    // branch-list error below would otherwise report
+    // "no branch  on …" with an empty name.
+    if branch.is_empty() {
+        return Err(PoolCreateWireFailure::new(GeectlError::new(
+            ErrorKind::NotFound,
+            format!(
+                "the generated repository {} has no default branch; the template appears to carry no commits",
+                created.full_name
+            ),
+        )));
+    }
     // The clone URL is server data: pin it to this client's
     // Gitea host and reject `?`/`#` — a `#` would truncate the
     // scmsync URL built from it, and a `?` query could carry a
@@ -1726,10 +1926,10 @@ fn pool_create_wire_and_verify(
     // reaches the scmsync URL.
     let clone_url = &created.clone_url;
     if clone_url.contains('?') || clone_url.contains('#') {
-        return Err(GeectlError::new(
+        return Err(PoolCreateWireFailure::new(GeectlError::new(
             ErrorKind::ServerError,
             format!("unexpected Gitea clone URL for the created repository: {clone_url:?}"),
-        ));
+        )));
     }
     let parsed = parse_scmsync_url(clone_url)?;
     let scheme = if gitea.base_url().starts_with("https://") {
@@ -1741,13 +1941,13 @@ fn pool_create_wire_and_verify(
         .authority
         .eq_ignore_ascii_case(&normalize_authority(gitea.authority(), scheme))
     {
-        return Err(GeectlError::new(
+        return Err(PoolCreateWireFailure::new(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
                 "the Gitea clone URL {clone_url:?} is on another host; this client is configured for {}",
                 gitea.base_url()
             ),
-        ));
+        )));
     }
     // The branch head proves the template's git content landed:
     // an empty repo has no head to read. Read it from the branch
@@ -1772,7 +1972,10 @@ fn pool_create_wire_and_verify(
                         .join(", ")
                 )
             };
-            return Err(GeectlError::new(ErrorKind::NotFound, message));
+            return Err(PoolCreateWireFailure::new(GeectlError::new(
+                ErrorKind::NotFound,
+                message,
+            )));
         }
     };
     // The established scmsync form (branch, maintenance-branch)
@@ -1789,28 +1992,45 @@ fn pool_create_wire_and_verify(
         scmsync: Some(scmsync_url.clone()),
         force: false,
     };
-    obs.create_package_with_options(project, package, title, description, &options, dry_run)?;
+    // The create may have applied server-side while its response
+    // was lost, so a failure here is ambiguous: flag it, and the
+    // caller names the package that may exist when its probe
+    // cannot settle it either.
+    obs.create_package_with_options(project, package, title, description, &options, dry_run)
+        .map_err(PoolCreateWireFailure::maybe_created)?;
     // Verify the package's meta carries the scmsync URL that was
     // written: a package whose meta names another repo is a
-    // server error, not a git-backed package.
-    let meta = obs.package_meta_authenticated(project, package)?;
+    // server error, not a git-backed package. The package exists
+    // from here on — the create above returned ok — so a failed
+    // verification read still leaves that package behind, and the
+    // error says so: a probe from the caller cannot prove it when
+    // the same read keeps failing.
+    let meta = obs.package_meta_authenticated(project, package).map_err(|err| {
+        PoolCreateWireFailure::package_created(GeectlError::new(
+            err.kind(),
+            format!("package {project}/{package} was created but its verification read failed: {err}"),
+        ))
+    })?;
+    // The meta read succeeded, so the package provably exists:
+    // both mismatch arms carry that, so a failed probe downstream
+    // still names it.
     match meta.scmsync.as_deref() {
         Some(url) if url == scmsync_url => {}
         Some(url) => {
-            return Err(GeectlError::new(
+            return Err(PoolCreateWireFailure::package_created(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "package {project}/{package} carries scmsync {url:?}, not the created repository {scmsync_url:?}"
                 ),
-            ));
+            )));
         }
         None => {
-            return Err(GeectlError::new(
+            return Err(PoolCreateWireFailure::package_created(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "package {project}/{package} carries no scmsync after creation; expected {scmsync_url:?}"
                 ),
-            ));
+            )));
         }
     }
     Ok((branch, head, scmsync_url))
@@ -2523,6 +2743,457 @@ mod tests {
         let (obs, gitea) = pool_clients(&http);
         let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    /// The generate response for the created repo with the default
+    /// branch left empty (the 201 case): the caller reads the repo
+    /// back to get it.
+    fn pool_created_repo_body_empty_branch() -> String {
+        r#"{"id": 7, "owner": {"login": "pool"}, "name": "new-package", "full_name": "pool/new-package", "description": "A new package", "empty": false, "private": false, "fork": false, "parent": null, "html_url": "https://example.com/pool/new-package", "ssh_url": "gitea@example.com:pool/new-package.git", "clone_url": "https://example.com/pool/new-package.git", "default_branch": "", "created_at": "2026-11-21T00:00:00Z"}"#.to_string()
+    }
+
+    #[test]
+    fn pool_create_verify_failure_names_the_package_leftover() {
+        // The verify read fails after the package was created: the
+        // repo and the package are both left behind, so the error
+        // must name both — naming only the repo loops forever,
+        // because the re-run refuses at the package's own
+        // existence check.
+        let scmsync = "https://example.com/pool/new-package#main";
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound, ErrorKind::ServerError],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &pool_package_meta(scmsync),
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("OBS package home:alice/new-package"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and the package and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_verify_read_failure_names_the_package_even_when_the_probe_fails() {
+        // The verification read and the caller's probe both hit the
+        // same failing read, so the probe cannot confirm the package
+        // — but the create already made it, and the failure carries
+        // that as a typed flag from the wrap site, not a matched
+        // substring, so the package is named anyway.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[
+                    ErrorKind::NotFound,
+                    ErrorKind::ServerError,
+                    ErrorKind::ServerError,
+                ],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("OBS package home:alice/new-package"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and the package and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_verify_mismatch_names_the_package_even_when_the_probe_fails() {
+        // The verification read returns a meta naming another
+        // repo, and the caller's probe then fails too — but the
+        // read already proved the package exists, so the package
+        // is named anyway, with no probe read spent on it.
+        let mismatched = pool_package_meta("https://example.com/pool/other-package.git#main");
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[mismatched.as_str()],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("OBS package home:alice/new-package"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and the package and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_ambiguous_create_failure_names_the_package_that_may_exist() {
+        // The package create fails ambiguously — the PUT may have
+        // applied while its response was lost — and the caller's
+        // probe fails too: the error must still name the package
+        // that may exist, with the remedy, rather than naming
+        // only the repo and looping at the package's own
+        // existence check on re-run.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound, ErrorKind::ServerError],
+            )
+            .with_put_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::ServerError],
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("OBS package home:alice/new-package"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("may have been created"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and the package if it exists and re-run"),
+            "message: {message}"
+        );
+        assert!(
+            !message.contains("delete the repository and the package and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_branch_failure_names_only_the_repo() {
+        // The branch list comes back empty before any package
+        // exists: only the repo is left behind, so the error names
+        // only the repo.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                "[]",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                ErrorKind::NotFound,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let message = err.to_string();
+        assert!(
+            message.contains("delete the repository and re-run"),
+            "message: {message}"
+        );
+        assert!(!message.contains("OBS package"), "message: {message}");
+    }
+
+    #[test]
+    fn pool_create_generate_read_back_failure_names_the_repo() {
+        // The generate 201 leaves the default branch empty, and
+        // the read-back fails: the repo is left behind, so the
+        // error must name it — the bare generate error never says.
+        let http = FakeHttp::new()
+            .with_get_error_sequence(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &[ErrorKind::NotFound, ErrorKind::ServerError],
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &pool_created_repo_body(),
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body_empty_branch(),
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("could not be read back after creation"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and re-run"),
+            "message: {message}"
+        );
+        // The read-back error already carries the remedy: wrapping
+        // it again would print it twice.
+        assert_eq!(
+            message.matches("delete the repository and re-run").count(),
+            1,
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_generate_read_back_failure_names_the_repo_even_when_the_probe_fails() {
+        // The read-back and the caller's probe both hit the same
+        // failing read, so the probe cannot confirm the repo — but
+        // the generate already created it, and the error says so.
+        let http = FakeHttp::new()
+            .with_get_error_sequence(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &[
+                    ErrorKind::NotFound,
+                    ErrorKind::ServerError,
+                    ErrorKind::ServerError,
+                ],
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body_empty_branch(),
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("could not be read back after creation"),
+            "message: {message}"
+        );
+        assert!(message.contains("pool/new-package"), "message: {message}");
+        // The read-back proves the repo was created: a failed probe
+        // must not downgrade it to "may have been created".
+        assert!(
+            !message.contains("may have been created"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_generate_template_missing_names_no_leftover() {
+        // A missing template creates nothing: the probe finds no
+        // repo, so the original error stands unchanged.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post_error(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                ErrorKind::NotFound,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(
+            !err.to_string().contains("delete the repository"),
+            "message: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn pool_create_generate_conflict_names_the_target_repo() {
+        // A concurrent create lands between the pre-check and the
+        // generate: the 409 names only the template's generate
+        // endpoint, so the error must name the target repo and the
+        // remedy itself.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post_error(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                ErrorKind::AlreadyExists,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let message = err.to_string();
+        assert!(
+            message.contains("Gitea repository pool/new-package already exists"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_generate_failure_with_failed_probe_names_the_repo_that_may_exist() {
+        // The generate fails after the server may have created the
+        // repo, and the probe read fails too: the error must still
+        // say a repo may exist at the target coordinate, with the
+        // remedy.
+        let http = FakeHttp::new()
+            .with_get_error_sequence(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &[ErrorKind::NotFound, ErrorKind::ServerError],
+            )
+            .with_post_error(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                ErrorKind::ServerError,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let message = err.to_string();
+        assert!(
+            message.contains("Gitea repository pool/new-package"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("may have been created"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete it if it exists and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_empty_template_names_the_missing_branch() {
+        // The generated repo has no default branch: the template
+        // appears to carry no commits. The error says so directly
+        // instead of reporting an empty branch name — hedged,
+        // because the server may simply not have reported a
+        // default branch yet.
+        let http = FakeHttp::new()
+            .with_get_error_sequence(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &[ErrorKind::NotFound],
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body_empty_branch(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &pool_created_repo_body_empty_branch(),
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                ErrorKind::NotFound,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let message = err.to_string();
+        assert!(
+            message.contains("has no default branch"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("the template appears to carry no commits"),
+            "message: {message}"
+        );
+        assert!(
+            !message.contains("the template carries no commits"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("delete the repository and re-run"),
+            "message: {message}"
+        );
     }
 
     #[test]
