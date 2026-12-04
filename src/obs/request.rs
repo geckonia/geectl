@@ -1,5 +1,5 @@
 use super::common::map_maintenance_permission_denied;
-use super::parse_request_id;
+use super::parse_created_request;
 use super::parse_request_ids;
 use super::parse_request_ids_for_action;
 use super::parse_search_matches;
@@ -3413,12 +3413,15 @@ impl<'a> ObsClient<'a> {
         // The rendering carries the filer's login: `update` renders
         // explicitly only from the filer's own branch project for
         // the target, where the server would otherwise backfill
-        // `cleanup` — see [`SrPayload::to_xml_for_filer`].
-        self.create_request_with_query(
+        // `cleanup` — see [`SrPayload::to_xml_for_filer`]. The
+        // creator the response names is the filer already known
+        // here, so only the id is kept.
+        let (id, _) = self.create_request_with_query(
             &payload.to_xml_for_filer(self.credentials().username()),
             &[("cmd", "create")],
             "submit",
-        )
+        )?;
+        Ok(id)
     }
 
     /// File a maintenance incident request: the same filing POST as
@@ -3432,11 +3435,14 @@ impl<'a> ObsClient<'a> {
     /// it only for maintenance incidents, where the pin is the point —
     /// an incident must freeze the exact source it was filed against.
     /// Same convention as `create_request`: [`SrFiling`] is the single
-    /// permitted caller in this crate.
+    /// permitted caller in this crate. Returns the new request id and
+    /// its creator: the creator is the authenticated filer, which the
+    /// maintenance sweep needs to classify a concurrent filing's
+    /// owner when the credentials carry no username.
     pub(crate) fn create_request_with_add_revision(
         &self,
         xml: &str,
-    ) -> Result<String, GeectlError> {
+    ) -> Result<(String, String), GeectlError> {
         // A permission denial on the incident filing names the
         // `:Update` fallback: branch the package from the `:Update`
         // project instead. The shared filing POST is untouched, so
@@ -3453,15 +3459,15 @@ impl<'a> ObsClient<'a> {
 
     /// The shared filing POST: `POST /request` with the given query
     /// parameters and the request XML as the body, returning the new
-    /// request id. Requires credentials; without them the filing
-    /// fails loudly before any request. `kind` names the request
-    /// type in the credentials error only.
+    /// request id and its creator. Requires credentials; without
+    /// them the filing fails loudly before any request. `kind` names
+    /// the request type in the credentials error only.
     pub(crate) fn create_request_with_query(
         &self,
         xml: &str,
         query: &[(&str, &str)],
         kind: &str,
-    ) -> Result<String, GeectlError> {
+    ) -> Result<(String, String), GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -3472,10 +3478,10 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["request"], query);
         let body = self.http.post(&url, xml, &self.credentials)?;
-        parse_request_id(&body).ok_or_else(|| {
+        parse_created_request(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
-                "unexpected OBS create-request response: no request id",
+                "unexpected OBS create-request response: no request id or creator",
             )
         })
     }
@@ -12519,7 +12525,7 @@ description</description>
             client
                 .create_request_with_add_revision("<request></request>")
                 .unwrap(),
-            "1400001".to_string()
+            ("1400001".to_string(), "alice".to_string())
         );
     }
 

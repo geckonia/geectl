@@ -419,11 +419,17 @@ fn request_tag_id(element: &str) -> Option<String> {
     None
 }
 
-/// Extract the request id from an OBS create-request response
-/// (`<request id="1234567" ...>`). The id is read from inside the
-/// request tag, so the attribute order does not matter and either
-/// quote style works. None when the response carries no numeric id.
-pub(crate) fn parse_request_id(body: &str) -> Option<String> {
+/// Extract the request id and creator from an OBS create-request
+/// response (`<request id="1234567" creator="alice" ...>`). Both are
+/// read from inside the request tag, so the attribute order does not
+/// matter and either quote style works. None when the response
+/// carries no numeric id or no creator: a create response names
+/// both, so either missing is a server shape change, not a filing
+/// to proceed with. The creator is the authenticated filer — the
+/// identity a token filing otherwise cannot name — so the
+/// maintenance sweep can classify a concurrent filing's owner
+/// without a username.
+pub(crate) fn parse_created_request(body: &str) -> Option<(String, String)> {
     let mut rest = body;
     while let Some(pos) = rest.find("<request") {
         let after_tag = &rest[pos + "<request".len()..];
@@ -435,7 +441,13 @@ pub(crate) fn parse_request_id(body: &str) -> Option<String> {
             continue;
         }
         let end = after_tag.find('>')?;
-        return request_tag_id(&after_tag[..end]);
+        let tag = &after_tag[..end];
+        let id = request_tag_id(tag)?;
+        let creator = tag_attr(tag, "creator")?;
+        if creator.is_empty() {
+            return None;
+        }
+        return Some((id, creator));
     }
     None
 }
@@ -1251,23 +1263,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_request_id_extracts_numeric_id() {
+    fn parse_created_request_extracts_id_and_creator() {
         assert_eq!(
-            parse_request_id("<request id=\"1400001\" creator=\"scarabeus_iv\"></request>"),
-            Some("1400001".to_string())
+            parse_created_request("<request id=\"1400001\" creator=\"scarabeus_iv\"></request>"),
+            Some(("1400001".to_string(), "scarabeus_iv".to_string()))
         );
-        assert_eq!(parse_request_id("<request></request>"), None);
-        assert_eq!(parse_request_id("<request id=\"abc\"></request>"), None);
-        assert_eq!(parse_request_id(""), None);
+        assert_eq!(parse_created_request("<request></request>"), None);
+        assert_eq!(
+            parse_created_request("<request id=\"abc\"></request>"),
+            None
+        );
+        assert_eq!(parse_created_request(""), None);
         // The attribute order does not matter, and either quote style
-        // works: the id is read from inside the request tag.
+        // works: both are read from inside the request tag.
         assert_eq!(
-            parse_request_id("<request creator=\"scarabeus_iv\" id=\"1400001\"></request>"),
-            Some("1400001".to_string())
+            parse_created_request("<request creator=\"scarabeus_iv\" id=\"1400001\"></request>"),
+            Some(("1400001".to_string(), "scarabeus_iv".to_string()))
         );
         assert_eq!(
-            parse_request_id("<request id='1400001'></request>"),
-            Some("1400001".to_string())
+            parse_created_request("<request id='1400001' creator='scarabeus_iv'></request>"),
+            Some(("1400001".to_string(), "scarabeus_iv".to_string()))
+        );
+        // No creator, or an empty one, names nobody: None, not a
+        // filing to classify blindly.
+        assert_eq!(
+            parse_created_request("<request id=\"1400001\"></request>"),
+            None
+        );
+        assert_eq!(
+            parse_created_request("<request id=\"1400001\" creator=\"\"></request>"),
+            None
         );
     }
 
