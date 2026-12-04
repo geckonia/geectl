@@ -461,6 +461,24 @@ impl ObsClient<'_> {
         ));
         Ok(Some(services))
     }
+    /// Whether `project`/`package` is git-backed (scmsync-managed):
+    /// the package meta's `<scmsync>`, else the `_scmsync.obsinfo`
+    /// `url` — the same detection [`ObsClient::package_scmsync`]
+    /// offers. The meta read takes the route the credentials allow:
+    /// authenticated when held (it carries `<scmsync>`), public
+    /// otherwise (it omits `<scmsync>`, so detection then rests on
+    /// the obsinfo fallback). A missing obsinfo reads as not
+    /// git-backed; any other read error propagates.
+    fn package_is_scmsync(&self, project: &str, package: &str) -> Result<bool, GeectlError> {
+        let meta = if self.has_auth() {
+            self.package_meta_authenticated(project, package)?
+        } else {
+            self.package_meta(project, package)?
+        };
+        Ok(self
+            .package_scmsync(meta.scmsync, project, package)?
+            .is_some())
+    }
 
     /// Trigger a server-side run of the services of package `package`
     /// in project `project` (`POST
@@ -483,8 +501,14 @@ impl ObsClient<'_> {
     /// fail-closed [`ErrorKind::NotFound`], before any POST — but it
     /// does not narrow the run. Without it, every service runs. A
     /// package with no `_service` file is likewise
-    /// [`ErrorKind::NotFound`]: the server has nothing to run. A
-    /// missing package is [`ErrorKind::NotFound`]; any other server
+    /// [`ErrorKind::NotFound`]: the server has nothing to run —
+    /// unless the package is git-backed (scmsync-managed): the
+    /// backend routes runservice to the scmsync re-sync for such a
+    /// package, so the trigger queues the re-sync instead. That is
+    /// the sync mechanism for the git flow: native scmsync never
+    /// re-syncs on its own (no polling, webhook-driven only), so
+    /// the trigger is how an agent forces the sync after a merge.
+    /// A missing package is [`ErrorKind::NotFound`]; any other server
     /// refusal is the transport's error, never success. The
     /// `_service` check runs before the dry-run guard, so a dry-run
     /// trigger for a package with no `_service` file, or with a
@@ -542,10 +566,33 @@ impl ObsClient<'_> {
         // The `_service` check runs before the dry-run guard, so a missing file or mistyped name fails the plan; an unreadable file defers the check in dry-run and fails live.
         match self.list_services_for_trigger(project, package) {
             Ok(None) => {
-                return Err(GeectlError::new(
-                    ErrorKind::NotFound,
-                    format!("package {project}/{package} has no _service file"),
-                ));
+                // No `_service` file. The backend routes runservice
+                // to the scmsync re-sync for a git-backed package
+                // (runservice_obsscm), so such a package is
+                // triggerable without services — that is the sync
+                // mechanism for the git flow. A plain package still
+                // refuses: the server has nothing to run. A named
+                // service never takes this path: there are no
+                // services to name on a package without a file.
+                // A read error defers in dry-run (best-effort plan,
+                // like the check below) and fails closed live.
+                let scmsync = service.is_none()
+                    && match self.package_is_scmsync(project, package) {
+                        Ok(scmsync) => scmsync,
+                        Err(err) if dry_run.enabled() => {
+                            self.debug.emit(&format!(
+                                "trigger_service {project}/{package}: scmsync check unreadable in dry-run, planning without it: {err}"
+                            ));
+                            true
+                        }
+                        Err(err) => return Err(err),
+                    };
+                if !scmsync {
+                    return Err(GeectlError::new(
+                        ErrorKind::NotFound,
+                        format!("package {project}/{package} has no _service file"),
+                    ));
+                }
             }
             Ok(Some(services)) => {
                 if let Some(service) = service {
@@ -1533,6 +1580,16 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     }
 
     const TRIGGER_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo?cmd=runservice";
+    const META_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
+    const OBSINFO_URL: &str =
+        "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo";
+    const PUBLIC_META_URL: &str =
+        "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta";
+    const PUBLIC_OBSINFO_URL: &str =
+        "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_scmsync.obsinfo";
+    const META_PLAIN: &str = "<package name=\"foo\" project=\"openSUSE:Factory\"></package>";
+    const META_SCMSYNC: &str = "<package name=\"foo\" project=\"openSUSE:Factory\"><scmsync>https://example.com/repo.git#main</scmsync></package>";
+    const OBSINFO_WITH_URL: &str = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/repo.git\nrevision: main\n";
 
     fn authed_client(http: &FakeHttp) -> ObsClient<'_> {
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
@@ -1644,8 +1701,11 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // The `_service` check runs with no `--service` named too:
         // a package with no `_service` file fails closed before
         // any POST, instead of posting and failing on the server's
-        // refusal.
-        let http = fake_with_authed(DIR_NO_SERVICE, None);
+        // refusal. The scmsync check runs first: a plain meta and
+        // a missing obsinfo read as not git-backed.
+        let http = fake_with_authed(DIR_NO_SERVICE, None)
+            .with_get(META_URL, META_PLAIN)
+            .with_get_error(OBSINFO_URL, ErrorKind::NotFound);
         let client = authed_client(&http);
         assert_eq!(
             client
@@ -1653,6 +1713,105 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 .unwrap_err()
                 .kind(),
             ErrorKind::NotFound
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (AUTHED_DIRECTORY_URL.to_string(), true),
+                (META_URL.to_string(), true),
+                (OBSINFO_URL.to_string(), true),
+            ]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn trigger_scmsync_package_without_service_file_posts_runservice() {
+        // No `_service` file, but the package is git-backed: the
+        // backend routes runservice to the scmsync re-sync, so the
+        // trigger queues it instead of refusing.
+        let http = fake_with_authed(DIR_NO_SERVICE, None)
+            .with_get(META_URL, META_SCMSYNC)
+            .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+        let client = authed_client(&http);
+        assert_eq!(
+            client
+                .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
+                .unwrap(),
+            Some(ServiceTrigger {
+                service: None,
+                code: "ok".to_string(),
+            })
+        );
+        // The meta read answers from `<scmsync>`, so no obsinfo
+        // read follows.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (AUTHED_DIRECTORY_URL.to_string(), true),
+                (META_URL.to_string(), true),
+            ]
+        );
+        assert_eq!(
+            http.post_calls(),
+            vec![(TRIGGER_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn trigger_scmsync_package_without_service_file_via_obsinfo_posts_runservice() {
+        // The meta carries no `<scmsync>` (a Factory-style
+        // package): detection falls back to the obsinfo `url`.
+        let http = fake_with_authed(DIR_NO_SERVICE, None)
+            .with_get(META_URL, META_PLAIN)
+            .with_get(OBSINFO_URL, OBSINFO_WITH_URL)
+            .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+        let client = authed_client(&http);
+        assert_eq!(
+            client
+                .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
+                .unwrap(),
+            Some(ServiceTrigger {
+                service: None,
+                code: "ok".to_string(),
+            })
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (AUTHED_DIRECTORY_URL.to_string(), true),
+                (META_URL.to_string(), true),
+                (OBSINFO_URL.to_string(), true),
+            ]
+        );
+        assert_eq!(
+            http.post_calls(),
+            vec![(TRIGGER_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn trigger_scmsync_package_with_named_service_and_no_service_file_is_not_found() {
+        // A named service never takes the scmsync path: there are
+        // no services to name on a package without a `_service`
+        // file, so the meta is not even read.
+        let http = fake_with_authed(DIR_NO_SERVICE, None);
+        let client = authed_client(&http);
+        assert_eq!(
+            client
+                .trigger_service(
+                    "openSUSE:Factory",
+                    "foo",
+                    Some("download_url"),
+                    &DryRun::new(false),
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(AUTHED_DIRECTORY_URL.to_string(), true)]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -1831,8 +1990,12 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // The `_service` check runs before the dry-run guard with
         // no `--service` named either: a package with no `_service`
         // file fails the dry-run plan instead of reporting a clean
-        // plan, and no plan is recorded.
-        let http = fake_with_authed(DIR_NO_SERVICE, None);
+        // plan, and no plan is recorded. The scmsync check runs
+        // first: a plain meta and a missing obsinfo read as not
+        // git-backed.
+        let http = fake_with_authed(DIR_NO_SERVICE, None)
+            .with_get(META_URL, META_PLAIN)
+            .with_get_error(OBSINFO_URL, ErrorKind::NotFound);
         let client = authed_client(&http);
         let dry_run = DryRun::new(true);
         assert_eq!(
@@ -1850,8 +2013,11 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     fn trigger_dry_run_without_service_file_is_not_found_on_the_public_path() {
         // No credentials, so the existence check reads the public
         // `_service`: the listing alone shows there is no file to
-        // read, and the dry-run fails closed.
-        let http = fake_with(DIR_NO_SERVICE, None);
+        // read, and the dry-run fails closed. The scmsync check
+        // reads the public meta and obsinfo the same way.
+        let http = fake_with(DIR_NO_SERVICE, None)
+            .with_get(PUBLIC_META_URL, META_PLAIN)
+            .with_get_error(PUBLIC_OBSINFO_URL, ErrorKind::NotFound);
         let client = ObsClient::new(&http);
         let dry_run = DryRun::new(true);
         assert_eq!(
@@ -1862,7 +2028,14 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ErrorKind::NotFound
         );
         assert!(dry_run.plan().is_empty());
-        assert_eq!(http.get_calls(), vec![(DIRECTORY_URL.to_string(), false)]);
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (DIRECTORY_URL.to_string(), false),
+                (PUBLIC_META_URL.to_string(), false),
+                (PUBLIC_OBSINFO_URL.to_string(), false),
+            ]
+        );
         assert!(http.post_calls().is_empty());
     }
 
