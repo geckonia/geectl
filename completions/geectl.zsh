@@ -382,7 +382,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (convert-to-gitea)
 _arguments "${_arguments_options[@]}" : \
-'--repo=[The Gitea repository name; the package name when unset. Created under the token owner'\''s account]:REPO:_default' \
+'--repo=[The Gitea repository name; the package name when unset. Created under the token owner'\''s account, or in the named org with \`--org\`]:REPO:_default' \
+'--org=[Create the repository in this organization instead of under the token owner'\''s account. An org repo has more than one owner who can unblock it; a repo under one account has a single owner, so the org form is the valid one for shared devel git source]:ORG:_default' \
 '--branch=[The branch the source lands on; \`main\` when unset. The repo is created with this default branch, and the package tracks it]:BRANCH:_default' \
 '--description=[A short description for the new repository]:DESCRIPTION:_default' \
 '--gitea-instance=[The Gitea instance alias for the repo and the push; the configured default when unset]:GITEA_INSTANCE:_default' \
@@ -3152,6 +3153,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--description=[A short description]:DESCRIPTION:_default' \
 '--default-branch=[The default branch; the server default when unset]:DEFAULT_BRANCH:_default' \
+'--org=[Create the repository in this organization instead of under the token owner'\''s account]:ORG:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--private[Create a private repository; public by default]' \

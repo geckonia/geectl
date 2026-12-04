@@ -4735,7 +4735,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__repo__subcmd__create)
-            opts="-h --private --description --default-branch --format --debug --debug-body --live --instance --help"
+            opts="-h --private --description --default-branch --org --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4746,6 +4746,10 @@ _geectl() {
                     return 0
                     ;;
                 --default-branch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --org)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -10013,13 +10017,17 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__convert__subcmd__to__subcmd__gitea)
-            opts="-h --repo --branch --description --private --gitea-instance --force --format --debug --debug-body --live --instance --help"
+            opts="-h --repo --org --branch --description --private --gitea-instance --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --repo)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --org)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

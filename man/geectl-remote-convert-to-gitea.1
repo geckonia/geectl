@@ -4,13 +4,16 @@
 .SH NAME
 geectl\-remote\-convert\-to\-gitea \- Convert an existing OBS package to a git\-backed (Gitea) package: create the Gitea repo, push the package\*(Aqs source to it, and wire the package to sync from it (scmsync), so the package becomes git\-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git\-backed, not a move off OBS. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the conversion. Refuses when the package is already git\-backed or linked
 .SH SYNOPSIS
-\fBgeectl remote convert\-to\-gitea\fR [\fB\-\-repo\fR] [\fB\-\-branch\fR] [\fB\-\-description\fR] [\fB\-\-private\fR] [\fB\-\-gitea\-instance\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+\fBgeectl remote convert\-to\-gitea\fR [\fB\-\-repo\fR] [\fB\-\-org\fR] [\fB\-\-branch\fR] [\fB\-\-description\fR] [\fB\-\-private\fR] [\fB\-\-gitea\-instance\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
 Convert an existing OBS package to a git\-backed (Gitea) package: create the Gitea repo, push the package\*(Aqs source to it, and wire the package to sync from it (scmsync), so the package becomes git\-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git\-backed, not a move off OBS. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the conversion. Refuses when the package is already git\-backed or linked
 .SH OPTIONS
 .TP
 \fB\-\-repo\fR \fI<REPO>\fR
-The Gitea repository name; the package name when unset. Created under the token owner\*(Aqs account
+The Gitea repository name; the package name when unset. Created under the token owner\*(Aqs account, or in the named org with `\-\-org`
+.TP
+\fB\-\-org\fR \fI<ORG>\fR
+Create the repository in this organization instead of under the token owner\*(Aqs account. An org repo has more than one owner who can unblock it; a repo under one account has a single owner, so the org form is the valid one for shared devel git source
 .TP
 \fB\-\-branch\fR \fI<BRANCH>\fR
 The branch the source lands on; `main` when unset. The repo is created with this default branch, and the package tracks it
