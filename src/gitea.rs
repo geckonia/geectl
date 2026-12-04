@@ -2472,6 +2472,14 @@ impl<'a> GiteaClient<'a> {
                 ),
             ));
         }
+        // The generate response does not name the default branch:
+        // Gitea leaves it empty on the 201, so read the repo back
+        // to get the branch the template's files landed on.
+        let created = if created.default_branch.is_empty() {
+            self.repo_get(owner, name)?
+        } else {
+            created
+        };
         Ok(Some(created))
     }
 
