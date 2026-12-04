@@ -4334,12 +4334,19 @@ impl<'a> ObsClient<'a> {
     /// means the project really is missing for this caller; any
     /// other failure fails loudly, like the public read. The
     /// response is the full meta, including the `<scmsync>`
-    /// element when the project is git-backed.
+    /// element when the project is git-backed. Requires credentials;
+    /// without them the read fails before any request.
     pub fn project_meta_authenticated(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("reading project meta requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
@@ -15416,6 +15423,22 @@ mod tests {
         let client = ObsClient::new(&http);
         let err = client
             .package_meta_authenticated("openSUSE:Factory", "foo")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("GEECTL_OBS_USERNAME"));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn project_meta_authenticated_refuses_without_credentials() {
+        // The authenticated read fails before any request without credentials, not with the server's opaque 401.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+            PROJECT_META_FIXTURE,
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .project_meta_authenticated("openSUSE:Factory")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("GEECTL_OBS_USERNAME"));
