@@ -1,0 +1,2894 @@
+//! End-to-end flow tests: a submit request travelling home → devel →
+//! Factory, and a maintenance update filed on either forge.
+//!
+//! These are layer 2 of the testing design (see
+//! `docs/architecture.md`): live tests against real (temporary)
+//! instances, asserting on **server state** — whatever geectl files
+//! must reflect what the server actually holds. The flows file real
+//! requests against the live test instance: scratch/test projects
+//! only, never real devel or Factory projects, never production
+//! packages. The live instance has no build worker; nothing here
+//! builds a package.
+//!
+//! These tests run in the `live` CI job, which gates PRs: it is a
+//! required status check. They are skipped unless the arm's
+//! environment variable is set, so `cargo test` stays green without
+//! an instance. Each test skips independently on its arm's missing
+//! variable: OBS legs skip without `GEECTL_LIVE_URL`, Gitea legs
+//! skip without `GEECTL_GITEA_URL`. When `GEECTL_LIVE_REQUIRED` /
+//! `GEECTL_GITEA_EXPECTED` is set, a missing URL panics instead
+//! (the `live` workflow sets both markers and wires both URLs, so
+//! an absence there means the wiring broke).
+//!
+//! The OBS instance is plain HTTP on localhost; the Gitea instance
+//! likewise. That is the single sanctioned exception to geectl's
+//! https-only URL rule, and it is safe because both instances are
+//! loopback-only (the harness rejects any non-loopback URL
+//! outright), ephemeral (created fresh per run, destroyed after),
+//! and carry only ephemeral credentials.
+//!
+//! Flow 1 (OBS arm): branch home → devel with cleanup (the branch
+//! package and its project are gone after accept), change_devel
+//! setting the record, devel → Factory with the cleanup refusal
+//! (the devel package survives the accept — the SR 1401757
+//! regression). Flow 1 (Gitea arm): a pull request against the
+//! devel branch, merged. Gitea has no devel concept: there is no
+//! Gitea-side devel record to set, so the Gitea leg asserts
+//! targeting (the PR's base branch is the devel branch), never a
+//! persistent record. The durable "devel set" record is OBS package
+//! meta only, asserted on the OBS arm.
+//!
+//! Flow 2 (OBS arm): `maintenance submit --backend obs` — a
+//! maintenance update, a new package, and two packages at once,
+//! each accepted into an incident project. Flow 2 (Gitea arm):
+//! `maintenance submit --backend gitea` — a pull request against a
+//! maintained branch, merged. "Multiple packages at once" is an
+//! OBS-incident shape (one request, N actions) and has no Gitea
+//! shape: one Gitea maintenance update is one PR, so there is no
+//! Gitea multi-package leg. On Gitea a "new package" is a head
+//! branch adding a new file; the maintained-branch test carries
+//! that shape rather than adding a second test.
+//!
+//! The Factory legs need a project literally named
+//! `openSUSE:Factory` on the dev instance, which no live test has
+//! ever created: `ensure_factory_project` probes that first. If the
+//! server refuses the name, those legs skip explicitly with the
+//! named reason instead of faking the Factory assertions against a
+//! scratch project — with a scratch target the exact-match rule
+//! never runs, so the assertions would prove nothing.
+//!
+//! The harness helpers are copied from `tests/live_obs.rs` and
+//! `tests/gitea.rs`, following their precedent of duplication over
+//! sharing: the two live files already duplicate the whole
+//! URL-validation harness.
+
+use geectl::config::Config;
+use geectl::working_copy;
+use geectl::working_copy::ServiceSkips;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth};
+use geectl::error::ErrorKind;
+use geectl::gitea::{GiteaClient, PrCreateOptions, RepoCreateOptions};
+use geectl::http::{HttpClient, Timeout, UreqClient};
+use geectl::obs::{
+    BranchOptions, ChangeDevelPayload, DevelGuardBypass, DryRun, MaintenanceBranchOptions,
+    ObsClient, Request, RequestAction, RequestState, SourceUpdate, SrFiling, SrPayload,
+};
+use geectl::pull_request::{PullRequestClient, PullRequestRef, SubmitTarget};
+use geectl::url::sanitize_url_for_error;
+
+/// The literal Factory project name. The Factory legs file against
+/// a project with exactly this name, so `check_target`'s
+/// exact-match rule and `check_new_factory_dependencies` run.
+const FACTORY_PROJECT: &str = "openSUSE:Factory";
+
+/// The skip reason for the Factory legs, when the live instance
+/// cannot host a literal `openSUSE:Factory` project.
+const FACTORY_SKIP_REASON: &str = "the live instance cannot host a literal openSUSE:Factory project, so `check_target`'s Factory exact-match rule and `check_new_factory_dependencies` are not exercised";
+
+/// Whether `url` points at a loopback host.
+///
+/// The host is extracted exactly: the authority after `http://` up to
+/// the next `/`, `?`, or `#`, minus any userinfo (the text before the
+/// LAST `@` — a password may itself contain `@`), minus any `:port`,
+/// minus IPv6 brackets. A prefix check would also accept
+/// `http://127.0.0.1.evil.com`, which is not loopback, and without the
+/// userinfo strip `http://127.0.0.1:80@evil.com` would be classified
+/// loopback while ureq resolves the real host to evil.com. A bracketed
+/// host counts only when the closing bracket is followed by the end of
+/// the authority or a `:port`, so `http://[::1]evil.com` is not
+/// loopback. The hostname comparison is case-insensitive (DNS), so
+/// `LOCALHOST` is loopback.
+fn is_loopback_url(url: &str) -> bool {
+    let after_scheme = url.strip_prefix("http://").unwrap_or("");
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let hostport = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    // A bracketed host is only a bracketed host if the closing bracket
+    // is followed by the end of the authority or a `:port`: without
+    // that, `http://[::1]evil.com` would read as `::1` and be classified
+    // loopback while the real host is `[::1]evil.com`. An unterminated
+    // bracket is not a host at all.
+    let host = if let Some(bracketed) = hostport.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((inside, rest)) if rest.is_empty() || rest.starts_with(':') => inside,
+            _ => "",
+        }
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    // DNS is case-insensitive: `LOCALHOST` is loopback too. The
+    // 127.0.0.0/8 range is loopback, not just 127.0.0.1 — the same
+    // check `http.rs` uses (`IpAddr::is_loopback`), so the harness
+    // and the transport agree on what loopback means.
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Validate a live base URL: trim whitespace, strip trailing
+/// slashes, require a bare base (no path, query, or fragment), and
+/// require a loopback host. Returns the cleaned URL, or the reason it
+/// is invalid. Pure, so it is unit-testable; `live_url` turns the
+/// error into a panic at the boundary.
+fn validate_live_base(raw: &str) -> Result<String, String> {
+    // Trim, strip trailing slashes, and trim again: a space before a
+    // trailing slash (`...:3000 /`) would otherwise survive the strip
+    // and leave a trailing space in the base.
+    let url = raw.trim().trim_end_matches('/').trim().to_string();
+    // The scheme is checked first: the bare-base check below sees the
+    // `//` in any `scheme://` URL, so a non-http URL such as
+    // `https://127.0.0.1:3000` would otherwise be reported as a
+    // bare-base violation instead of a scheme violation.
+    if !url.starts_with("http://") {
+        return Err(format!(
+            "must be an http:// URL (the live instance is plain HTTP on loopback); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    // Credentials go through the auth provider, never the URL: a base
+    // carrying userinfo is rejected outright, before any other check
+    // could report it.
+    let after_scheme = url.strip_prefix("http://").unwrap_or(&url);
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return Err(format!(
+            "must not contain userinfo (credentials go through the auth provider, not the URL); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    // The base must be bare (scheme + authority only): the tests
+    // append paths themselves (`{base}/about`), so a base with a path,
+    // query, or fragment would double the path or silently drop it.
+    // Reject at the boundary with a clear message, not a confusing
+    // loopback-assert failure downstream.
+    if after_scheme.contains(['/', '?', '#']) {
+        return Err(format!(
+            "must be a bare base URL (http://127.0.0.1:3000), with no path, query, or fragment; got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    if !is_loopback_url(&url) {
+        return Err(format!(
+            "must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
+            sanitize_url_for_error(&url)
+        ));
+    }
+    Ok(url)
+}
+
+/// The live OBS instance's base URL, from the environment.
+///
+/// Returns `None` (skip the test) when `GEECTL_LIVE_URL` is unset or
+/// empty. When `GEECTL_LIVE_REQUIRED` is set, a missing or empty
+/// value panics instead: the live workflow sets that marker and
+/// wires the URL, so its absence means the wiring broke, and a silent
+/// skip would go green while hiding drift. A present but invalid
+/// value panics in both cases: the instance is plain HTTP, so
+/// pointing the harness at a non-localhost server would send
+/// requests (and credentials) in cleartext over a real network.
+/// That must fail fast, not silently.
+fn live_url() -> Option<String> {
+    let raw = match std::env::var("GEECTL_LIVE_URL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
+                panic!(
+                    "GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
+                );
+            }
+            eprintln!("skipping live test: GEECTL_LIVE_URL is not set");
+            return None;
+        }
+    };
+    match validate_live_base(&raw) {
+        Ok(url) => Some(url),
+        Err(reason) => panic!("GEECTL_LIVE_URL {reason}"),
+    }
+}
+
+/// The live Gitea instance's base URL, from the environment.
+///
+/// Returns `None` (skip the test) when `GEECTL_GITEA_URL` is unset
+/// or empty — unless the run is in a job that provisions an instance
+/// (see below). Rejects any URL that is not loopback-only: the
+/// instance is plain HTTP, so pointing the harness at a non-localhost
+/// server would send the token in cleartext over a real network.
+/// That must fail fast, not silently.
+fn gitea_url() -> Option<String> {
+    let url = match std::env::var("GEECTL_GITEA_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            // Only a job that provisions an instance expects the URL:
+            // the `live` job sets GEECTL_GITEA_EXPECTED, so a missing
+            // URL there means provisioning failed to run or to export
+            // it — fail loudly instead of silently skipping the whole
+            // live suite. Other jobs do not provision and skip
+            // quietly.
+            if std::env::var_os("GEECTL_GITEA_EXPECTED").is_some_and(|v| !v.is_empty()) {
+                panic!("GEECTL_GITEA_URL is not set: the provision step must export it");
+            }
+            eprintln!("skipping Gitea live test: GEECTL_GITEA_URL is not set");
+            return None;
+        }
+    };
+    let url = url.trim_end_matches('/').to_string();
+    assert!(
+        is_loopback_url(&url),
+        "GEECTL_GITEA_URL must be a loopback URL (http://127.0.0.1, http://localhost, or http://[::1]); got {}",
+        sanitize_url_for_error(&url)
+    );
+    Some(url)
+}
+
+/// The live instance's bootstrap admin credentials (the OBS
+/// development defaults, ephemeral, never a real credential).
+/// Overridable via `GEECTL_LIVE_OBS_USERNAME` /
+/// `GEECTL_LIVE_OBS_PASSWORD` if the provisioning ever changes
+/// them.
+fn live_credentials() -> Credentials {
+    let username =
+        std::env::var("GEECTL_LIVE_OBS_USERNAME").unwrap_or_else(|_| "Admin".to_string());
+    let password =
+        std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
+    Credentials::Basic { username, password }
+}
+
+/// A client for the live instance, authenticated with the
+/// bootstrap admin credentials.
+fn live_client_authed(base: &str) -> ObsClient<'_> {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    ObsClient::with_base_and_credentials(http, base, live_credentials())
+        .expect("the live base is a loopback http URL")
+}
+
+/// A client for the Gitea instance, authenticated through geectl's own
+/// `EnvGiteaAuth` (Bearer token from `GEECTL_GITEA_TOKEN` or
+/// `GEECTL_GITEA_TOKEN_FILE`).
+///
+/// Call only after `gitea_url()` returned `Some` (the URL is set).
+/// Panics when no token is configured — the provision script always
+/// creates one, so a missing token is a broken setup, not a reason to
+/// skip.
+fn gitea_client() -> UreqClient {
+    let credentials = EnvGiteaAuth
+        .credentials()
+        .expect("reading the Gitea token from the environment");
+    match credentials {
+        Credentials::None => panic!(
+            "GEECTL_GITEA_URL is set but no Gitea token is configured; \
+             set GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE \
+             (provision.sh writes the token to tests/gitea/.gitea-token)"
+        ),
+        Credentials::Bearer { .. } => {
+            UreqClient::with_auth(Timeout::default(), Some(Box::new(EnvGiteaAuth)))
+                .expect("default timeout is valid")
+        }
+        // EnvGiteaAuth only ever resolves None or Bearer; anything else
+        // would be a bug in the auth layer.
+        _ => panic!("the Gitea token resolved to unexpected credentials"),
+    }
+}
+
+/// The provisioned Gitea token, for the CLI runs: the binary
+/// resolves it from the same environment variables, so the helper
+/// hands it over rather than re-reading the token file.
+fn gitea_token() -> String {
+    match EnvGiteaAuth
+        .credentials()
+        .expect("reading the Gitea token from the environment")
+    {
+        Credentials::Bearer { token } => token,
+        _ => panic!("the provisioned Gitea token must resolve to a Bearer"),
+    }
+}
+
+/// The Gitea user provision.sh created (`GITEA_USER`, default
+/// `geectl`): the same variable the provision script reads, so an
+/// overridden user does not make the harness assert against a user
+/// that does not exist.
+fn gitea_user() -> String {
+    std::env::var("GITEA_USER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "geectl".to_string())
+}
+
+/// The typed Gitea client over `http`: the production client the
+/// pull-request operations run through.
+fn typed_client<'a>(http: &'a UreqClient, base: &str) -> GiteaClient<'a> {
+    let credentials = EnvGiteaAuth
+        .credentials()
+        .expect("reading the Gitea token from the environment");
+    GiteaClient::with_base(http, base, credentials).expect("typed Gitea client construction")
+}
+
+/// The login of the live credentials (the bootstrap admin by
+/// default). The maintenance branch project is derived from it
+/// (`home:<user>:branches:...`), so the branch test builds the
+/// expected name from the same source as the credentials.
+fn live_username() -> String {
+    match live_credentials() {
+        Credentials::Basic { username, .. } => username,
+        _ => unreachable!("live credentials are Basic"),
+    }
+}
+
+/// Redact the live username where it appears as a `home:<user>`
+/// project in a diagnostic string: `home:<user>:` becomes
+/// `home:[redacted]:`, and the bare form `home:<user>` at a segment
+/// boundary (`/`, `?`, `#`, `"`, ` `, or end-of-string) becomes
+/// `home:[redacted]`. Segment-scoped, not a bare username replace, so
+/// a username that appears elsewhere (a package name, say) is left
+/// alone, and a longer name sharing the prefix (`home:Administrator`)
+/// is never corrupted. Only the text that reaches a panic message or
+/// an assertion is redacted — the polling and the comparisons still
+/// use the real values.
+fn redact_live_username(text: &str) -> String {
+    let user = live_username();
+    let mut out = text.replace(&format!("home:{user}:"), "home:[redacted]:");
+    for boundary in ['/', '?', '#', '"', ' '] {
+        out = out.replace(
+            &format!("home:{user}{boundary}"),
+            &format!("home:[redacted]{boundary}"),
+        );
+    }
+    if let Some(prefix) = out.strip_suffix(&format!("home:{user}")) {
+        out = format!("{prefix}home:[redacted]");
+    }
+    out
+}
+
+/// A per-call counter folded into the suffix: the clock reading
+/// alone is not enough — two parallel tests can read the same
+/// nanosecond tick (the clock's granularity is coarser than a
+/// nanosecond), and the dedup guard then trips on the shared name.
+/// The counter makes every call distinct within the process; the pid
+/// keeps it distinct across processes.
+static SUFFIX_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A suffix that makes a test's projects unique: the process id plus
+/// a nanosecond timestamp plus a per-call counter. The live tests
+/// run in parallel in one process, and the instance is shared with
+/// the `live` target's tests, so two tests must never create the
+/// same project — a name collision would file one test's request
+/// against another's branch. Only digits and hyphens: a valid OBS
+/// name fragment.
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time is after the epoch")
+        .as_nanos();
+    let n = SUFFIX_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+/// A package name unique to this test run. The projects already
+/// differ per test, so the package entities never collide — but the
+/// name must still be unique: the open-SR search is scoped by target
+/// package name only, so a shared name lets one test's open request
+/// block another test's filing.
+fn live_package() -> String {
+    format!("geectl-live-pkg-{}", unique_suffix())
+}
+
+/// A repository name unique to this run, so the test can run twice
+/// against one instance (e.g. a local re-run without teardown)
+/// without colliding with its own previous creation. The timestamp is
+/// nanoseconds: two calls in the same process within a second do not
+/// collide. The process id is included so two test processes do not
+/// collide either. The counter is included so two calls in the same
+/// nanosecond do not collide either.
+fn unique_repo_name() -> String {
+    format!("geectl-live-{}", unique_suffix())
+}
+
+/// Create a uniquely-named source project plus the package in it.
+/// Returns the source project name. The project is deliberately NOT
+/// a `home:<user>` project: the live tests exercise the non-home
+/// filing path, where cleanup is refused and the request keeps the
+/// source. The instance is destroyed after the run, so the leftover
+/// branches never pile up.
+///
+/// The package creation goes through the library, which retries a
+/// not-found for a bounded 30 s: the server's API and backend are
+/// separate processes, and the API replies to the project creation
+/// before the backend has the project registered — the immediately
+/// following package creation can then 404 on the just-created
+/// project. The retry lives in the library so sequential consumers
+/// get it too; the harness does not retry around the call.
+fn create_source_branch(client: &ObsClient<'_>, package: &str) -> String {
+    let source_project = format!("geectl-tmp-src-{}", unique_suffix());
+    client
+        .create_project(
+            &source_project,
+            "geectl e2e-flow test branch",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create source project on the live instance");
+    client
+        .create_package(
+            &source_project,
+            package,
+            "geectl e2e-flow test package",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create source package on the live instance");
+    source_project
+}
+
+/// Upload a spec file for `package` at `version` into the package:
+/// the source has content, so a filing from it carries a change and
+/// an incident filing pins a source revision.
+fn upload_spec_version(client: &ObsClient<'_>, project: &str, package: &str, version: &str) {
+    client
+        .upload_file(
+            project,
+            package,
+            &format!("{package}.spec"),
+            &format!("Name: {package}\nVersion: {version}\n"),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .expect("upload a spec file to the live instance");
+}
+
+/// A submit-request description and `.changes` entry for the live
+/// tests: source branch to target, version `version`.
+fn flow_description(package: &str, version: &str) -> (String, String) {
+    (
+        format!("Update {package} to {version}: e2e-flow test submission"),
+        format!(
+            "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version {version}.\n"
+        ),
+    )
+}
+
+/// The submit action of a filed request: its source project and
+/// package, its target project and package (when the action names
+/// them), and what the request does with the source branch on
+/// accept. Panics naming the request when it carries no submit
+/// action — the live tests file submits, so a missing one means the
+/// filing did not do what the test asked.
+fn submit_action(
+    request: &Request,
+) -> (&str, &str, Option<&str>, Option<&str>, Option<SourceUpdate>) {
+    let Some(RequestAction::Submit {
+        source_project,
+        source_package,
+        target_project,
+        target_package,
+        sourceupdate,
+        ..
+    }) = request.actions.first()
+    else {
+        panic!("request {} must carry a submit action", request.id);
+    };
+    (
+        source_project,
+        source_package,
+        target_project.as_deref(),
+        target_package.as_deref(),
+        *sourceupdate,
+    )
+}
+
+/// The value of attribute `attr` in the first element starting at
+/// `marker` (e.g. `<state name="new">` via marker `<state `, attr
+/// `name`). None when the marker or the attribute is absent.
+/// Attribute order does not matter: the search starts at the marker,
+/// not at a fixed offset. The marker must end in a space (or the
+/// attribute itself): `<source ` does not match `<sourceupdate>`.
+fn xml_attr_after(body: &str, marker: &str, attr: &str) -> Option<String> {
+    let after = body.split_once(marker)?.1;
+    let needle = format!("{attr}=\"");
+    let value = after.split_once(&needle)?.1;
+    Some(value.split('"').next()?.to_string())
+}
+
+/// The request's state name (`new`, `superseded`, `accepted`, ...):
+/// the first `<state name="...">` in the document, which is the
+/// request's current state.
+fn request_state(body: &str) -> Option<String> {
+    xml_attr_after(body, "<state ", "name")
+}
+
+/// The raw request XML for `id`, read back from the server. The
+/// library has no read-a-request operation (an agent files and
+/// supersedes; reading one back is test verification), so the harness
+/// reads it through geectl's own HTTP client with the admin
+/// credentials.
+fn request_xml(base: &str, id: &str) -> String {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    http.get_with(&format!("{base}/request/{id}"), &live_credentials())
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("GET the filed request back from the server")
+}
+
+/// True when `body` is a `<status code="ok"/>` document. The harness
+/// cannot use the crate-internal `parse_status_ok` (integration tests
+/// cannot see `pub(crate)` items), so it carries this small check:
+/// the `<status` tag must carry the `code="ok"` attribute.
+fn response_is_status_ok(body: &str) -> bool {
+    let Some(pos) = body.find("<status") else {
+        return false;
+    };
+    let after_tag = &body[pos + "<status".len()..];
+    let first = match after_tag.chars().next() {
+        Some(c) => c,
+        None => return false,
+    };
+    if !(first.is_whitespace() || first == '/' || first == '>') {
+        return false;
+    }
+    let Some(end) = after_tag.find('>') else {
+        return false;
+    };
+    // The token must be exactly the attribute: `code="okx"` must not
+    // match, so a bare prefix check is not enough.
+    after_tag[..end].split_whitespace().any(|token| {
+        token == "code=\"ok\""
+            || token.starts_with("code=\"ok\"/")
+            || token.starts_with("code=\"ok\">")
+    })
+}
+
+/// True when the public directory listing for `path` (`project`, or
+/// `project/package`) answers 200. A 404 reads as false (the path is
+/// gone); anything else is a failure, not an answer. The reads are
+/// public, so no credentials.
+fn public_path_exists(base: &str, path: &str) -> bool {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    match http.get(&format!("{base}/public/source/{path}")) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => panic!(
+            "GET /public/source/{} failed unexpectedly: {}",
+            redact_live_username(path),
+            redact_live_username(&format!("{err}"))
+        ),
+    }
+}
+
+/// Poll until the public path is gone, for up to a minute: a deletion
+/// runs through the backend, so the test must not assert the instant
+/// the delete returns. Panics naming what is still there when the
+/// deadline passes.
+fn wait_until_gone(base: &str, path: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if !public_path_exists(base, path) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    panic!(
+        "{} still exists on the server 60s after the operation",
+        redact_live_username(path)
+    );
+}
+
+/// Poll until the public path exists, for up to a minute: the target
+/// package lands through the backend on accept. Panics naming what
+/// is still missing when the deadline passes.
+fn wait_until_present(base: &str, path: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if public_path_exists(base, path) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    panic!(
+        "{} is still missing on the server 60s after the accept",
+        redact_live_username(path)
+    );
+}
+
+/// The content of a file in a package, read back from the server.
+/// The library has no read-a-file operation (an agent uploads
+/// files; reading one back is test verification), so the harness
+/// reads it through geectl's own HTTP client with the admin
+/// credentials. The landing proof where the target package
+/// pre-exists: `wait_until_present` on it proves nothing about
+/// the new content, so the tests read the spec back and assert
+/// the landed version.
+fn file_content(base: &str, project: &str, package: &str, filename: &str) -> String {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    http.get_with(
+        &format!("{base}/source/{project}/{package}/{filename}"),
+        &live_credentials(),
+    )
+    .map_err(|err| redact_live_username(&format!("{err}")))
+    .expect("GET the uploaded file back from the server")
+}
+
+/// The `_meta` document of a package, read back from the server. The
+/// library has no read-a-package-meta operation, so the harness
+/// reads it through geectl's own HTTP client with the admin
+/// credentials.
+fn package_meta(base: &str, project: &str, package: &str) -> String {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    http.get_with(
+        &format!("{base}/source/{project}/{package}/_meta"),
+        &live_credentials(),
+    )
+    .map_err(|err| redact_live_username(&format!("{err}")))
+    .expect("GET package _meta from the live instance")
+}
+
+/// Set attribute `namespace:name` on a project: POST the
+/// `<attributes>` document to the project's `_attribute`.
+fn set_project_attribute(base: &str, project: &str, namespace: &str, name: &str) {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let xml =
+        format!("<attributes><attribute namespace=\"{namespace}\" name=\"{name}\"/></attributes>");
+    let body = http
+        .post(
+            &format!("{base}/source/{project}/_attribute"),
+            &xml,
+            &live_credentials(),
+        )
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("POST project attribute on the live instance");
+    assert!(
+        response_is_status_ok(&body),
+        "setting attribute {namespace}:{name} on {project} did not return <status code=\"ok\"/>; body: {body}"
+    );
+}
+
+/// Rewrite a project's `_meta` with the given kind (`maintenance`,
+/// `maintenance_release`, ...). The library's `create_project`
+/// writes no kind; the kind lives in the `_meta` document, so the
+/// harness writes it directly, the same way the library writes
+/// `_meta` for `create_project`.
+fn set_project_kind(base: &str, project: &str, kind: &str) {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let meta = format!(
+        "<project name=\"{project}\" kind=\"{kind}\"><title>geectl e2e-flow test</title><description>Created by the geectl e2e-flow test; the instance is destroyed after the run.</description></project>"
+    );
+    let body = http
+        .put(
+            &format!("{base}/source/{project}/_meta"),
+            &meta,
+            &live_credentials(),
+        )
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("PUT project _meta with kind on the live instance");
+    assert!(
+        response_is_status_ok(&body),
+        "setting kind {kind} on {project} did not return <status code=\"ok\"/>; body: {body}"
+    );
+}
+
+/// Create a uniquely-named project carrying `kind` in its `_meta`.
+/// Returns the project name.
+fn create_kind_project(client: &ObsClient<'_>, base: &str, kind: &str) -> String {
+    let project = format!("geectl-tmp-{kind}-{}", unique_suffix());
+    client
+        .create_project(
+            &project,
+            "geectl e2e-flow test",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create project on the live instance");
+    set_project_kind(base, &project, kind);
+    project
+}
+
+/// Create a project of `kind` whose name carries a colon, so the live
+/// run exercises the `:` to `_` translation where the name feeds an
+/// extended package name.
+fn create_kind_project_colon(client: &ObsClient<'_>, base: &str, kind: &str) -> String {
+    let project = format!("geectl-tmp-{kind}:{}", unique_suffix());
+    client
+        .create_project(
+            &project,
+            "geectl e2e-flow test",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create project on the live instance");
+    set_project_kind(base, &project, kind);
+    project
+}
+
+/// A temp dir under the system temp dir, removed on drop: the
+/// isolated HOME/XDG_CONFIG_HOME for a live CLI run.
+struct LiveTempDir(std::path::PathBuf);
+
+impl LiveTempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("geectl-e2e-flow-cli-{}", unique_suffix()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        LiveTempDir(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for LiveTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The built geectl binary against the live instances, with an
+/// isolated HOME/XDG_CONFIG_HOME and the live URLs + credentials in
+/// the environment: the same binary `cargo test` builds for the
+/// CLI tests (`CARGO_BIN_EXE_geectl`). Either arm's base may be
+/// `None` — a leg that needs only one arm must not require the
+/// other arm's wiring — and a missing arm's variables are removed,
+/// so ambient credentials can never leak into a hermetic run.
+/// Proxy variables are removed too: the live bases are loopback,
+/// and a proxy would send them off-host.
+fn live_geectl_both(
+    dir: &LiveTempDir,
+    obs_base: Option<&str>,
+    gitea_base: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_geectl"));
+    cmd.env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path());
+    match obs_base {
+        Some(base) => {
+            let (username, password) = match live_credentials() {
+                Credentials::Basic { username, password } => (username, password),
+                _ => unreachable!("live credentials are Basic"),
+            };
+            cmd.env("GEECTL_OBS_URL", base)
+                .env("GEECTL_OBS_USERNAME", username)
+                .env("GEECTL_OBS_PASSWORD", password)
+                .env_remove("GEECTL_OBS_PASSWORD_FILE");
+        }
+        None => {
+            cmd.env_remove("GEECTL_OBS_URL")
+                .env_remove("GEECTL_OBS_USERNAME")
+                .env_remove("GEECTL_OBS_PASSWORD")
+                .env_remove("GEECTL_OBS_PASSWORD_FILE");
+        }
+    }
+    match gitea_base {
+        Some(base) => {
+            cmd.env("GEECTL_GITEA_URL", base)
+                .env("GEECTL_GITEA_TOKEN", gitea_token())
+                .env_remove("GEECTL_GITEA_TOKEN_FILE");
+        }
+        None => {
+            cmd.env_remove("GEECTL_GITEA_URL")
+                .env_remove("GEECTL_GITEA_TOKEN")
+                .env_remove("GEECTL_GITEA_TOKEN_FILE");
+        }
+    }
+    cmd.env_remove("GEECTL_GITEA_SSH_KEY")
+        .env_remove("GEECTL_DEBUG")
+        .env_remove("GEECTL_FORMAT")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy");
+    cmd
+}
+
+/// The request id from a `request file` / `request file-change-devel`
+/// CLI run: the JSON `id` is a number for a numeric id, a string
+/// otherwise.
+fn cli_request_id(value: &serde_json::Value) -> String {
+    match &value["id"] {
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(id) => id.clone(),
+        _ => panic!("the CLI output must carry a request id; output: {value}"),
+    }
+}
+
+/// The filed handle from a `maintenance submit` CLI run: the JSON
+/// `reference` string (`obs:<id>` or `gitea:<owner>/<repo>#<number>`).
+fn cli_reference(value: &serde_json::Value) -> String {
+    value["reference"]
+        .as_str()
+        .expect("the CLI output must carry a filed reference")
+        .to_string()
+}
+
+/// The request id from a `maintenance submit --backend obs` CLI run.
+fn cli_obs_reference_id(value: &serde_json::Value) -> String {
+    let reference = cli_reference(value);
+    reference
+        .strip_prefix("obs:")
+        .expect("an OBS maintenance submit must return an obs: handle")
+        .to_string()
+}
+
+/// The repo, owner, and pull request number from a `maintenance
+/// submit --backend gitea` CLI run.
+fn cli_gitea_reference(value: &serde_json::Value) -> (String, String, u64) {
+    let reference = cli_reference(value);
+    let without_prefix = reference
+        .strip_prefix("gitea:")
+        .expect("a Gitea maintenance submit must return a gitea: handle");
+    let (repo, number) = without_prefix
+        .rsplit_once('#')
+        .expect("a gitea: handle carries #<number>");
+    let (owner, repo) = repo
+        .split_once('/')
+        .expect("a gitea: handle carries <owner>/<repo>");
+    (
+        owner.to_string(),
+        repo.to_string(),
+        number
+            .parse()
+            .expect("a gitea: handle carries a numeric PR"),
+    )
+}
+
+/// The stdout JSON of a CLI run that must succeed: the failure
+/// message carries the stderr, so a red run names the command that
+/// failed.
+fn cli_stdout_json(output: std::process::Output, what: &str) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{what} failed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .expect("the CLI prints valid JSON on stdout")
+}
+
+/// The incident package name the accept lands: the source package
+/// extended with the release project, `:` translated to `_`.
+/// Pure, so it is unit-testable; the accept tests compare the
+/// server's own target name against it.
+fn extended_incident_package(package: &str, release_project: &str) -> String {
+    format!("{package}.{release_project}").replace(':', "_")
+}
+
+/// Make sure the literal Factory project exists on the live
+/// instance, creating it when it does not. True when the project is
+/// there afterwards; false when the server refuses the name — the
+/// Factory legs then skip explicitly (see `FACTORY_SKIP_REASON`)
+/// instead of faking the Factory assertions against a scratch
+/// project. The create is idempotent across parallel tests: a
+/// create that loses the race to another test's create still reads
+/// the project back afterwards. When `GEECTL_FACTORY_EXPECTED` is
+/// set (the `live` job sets it), a refused name panics instead of
+/// skipping, so the Factory coverage cannot silently drop in CI.
+fn ensure_factory_project(client: &ObsClient<'_>) -> bool {
+    if client.project_meta(FACTORY_PROJECT).is_ok() {
+        return true;
+    }
+    let _ = client.create_project(
+        FACTORY_PROJECT,
+        "geectl e2e-flow test Factory stand-in",
+        "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+        &DryRun::new(false),
+    );
+    if client.project_meta(FACTORY_PROJECT).is_ok() {
+        return true;
+    }
+    if std::env::var_os("GEECTL_FACTORY_EXPECTED").is_some_and(|v| !v.is_empty()) {
+        panic!("the live instance cannot host a literal openSUSE:Factory project, but GEECTL_FACTORY_EXPECTED is set: {FACTORY_SKIP_REASON}");
+    }
+    eprintln!("skipping e2e_flow Factory leg: {FACTORY_SKIP_REASON}");
+    false
+}
+
+/// Flow 1 setup: an origin project holding the package (v1 spec),
+/// and a devel project holding the same package (v1 spec). The
+/// Factory package is created per test, after
+/// `ensure_factory_project`, because only the Factory legs need it.
+struct Flow1Setup {
+    origin_project: String,
+    devel_project: String,
+    package: String,
+}
+
+fn setup_flow1(client: &ObsClient<'_>) -> Flow1Setup {
+    let package = live_package();
+    let origin_project = create_source_branch(client, &package);
+    upload_spec_version(client, &origin_project, &package, "1.0");
+    let devel_project = create_source_branch(client, &package);
+    upload_spec_version(client, &devel_project, &package, "1.0");
+    Flow1Setup {
+        origin_project,
+        devel_project,
+        package,
+    }
+}
+
+/// Create the package in the literal Factory project, with a v1
+/// spec. The package must exist there before the change_devel leg,
+/// or `check_target` sees `NoTargetPackage` and the Factory filing
+/// proceeds without ever verifying the devel record.
+fn create_factory_package(client: &ObsClient<'_>, package: &str) {
+    client
+        .create_package(
+            FACTORY_PROJECT,
+            package,
+            "geectl e2e-flow test package",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create package in the Factory project on the live instance");
+    upload_spec_version(client, FACTORY_PROJECT, package, "1.0");
+}
+
+/// File a change_devel request and accept it: the record is set
+/// before the test's own assertions run. Returns the request id.
+fn file_and_accept_change_devel(
+    client: &ObsClient<'_>,
+    devel_project: &str,
+    package: &str,
+    target_project: &str,
+) -> String {
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(client, &dry);
+    let payload = ChangeDevelPayload::new(
+        devel_project,
+        package,
+        target_project,
+        package,
+        &format!("Change devel of {package} to {devel_project}: e2e-flow test"),
+    )
+    .expect("e2e-flow change devel payload");
+    let id = filing
+        .file_change_devel(&payload)
+        .expect("file a change devel request on the live instance")
+        .expect("live filing returns a request id");
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the change devel request on the live instance");
+    id
+}
+
+/// A maintenance incident setup: a source branch holding the package
+/// (with a spec file), a maintenance target project, and a
+/// maintenance_release project. Returns `(source_project,
+/// target_project, release_project, package)`.
+fn setup_incident(client: &ObsClient<'_>, base: &str) -> (String, String, String, String) {
+    let package = live_package();
+    let source_project = create_source_branch(client, &package);
+    upload_spec_version(client, &source_project, &package, "1.0");
+    let target_project = create_kind_project(client, base, "maintenance");
+    // The live instance is a fresh OBS with no project flagged as the
+    // central maintenance project, and the accept path needs one: the
+    // branch into the incident runs `add_channels`, which looks the
+    // maintained projects up through `Project.get_maintenance_project!`
+    // and 404s with `unknown_project` when none is flagged. Production
+    // OBS instances have one; flag this test's maintenance project so
+    // the instance models one.
+    set_project_attribute(base, &target_project, "OBS", "MaintenanceProject");
+    // The release project name carries a colon, so the accept test
+    // exercises the `:` to `_` translation in the extended incident
+    // package name live.
+    let release_project = create_kind_project_colon(client, base, "maintenance_release");
+    (source_project, target_project, release_project, package)
+}
+
+/// A maintenance incident setup with two packages in the source
+/// branch, for the multi-package leg: one incident files one action
+/// per package. Returns `(source_project, target_project,
+/// release_project, package_a, package_b)`.
+fn setup_incident_two(
+    client: &ObsClient<'_>,
+    base: &str,
+) -> (String, String, String, String, String) {
+    let package_a = live_package();
+    let package_b = live_package();
+    let source_project = create_source_branch(client, &package_a);
+    client
+        .create_package(
+            &source_project,
+            &package_b,
+            "geectl e2e-flow test package",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create second package in the source branch on the live instance");
+    upload_spec_version(client, &source_project, &package_a, "1.0");
+    upload_spec_version(client, &source_project, &package_b, "1.0");
+    let target_project = create_kind_project(client, base, "maintenance");
+    set_project_attribute(base, &target_project, "OBS", "MaintenanceProject");
+    let release_project = create_kind_project_colon(client, base, "maintenance_release");
+    (
+        source_project,
+        target_project,
+        release_project,
+        package_a,
+        package_b,
+    )
+}
+
+/// The incident package the accept lands, read back from the
+/// accepted request: its target project is the incident project the
+/// server created under the maintenance project, and its target
+/// package is the extended name. Returns `(incident_project,
+/// incident_package)`.
+fn accepted_incident_target(base: &str, id: &str) -> (String, String) {
+    let accepted = request_xml(base, id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "incident {id} must be accepted; body: {accepted}"
+    );
+    let incident_project = xml_attr_after(&accepted, "<target ", "project")
+        .expect("the accepted incident must name its incident project");
+    let incident_package = xml_attr_after(&accepted, "<target ", "package")
+        .expect("the accepted incident must name its incident package");
+    (incident_project, incident_package)
+}
+
+/// A maintenance-branch setup for the with-cleanup incident leg: a
+/// maintained project holding the package, branched into the home
+/// branch project `home:<user>:branches:OBS_Maintained:<package>`,
+/// plus the maintenance target and release projects the incident
+/// files to. Returns `(branch_project, branch_package,
+/// target_project, release_project, package)`. The branch package
+/// name is `<package>.<maintained_project>`; the incident's extended
+/// name does NOT carry it — the accept resolves the branch's link
+/// to the maintained package, so the incident package extends the
+/// original package name.
+fn setup_maintenance_branch(
+    client: &ObsClient<'_>,
+    base: &str,
+) -> (String, String, String, String, String) {
+    let package = live_package();
+    let maintained_project = create_source_branch(client, &package);
+    upload_spec_version(client, &maintained_project, &package, "1.0");
+    set_project_attribute(base, &maintained_project, "OBS", "Maintained");
+    let options = MaintenanceBranchOptions::new();
+    let dry = DryRun::new(false);
+    let branched = client
+        .maintenance_branch(&package, &options, &dry)
+        .expect("branch the maintained package on the live instance")
+        .expect("live branch returns a result");
+    let branch_project = branched.target_project;
+    let branch_package = branched
+        .target_package
+        .expect("a single-package maintenance branch names its package");
+    assert_eq!(
+        redact_live_username(&branch_project),
+        redact_live_username(&format!(
+            "home:{}:branches:OBS_Maintained:{package}",
+            live_username()
+        )),
+        "the maintenance branch must land in the filer's home branch project"
+    );
+    // Bump the spec in the branch so the incident carries a change.
+    upload_spec_version(client, &branch_project, &branch_package, "2.0");
+    let target_project = create_kind_project(client, base, "maintenance");
+    set_project_attribute(base, &target_project, "OBS", "MaintenanceProject");
+    let release_project = create_kind_project_colon(client, base, "maintenance_release");
+    (
+        branch_project,
+        branch_package,
+        target_project,
+        release_project,
+        package,
+    )
+}
+
+/// A repository guard: deletes the repo when the test ends — or
+/// panics — so a raw creation does not leak onto the instance. It
+/// is built before the creation, so a failing create — or an
+/// assertion after it — still cleans up.
+struct LiveRepo<'a> {
+    client: &'a GiteaClient<'a>,
+    owner: String,
+    repo: String,
+    /// Set once the repository is deleted, so the drop cleanup
+    /// does not delete it twice.
+    deleted: bool,
+}
+
+impl<'a> LiveRepo<'a> {
+    /// Guard a repository that may not exist yet on the instance.
+    fn new(client: &'a GiteaClient<'a>, owner: &str, repo: &str) -> Self {
+        Self {
+            client,
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            deleted: false,
+        }
+    }
+}
+
+impl Drop for LiveRepo<'_> {
+    fn drop(&mut self) {
+        if !self.deleted {
+            // Best effort: the test already failed if this runs
+            // during unwinding, and a delete failure must not
+            // panic out of a destructor.
+            let _ = self
+                .client
+                .repo_delete(&self.owner, &self.repo, true, &DryRun::new(false));
+        }
+    }
+}
+
+/// Create a repository through the typed operation and return the
+/// created repo. A live create always returns `Some`. The default
+/// branch is named explicitly: the branch tests commit onto it, so
+/// it must be the branch the repo records.
+fn create_repo_typed(
+    client: &GiteaClient,
+    name: &str,
+    default_branch: &str,
+) -> geectl::gitea::GiteaRepository {
+    client
+        .repo_create(
+            name,
+            &RepoCreateOptions {
+                private: false,
+                description: None,
+                default_branch: Some(default_branch.to_string()),
+            },
+            &DryRun::new(false),
+        )
+        .expect("typed repo_create creates the repository")
+        .expect("a non-dry-run create returns the repo")
+}
+
+/// The address of a repository on the live instance, for the raw
+/// setup helpers — base URL + owner + repo in one value, so the
+/// helpers stay under clippy's argument limit.
+struct RepoAddr<'a> {
+    base: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+}
+
+/// Create a file (and its commit) through the raw contents API
+/// and return the commit SHA. `new_branch` creates the branch from
+/// `branch` instead of committing onto it — the branch-creation
+/// setup the branch tests use, since branch creation itself is a
+/// phase-4 operation. Raw setup, like `create_repo_typed`'s typed
+/// counterpart: the assertions then go through the typed operations.
+fn create_commit_raw(
+    http: &UreqClient,
+    at: &RepoAddr,
+    path: &str,
+    content: &str,
+    branch: &str,
+    new_branch: Option<&str>,
+) -> String {
+    use base64::Engine as _;
+    // The contents API creates a file: posting a path that already
+    // exists on the base branch 422s. Read the blob SHA first and
+    // carry it as `sha` when the file exists, so the same call
+    // creates or updates — the maintenance leg bumps the spec
+    // 1.0 -> 2.0 on a new branch, which re-posts the same path.
+    let existing_sha = match http.get(&format!(
+        "{}/api/v1/repos/{}/{}/contents/{path}?ref={branch}",
+        at.base, at.owner, at.repo
+    )) {
+        Ok(body) => {
+            let value: serde_json::Value =
+                serde_json::from_str(&body).expect("GET the contents API returns valid JSON");
+            Some(
+                value["sha"]
+                    .as_str()
+                    .expect("the contents API returns the blob SHA")
+                    .to_string(),
+            )
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => panic!("GET the contents API on the Gitea instance: {err}"),
+    };
+    let mut body = serde_json::json!({
+        "message": format!("add {path}"),
+        "content": base64::engine::general_purpose::STANDARD.encode(content),
+        "branch": branch,
+    });
+    if let Some(sha) = existing_sha {
+        body["sha"] = serde_json::Value::String(sha);
+    }
+    if let Some(new_branch) = new_branch {
+        body["new_branch"] = serde_json::Value::String(new_branch.to_string());
+    }
+    let created = http
+        .post_json(
+            &format!(
+                "{}/api/v1/repos/{}/{}/contents/{path}",
+                at.base, at.owner, at.repo
+            ),
+            &body.to_string(),
+        )
+        .expect("POST the contents API on the Gitea instance");
+    let created: serde_json::Value =
+        serde_json::from_str(&created).expect("POST the contents API returns valid JSON");
+    created["commit"]["sha"]
+        .as_str()
+        .expect("the contents API returns the commit SHA")
+        .to_string()
+}
+
+/// Create a repository with an explicit default branch and a first
+/// commit on it. The caller owns the `LiveRepo` guard: the guard
+/// must live in the test, not in a helper — a guard built here
+/// would drop at the helper's return and delete the repo before
+/// the test files against it.
+fn gitea_repo_setup(http: &UreqClient, client: &GiteaClient, owner: &str, repo: &str, base: &str) {
+    create_repo_typed(client, repo, "main");
+    let addr = RepoAddr { base, owner, repo };
+    create_commit_raw(http, &addr, "README.md", "e2e-flow test\n", "main", None);
+}
+
+/// Flow 1, OBS arm: branch home → devel with the default cleanup,
+/// filed through the CLI. After accept the devel package landed and
+/// the home branch package *and* project are gone: cleanup deletes
+/// the source project with its last package when it is not a
+/// top-level `home:<user>` project.
+#[test]
+fn e2e_flow_home_to_devel_accept_cleans_up_branch() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let setup = setup_flow1(&client);
+    let dry = DryRun::new(false);
+    // Branch the origin package: the server creates the branch in
+    // the filer's branch project `home:<user>:branches:<origin>` —
+    // a real home project, so the default cleanup applies to it.
+    let branched = client
+        .branch_package(
+            &setup.origin_project,
+            &setup.package,
+            &BranchOptions::default(),
+            &dry,
+        )
+        .expect("branch the origin package on the live instance")
+        .expect("live branching returns a target");
+    let branch_project = branched.target_project;
+    assert_eq!(
+        branched.target_package, setup.package,
+        "the branch must keep the package name"
+    );
+    // Bump the spec in the branch: a submit with no source changes
+    // is refused by the server.
+    upload_spec_version(&client, &branch_project, &setup.package, "2.0");
+    // File through the CLI with the default payload (cleanup): no
+    // `--without-cleanup` flag.
+    let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file",
+            "--source-project",
+            &branch_project,
+            "--source-package",
+            &setup.package,
+            "--target-project",
+            &setup.devel_project,
+            "--target-package",
+            &setup.package,
+            "--description",
+            &description,
+            "--changes-entry",
+            &changes_entry,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "request file");
+    let id = cli_request_id(&value);
+    let request = client
+        .show_request(&id)
+        .expect("read back the filed request");
+    assert_eq!(
+        request.state.name,
+        RequestState::New,
+        "filed request {id} must be new"
+    );
+    let (source, _, target, _, sourceupdate) = submit_action(&request);
+    assert_eq!(
+        source, branch_project,
+        "filed request {id} must come from the home branch project"
+    );
+    assert_eq!(
+        target,
+        Some(setup.devel_project.as_str()),
+        "filed request {id} must target the devel project"
+    );
+    assert_eq!(
+        sourceupdate,
+        Some(SourceUpdate::Cleanup),
+        "the filed request {id} must carry cleanup (the default)"
+    );
+    // Accept with plain `accept_request`, not `pull-request merge`:
+    // the merge verb always forwards after accepting, and this devel
+    // package has no link parent, so the forward has nothing valid
+    // to do.
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let accepted = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "request {id} must be accepted; body: {accepted}"
+    );
+    wait_until_present(&base, &format!("{}/{}", setup.devel_project, setup.package));
+    // The devel package pre-existed, so presence alone proves
+    // nothing about the new content: read the landed spec back.
+    let spec = format!("{}.spec", setup.package);
+    assert!(
+        file_content(&base, &setup.devel_project, &setup.package, &spec).contains("Version: 2.0"),
+        "the devel package must carry the v2 spec after the accept"
+    );
+    wait_until_gone(&base, &format!("{branch_project}/{}", setup.package));
+    wait_until_gone(&base, &branch_project);
+}
+
+/// Flow 1, OBS arm: change_devel sets the record, filed through
+/// the CLI. After accept the Factory package `_meta` names the
+/// devel project and package.
+#[test]
+fn e2e_flow_change_devel_accept_sets_devel_on_server() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    if !ensure_factory_project(&client) {
+        return;
+    }
+    let setup = setup_flow1(&client);
+    create_factory_package(&client, &setup.package);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file-change-devel",
+            "--source-project",
+            &setup.devel_project,
+            "--source-package",
+            &setup.package,
+            "--target-project",
+            FACTORY_PROJECT,
+            "--target-package",
+            &setup.package,
+            "--description",
+            &format!(
+                "Change devel of {} to {}: e2e-flow test",
+                setup.package, setup.devel_project
+            ),
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "request file-change-devel");
+    let id = cli_request_id(&value);
+    let body = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed request {id} must be new; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<action ", "type").as_deref(),
+        Some("change_devel"),
+        "filed request {id} must be a change devel; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "project").as_deref(),
+        Some(setup.devel_project.as_str()),
+        "filed request {id} must name the new devel project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "project").as_deref(),
+        Some(FACTORY_PROJECT),
+        "filed request {id} must target the Factory project; body: {body}"
+    );
+    let dry = DryRun::new(false);
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let accepted = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "request {id} must be accepted; body: {accepted}"
+    );
+    // The Factory package's _meta now names the devel package.
+    let meta = package_meta(&base, FACTORY_PROJECT, &setup.package);
+    assert!(
+        meta.contains(&format!(
+            "<devel project=\"{}\" package=\"{}\"/>",
+            setup.devel_project, setup.package
+        )),
+        "the Factory package {}/{} must name its new devel; meta: {meta}",
+        FACTORY_PROJECT,
+        setup.package
+    );
+}
+
+/// Flow 1, OBS arm: devel → Factory. The default-cleanup filing is
+/// refused before any POST (the error names the devel source and
+/// `--without-cleanup`); the `without_cleanup` filing succeeds,
+/// carries no sourceupdate, and after accept the Factory package
+/// landed and the devel package still exists — the SR 1401757
+/// regression assertion (cleanup must never delete a devel
+/// package). This filing also exercises `check_target`'s
+/// exact-match rule (the Factory package records devel == source)
+/// and `check_new_factory_dependencies` (the minimal v2 spec has no
+/// `Requires:`).
+#[test]
+fn e2e_flow_devel_to_factory_refuses_cleanup_and_keeps_devel() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    if !ensure_factory_project(&client) {
+        return;
+    }
+    let setup = setup_flow1(&client);
+    create_factory_package(&client, &setup.package);
+    let dry = DryRun::new(false);
+    // Record the devel first: the Factory filing below only
+    // succeeds from the recorded devel.
+    file_and_accept_change_devel(
+        &client,
+        &setup.devel_project,
+        &setup.package,
+        FACTORY_PROJECT,
+    );
+    // Bump the devel package so the Factory submission carries a
+    // change.
+    upload_spec_version(&client, &setup.devel_project, &setup.package, "2.0");
+    let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    let payload = SrPayload::new(
+        &setup.devel_project,
+        &setup.package,
+        FACTORY_PROJECT,
+        &setup.package,
+        &description,
+        &changes_entry,
+        &[],
+    )
+    .expect("e2e-flow Factory payload");
+    let filing = SrFiling::new(&client, &dry);
+    let refused = filing
+        .file(&payload)
+        .expect_err("filing from devel with default cleanup must be refused");
+    let message = format!("{refused}");
+    assert!(
+        message.contains(&setup.devel_project),
+        "the refusal must name the devel source {}; message: {message}",
+        setup.devel_project
+    );
+    assert!(
+        message.contains("--without-cleanup"),
+        "the refusal must name --without-cleanup; message: {message}"
+    );
+    // The CLI refuses the same way: one assertion that the command
+    // exits non-zero with the message.
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file",
+            "--source-project",
+            &setup.devel_project,
+            "--source-package",
+            &setup.package,
+            "--target-project",
+            FACTORY_PROJECT,
+            "--target-package",
+            &setup.package,
+            "--description",
+            &description,
+            "--changes-entry",
+            &changes_entry,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    assert!(
+        !output.status.success(),
+        "request file with default cleanup must fail; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--without-cleanup"),
+        "the CLI refusal must name --without-cleanup; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&setup.devel_project),
+        "the CLI refusal must name the devel source; stderr: {stderr}"
+    );
+    // The same payload without cleanup files, carries no
+    // sourceupdate (devel is not the filer's branch project, so no
+    // `<options>` renders), and accepts with the devel surviving.
+    let id = filing
+        .file(&payload.without_cleanup())
+        .expect("file a submit request without cleanup on the live instance")
+        .expect("live filing returns a request id")
+        .id;
+    let request = client
+        .show_request(&id)
+        .expect("read back the filed request");
+    let (_, _, _, _, sourceupdate) = submit_action(&request);
+    assert_eq!(
+        sourceupdate, None,
+        "a without-cleanup filing from devel must carry no sourceupdate"
+    );
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let accepted = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "request {id} must be accepted; body: {accepted}"
+    );
+    wait_until_present(&base, &format!("{FACTORY_PROJECT}/{}", setup.package));
+    // The Factory package pre-existed, so presence alone proves
+    // nothing about the new content: read the landed spec back.
+    let spec = format!("{}.spec", setup.package);
+    assert!(
+        file_content(&base, FACTORY_PROJECT, &setup.package, &spec).contains("Version: 2.0"),
+        "the Factory package must carry the v2 spec after the accept"
+    );
+    assert!(
+        public_path_exists(&base, &format!("{}/{}", setup.devel_project, setup.package)),
+        "the devel package must survive the Factory accept (SR 1401757)"
+    );
+    assert!(
+        public_path_exists(&base, &setup.devel_project),
+        "the devel project must survive the Factory accept"
+    );
+}
+
+/// Flow 1, OBS arm, negative companion: with the Factory package's
+/// devel set to project D, a Factory filing from a *different*
+/// project E is refused, naming the recorded devel D. This is the
+/// positive proof that the previous test's filing succeeded from
+/// the record, not from a missing check.
+#[test]
+fn e2e_flow_factory_leg_refuses_a_non_devel_source() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    if !ensure_factory_project(&client) {
+        return;
+    }
+    let setup = setup_flow1(&client);
+    create_factory_package(&client, &setup.package);
+    let dry = DryRun::new(false);
+    file_and_accept_change_devel(
+        &client,
+        &setup.devel_project,
+        &setup.package,
+        FACTORY_PROJECT,
+    );
+    let other_project = create_source_branch(&client, &setup.package);
+    upload_spec_version(&client, &other_project, &setup.package, "2.0");
+    let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    let payload = SrPayload::new(
+        &other_project,
+        &setup.package,
+        FACTORY_PROJECT,
+        &setup.package,
+        &description,
+        &changes_entry,
+        &[],
+    )
+    .expect("e2e-flow Factory payload")
+    .without_cleanup();
+    let refused = SrFiling::new(&client, &dry)
+        .file(&payload)
+        .expect_err("a Factory filing from a non-devel source must be refused");
+    let message = format!("{refused}");
+    assert!(
+        message.contains(&setup.devel_project),
+        "the refusal must name the recorded devel {}; message: {message}",
+        setup.devel_project
+    );
+    assert!(
+        message.contains("records devel"),
+        "the refusal must name the recorded devel rule; message: {message}"
+    );
+}
+
+/// Flow 1, OBS arm, chained on one package: home → devel with
+/// cleanup, change_devel setting the record, then devel → Factory
+/// with `--without-cleanup`. Each leg is already covered on its own
+/// package above; the composition is the coverage here — the three
+/// legs run in sequence against the same package, so a leg that
+/// leaves the wrong server state breaks the next one. All three
+/// filings go through the CLI.
+#[test]
+fn e2e_flow_full_chain_home_devel_factory() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    if !ensure_factory_project(&client) {
+        return;
+    }
+    let setup = setup_flow1(&client);
+    create_factory_package(&client, &setup.package);
+    let dry = DryRun::new(false);
+    let dir = LiveTempDir::new();
+    // Leg 1: home → devel with the default cleanup.
+    let branched = client
+        .branch_package(
+            &setup.origin_project,
+            &setup.package,
+            &BranchOptions::default(),
+            &dry,
+        )
+        .expect("branch the origin package on the live instance")
+        .expect("live branching returns a target");
+    let branch_project = branched.target_project;
+    upload_spec_version(&client, &branch_project, &setup.package, "2.0");
+    let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file",
+            "--source-project",
+            &branch_project,
+            "--source-package",
+            &setup.package,
+            "--target-project",
+            &setup.devel_project,
+            "--target-package",
+            &setup.package,
+            "--description",
+            &description,
+            "--changes-entry",
+            &changes_entry,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "request file");
+    let id = cli_request_id(&value);
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    wait_until_present(&base, &format!("{}/{}", setup.devel_project, setup.package));
+    // The devel package pre-existed, so presence alone proves
+    // nothing about the new content: read the landed spec back.
+    let spec = format!("{}.spec", setup.package);
+    assert!(
+        file_content(&base, &setup.devel_project, &setup.package, &spec).contains("Version: 2.0"),
+        "the devel package must carry the v2 spec after the accept"
+    );
+    wait_until_gone(&base, &format!("{branch_project}/{}", setup.package));
+    wait_until_gone(&base, &branch_project);
+    // Leg 2: change_devel sets the record.
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file-change-devel",
+            "--source-project",
+            &setup.devel_project,
+            "--source-package",
+            &setup.package,
+            "--target-project",
+            FACTORY_PROJECT,
+            "--target-package",
+            &setup.package,
+            "--description",
+            &format!(
+                "Change devel of {} to {}: e2e-flow test",
+                setup.package, setup.devel_project
+            ),
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "request file-change-devel");
+    let id = cli_request_id(&value);
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let meta = package_meta(&base, FACTORY_PROJECT, &setup.package);
+    assert!(
+        meta.contains(&format!(
+            "<devel project=\"{}\" package=\"{}\"/>",
+            setup.devel_project, setup.package
+        )),
+        "the Factory package {}/{} must name its new devel; meta: {meta}",
+        FACTORY_PROJECT,
+        setup.package
+    );
+    // Leg 3: devel → Factory with `--without-cleanup`. The devel
+    // package already carries the v2 spec from leg 1, which is the
+    // version this leg files; re-upload it to state the version
+    // explicitly. The Factory package pre-exists, so presence alone
+    // proves nothing about the new content landing: the accept
+    // below reads the landed spec back and asserts Version 2.0.
+    upload_spec_version(&client, &setup.devel_project, &setup.package, "2.0");
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file",
+            "--source-project",
+            &setup.devel_project,
+            "--source-package",
+            &setup.package,
+            "--target-project",
+            FACTORY_PROJECT,
+            "--target-package",
+            &setup.package,
+            "--description",
+            &description,
+            "--changes-entry",
+            &changes_entry,
+            "--without-cleanup",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "request file");
+    let id = cli_request_id(&value);
+    let request = client
+        .show_request(&id)
+        .expect("read back the filed request");
+    assert_eq!(
+        request.state.name,
+        RequestState::New,
+        "filed request {id} must be new"
+    );
+    let (source, _, target, _, sourceupdate) = submit_action(&request);
+    assert_eq!(
+        source, setup.devel_project,
+        "filed request {id} must come from the devel project"
+    );
+    assert_eq!(
+        target,
+        Some(FACTORY_PROJECT),
+        "filed request {id} must target the Factory project"
+    );
+    assert_eq!(
+        sourceupdate, None,
+        "a without-cleanup filing from devel must carry no sourceupdate"
+    );
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let accepted = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "request {id} must be accepted; body: {accepted}"
+    );
+    wait_until_present(&base, &format!("{FACTORY_PROJECT}/{}", setup.package));
+    // The Factory package pre-existed, so presence alone proves
+    // nothing about the new content: read the landed spec back.
+    let spec = format!("{}.spec", setup.package);
+    assert!(
+        file_content(&base, FACTORY_PROJECT, &setup.package, &spec).contains("Version: 2.0"),
+        "the Factory package must carry the v2 spec after the accept"
+    );
+    assert!(
+        public_path_exists(&base, &format!("{}/{}", setup.devel_project, setup.package)),
+        "the devel package must survive the Factory accept (SR 1401757)"
+    );
+    assert!(
+        public_path_exists(&base, &setup.devel_project),
+        "the devel project must survive the Factory accept"
+    );
+}
+
+/// Flow 1, OBS arm, the git flow: a git working copy checked out
+/// from the devel package, edited and committed through the
+/// library, then `pull-request submit` from the checkout dir files
+/// the Factory leg. The source is the devel project, not home, so
+/// cleanup would be refused — that is why `--without-cleanup` is
+/// required. After accept the Factory package landed and the devel
+/// package still exists (SR 1401757). The mechanics copy the live
+/// precedent `live_pull_request_submit_cli_files_a_request`
+/// (`tests/live_obs.rs`).
+#[test]
+fn e2e_flow_git_checkout_submit_to_factory() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    if !ensure_factory_project(&client) {
+        return;
+    }
+    let setup = setup_flow1(&client);
+    create_factory_package(&client, &setup.package);
+    let dry = DryRun::new(false);
+    file_and_accept_change_devel(
+        &client,
+        &setup.devel_project,
+        &setup.package,
+        FACTORY_PROJECT,
+    );
+    let dir = LiveTempDir::new();
+    let spec = format!("{}.spec", setup.package);
+    let mut wc = working_copy::checkout(
+        &client,
+        &setup.devel_project,
+        &setup.package,
+        None,
+        dir.path(),
+        None,
+        &DryRun::new(false),
+    )
+    .expect("checkout the devel package")
+    .expect("checkout is live, not a dry run");
+    std::fs::write(
+        wc.root.join(&spec),
+        format!("Name: {}\nVersion: 2.0\n", setup.package),
+    )
+    .expect("edit the spec");
+    working_copy::add(&wc, std::slice::from_ref(&spec), &DryRun::new(false))
+        .expect("stage the edit");
+    working_copy::commit(
+        &mut wc,
+        &client,
+        &Config::default(),
+        "Update to version 2",
+        ServiceSkips::none(),
+        true,
+        None,
+        &DryRun::new(false),
+        DevelGuardBypass::Enforce,
+    )
+    .expect("commit the edit")
+    .expect("commit is live, not a dry run");
+    let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .current_dir(&wc.root)
+        .args([
+            "--live",
+            "pull-request",
+            "submit",
+            "--target-project",
+            FACTORY_PROJECT,
+            "--description",
+            &description,
+            "--changes-entry",
+            &changes_entry,
+            "--without-cleanup",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "pull-request submit");
+    let reference = value["reference"]
+        .as_str()
+        .expect("a filed handle carries a reference");
+    let id = reference
+        .strip_prefix("obs:")
+        .expect("a pull-request submit to Factory must return an obs: handle");
+    let request = client
+        .show_request(id)
+        .expect("read back the filed request");
+    assert_eq!(
+        request.state.name,
+        RequestState::New,
+        "filed request {id} must be new"
+    );
+    let (source, _, target, _, sourceupdate) = submit_action(&request);
+    assert_eq!(
+        source, setup.devel_project,
+        "filed request {id} must come from the devel project"
+    );
+    assert_eq!(
+        target,
+        Some(FACTORY_PROJECT),
+        "filed request {id} must target the Factory project"
+    );
+    assert_eq!(
+        sourceupdate, None,
+        "a without-cleanup filing from devel must carry no sourceupdate"
+    );
+    client
+        .accept_request(id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let accepted = request_xml(&base, id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "request {id} must be accepted; body: {accepted}"
+    );
+    wait_until_present(&base, &format!("{FACTORY_PROJECT}/{}", setup.package));
+    // The Factory package pre-existed, so presence alone proves
+    // nothing about the new content: read the landed spec back.
+    assert!(
+        file_content(&base, FACTORY_PROJECT, &setup.package, &spec).contains("Version: 2.0"),
+        "the Factory package must carry the v2 spec after the accept"
+    );
+    assert!(
+        public_path_exists(&base, &format!("{}/{}", setup.devel_project, setup.package)),
+        "the devel package must survive the Factory accept (SR 1401757)"
+    );
+}
+
+/// Flow 1, OBS arm: home → devel filing a package that is new to
+/// the devel project. The package exists only in the origin project
+/// (asserted absent from devel first — that absence is what
+/// distinguishes this leg from the update leg); after accept it
+/// lands in devel and the home branch package *and* project are
+/// gone (cleanup). The new-package counterpart of the existing
+/// home → devel leg.
+#[test]
+fn e2e_flow_home_to_devel_accept_creates_new_package() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let package = live_package();
+    let origin_project = create_source_branch(&client, &package);
+    upload_spec_version(&client, &origin_project, &package, "1.0");
+    let devel_project = format!("geectl-tmp-devel-{}", unique_suffix());
+    client
+        .create_project(
+            &devel_project,
+            "geectl e2e-flow test devel project",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create devel project on the live instance");
+    assert!(
+        !public_path_exists(&base, &format!("{devel_project}/{package}")),
+        "the package must be absent from the devel project before filing"
+    );
+    let dry = DryRun::new(false);
+    let branched = client
+        .branch_package(&origin_project, &package, &BranchOptions::default(), &dry)
+        .expect("branch the origin package on the live instance")
+        .expect("live branching returns a target");
+    let branch_project = branched.target_project;
+    upload_spec_version(&client, &branch_project, &package, "2.0");
+    let (description, changes_entry) = flow_description(&package, "2.0");
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "request",
+            "file",
+            "--source-project",
+            &branch_project,
+            "--source-package",
+            &package,
+            "--target-project",
+            &devel_project,
+            "--target-package",
+            &package,
+            "--description",
+            &description,
+            "--changes-entry",
+            &changes_entry,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "request file");
+    let id = cli_request_id(&value);
+    let request = client
+        .show_request(&id)
+        .expect("read back the filed request");
+    assert_eq!(
+        request.state.name,
+        RequestState::New,
+        "filed request {id} must be new"
+    );
+    let (source, _, target, _, sourceupdate) = submit_action(&request);
+    assert_eq!(
+        source, branch_project,
+        "filed request {id} must come from the home branch project"
+    );
+    assert_eq!(
+        target,
+        Some(devel_project.as_str()),
+        "filed request {id} must target the devel project"
+    );
+    assert_eq!(
+        sourceupdate,
+        Some(SourceUpdate::Cleanup),
+        "the filed request {id} must carry cleanup (the default)"
+    );
+    client
+        .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the request on the live instance");
+    let accepted = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "request {id} must be accepted; body: {accepted}"
+    );
+    wait_until_present(&base, &format!("{devel_project}/{package}"));
+    wait_until_gone(&base, &format!("{branch_project}/{package}"));
+    wait_until_gone(&base, &branch_project);
+}
+
+/// Flow 1, Gitea arm: a pull request against the devel branch,
+/// merged. The assertion is targeting only — the created PR's base
+/// branch is the devel branch, and after merge it reads back
+/// closed and merged. There is no Gitea-side devel record: Gitea
+/// has no devel concept, so no persistent record exists to assert.
+/// The durable record is asserted on the OBS arm instead (the
+/// change_devel test above).
+#[test]
+fn e2e_flow_gitea_pr_targets_devel_branch_and_merges() {
+    let Some(base) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &base);
+    let addr = RepoAddr {
+        base: &base,
+        owner: &owner,
+        repo: &repo,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "devel.txt",
+        "devel branch\n",
+        "main",
+        Some("devel"),
+    );
+    create_commit_raw(
+        &http,
+        &addr,
+        "feature.txt",
+        "feature change\n",
+        "devel",
+        Some("feature"),
+    );
+    let pr_client = PullRequestClient::new(None, Some(&client));
+    let dry = DryRun::new(false);
+    let submitted = pr_client
+        .submit(
+            &SubmitTarget::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                options: PrCreateOptions::new(
+                    "feature",
+                    "devel",
+                    "Target the devel branch: e2e-flow test",
+                )
+                .expect("e2e-flow PR options"),
+            },
+            &[],
+            &dry,
+        )
+        .expect("open the pull request on the Gitea instance")
+        .expect("live submit returns a handle");
+    let PullRequestRef::Gitea { number, .. } = submitted.reference else {
+        panic!("a Gitea submit must return a gitea: handle");
+    };
+    let created = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the created pull request back");
+    assert_eq!(
+        created.base.branch, "devel",
+        "the pull request must target the devel branch"
+    );
+    assert_eq!(
+        created.head.branch, "feature",
+        "the pull request must come from the feature branch"
+    );
+    assert_eq!(created.state, "open", "the pull request must be open");
+    pr_client
+        .merge(
+            &PullRequestRef::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                number,
+            },
+            None,
+            None,
+            false,
+            &dry,
+        )
+        .expect("merge the pull request on the Gitea instance");
+    let merged = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the merged pull request back");
+    assert_eq!(merged.state, "closed", "the pull request must be closed");
+    assert!(merged.merged, "the pull request must read back merged");
+}
+
+/// Flow 1, Gitea arm, negative companion: `--base factory` is
+/// refused — the `factory` branch never takes pull requests. The
+/// refusal names the devel branch and the OBS submit route. The
+/// refusal lives on the checkout-based submit path, so the test
+/// drives the CLI from a git clone stamped as a geectl git
+/// checkout: the `geectl.*` record keys are setup only, so
+/// `pull-request submit` can open the working copy — the refusal
+/// under test comes from the submit path itself, before anything
+/// files.
+#[test]
+fn e2e_flow_gitea_factory_base_is_refused() {
+    let Some(base) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &base);
+    let addr = RepoAddr {
+        base: &base,
+        owner: &owner,
+        repo: &repo,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "devel.txt",
+        "devel branch\n",
+        "main",
+        Some("devel"),
+    );
+    create_commit_raw(
+        &http,
+        &addr,
+        "feature.txt",
+        "feature change\n",
+        "devel",
+        Some("feature"),
+    );
+    let dir = LiveTempDir::new();
+    let clone_dir = dir.path().join("checkout");
+    let cloned = Command::new("git")
+        .args([
+            "clone",
+            &format!("{base}/{owner}/{repo}.git"),
+            clone_dir.to_str().expect("temp dir is UTF-8"),
+        ])
+        .output()
+        .expect("run git clone");
+    assert!(
+        cloned.status.success(),
+        "git clone failed; stderr: {}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    let head = git_output(&clone_dir, &["rev-parse", "HEAD"]);
+    for (key, value) in [
+        ("apiurl", base.as_str()),
+        ("project", owner.as_str()),
+        ("package", repo.as_str()),
+        ("backend", "git"),
+        ("base-rev", head.as_str()),
+        ("base-srcmd5", ""),
+    ] {
+        let stamped = Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["config", "--local", &format!("geectl.{key}"), value])
+            .output()
+            .expect("run git config");
+        assert!(
+            stamped.status.success(),
+            "git config geectl.{key} failed; stderr: {}",
+            String::from_utf8_lossy(&stamped.stderr)
+        );
+    }
+    let output = live_geectl_both(&dir, None, Some(&base))
+        .current_dir(&clone_dir)
+        .args([
+            "--live",
+            "pull-request",
+            "submit",
+            "--repo",
+            &format!("{owner}/{repo}"),
+            "--head",
+            "feature",
+            "--base",
+            "factory",
+            "--title",
+            "Target the factory branch: e2e-flow test",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    assert!(
+        !output.status.success(),
+        "a pull request onto the factory branch must be refused; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the factory branch does not take pull requests"),
+        "the refusal must name the factory rule; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("target the devel branch"),
+        "the refusal must name the devel branch; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("OBS submit request"),
+        "the refusal must name the OBS submit route; stderr: {stderr}"
+    );
+}
+
+/// Run `git` in `dir` and return its trimmed stdout. Panics when
+/// git fails: the clone and the record stamping are test setup, and
+/// a setup failure must name the git command that failed.
+fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {} failed; stderr: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The arguments for one `maintenance submit --backend obs` CLI
+/// call, grouped so the filing helper stays under clippy's
+/// argument limit.
+struct IncidentCliArgs<'a> {
+    dir: &'a LiveTempDir,
+    base: &'a str,
+    source_project: &'a str,
+    source_packages: &'a [&'a str],
+    target_project: &'a str,
+    release_project: &'a str,
+    description: &'a str,
+    with_cleanup: bool,
+}
+
+/// File a maintenance incident through the CLI and return its
+/// request id. All OBS flow-2 legs drive `maintenance submit
+/// --backend obs`: the new surface has no live coverage yet, so the
+/// CLI is the surface under test, not the library filing the
+/// `live_obs` suite already proves.
+fn file_maintenance_incident_cli(args: IncidentCliArgs<'_>) -> String {
+    let mut cmd = live_geectl_both(args.dir, Some(args.base), None);
+    cmd.args([
+        "--live",
+        "maintenance",
+        "submit",
+        "--backend",
+        "obs",
+        "--source-project",
+        args.source_project,
+        "--target-project",
+        args.target_project,
+        "--release-project",
+        args.release_project,
+        "--description",
+        args.description,
+    ]);
+    for package in args.source_packages {
+        cmd.arg("--source-package").arg(package);
+    }
+    if args.with_cleanup {
+        cmd.arg("--with-cleanup");
+    }
+    let output = cmd.output().expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance submit");
+    cli_obs_reference_id(&value)
+}
+
+/// Accept an incident and return the incident project the server
+/// created under the maintenance project. The accepted request's
+/// first action names it; every action of one incident shares it.
+fn accept_incident_project(client: &ObsClient<'_>, base: &str, id: &str) -> String {
+    let dry = DryRun::new(false);
+    client
+        .accept_request(id, "accepted by the geectl e2e-flow test", false, &dry)
+        .expect("accept the incident on the live instance");
+    let (incident_project, _) = accepted_incident_target(base, id);
+    incident_project
+}
+
+/// Flow 2, OBS arm: a maintenance update through `maintenance
+/// submit --backend obs`. The filed incident is new, carries one
+/// `maintenance_incident` action to the maintenance project with
+/// the release project, and after accept the incident package
+/// lands under the extended name in the incident project.
+#[test]
+fn e2e_flow_maintenance_submit_update_accept_creates_incident() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
+    let dir = LiveTempDir::new();
+    let id = file_maintenance_incident_cli(IncidentCliArgs {
+        dir: &dir,
+        base: &base,
+        source_project: &source_project,
+        source_packages: &[&package],
+        target_project: &target_project,
+        release_project: &release_project,
+        description: &format!("Maintenance incident for {package}: e2e-flow test"),
+        with_cleanup: false,
+    });
+    let body = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed incident {id} must be new; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<action ", "type").as_deref(),
+        Some("maintenance_incident"),
+        "filed request {id} must be a maintenance incident; body: {body}"
+    );
+    assert_eq!(
+        body.matches("<action ").count(),
+        1,
+        "the incident must carry exactly one action; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "project").as_deref(),
+        Some(source_project.as_str()),
+        "filed incident {id} must come from the branch; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "package").as_deref(),
+        Some(package.as_str()),
+        "filed incident {id} must carry the branch package; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "project").as_deref(),
+        Some(target_project.as_str()),
+        "filed incident {id} must target the maintenance project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "releaseproject").as_deref(),
+        Some(release_project.as_str()),
+        "filed incident {id} must release into the release project; body: {body}"
+    );
+    let (incident_project, incident_package) = {
+        let dry = DryRun::new(false);
+        client
+            .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+            .expect("accept the incident on the live instance");
+        accepted_incident_target(&base, &id)
+    };
+    assert!(
+        incident_project.starts_with(&format!("{target_project}:")),
+        "the incident project {incident_project} must sit under the maintenance project {target_project}"
+    );
+    assert_eq!(
+        incident_package,
+        extended_incident_package(&package, &release_project),
+        "the incident package must be the source extended with the release project"
+    );
+    wait_until_present(&base, &incident_project);
+    wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+}
+
+/// Flow 2, OBS arm: a new package through `maintenance submit
+/// --backend obs`. The package exists only in the source branch —
+/// it is absent from the release project before filing (asserted
+/// first: that absence is what distinguishes this leg from the
+/// update leg) — and after accept it lands under the extended name
+/// in the incident project.
+#[test]
+fn e2e_flow_maintenance_submit_new_package_accept_creates_incident() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
+    assert!(
+        !public_path_exists(&base, &format!("{release_project}/{package}")),
+        "the package must be absent from the release project before filing"
+    );
+    let dir = LiveTempDir::new();
+    let id = file_maintenance_incident_cli(IncidentCliArgs {
+        dir: &dir,
+        base: &base,
+        source_project: &source_project,
+        source_packages: &[&package],
+        target_project: &target_project,
+        release_project: &release_project,
+        description: &format!("Maintenance incident for {package}: e2e-flow test"),
+        with_cleanup: false,
+    });
+    let incident_project = accept_incident_project(&client, &base, &id);
+    assert!(
+        incident_project.starts_with(&format!("{target_project}:")),
+        "the incident project {incident_project} must sit under the maintenance project {target_project}"
+    );
+    let incident_package = extended_incident_package(&package, &release_project);
+    wait_until_present(&base, &incident_project);
+    wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+}
+
+/// Flow 2, OBS arm: two packages at once through one `maintenance
+/// submit --backend obs` call. The filed request carries one
+/// `maintenance_incident` action per package, and accept lands
+/// both extended packages in the incident project. No existing live
+/// test files a multi-package incident: the server's multi-action
+/// accept is unproven live, so a refusal here is a product/server
+/// question, not a test bug.
+#[test]
+fn e2e_flow_maintenance_submit_multiple_packages_accept_creates_incident() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, release_project, package_a, package_b) =
+        setup_incident_two(&client, &base);
+    let dir = LiveTempDir::new();
+    let id = file_maintenance_incident_cli(IncidentCliArgs {
+        dir: &dir,
+        base: &base,
+        source_project: &source_project,
+        source_packages: &[&package_a, &package_b],
+        target_project: &target_project,
+        release_project: &release_project,
+        description: &format!(
+            "Maintenance incident for {package_a} and {package_b}: e2e-flow test"
+        ),
+        with_cleanup: false,
+    });
+    let body = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed incident {id} must be new; body: {body}"
+    );
+    assert_eq!(
+        body.matches("<action ").count(),
+        2,
+        "the incident must carry one maintenance_incident action per package; body: {body}"
+    );
+    assert_eq!(
+        body.matches("<source ").count(),
+        2,
+        "the incident must carry one source per package; body: {body}"
+    );
+    assert!(
+        body.contains(&format!("package=\"{package_a}\"")),
+        "the incident must carry package {package_a}; body: {body}"
+    );
+    assert!(
+        body.contains(&format!("package=\"{package_b}\"")),
+        "the incident must carry package {package_b}; body: {body}"
+    );
+    let incident_project = accept_incident_project(&client, &base, &id);
+    assert!(
+        incident_project.starts_with(&format!("{target_project}:")),
+        "the incident project {incident_project} must sit under the maintenance project {target_project}"
+    );
+    for package in [&package_a, &package_b] {
+        let incident_package = extended_incident_package(package, &release_project);
+        wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+    }
+}
+
+/// Flow 2, OBS arm, negative: `--with-cleanup` from the (non-home)
+/// scratch source branch is refused at the opt-in — before anything
+/// files. The error names the source and the home-only rule.
+#[test]
+fn e2e_flow_maintenance_submit_with_cleanup_from_non_home_is_refused() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), None)
+        .args([
+            "--live",
+            "maintenance",
+            "submit",
+            "--backend",
+            "obs",
+            "--source-project",
+            &source_project,
+            "--source-package",
+            &package,
+            "--target-project",
+            &target_project,
+            "--release-project",
+            &release_project,
+            "--description",
+            &format!("Maintenance incident for {package}: e2e-flow test"),
+            "--with-cleanup",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    assert!(
+        !output.status.success(),
+        "--with-cleanup from a non-home source must be refused; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&source_project),
+        "the refusal must name the source {source_project}; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("omit --with-cleanup"),
+        "the refusal must name the home-only rule; stderr: {stderr}"
+    );
+}
+
+/// Flow 2, OBS arm: `--with-cleanup` from a home maintenance
+/// branch. The package is branched from the maintained project
+/// into `home:<user>:branches:OBS_Maintained:<package>` — a real
+/// home project, so cleanup is allowed — and after accept the
+/// branch package is gone while the incident package landed.
+#[test]
+fn e2e_flow_maintenance_submit_with_cleanup_from_home_branch_deletes_branch() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (branch_project, branch_package, target_project, release_project, package) =
+        setup_maintenance_branch(&client, &base);
+    let dir = LiveTempDir::new();
+    let id = file_maintenance_incident_cli(IncidentCliArgs {
+        dir: &dir,
+        base: &base,
+        source_project: &branch_project,
+        source_packages: &[&branch_package],
+        target_project: &target_project,
+        release_project: &release_project,
+        description: &format!("Maintenance incident for {package}: e2e-flow test"),
+        with_cleanup: true,
+    });
+    // Accept through the same inline shape as the update leg: the
+    // incident package name comes from the server, not from the
+    // test's own formula.
+    let (incident_project, incident_package) = {
+        let dry = DryRun::new(false);
+        client
+            .accept_request(&id, "accepted by the geectl e2e-flow test", false, &dry)
+            .expect("accept the incident on the live instance");
+        accepted_incident_target(&base, &id)
+    };
+    assert!(
+        incident_project.starts_with(&format!("{target_project}:")),
+        "the incident project {incident_project} must sit under the maintenance project {target_project}"
+    );
+    assert_eq!(
+        incident_package,
+        extended_incident_package(&package, &release_project),
+        "the incident package must extend the source package name, not the branch package name: the accept resolves the branch's link to the maintained package"
+    );
+    wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+    wait_until_gone(&base, &format!("{branch_project}/{branch_package}"));
+    wait_until_gone(&base, &branch_project);
+}
+
+/// Flow 2, OBS arm: a maintenance update from Factory through
+/// `maintenance submit --backend obs`. The package is branched
+/// from the Factory project, bumped to v2 in the branch, and filed
+/// as an incident to the maintenance project with an explicit
+/// release project. After accept the incident package lands under
+/// the extended name in the incident project, and the Factory
+/// package still exists — the update came from it, it is not
+/// consumed by it. This test has no Gitea part, and no build
+/// verification: the dev instance has no build worker, so
+/// server-side build verification is not coverable in this suite.
+#[test]
+fn e2e_flow_maintenance_submit_update_from_factory_accept_creates_incident() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    if !ensure_factory_project(&client) {
+        return;
+    }
+    let package = live_package();
+    create_factory_package(&client, &package);
+    let dry = DryRun::new(false);
+    let branched = client
+        .branch_package(FACTORY_PROJECT, &package, &BranchOptions::default(), &dry)
+        .expect("branch the Factory package on the live instance")
+        .expect("live branching returns a target");
+    let branch_project = branched.target_project;
+    assert_eq!(
+        branched.target_package, package,
+        "the branch must keep the package name"
+    );
+    upload_spec_version(&client, &branch_project, &package, "2.0");
+    let target_project = create_kind_project(&client, &base, "maintenance");
+    set_project_attribute(&base, &target_project, "OBS", "MaintenanceProject");
+    let release_project = create_kind_project_colon(&client, &base, "maintenance_release");
+    let dir = LiveTempDir::new();
+    let id = file_maintenance_incident_cli(IncidentCliArgs {
+        dir: &dir,
+        base: &base,
+        source_project: &branch_project,
+        source_packages: &[&package],
+        target_project: &target_project,
+        release_project: &release_project,
+        description: &format!("Maintenance incident for {package}: e2e-flow test"),
+        with_cleanup: false,
+    });
+    let body = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed incident {id} must be new; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<action ", "type").as_deref(),
+        Some("maintenance_incident"),
+        "filed request {id} must be a maintenance incident; body: {body}"
+    );
+    assert_eq!(
+        body.matches("<action ").count(),
+        1,
+        "the incident must carry exactly one action; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "project").as_deref(),
+        Some(branch_project.as_str()),
+        "filed incident {id} must come from the Factory branch; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "project").as_deref(),
+        Some(target_project.as_str()),
+        "filed incident {id} must target the maintenance project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "releaseproject").as_deref(),
+        Some(release_project.as_str()),
+        "filed incident {id} must release into the release project; body: {body}"
+    );
+    let incident_project = accept_incident_project(&client, &base, &id);
+    assert!(
+        incident_project.starts_with(&format!("{target_project}:")),
+        "the incident project {incident_project} must sit under the maintenance project {target_project}"
+    );
+    let incident_package = extended_incident_package(&package, &release_project);
+    wait_until_present(&base, &incident_project);
+    wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+    assert!(
+        public_path_exists(&base, &format!("{FACTORY_PROJECT}/{package}")),
+        "the Factory package must still exist after the incident accept"
+    );
+}
+
+/// Flow 2, Gitea arm: a maintenance update through `maintenance
+/// submit --backend gitea` — a pull request against a maintained
+/// branch, merged. The handle is `gitea:<owner>/<repo>#<number>`,
+/// the PR's base is the maintained branch, state `open`, and the
+/// Gitea arm never supersedes. The head adds a new file the base
+/// lacks: on Gitea a "new package" is a head branch adding a new
+/// file, so this test carries that shape rather than adding a
+/// second test. There is no Gitea multi-package leg: "multiple
+/// packages at once" is an OBS-incident shape (one request, N
+/// actions), and one Gitea maintenance update is one PR.
+#[test]
+fn e2e_flow_maintenance_submit_gitea_pr_targets_maintained_branch_and_merges() {
+    let Some(base) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &base);
+    let addr = RepoAddr {
+        base: &base,
+        owner: &owner,
+        repo: &repo,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "maintenance.txt",
+        "maintained branch\n",
+        "main",
+        Some("maintenance"),
+    );
+    create_commit_raw(
+        &http,
+        &addr,
+        "new-package.txt",
+        "new package\n",
+        "maintenance",
+        Some("fix"),
+    );
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, None, Some(&base))
+        .args([
+            "--live",
+            "maintenance",
+            "submit",
+            "--backend",
+            "gitea",
+            "--repo",
+            &format!("{owner}/{repo}"),
+            "--head",
+            "fix",
+            "--base",
+            "maintenance",
+            "--title",
+            "Maintenance update: e2e-flow test",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance submit");
+    assert_eq!(
+        value["superseded"],
+        serde_json::json!([]),
+        "the Gitea arm never supersedes; output: {value}"
+    );
+    let (ref_owner, ref_repo, number) = cli_gitea_reference(&value);
+    assert_eq!(ref_owner, owner, "the handle must name the repo owner");
+    assert_eq!(ref_repo, repo, "the handle must name the repo");
+    let created = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the created pull request back");
+    assert_eq!(
+        created.base.branch, "maintenance",
+        "the pull request must target the maintained branch"
+    );
+    assert_eq!(
+        created.head.branch, "fix",
+        "the pull request must come from the fix branch"
+    );
+    assert_eq!(created.state, "open", "the pull request must be open");
+    let pr_client = PullRequestClient::new(None, Some(&client));
+    let dry = DryRun::new(false);
+    pr_client
+        .merge(
+            &PullRequestRef::Gitea {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                number,
+            },
+            None,
+            None,
+            false,
+            &dry,
+        )
+        .expect("merge the pull request on the Gitea instance");
+    let merged = client
+        .pr_get(&owner, &repo, number)
+        .expect("read the merged pull request back");
+    assert_eq!(merged.state, "closed", "the pull request must be closed");
+    assert!(merged.merged, "the pull request must read back merged");
+}
+
+/// Flow 2, Gitea arm, negative companion: a `--base` the target
+/// repo does not carry is refused as `InvalidInput` before anything
+/// is created.
+#[test]
+fn e2e_flow_maintenance_submit_gitea_unknown_base_is_refused() {
+    let Some(base) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let owner = gitea_user();
+    let repo = unique_repo_name();
+    let _guard = LiveRepo::new(&client, &owner, &repo);
+    gitea_repo_setup(&http, &client, &owner, &repo, &base);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, None, Some(&base))
+        .args([
+            "--live",
+            "maintenance",
+            "submit",
+            "--backend",
+            "gitea",
+            "--repo",
+            &format!("{owner}/{repo}"),
+            "--head",
+            "main",
+            "--base",
+            "no-such-branch",
+            "--title",
+            "Maintenance update: e2e-flow test",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    assert!(
+        !output.status.success(),
+        "an unknown --base must be refused; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no-such-branch"),
+        "the refusal must name the unknown base; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("does not exist on"),
+        "the refusal must name the missing branch; stderr: {stderr}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_live_base_accepts_loopback_bases() {
+        assert_eq!(
+            validate_live_base("http://127.0.0.1:3000").unwrap(),
+            "http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            validate_live_base("http://localhost:3001/").unwrap(),
+            "http://localhost:3001"
+        );
+    }
+
+    #[test]
+    fn validate_live_base_rejects_non_loopback_and_userinfo() {
+        assert!(validate_live_base("https://127.0.0.1:3000").is_err());
+        assert!(validate_live_base("http://127.0.0.1.evil.com:3000").is_err());
+        assert!(validate_live_base("http://user:pass@127.0.0.1:3000").is_err());
+        assert!(validate_live_base("http://127.0.0.1:3000/path").is_err());
+    }
+
+    #[test]
+    fn extended_incident_package_translates_colons() {
+        assert_eq!(extended_incident_package("foo", "rel:1"), "foo.rel_1");
+        assert_eq!(extended_incident_package("foo", "rel"), "foo.rel");
+    }
+
+    #[test]
+    fn cli_request_id_reads_numeric_and_string_ids() {
+        assert_eq!(cli_request_id(&serde_json::json!({"id": 123})), "123");
+        assert_eq!(cli_request_id(&serde_json::json!({"id": "123"})), "123");
+    }
+}

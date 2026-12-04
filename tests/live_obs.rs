@@ -6,14 +6,15 @@
 //! server actually holds. That is what catches drift as the server changes
 //! underneath us, which the per-PR fixture tests cannot do.
 //!
-//! These tests are NOT part of the per-PR gate. They run only in the
-//! scheduled `live` CI job, against the instance the provisioning in
-//! `tests/live/` spins up. They are skipped unless the
-//! `GEECTL_LIVE_URL` environment variable is set to the instance's
-//! base URL (e.g. `http://127.0.0.1:3000`), so `cargo test` stays green
-//! without an instance. When `GEECTL_LIVE_REQUIRED` is set, a missing
-//! or empty URL panics instead (the live workflow sets that marker
-//! and wires the URL, so its absence means the wiring broke).
+//! These tests run in the `live` CI job, which gates PRs: it is a
+//! required status check. They run against the instance the
+//! provisioning in `tests/live/` spins up. They are skipped unless
+//! the `GEECTL_LIVE_URL` environment variable is set to the
+//! instance's base URL (e.g. `http://127.0.0.1:3000`), so `cargo
+//! test` stays green without an instance. When
+//! `GEECTL_LIVE_REQUIRED` is set, a missing or empty URL panics
+//! instead (the live workflow sets that marker and wires the URL,
+//! so its absence means the wiring broke).
 //!
 //! The instance is plain HTTP on localhost. That is the single sanctioned
 //! exception to geectl's https-only URL rule, and it is safe because:

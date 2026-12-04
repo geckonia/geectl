@@ -2,8 +2,10 @@
 #
 # This is layer 2 of the testing design (see docs/architecture.md). It
 # spins up a real (temporary) OBS instance from the OBS project's own
-# development containers, runs the live tests in `tests/live.rs` and
-# `tests/live_obs.rs` against it, and tears it down. The assertions are on server state —
+# development containers, runs the live tests in `tests/live.rs`,
+# `tests/live_obs.rs`, `tests/live_cross_instance.rs`, and
+# `tests/e2e_flow.rs` against it (plus a disposable Gitea instance
+# for the e2e-flow Gitea legs), and tears them down. The assertions are on server state —
 # what geectl reads must reflect what the server actually holds — which
 # is what catches drift as OBS changes underneath us. Fixtures alone
 # cannot do that.
@@ -118,6 +120,14 @@ jobs:
           FRONTEND_PORT: "3001"
           OBS_SOURCE_DIR: tests/live/obs-2
         run: bash tests/live/provision.sh
+      # Gitea on port 3002: the second OBS stack already takes 3001.
+      # The provision step exports GEECTL_GITEA_URL and
+      # GEECTL_GITEA_TOKEN for the test step (see
+      # tests/gitea/provision.sh).
+      - name: Provision Gitea for e2e-flow tests
+        env:
+          GITEA_PORT: "3002"
+        run: bash tests/gitea/provision.sh
       - name: Run live tests against the live instance
         env:
           GEECTL_LIVE_URL: http://127.0.0.1:3000
@@ -142,6 +152,26 @@ jobs:
           # so a silent skip would hide drift.
           GEECTL_LIVE_REQUIRED: "true"
         run: cargo test --locked --test live_cross_instance
+      - name: Run e2e-flow live tests against the OBS and Gitea instances
+        env:
+          GEECTL_LIVE_URL: http://127.0.0.1:3000
+          # Same marker as above: in this job the URL must be wired,
+          # so a silent skip would hide drift.
+          GEECTL_LIVE_REQUIRED: "true"
+          # Same marker, Gitea arm: the provision step above exports
+          # GEECTL_GITEA_URL, so a missing URL here means the
+          # provisioning broke. Each test still skips independently
+          # on its arm's missing variable when run outside this job.
+          GEECTL_GITEA_EXPECTED: "1"
+          # The Factory legs probe for a literal openSUSE:Factory
+          # project and skip when the server refuses it; in this job
+          # that skip would hide lost Factory coverage, so it panics
+          # instead.
+          GEECTL_FACTORY_EXPECTED: "1"
+        run: cargo test --locked --test e2e_flow
+      - name: Tear down Gitea for e2e-flow tests
+        if: always()
+        run: bash tests/gitea/teardown.sh
       - name: Tear down second live OBS instance
         if: always()
         env:
