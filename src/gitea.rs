@@ -5967,6 +5967,15 @@ pub(crate) fn looks_like_full_commit_sha(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// True when `value` is a full 40-hex SHA-1: the gate for a SHA
+/// that must round-trip through `--rev` — the `--rev` parse
+/// accepts a 40-hex SHA only, so a 64-hex SHA-256 pin cannot be
+/// passed back as `--rev` and the checkout remedy must not
+/// suggest it.
+pub(crate) fn looks_like_full_sha1(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Parse a scmsync URL (`url#branch`, `trackingbranch` query
 /// honoured) into its parts, mirroring the server's
 /// `generate_scmsyncinfo`: the repo is scheme + host + path with a
@@ -7588,6 +7597,18 @@ mod tests {
         ));
         assert!(!looks_like_full_commit_sha("e490820"));
         assert!(!looks_like_full_commit_sha("main"));
+    }
+
+    #[test]
+    fn looks_like_full_sha1_needs_a_40_hex_sha() {
+        assert!(looks_like_full_sha1(
+            "e490820bfabf010f5f267335067a52757aca72af"
+        ));
+        assert!(!looks_like_full_sha1(
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa"
+        ));
+        assert!(!looks_like_full_sha1("e490820"));
+        assert!(!looks_like_full_sha1("main"));
     }
 
     #[test]
