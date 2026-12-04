@@ -555,9 +555,7 @@ or later, number at least 4 digits); raw strings become normalized values.
 A compact osc-compatible frontend to the same leaves: create a
 symlink named `osc` pointing at the geectl binary (for example
 `ln -s geectl ~/bin/osc`) and invocations through it translate a
-daily-driver osc surface into geectl calls. No file named `osc`
-ships with this package (it would conflict with the `osc`
-package); the symlink is user-created, never installed.
+daily-driver osc surface into geectl calls. The `geectl` package itself ships no file named `osc` (it would conflict with the `osc` package); the `geectl-osc-compat` subpackage ships the `/usr/bin/osc` symlink instead.
 
 ```sh
 ln -s "$(command -v geectl)" ~/bin/osc

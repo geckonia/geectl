@@ -1,9 +1,10 @@
 //! The `osc` compatibility shim: a compact translation of the
 //! daily-driver osc surface into geectl calls.
 //!
-//! Entered when argv[0] names `osc` (a user-created symlink — no file
-//! named `osc` ships with this package, which would conflict with the
-//! `osc` package itself). The shim parses its own [`OscCli`] tree and
+//! Entered when argv[0] names `osc` (the `geectl` package itself ships
+//! no file named `osc` — it would conflict with the `osc` package; the
+//! `geectl-osc-compat` subpackage ships the `/usr/bin/osc` symlink
+//! instead). The shim parses its own [`OscCli`] tree and
 //! rewrites each invocation into one geectl argv per step, which the
 //! binary then parses and runs through the normal pipeline. Unknown
 //! verbs and unmapped flags fail as invalid input naming the geectl
