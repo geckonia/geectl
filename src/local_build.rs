@@ -967,7 +967,8 @@ pub struct LocalBuild<'a> {
     cache_dir: PathBuf,
     cache_cap_bytes: u64,
     /// Relabel bind mounts for SELinux-enforcing hosts (see
-    /// `bind_mount_args`): off unless the config opts in.
+    /// `bind_mount_args`): the config value when set, else whether
+    /// the host enforces SELinux (see `resolve_selinux_relabel`).
     selinux_relabel: bool,
     podman: PathBuf,
     debug: Debug,
@@ -1019,7 +1020,9 @@ impl<'a> LocalBuild<'a> {
 
     /// A vertical resolved from the config file: `build.cache_dir`,
     /// `build.cache_cap_gib`, and `build.selinux_relabel` when set,
-    /// the XDG default, the 20 GiB cap, and no relabeling otherwise.
+    /// the XDG default, the 20 GiB cap, and the relabel default
+    /// from the host when the config leaves it unset (see
+    /// `resolve_selinux_relabel`).
     pub fn from_config(obs: &'a ObsClient<'a>, config: &Config) -> Result<Self, GeectlError> {
         let cache_dir = match &config.build_cache_dir {
             Some(dir) => PathBuf::from(dir),
@@ -1034,10 +1037,23 @@ impl<'a> LocalBuild<'a> {
                 .saturating_mul(1024)
                 .saturating_mul(1024);
         }
-        if let Some(relabel) = config.build_selinux_relabel {
-            vertical.selinux_relabel = relabel;
-        }
+        vertical.resolve_selinux_relabel(config.build_selinux_relabel);
         Ok(vertical)
+    }
+
+    /// Resolve the bind-mount relabel flag: the config value when
+    /// set, else whether the host enforces SELinux. An enforcing
+    /// host denies the container read access to bind-mounted host
+    /// files without the relabel, so the engine reports the spec
+    /// as empty (#890); defaulting to the host state makes a fresh
+    /// enforcing host build out of the box, with no config edit.
+    /// An explicit config value wins either way.
+    fn resolve_selinux_relabel(&mut self, config: Option<bool>) {
+        if let Some(relabel) = config {
+            self.selinux_relabel = relabel;
+        } else {
+            self.selinux_relabel = self.selinux_enforcing();
+        }
     }
 
     /// The podman binary (`podman` by default). Tests point it at a
@@ -1061,7 +1077,9 @@ impl<'a> LocalBuild<'a> {
         self
     }
 
-    /// Relabel bind mounts for SELinux-enforcing hosts (default false).
+    /// Relabel bind mounts for SELinux-enforcing hosts (default
+    /// false for `new`; `from_config` defaults to the host
+    /// enforcing state).
     pub fn with_selinux_relabel(mut self, relabel: bool) -> Self {
         self.selinux_relabel = relabel;
         self
@@ -7392,6 +7410,14 @@ fn selinux_enforcing_at(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|text| text.trim() == "1")
 }
 
+/// Whether the host enforces SELinux, read from the default
+/// enforce path. The probe never fails for want of SELinux
+/// state: a missing or unreadable file, or any content but
+/// `1`, is not enforcing.
+pub fn selinux_enforcing() -> bool {
+    selinux_enforcing_at(Path::new(SELINUX_ENFORCE_PATH))
+}
+
 /// Whether any log line reports `Permission denied` on a
 /// mounted path: the corroborating signal for the SELinux
 /// diagnosis. The mount-agnostic branches below fire without
@@ -11987,7 +12013,9 @@ mod tests {
     #[test]
     fn from_config_honours_selinux_relabel() {
         // The relabel toggle rides through the effective config
-        // into the vertical; unset means no relabeling.
+        // into the vertical; an explicit value wins either way.
+        // The unset default follows the host (see
+        // `selinux_relabel_defaults_to_the_host_enforcing_state`).
         let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
@@ -11998,7 +12026,11 @@ mod tests {
         let effective = crate::config::effective_config(&file_config).unwrap();
         let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
         assert!(vertical.selinux_relabel());
-        let effective = crate::config::effective_config(&crate::config::Config::default()).unwrap();
+        let file_config = crate::config::Config {
+            build_selinux_relabel: Some(false),
+            ..Default::default()
+        };
+        let effective = crate::config::effective_config(&file_config).unwrap();
         let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
         assert!(!vertical.selinux_relabel());
     }
@@ -12449,6 +12481,44 @@ mod tests {
         fs::write(&path, "garbage\n").unwrap();
         assert!(!selinux_enforcing_at(&path));
         assert!(!selinux_enforcing_at(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn selinux_relabel_defaults_to_the_host_enforcing_state() {
+        // #890: an enforcing host denied the container read access
+        // to the bind-mounted spec, and the engine reported it as
+        // empty — because the relabel defaulted to off. The
+        // default now follows the host: on when enforcing, off
+        // when permissive, with an explicit config value winning
+        // either way.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let dir = TempDir::new();
+        let enforce = dir.path().join("enforce");
+        // Enforcing host, no config value: relabel on.
+        fs::write(&enforce, "1\n").unwrap();
+        let mut vertical = LocalBuild::new(&client, dir.path().join("cache"))
+            .with_selinux_enforce_path(enforce.clone());
+        vertical.resolve_selinux_relabel(None);
+        assert!(vertical.selinux_relabel());
+        // Permissive host, no config value: relabel off.
+        fs::write(&enforce, "0\n").unwrap();
+        let mut vertical = LocalBuild::new(&client, dir.path().join("cache"))
+            .with_selinux_enforce_path(enforce.clone());
+        vertical.resolve_selinux_relabel(None);
+        assert!(!vertical.selinux_relabel());
+        // Explicit config wins: enforcing host + false stays off.
+        fs::write(&enforce, "1\n").unwrap();
+        let mut vertical = LocalBuild::new(&client, dir.path().join("cache"))
+            .with_selinux_enforce_path(enforce.clone());
+        vertical.resolve_selinux_relabel(Some(false));
+        assert!(!vertical.selinux_relabel());
+        // Explicit config wins: permissive host + true stays on.
+        fs::write(&enforce, "0\n").unwrap();
+        let mut vertical =
+            LocalBuild::new(&client, dir.path().join("cache")).with_selinux_enforce_path(enforce);
+        vertical.resolve_selinux_relabel(Some(true));
+        assert!(vertical.selinux_relabel());
     }
 
     #[test]

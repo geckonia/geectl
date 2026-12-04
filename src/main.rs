@@ -417,7 +417,7 @@ fn config_show_payload(
     let (build_selinux_relabel, build_selinux_relabel_source) =
         match file_config.build_selinux_relabel {
             Some(relabel) => (relabel, "config"),
-            None => (false, "default"),
+            None => (geectl::local_build::selinux_enforcing(), "default"),
         };
     // `--instance` names the OBS URL and its source: the
     // flagged alias's URL with source `flag`, else the effective
