@@ -458,7 +458,7 @@ submit request to Factory. The pool org for releases is unchanged.
 # Convert the devel package to git-backed, creating the repo in a
 # shared org. Without --org the repo lands under the token owner's
 # account: a single owner, nobody else can unblock it.
-geectl --live remote convert-to-gitea --org <org> <devel-project> <package>
+geectl --live remote convert-to-gitea --org <org> --force <devel-project> <package>
 
 # The leaf waits for the OBS sync to land the pushed head before
 # it returns. A later change goes through the git flow (section 2),
@@ -467,9 +467,69 @@ geectl --live remote convert-to-gitea --org <org> <devel-project> <package>
 
 Converting a package in its devel project hits the opt-in
 devel-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`); with it
-on, the conversion is refused unless `--force` is passed. Recovery,
-not the normal flow: OBS maintainers re-point scmsync to another
-repo.
+on, the conversion is refused unless `--force` is passed. `--force`
+also confirms the org team grant: the conversion creates a team
+named `<repo>-maintainers` in the org with write access to the
+new repo, and copies the package's OBS maintainers into it. A
+same-named team is reused only when it grants exactly that
+scope — write on the repo code, no access to every org repo, no
+repo creation, no admin or owner — and holds no members outside
+the package's maintainers; the team name and its description
+are validated before the repo is created.
+
+The already-git-backed and repo-exists refusals run before the
+org pre-check, so a package with nothing to convert, or a target
+repo that already exists, refuses before any org read.
+
+Failure modes, all refused before any side effect unless noted:
+
+- The conversion is run without --force: refused naming the team
+  and the grant. Pass --force to confirm the team creation and
+  the write grant.
+- The org does not exist: refused naming the org. Create the org
+  first, pass an existing org, or omit `--org`.
+- The token owner is not an org member: refused. An org member
+  runs the conversion, or the owner adds the caller to the org.
+- The token owner is not an org owner: refused. Team creation and
+  member adds are owner rights; an org owner runs the conversion.
+- A maintainer has no Gitea account: refused listing every
+  unmapped name. The maintainer creates a Gitea account with that
+  login, or the OBS maintainership is corrected. A maintainer
+  login Gitea refuses on charset joins the same report, so one
+  error names every unmapped and every invalid login.
+- The package has no OBS maintainers: refused. A shared-org repo
+  with nobody to maintain it is a single-owner repo by another
+  name.
+- The derived team name or its description does not fit the
+  Gitea limits (255 characters): refused before any server read.
+  Pass a shorter `--repo`.
+- A team named `<repo>-maintainers` already exists and cannot be
+  reused: refused naming the team and the reason — it grants
+  less than write on the repo code, or more (access to every
+  org repo, repo creation, admin, owner). Narrow it to write on
+  the repo code only, or rename it.
+- A team named `<repo>-maintainers` already exists with members
+  who are not maintainers of the package: refused naming them.
+  Reusing it would grant them write on the new repo. Remove
+  them from the team, or convert with a different `--repo` so a
+  fresh team is created.
+- The team setup fails after the repo is created: the repo stays
+  behind, and the error names the repo and the team, and whether
+  this run created the team. Delete the repo and the team when
+  this run created it, or delete the repo and re-run with the
+  same `--repo` (a re-run with the same `--repo` reuses an
+  existing team and adds only the missing members; a different
+  `--repo` creates a second team and orphans the first).
+- The push fails after the repo is created: the repo and the team
+  stay behind, and the error names both. Delete the repo and the
+  team, or delete the repo and re-run with the same `--repo` (a
+  different `--repo` creates a second team and orphans the
+  first).
+- The OBS sync does not land within 180 seconds: the push landed
+  but the sync timed out, naming the last sync read error. Check
+  the backend fetch (the scmsync base) and re-point scmsync when
+  the repo is wrong. Recovery, not the normal flow: OBS maintainers
+  re-point scmsync to another repo.
 
 ## 7. Maintenance package in OBS, updating from Factory -> Gitea leaf branch -> OBS build verification
 

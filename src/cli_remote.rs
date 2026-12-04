@@ -91,7 +91,9 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
 use crate::gitea::{
     looks_like_commit_sha, looks_like_full_commit_sha, parse_scmsync_url, validate_git_branch_name,
-    validate_gitea_name, validate_scmsync_base, GiteaClient, RepoCreateOptions, ScmsyncUrl,
+    validate_gitea_name, validate_gitea_team_name, validate_scmsync_base, GiteaAccess,
+    GiteaAccessMode, GiteaClient, GiteaTeam, RepoCreateOptions, ScmsyncUrl, TeamCreateOptions,
+    GITEA_TEAM_DESCRIPTION_MAX_LEN,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{
@@ -460,7 +462,10 @@ pub enum RemoteCommand {
         /// under the token owner's account. An org repo has more
         /// than one owner who can unblock it; a repo under one
         /// account has a single owner, so the org form is the valid
-        /// one for shared devel git source.
+        /// one for shared devel git source. The conversion copies
+        /// the package's OBS maintainers into a team in the org
+        /// with write access to the repo; pass --force to confirm
+        /// the grant.
         #[arg(long)]
         org: Option<String>,
         /// The branch the source lands on; `main` when unset. The
@@ -491,6 +496,8 @@ pub enum RemoteCommand {
         /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for the scmsync meta
         /// write. Without it, an opted-in guard refuses the
         /// conversion of a package living in its devel project.
+        /// It also confirms the org team grant for `--org`
+        /// conversions.
         #[arg(long)]
         force: bool,
     },
@@ -6249,12 +6256,35 @@ fn convert_to_gitea_push_and_wire(
     let merged = merge_package_meta(&fresh, &flags)?;
     let bypass = DevelGuardBypass::from_flag(force);
     client.set_package_meta(project, package, &merged, dry_run, bypass)?;
-    // Wait for the OBS side to sync the pushed head. A sync read
-    // that fails (the obsinfo file does not exist until the first
-    // sync lands) is "not yet", not a failure: only the timeout
-    // fails, naming the last read error when there is one.
+    let lag_secs = convert_poll_sync(
+        client,
+        project,
+        package,
+        &head,
+        CONVERT_SYNC_TIMEOUT,
+        CONVERT_SYNC_POLL,
+    )?;
+    confirm_convert_sync(client, project, package, branch, &head)?;
+    Ok((head, scmsync_url, lag_secs))
+}
+
+/// Wait for the OBS side to sync the pushed head, polling every
+/// `poll` until `timeout`. A sync read that fails (the obsinfo
+/// file does not exist until the first sync lands) is "not yet",
+/// not a failure: only the timeout fails, naming the last read
+/// error when there is one. The timeout and interval are
+/// parameters so the timeout error is unit-testable with short
+/// values; the production call passes the real constants.
+fn convert_poll_sync(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    head: &str,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<f64, GeectlError> {
     let started = Instant::now();
-    let deadline = started + CONVERT_SYNC_TIMEOUT;
+    let deadline = started + timeout;
     let mut last_err: Option<String>;
     loop {
         match client.scmsync_commit(project, package) {
@@ -6268,20 +6298,18 @@ fn convert_to_gitea_push_and_wire(
                 match last_err {
                     Some(last) => format!(
                         "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
-                        CONVERT_SYNC_TIMEOUT.as_secs()
+                        timeout.as_secs()
                     ),
                     None => format!(
                         "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
-                        CONVERT_SYNC_TIMEOUT.as_secs()
+                        timeout.as_secs()
                     ),
                 },
             ));
         }
-        std::thread::sleep(CONVERT_SYNC_POLL);
+        std::thread::sleep(poll);
     }
-    let lag_secs = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    confirm_convert_sync(client, project, package, branch, &head)?;
-    Ok((head, scmsync_url, lag_secs))
+    Ok((started.elapsed().as_secs_f64() * 10.0).round() / 10.0)
 }
 
 /// Convert an existing OBS package to a git-backed (Gitea)
@@ -6296,6 +6324,529 @@ fn convert_to_gitea_push_and_wire(
 /// with the outcome fields null. When a step after the repo
 /// creation fails, the created repo stays behind, and the error
 /// names it: delete it, or re-run with `--repo`.
+/// The org side of a convert, resolved in the pre-check
+/// before any side effect: the team the devel maintainers land
+/// in, and their Gitea logins.
+#[derive(Debug)]
+struct ConvertOrgSetup {
+    team: String,
+    members: Vec<String>,
+}
+
+/// The `--org` pre-check: the org exists, the caller is an org
+/// owner, and every devel maintainer of the converted package
+/// maps to a Gitea login. Team creation and member adds are
+/// owner rights — a member of an admin team is not an owner —
+/// so the check verifies membership in the owner team, not an
+/// admin grant. Every refusal names the failure and the fix,
+/// and runs before any side effect: the org-missing, not-a-
+/// member, and not-an-owner cases are distinguishable, not one
+/// generic auth failure.
+fn convert_org_precheck(
+    client: &ObsClient,
+    gitea: &GiteaClient<'_>,
+    org: &str,
+    project: &str,
+    package: &str,
+    repo: &str,
+    force: bool,
+) -> Result<ConvertOrgSetup, GeectlError> {
+    let team = format!("{repo}-maintainers");
+    if !force {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "converting into organization {org} creates team {team} and grants its members write access to the new repository; pass --force to confirm"
+            ),
+        ));
+    }
+    // The team name and its description are derived from the repo
+    // name, so they are validated here, before any server read:
+    // both fail in `team_create`, after the repo is created.
+    validate_convert_org_team(org, repo)?;
+    if let Err(err) = gitea.org_get(org) {
+        if err.kind() == ErrorKind::NotFound {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "organization {org} does not exist (or is not visible to the token owner); nothing was created: create the organization first, pass an existing organization, or omit --org for a repository under the token owner's account"
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    let teams = gitea.team_list(org).map_err(|err| {
+        if err.kind() == ErrorKind::AuthFailed {
+            GeectlError::new(
+                ErrorKind::AuthFailed,
+                format!(
+                    "cannot list the teams of organization {org}: the token owner is not a member of the organization, or the token lacks the organization scope; an organization member must run the conversion"
+                ),
+            )
+        } else {
+            err
+        }
+    })?;
+    let owners = match teams
+        .iter()
+        .find(|t| t.permission == GiteaAccessMode::Owner)
+    {
+        Some(team) => team,
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "organization {org} has no owner team; the organization is not usable for a shared conversion"
+                ),
+            ));
+        }
+    };
+    let me = gitea.current_user_login()?;
+    let owner_members = gitea.team_list_members(owners.id)?;
+    if !owner_members
+        .iter()
+        .any(|m| m.login.eq_ignore_ascii_case(&me))
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the token owner {me} is not an owner of organization {org}: creating the maintainers team and adding members are owner rights; an organization owner must run the conversion"
+            ),
+        ));
+    }
+    // A same-named team is reused only when it grants exactly
+    // the scope the conversion creates: refusing here, before
+    // any side effect, keeps a team that grants too little or
+    // too much from orphaning a repo the error never names. The
+    // setup keeps the same check as a backstop against a team
+    // changed between the pre-check and the setup.
+    let existing = teams.iter().find(|t| t.name.eq_ignore_ascii_case(&team));
+    if let Some(existing) = existing {
+        if let Some(reason) = team_reuse_refusal(existing) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "team {team} already exists in organization {org} and cannot be reused for the conversion: {reason}"
+                ),
+            ));
+        }
+    }
+    let members = convert_org_maintainers(client, gitea, project, package)?;
+    // A reused team may already hold members outside the resolved
+    // maintainers: attaching the repo would silently grant them
+    // write on it. Refusing here, before the repo is created,
+    // names them; the setup re-checks as a backstop against
+    // members added between the pre-check and the setup.
+    if let Some(existing) = existing {
+        let current = gitea.team_list_members(existing.id)?;
+        let outsiders: Vec<&str> = current
+            .iter()
+            .filter(|m| {
+                !members
+                    .iter()
+                    .any(|member| member.eq_ignore_ascii_case(&m.login))
+            })
+            .map(|m| m.login.as_str())
+            .collect();
+        if !outsiders.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "team {team} already exists in organization {org} with members {} who are not maintainers of {project}/{package}: reusing it would grant them write access to the new repository {org}/{repo}; remove them from the team, or convert with a different --repo so a fresh team is created",
+                    outsiders.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(ConvertOrgSetup { team, members })
+}
+
+/// The devel maintainers of the converted package, resolved to
+/// Gitea logins: persons with the maintainer role, plus the
+/// members of groups with the maintainer role. Every login is
+/// verified to exist on Gitea before anything is created — a
+/// login with no Gitea account fails closed listing every
+/// unmapped name, never silently dropped from the team. A
+/// package with no OBS maintainers refuses too: a shared-org
+/// repo with nobody to maintain it is a single-owner repo by
+/// another name.
+fn convert_org_maintainers(
+    client: &ObsClient,
+    gitea: &GiteaClient<'_>,
+    project: &str,
+    package: &str,
+) -> Result<Vec<String>, GeectlError> {
+    let owners = client.owners(project, package)?;
+    let mut logins: Vec<String> = Vec::new();
+    for owner in &owners {
+        for person in owner.persons.iter().filter(|p| p.role == "maintainer") {
+            if !logins.iter().any(|l| l.eq_ignore_ascii_case(&person.name)) {
+                logins.push(person.name.clone());
+            }
+        }
+        for group in owner.groups.iter().filter(|g| g.role == "maintainer") {
+            for member in client.group_members(&group.name)? {
+                if !logins.iter().any(|l| l.eq_ignore_ascii_case(&member)) {
+                    logins.push(member);
+                }
+            }
+        }
+    }
+    if logins.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "package {project}/{package} has no OBS maintainers to copy into an organization team; nothing was created"
+            ),
+        ));
+    }
+    let mut unmapped: Vec<String> = Vec::new();
+    let mut invalid: Vec<String> = Vec::new();
+    let mut members: Vec<String> = Vec::new();
+    for login in logins {
+        match gitea.user_get(&login) {
+            Ok(user) => members.push(user.login),
+            Err(err) if err.kind() == ErrorKind::NotFound => unmapped.push(login),
+            // A login Gitea refuses on charset is not a missing
+            // account: it can never be one. It joins the report
+            // instead of aborting the loop, so the operator gets
+            // the full list in one error.
+            Err(err) if err.kind() == ErrorKind::InvalidInput => invalid.push(login),
+            Err(err) => return Err(err),
+        }
+    }
+    if !unmapped.is_empty() || !invalid.is_empty() {
+        let mut reasons: Vec<String> = Vec::new();
+        if !unmapped.is_empty() {
+            reasons.push(format!("no Gitea account for {}", unmapped.join(", ")));
+        }
+        if !invalid.is_empty() {
+            reasons.push(format!(
+                "invalid Gitea user names: {} (an OBS login Gitea refuses — correct the OBS maintainership to a login Gitea accepts)",
+                invalid.join(", ")
+            ));
+        }
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot copy the maintainers of {project}/{package} into an organization team: {}; nothing was created: create the missing Gitea accounts, or correct the OBS maintainership",
+                reasons.join("; ")
+            ),
+        ));
+    }
+    Ok(members)
+}
+
+/// The description a convert team is created with: the org and
+/// repo it maintains. One place, so the pre-check validates the
+/// same string the setup sends — a description over the limit
+/// fails in `team_create`, after the repo is created.
+fn convert_org_team_description(org: &str, repo: &str) -> String {
+    format!("Maintainers of {org}/{repo}")
+}
+
+/// Validate the derived maintainers-team name and description for
+/// an org convert: both are derived from the repo (and org) name,
+/// and both fail in `team_create`, after the repo is created.
+/// Pure — no server read — so the dry-run path calls it too,
+/// instead of planning a team name the live run would refuse.
+fn validate_convert_org_team(org: &str, repo: &str) -> Result<(), GeectlError> {
+    let team = format!("{repo}-maintainers");
+    if let Err(err) = validate_gitea_team_name(&team) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{err}; the team name is derived from the repo name ({team}), so pass a shorter --repo"
+            ),
+        ));
+    }
+    let description = convert_org_team_description(org, repo);
+    if description.chars().count() > GITEA_TEAM_DESCRIPTION_MAX_LEN {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "the maintainers team for repository {org}/{repo} cannot be created: its description is over {GITEA_TEAM_DESCRIPTION_MAX_LEN} characters; pass a shorter --repo or a shorter --org"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Why a same-named team cannot be reused for the conversion, and
+/// how to fix it — when it cannot. The scope the conversion
+/// creates is write on the repo code only: no access to every org
+/// repo, no repo creation, no admin or owner. A team granting
+/// less refuses (the maintainers could not push); a team granting
+/// more refuses too (reusing it would hand the maintainers more
+/// than the confirmed write). The team list reports `none` for
+/// read and write teams alike, so the per-unit grant in
+/// `units_map` decides the level — but only admin and owner teams
+/// report their level at the top, so an admin or owner level
+/// refuses even when the unit grant reads write.
+fn team_reuse_refusal(team: &GiteaTeam) -> Option<String> {
+    if team.includes_all_repositories {
+        return Some(
+            "it has access to every repository of the organization; narrow it to the new repository, or rename it"
+                .to_string(),
+        );
+    }
+    if team.can_create_org_repo {
+        return Some(
+            "it can create repositories in the organization; take away repo creation, or rename it"
+                .to_string(),
+        );
+    }
+    match team.permission {
+        GiteaAccessMode::Admin => {
+            return Some(
+                "it has admin access; narrow it to write access on the repository code, or rename it"
+                    .to_string(),
+            );
+        }
+        GiteaAccessMode::Owner => {
+            return Some(
+                "it has owner access; narrow it to write access on the repository code, or rename it"
+                    .to_string(),
+            );
+        }
+        GiteaAccessMode::Unknown(ref level) => {
+            return Some(format!(
+                "it reports an unknown access level {level}; narrow it to write access on the repository code, or rename it"
+            ));
+        }
+        _ => {}
+    }
+    match team.units_map.get("repo.code") {
+        Some(GiteaAccessMode::Write) => {}
+        Some(GiteaAccessMode::Read) => {
+            return Some(
+                "it grants only read access to the repository code; grant it write access to the repository, or rename it"
+                    .to_string(),
+            );
+        }
+        Some(GiteaAccessMode::Admin) => {
+            return Some(
+                "it grants admin access to the repository code; narrow it to write access, or rename it"
+                    .to_string(),
+            );
+        }
+        Some(GiteaAccessMode::Owner) => {
+            return Some(
+                "it grants owner access to the repository code; narrow it to write access, or rename it"
+                    .to_string(),
+            );
+        }
+        Some(GiteaAccessMode::None) => {
+            return Some(
+                "it grants no access to the repository code; grant it write access to the repository, or rename it"
+                    .to_string(),
+            );
+        }
+        Some(GiteaAccessMode::Unknown(ref level)) => {
+            return Some(format!(
+                "it grants an unknown access level {level} to the repository code; narrow it to write access, or rename it"
+            ));
+        }
+        None => {
+            return Some(
+                "it names no grant for the repository code; grant it write access to the repository, or rename it"
+                    .to_string(),
+            );
+        }
+    }
+    // The created team grants write on every unit it names, so a
+    // reused team must match on every unit — pinning only the
+    // repo code would let an admin grant on another unit (the
+    // wiki, the issues) through. A unit granting nothing (`none`,
+    // or absent) is less than the created scope, so it passes.
+    for (unit, mode) in &team.units_map {
+        match mode {
+            GiteaAccessMode::Write | GiteaAccessMode::None => {}
+            GiteaAccessMode::Read => {
+                return Some(format!(
+                    "it grants only read access to {unit}; narrow it to write access on every unit, or rename it"
+                ));
+            }
+            GiteaAccessMode::Admin => {
+                return Some(format!(
+                    "it grants admin access to {unit}; narrow it to write access on every unit, or rename it"
+                ));
+            }
+            GiteaAccessMode::Owner => {
+                return Some(format!(
+                    "it grants owner access to {unit}; narrow it to write access on every unit, or rename it"
+                ));
+            }
+            GiteaAccessMode::Unknown(ref level) => {
+                return Some(format!(
+                    "it grants an unknown access level {level} to {unit}; narrow it to write access on every unit, or rename it"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The failure of a team-setup step before the team is resolved:
+/// the repo already exists by then, so the error names it and the
+/// recovery — a bare server error would orphan it.
+fn team_setup_error(team: &str, org: &str, repo: &str, err: &GeectlError) -> GeectlError {
+    GeectlError::new(
+        err.kind(),
+        format!(
+            "conversion failed while setting up team {team} for Gitea repository {org}/{repo}: {err}; delete the repository {org}/{repo} and re-run with the same --repo (a re-run with the same --repo retries the team setup; a different --repo creates a second team and orphans the first)"
+        ),
+    )
+}
+
+/// The failure of a team-setup step after the team is resolved:
+/// like `team_setup_error`, plus whether this run created the
+/// team, so the operator knows whether to delete it too.
+fn team_setup_failure(
+    team: &str,
+    org: &str,
+    repo: &str,
+    created: bool,
+    err: &GeectlError,
+) -> GeectlError {
+    GeectlError::new(
+        err.kind(),
+        format!(
+            "conversion failed while setting up team {team} for Gitea repository {org}/{repo}: {err}; {}; or delete the repository and re-run with the same --repo (a re-run with the same --repo reuses an existing team and adds only the missing members; a different --repo creates a second team and orphans the first)",
+            if created {
+                format!("delete the repository and the team {team}")
+            } else {
+                format!("the team {team} already existed before this run")
+            },
+        ),
+    )
+}
+
+/// Create (or reuse) the maintainers team for the new repo and
+/// attach the repo and the resolved members, and return the
+/// team's id, whether this run created it, and the members it
+/// holds afterwards. The team is found by name, so a re-run
+/// reuses it and adds only the missing members — no duplicate
+/// team. The repo attach and member adds need the convert's
+/// `--force`: both grant access, and the pre-check already
+/// refused a conversion without it. The members are listed
+/// before the attach: a reused team may already hold members
+/// outside the resolved maintainers, and attaching the repo
+/// would silently grant them write on it.
+fn convert_org_team_setup(
+    gitea: &GiteaClient<'_>,
+    org: &str,
+    repo: &str,
+    setup: &ConvertOrgSetup,
+    force: bool,
+    dry_run: &DryRun,
+) -> Result<(i64, bool, Vec<String>), GeectlError> {
+    let teams = gitea
+        .team_list(org)
+        .map_err(|err| team_setup_error(&setup.team, org, repo, &err))?;
+    let (team_id, created) = match teams
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(&setup.team))
+    {
+        Some(team) => {
+            // A same-named team is reused only when it grants
+            // exactly the scope the conversion creates; the
+            // pre-check already refused a team that does not, and
+            // this is the backstop against a team changed since.
+            if let Some(reason) = team_reuse_refusal(team) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "team {} already exists in organization {org} and cannot be reused for the conversion: {reason}; delete the repository {org}/{repo} and re-run with the same --repo",
+                        setup.team
+                    ),
+                ));
+            }
+            (team.id, false)
+        }
+        None => {
+            let created = gitea
+                .team_create(
+                    org,
+                    &setup.team,
+                    &TeamCreateOptions {
+                        description: Some(convert_org_team_description(org, repo)),
+                        permission: Some(GiteaAccess::Write),
+                        ..Default::default()
+                    },
+                    force,
+                    dry_run,
+                )
+                .map_err(|err| team_setup_error(&setup.team, org, repo, &err))?
+                .ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("Gitea team {} was not created", setup.team),
+                    )
+                })?;
+            (created.id, true)
+        }
+    };
+    // The members are listed before the attach, so a reused team
+    // holding members outside the resolved maintainers refuses
+    // before the repo is attached to it. The list also skips
+    // members already present, so no add runs twice.
+    let existing = gitea
+        .team_list_members(team_id)
+        .map_err(|err| team_setup_failure(&setup.team, org, repo, created, &err))?;
+    let outsiders: Vec<&str> = existing
+        .iter()
+        .filter(|m| {
+            !setup
+                .members
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(&m.login))
+        })
+        .map(|m| m.login.as_str())
+        .collect();
+    if !outsiders.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "team {} already exists in organization {org} with members {} who are not among the resolved maintainers: reusing it would grant them write access to the new repository {org}/{repo}; remove them from the team, or convert with a different --repo so a fresh team is created; delete the repository {org}/{repo} and re-run with the same --repo",
+                setup.team,
+                outsiders.join(", ")
+            ),
+        ));
+    }
+    // The attach runs after the team is settled, so a failure
+    // here knows whether this run created the team: the error
+    // names the exact cleanup, not a guess.
+    let attach = (|| -> Result<(), GeectlError> {
+        gitea.team_add_repo(team_id, org, repo, force, dry_run)?;
+        for member in &setup.members {
+            if existing
+                .iter()
+                .any(|m| m.login.eq_ignore_ascii_case(member))
+            {
+                continue;
+            }
+            gitea.team_add_member(team_id, member, force, dry_run)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = attach {
+        return Err(team_setup_failure(&setup.team, org, repo, created, &err));
+    }
+    // The members the team holds now: the members it already had
+    // plus the resolved maintainers, in server spelling where the
+    // team already had them. The result reports this list, not
+    // the resolved one, so the audit sees the team's actual
+    // membership rather than the plan.
+    let mut members: Vec<String> = existing.iter().map(|m| m.login.clone()).collect();
+    for member in &setup.members {
+        if !members.iter().any(|m| m.eq_ignore_ascii_case(member)) {
+            members.push(member.clone());
+        }
+    }
+    Ok((team_id, created, members))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_to_gitea(
     client: &ObsClient,
@@ -6345,10 +6896,24 @@ fn convert_to_gitea(
         .map(str::to_string)
         .unwrap_or_else(|| format!("Converted from OBS {project}/{package}"));
     if dry_run.enabled() {
+        // The pre-check never runs in dry-run, so the derived
+        // team name and description are validated here: without
+        // it the plan would name a team the live run refuses.
+        if let Some(org) = org {
+            validate_convert_org_team(org, repo)?;
+        }
         dry_run.note(&format!(
             "would: create Gitea repository {create_target} ({}; default branch {branch})",
             if private { "private" } else { "public" }
         ));
+        if let Some(org) = org {
+            dry_run.note(&format!(
+                "would: create team {repo}-maintainers in organization {org} with write access to the new repository"
+            ));
+            dry_run.note(&format!(
+                "would: copy the maintainers of {project}/{package} into team {repo}-maintainers"
+            ));
+        }
         dry_run.note(&format!(
             "would: download the source files of {project}/{package}"
         ));
@@ -6364,6 +6929,14 @@ fn convert_to_gitea(
             ));
         }
         dry_run.note("would: wait for the OBS sync to land");
+        // The planned team is named in the result, like the live
+        // one: the name is derived from the repo, so it needs no
+        // server read. The members stay empty — they are only
+        // known after the pre-check resolves the OBS maintainers,
+        // which a dry-run never runs.
+        let planned_team = org.map(|_| format!("{repo}-maintainers"));
+        let empty: &[String] = &[];
+        let team_arg = planned_team.as_ref().map(|name| (name.as_str(), empty));
         return Ok(convert_to_gitea_result(
             project,
             package,
@@ -6372,6 +6945,7 @@ fn convert_to_gitea(
             None,
             None,
             None,
+            team_arg,
             true,
             Some(dry_run.plan()),
         ));
@@ -6419,6 +6993,18 @@ fn convert_to_gitea(
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
+    // With an org, the pre-check runs before the source
+    // download: the org exists, the caller is an org owner, and
+    // every devel maintainer maps to a Gitea login. The
+    // already-git-backed and repo-exists refusals above run
+    // first, so a package with nothing to convert, or a target
+    // repo that already exists, refuses before the org reads.
+    let org_setup = match org {
+        Some(org) => Some(convert_org_precheck(
+            client, gitea, org, project, package, repo, force,
+        )?),
+        None => None,
+    };
     // Download the source before creating anything: a linked
     // package's source lives elsewhere, and an empty package has
     // nothing to push. The listing reads the authenticated route:
@@ -6520,9 +7106,26 @@ fn convert_to_gitea(
             )
         })?;
     let clone_url = created.clone_url.clone();
+    // The team setup runs after the repo is created and before
+    // the push: a failure here leaves an empty orphaned repo,
+    // which the error names with the team, so the operator knows
+    // what to delete. The maintainer mapping is already proven
+    // by the pre-check, so the remaining failures here are
+    // server errors, not unmapped maintainers.
+    let org_team = match (&org, &org_setup) {
+        (Some(org), Some(setup)) => {
+            // The setup error names the repo, the team, and the
+            // exact cleanup; it propagates as written.
+            let (_, team_created, members) =
+                convert_org_team_setup(gitea, org, repo, setup, force, dry_run)?;
+            Some((setup.team.clone(), members, team_created))
+        }
+        _ => None,
+    };
     // Everything after the repo creation is one fallible unit:
-    // a failure names the created repo, so the operator knows
-    // what to delete (or re-run with --repo).
+    // a failure names the created repo (and the team, when one
+    // was set up), so the operator knows what to delete (or
+    // re-run with --repo).
     let (head, scmsync_url, lag_secs) = convert_to_gitea_push_and_wire(
         client,
         gitea,
@@ -6537,14 +7140,34 @@ fn convert_to_gitea(
         dry_run,
     )
     .map_err(|err| {
+        let (team_note, recovery) = match &org_team {
+            Some((team, _, true)) => (
+                format!(" and team {team}"),
+                format!(
+                    "delete the repository and the team {team}, or delete the repository and re-run with the same --repo (a different --repo creates a second team and orphans the first)"
+                ),
+            ),
+            Some((team, _, false)) => (
+                format!("; team {team} already existed before this run"),
+                "delete the repository and re-run with the same --repo (a different --repo creates a second team and orphans the first)"
+                    .to_string(),
+            ),
+            None => (
+                String::new(),
+                "delete the repository, or re-run with --repo".to_string(),
+            ),
+        };
         GeectlError::new(
             err.kind(),
             format!(
-                "conversion failed after creating Gitea repository {}: {err}; delete the repository, or re-run with --repo",
+                "conversion failed after creating Gitea repository {}{team_note}: {err}; {recovery}",
                 created.full_name
             ),
         )
     })?;
+    let team = org_team
+        .as_ref()
+        .map(|(team, members, _)| (team.as_str(), members.as_slice()));
     Ok(convert_to_gitea_result(
         project,
         package,
@@ -6553,6 +7176,7 @@ fn convert_to_gitea(
         Some(&head),
         Some(&scmsync_url),
         Some(lag_secs),
+        team,
         false,
         None,
     ))
@@ -6561,7 +7185,7 @@ fn convert_to_gitea(
 /// The `convert-to-gitea` result line: the converted package, the
 /// repo and branch, the pushed head, and the sync lag. In
 /// dry-run the outcome fields are null and the line names the
-/// planned repo and branch.
+/// planned repo, branch, and team.
 #[allow(clippy::too_many_arguments)]
 fn convert_to_gitea_result(
     project: &str,
@@ -6571,6 +7195,7 @@ fn convert_to_gitea_result(
     head: Option<&str>,
     scmsync_url: Option<&str>,
     sync_lag_secs: Option<f64>,
+    team: Option<(&str, &[String])>,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
@@ -6583,15 +7208,25 @@ fn convert_to_gitea_result(
         "head": head,
         "scmsync_url": scmsync_url,
         "sync_lag_secs": sync_lag_secs,
+        "team": team.map(|(name, _)| name),
+        "members": team.map(|(_, members)| members).unwrap_or(&[]),
     });
     let result_line = if dry_run {
-        format!("dry-run: would convert package {package} in project {project} to git-backed {repo} (branch {branch})")
+        let team_line = match team {
+            Some((name, _)) => format!(", team {name}"),
+            None => String::new(),
+        };
+        format!("dry-run: would convert package {package} in project {project} to git-backed {repo} (branch {branch}){team_line}")
     } else {
         let head = head.unwrap_or("?");
         let lag = sync_lag_secs
             .map(|lag| format!(", synced in {lag:.1}s"))
             .unwrap_or_default();
-        format!("converted package {package} in project {project} to git-backed {repo}#{branch} (head {head:.12}{lag})")
+        let team_line = match team {
+            Some((name, members)) => format!(", team {name} (members {})", members.join(", ")),
+            None => String::new(),
+        };
+        format!("converted package {package} in project {project} to git-backed {repo}#{branch} (head {head:.12}{lag}){team_line}")
     };
     mutation_result(
         payload,
@@ -13320,18 +13955,28 @@ mod tests {
         .unwrap();
         assert_eq!(payload["repo"], "pool/foo");
         assert_eq!(payload["branch"], "main");
+        assert_eq!(payload["team"], "foo-maintainers");
+        assert!(payload["members"].as_array().unwrap().is_empty());
         let plan = payload["plan"].as_array().unwrap();
-        assert_eq!(plan.len(), 5);
+        assert_eq!(plan.len(), 7);
         assert_eq!(
             plan[0].as_str().unwrap(),
             "[dry-run] would: create Gitea repository pool/foo (public; default branch main)"
         );
         assert_eq!(
-            plan[3].as_str().unwrap(),
+            plan[1].as_str().unwrap(),
+            "[dry-run] would: create team foo-maintainers in organization pool with write access to the new repository"
+        );
+        assert_eq!(
+            plan[2].as_str().unwrap(),
+            "[dry-run] would: copy the maintainers of home:alice/foo into team foo-maintainers"
+        );
+        assert_eq!(
+            plan[5].as_str().unwrap(),
             "[dry-run] would: set the package scmsync of home:alice/foo to the new repository pool/foo#main"
         );
         assert!(text.contains(
-            "dry-run: would convert package foo in project home:alice to git-backed pool/foo (branch main)"
+            "dry-run: would convert package foo in project home:alice to git-backed pool/foo (branch main), team foo-maintainers"
         ));
         assert!(http.get_calls().is_empty());
     }
@@ -13489,6 +14134,1492 @@ mod tests {
                 .any(|(url, _)| url.contains("/api/v1/user")),
             "the org pre-check must not read the token owner"
         );
+    }
+
+    fn org_team_json(id: i64, name: &str, permission: &str) -> String {
+        org_team_json_units(id, name, permission, "{}")
+    }
+
+    fn org_team_json_units(id: i64, name: &str, permission: &str, units_map: &str) -> String {
+        org_team_json_full(id, name, permission, units_map, false, false)
+    }
+
+    fn org_team_json_full(
+        id: i64,
+        name: &str,
+        permission: &str,
+        units_map: &str,
+        includes_all_repositories: bool,
+        can_create_org_repo: bool,
+    ) -> String {
+        format!(
+            r#"{{"id": {id}, "name": "{name}", "description": "", "organization": {{"name": "pool"}}, "permission": "{permission}", "units": [], "units_map": {units_map}, "includes_all_repositories": {includes_all_repositories}, "can_create_org_repo": {can_create_org_repo}}}"#
+        )
+    }
+
+    fn org_team_list_json(teams: &[String]) -> String {
+        format!("[{}]", teams.join(","))
+    }
+
+    fn org_member_list_json(logins: &[&str]) -> String {
+        let items: Vec<String> = logins
+            .iter()
+            .map(|l| format!(r#"{{"login": "{l}"}}"#))
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    fn org_user_json(login: &str) -> String {
+        format!(r#"{{"login": "{login}", "full_name": "{login}", "email": "{login}@example.com"}}"#)
+    }
+
+    fn org_json(login: &str) -> String {
+        format!(r#"{{"id": 4, "name": "{login}", "full_name": "{login}", "username": "{login}"}}"#)
+    }
+
+    fn org_repo_json(owner: &str, name: &str, clone_url: &str) -> String {
+        format!(
+            r#"{{"owner": {{"login": "{owner}"}}, "name": "{name}", "full_name": "{owner}/{name}", "default_branch": "main", "private": false, "clone_url": "{clone_url}", "ssh_url": "git@example.com:{owner}/{name}.git"}}"#
+        )
+    }
+
+    fn org_created_team_json(id: i64, name: &str) -> String {
+        let units = [
+            "repo.code",
+            "repo.issues",
+            "repo.ext_issues",
+            "repo.pulls",
+            "repo.releases",
+            "repo.wiki",
+            "repo.ext_wiki",
+            "repo.projects",
+            "repo.packages",
+            "repo.actions",
+        ];
+        let units_json: Vec<String> = units.iter().map(|u| format!("\"{u}\"")).collect();
+        let units_map_json: Vec<String> = units
+            .iter()
+            .map(|u| format!("\"{u}\": \"write\""))
+            .collect();
+        format!(
+            r#"{{"id": {id}, "name": "{name}", "description": "", "organization": {{"name": "pool"}}, "permission": "none", "units": [{}], "units_map": {{{}}}, "includes_all_repositories": false, "can_create_org_repo": false}}"#,
+            units_json.join(","),
+            units_map_json.join(",")
+        )
+    }
+
+    const CONVERT_OWNERS_FIXTURE: &str = "<collection matches=\"1\">\
+        <owner rootproject=\"home:alice\" project=\"home:alice\" package=\"foo\">\
+        <person name=\"alice\" role=\"maintainer\"/>\
+        <person name=\"bob\" role=\"maintainer\"/>\
+        <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+        </owner>\
+        </collection>";
+
+    const CONVERT_OWNERS_NO_MAINTAINERS_FIXTURE: &str = "<collection matches=\"1\">\
+        <owner rootproject=\"home:alice\" project=\"home:alice\" package=\"foo\">\
+        <person name=\"alice\" role=\"bugowner\"/>\
+        </owner>\
+        </collection>";
+
+    const CONVERT_PERSON_ALICE: &str =
+        "<person><login>alice</login><email>alice@example.com</email><state>confirmed</state></person>";
+    const CONVERT_PERSON_BOB: &str =
+        "<person><login>bob</login><email>bob@example.com</email><state>confirmed</state></person>";
+    const CONVERT_GROUP_FIXTURE: &str = "<group><title>Factory Maintainers</title>\
+        <person userid=\"alice\"/><person userid=\"carol\"/></group>";
+
+    const CONVERT_OWNERS_INVALID_FIXTURE: &str = "<collection matches=\"1\">\
+        <owner rootproject=\"home:alice\" project=\"home:alice\" package=\"foo\">\
+        <person name=\"alice\" role=\"maintainer\"/>\
+        <person name=\"bob\" role=\"maintainer\"/>\
+        <person name=\"carol\" role=\"maintainer\"/>\
+        <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+        </owner>\
+        </collection>";
+
+    const CONVERT_PERSON_CAROL: &str =
+        "<person><login>carol</login><email>carol@example.com</email><state>confirmed</state></person>";
+
+    const CONVERT_GROUP_INVALID_FIXTURE: &str = "<group><title>Factory Maintainers</title>\
+        <person userid=\"alice\"/><person userid=\"al ice\"/></group>";
+
+    const CONVERT_OWNERS_CASE_FIXTURE: &str = "<collection matches=\"1\">\
+        <owner rootproject=\"home:alice\" project=\"home:alice\" package=\"foo\">\
+        <person name=\"Alice\" role=\"maintainer\"/>\
+        <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+        </owner>\
+        </collection>";
+
+    const CONVERT_PERSON_ALICE_UPPER: &str =
+        "<person><login>Alice</login><email>alice@example.com</email><state>confirmed</state></person>";
+
+    const CONVERT_GROUP_CASE_FIXTURE: &str = "<group><title>Factory Maintainers</title>\
+        <person userid=\"alice\"/></group>";
+
+    fn convert_org_base_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/foo",
+                ErrorKind::NotFound,
+            )
+    }
+
+    fn convert_org_http() -> FakeHttp {
+        convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=home%3Aalice&package=foo",
+                CONVERT_OWNERS_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/person/alice",
+                CONVERT_PERSON_ALICE,
+            )
+            .with_get("https://api.opensuse.org/person/bob", CONVERT_PERSON_BOB)
+            .with_get(
+                "https://api.opensuse.org/group/factory-maintainers",
+                CONVERT_GROUP_FIXTURE,
+            )
+            .with_get(
+                "https://example.com/api/v1/users/alice",
+                &org_user_json("alice"),
+            )
+            .with_get(
+                "https://example.com/api/v1/users/bob",
+                &org_user_json("bob"),
+            )
+            .with_get(
+                "https://example.com/api/v1/users/carol",
+                &org_user_json("carol"),
+            )
+    }
+
+    #[test]
+    fn convert_to_gitea_org_precheck_refuses_a_missing_org() {
+        let http = convert_org_base_http()
+            .with_get_error("https://example.com/api/v1/orgs/pool", ErrorKind::NotFound);
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("does not exist"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_org_precheck_refuses_a_reused_team_without_a_write_grant() {
+        // The grant check runs in the pre-check, before any side
+        // effect: no repo is created for a team that cannot hold
+        // the maintainers.
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "read"}"#),
+                ]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("grants only read access to the repository code"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_org_precheck_refuses_a_non_member() {
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get_error(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                ErrorKind::AuthFailed,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.to_string().contains("not a member"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_org_precheck_refuses_a_member_who_is_not_an_owner() {
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["mallory"]),
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not an owner"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_org_precheck_refuses_without_force() {
+        let http = convert_org_base_http();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("pass --force to confirm"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_resolves_the_team_and_members() {
+        let http = convert_org_http();
+        let (obs, gitea) = convert_clients(&http);
+        let setup =
+            convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true).unwrap();
+        assert_eq!(setup.team, "foo-maintainers");
+        // alice is both a person maintainer and a group member:
+        // resolved once.
+        assert_eq!(setup.members, vec!["alice", "bob", "carol"]);
+    }
+
+    #[test]
+    fn convert_org_precheck_refuses_an_unmapped_maintainer() {
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=home%3Aalice&package=foo",
+                CONVERT_OWNERS_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/person/alice",
+                CONVERT_PERSON_ALICE,
+            )
+            .with_get("https://api.opensuse.org/person/bob", CONVERT_PERSON_BOB)
+            .with_get(
+                "https://api.opensuse.org/group/factory-maintainers",
+                CONVERT_GROUP_FIXTURE,
+            )
+            .with_get(
+                "https://example.com/api/v1/users/alice",
+                &org_user_json("alice"),
+            )
+            .with_get(
+                "https://example.com/api/v1/users/bob",
+                &org_user_json("bob"),
+            )
+            .with_get_error(
+                "https://example.com/api/v1/users/carol",
+                ErrorKind::NotFound,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("no Gitea account for carol"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_refuses_a_package_with_no_maintainers() {
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=home%3Aalice&package=foo",
+                CONVERT_OWNERS_NO_MAINTAINERS_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/person/alice",
+                CONVERT_PERSON_ALICE,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("no OBS maintainers"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_org_team_setup_creates_the_team_and_adds_the_repo_and_members() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_post(
+                "https://example.com/api/v1/orgs/pool/teams",
+                &org_created_team_json(7, "foo-maintainers"),
+            )
+            .with_put("https://example.com/api/v1/teams/7/repos/pool/foo", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                "[]",
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/alice", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/alice",
+                r#"{"login": "alice"}"#,
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/bob", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/bob",
+                r#"{"login": "bob"}"#,
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+        };
+        let (team_id, created, members) =
+            convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+                .unwrap();
+        assert_eq!(team_id, 7);
+        assert!(created);
+        assert_eq!(members, vec!["alice".to_string(), "bob".to_string()]);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.put_calls().len(), 3);
+    }
+
+    #[test]
+    fn convert_org_team_setup_reuses_the_team_and_adds_only_missing_members() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "write"}"#),
+                ]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/repos/pool/foo", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/bob", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/bob",
+                r#"{"login": "bob"}"#,
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+        };
+        let (team_id, created, members) =
+            convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+                .unwrap();
+        assert_eq!(team_id, 7);
+        assert!(!created);
+        assert_eq!(members, vec!["alice".to_string(), "bob".to_string()]);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.put_calls().len(), 2);
+    }
+
+    #[test]
+    fn convert_org_team_setup_refuses_a_reused_team_without_a_write_grant() {
+        let http = FakeHttp::new().with_get(
+            "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+            &org_team_list_json(&[
+                org_team_json(1, "Owners", "owner"),
+                org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "read"}"#),
+            ]),
+        );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string()],
+        };
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("foo-maintainers"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("grants only read access to the repository code"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("delete the repository pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_team_setup_refuses_a_reused_team_naming_no_grant() {
+        // An empty units_map names no grant for the repo code, so
+        // write access is not assumed.
+        let http = FakeHttp::new().with_get(
+            "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+            &org_team_list_json(&[
+                org_team_json(1, "Owners", "owner"),
+                org_team_json(7, "foo-maintainers", "none"),
+            ]),
+        );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string()],
+        };
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("names no grant for the repository code"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_team_setup_attach_failure_names_the_reused_team() {
+        // The repo attach fails after the team is reused: the
+        // team already existed, so only the repo is deleted and
+        // the re-run keeps the same --repo.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "write"}"#),
+                ]),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                "[]",
+            )
+            .with_put_error_sequence(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &[ErrorKind::ServerError],
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string()],
+        };
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("already existed before this run"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("delete the repository and re-run with the same --repo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("a different --repo creates a second team"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_team_setup_attach_failure_names_the_created_team() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_post(
+                "https://example.com/api/v1/orgs/pool/teams",
+                &org_created_team_json(7, "foo-maintainers"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                "[]",
+            )
+            .with_put_error_sequence(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &[ErrorKind::ServerError],
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string()],
+        };
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("delete the repository and the team foo-maintainers"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("delete the repository and re-run with the same --repo"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_org_team_setup_refuses_a_reused_team_with_an_outsider() {
+        // HIGH 1: the reused team already holds mallory, who is
+        // not among the resolved maintainers. The setup refuses
+        // before the repo is attached to the team: no PUT runs.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "write"}"#),
+                ]),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                &org_member_list_json(&["alice", "mallory"]),
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+        };
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("mallory"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("not among the resolved maintainers"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_team_setup_refuses_an_over_broad_reused_team() {
+        // HIGH 2: each over-broad scope refuses — access to every
+        // repo, repo creation, an admin unit grant, and an admin
+        // top-level level — even though the repo-code grant reads
+        // write.
+        for (label, team) in [
+            (
+                "all repositories",
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "none",
+                    r#"{"repo.code": "write"}"#,
+                    true,
+                    false,
+                ),
+            ),
+            (
+                "repo creation",
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "none",
+                    r#"{"repo.code": "write"}"#,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "admin unit grant",
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "none",
+                    r#"{"repo.code": "admin"}"#,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "admin level",
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "admin",
+                    r#"{"repo.code": "write"}"#,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "admin on another unit",
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "none",
+                    r#"{"repo.code": "write", "repo.wiki": "admin"}"#,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "read on another unit",
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "none",
+                    r#"{"repo.code": "write", "repo.issues": "read"}"#,
+                    false,
+                    false,
+                ),
+            ),
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner"), team]),
+            );
+            let (_, gitea) = convert_clients(&http);
+            let setup = ConvertOrgSetup {
+                team: "foo-maintainers".to_string(),
+                members: vec!["alice".to_string()],
+            };
+            let err =
+                convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+                    .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "case: {label}");
+            assert!(
+                err.to_string()
+                    .contains("cannot be reused for the conversion"),
+                "case: {label}; unexpected error: {err}"
+            );
+            assert!(http.post_calls().is_empty(), "case: {label}");
+            assert!(http.put_calls().is_empty(), "case: {label}");
+        }
+    }
+
+    #[test]
+    fn convert_org_team_setup_reuses_a_team_found_by_case() {
+        // MEDIUM 1: the team find is case-insensitive, so a
+        // same-named team in different case is reused, not
+        // created a second time.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "FOO-maintainers", "none", r#"{"repo.code": "write"}"#),
+                ]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/repos/pool/foo", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/bob", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/bob",
+                r#"{"login": "bob"}"#,
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+        };
+        let (team_id, created, members) =
+            convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+                .unwrap();
+        assert_eq!(team_id, 7);
+        assert!(!created);
+        assert_eq!(members, vec!["alice".to_string(), "bob".to_string()]);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.put_calls().len(), 2);
+    }
+
+    #[test]
+    fn convert_org_team_setup_reports_the_server_spelling_of_members() {
+        // MEDIUM 4: the returned members are the team's actual
+        // membership — an existing member keeps the server's
+        // spelling, and the resolved maintainers join it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "write"}"#),
+                ]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/repos/pool/foo", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                &org_member_list_json(&["Alice"]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/bob", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/bob",
+                r#"{"login": "bob"}"#,
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+        };
+        let (_, _, members) =
+            convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+                .unwrap();
+        assert_eq!(members, vec!["Alice".to_string(), "bob".to_string()]);
+    }
+
+    #[test]
+    fn convert_org_team_setup_creation_failure_names_the_repo() {
+        // MEDIUM 3: a team_list or team_create failure after the
+        // repo is created names the repo and the recovery, not a
+        // bare server error.
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string()],
+        };
+        let http = FakeHttp::new().with_get_error(
+            "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+            ErrorKind::ServerError,
+        );
+        let (_, gitea) = convert_clients(&http);
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("delete the repository pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("retries the team setup"),
+            "unexpected error: {err}"
+        );
+
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_post_error(
+                "https://example.com/api/v1/orgs/pool/teams",
+                ErrorKind::ServerError,
+            );
+        let (_, gitea) = convert_clients(&http);
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("delete the repository pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("retries the team setup"),
+            "unexpected error: {err}"
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_refuses_a_reused_team_with_an_outsider() {
+        // HIGH 1, pre-check half: the reused team already holds
+        // mallory, who is not a maintainer of the package. The
+        // refusal lands before the repo is created: no POST or
+        // PUT runs.
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_units(7, "foo-maintainers", "none", r#"{"repo.code": "write"}"#),
+                ]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=home%3Aalice&package=foo",
+                CONVERT_OWNERS_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/person/alice",
+                CONVERT_PERSON_ALICE,
+            )
+            .with_get("https://api.opensuse.org/person/bob", CONVERT_PERSON_BOB)
+            .with_get(
+                "https://api.opensuse.org/group/factory-maintainers",
+                CONVERT_GROUP_FIXTURE,
+            )
+            .with_get(
+                "https://example.com/api/v1/users/alice",
+                &org_user_json("alice"),
+            )
+            .with_get(
+                "https://example.com/api/v1/users/bob",
+                &org_user_json("bob"),
+            )
+            .with_get(
+                "https://example.com/api/v1/users/carol",
+                &org_user_json("carol"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                &org_member_list_json(&["alice", "mallory"]),
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("mallory"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("not maintainers of home:alice/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_refuses_an_over_broad_reused_team() {
+        // HIGH 2, pre-check half: a reused team with access to
+        // every repository refuses before the repo is created —
+        // and before the maintainers are even resolved.
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_full(
+                        7,
+                        "foo-maintainers",
+                        "none",
+                        r#"{"repo.code": "write"}"#,
+                        true,
+                        false,
+                    ),
+                ]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("every repository"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_refuses_a_team_name_over_the_limit() {
+        // MEDIUM 1: a repo name so long the derived team name
+        // exceeds 255 characters refuses before any server read.
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let repo = "r".repeat(250);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", &repo, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("invalid Gitea team name"),
+            "unexpected error: {err}"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_refuses_a_team_description_over_the_limit() {
+        // MEDIUM 3: the derived team description ("Maintainers of
+        // pool/<repo>") exceeds 255 characters while the team name
+        // itself still fits — refused before any server read.
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let repo = "r".repeat(240);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", &repo, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("over 255 characters"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("shorter --org"),
+            "unexpected error: {err}"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_reports_unmapped_and_invalid_maintainers_together() {
+        // MEDIUM 2: carol has no Gitea account and "al ice" is
+        // not a valid Gitea login. Neither aborts the loop: one
+        // error names both, before any side effect.
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=home%3Aalice&package=foo",
+                CONVERT_OWNERS_INVALID_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/person/alice",
+                CONVERT_PERSON_ALICE,
+            )
+            .with_get("https://api.opensuse.org/person/bob", CONVERT_PERSON_BOB)
+            .with_get(
+                "https://api.opensuse.org/person/carol",
+                CONVERT_PERSON_CAROL,
+            )
+            .with_get(
+                "https://api.opensuse.org/group/factory-maintainers",
+                CONVERT_GROUP_INVALID_FIXTURE,
+            )
+            .with_get(
+                "https://example.com/api/v1/users/alice",
+                &org_user_json("alice"),
+            )
+            .with_get(
+                "https://example.com/api/v1/users/bob",
+                &org_user_json("bob"),
+            )
+            .with_get_error(
+                "https://example.com/api/v1/users/carol",
+                ErrorKind::NotFound,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let err = convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("no Gitea account for carol"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("invalid Gitea user names: al ice"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_result_names_the_team_members() {
+        let (payload, text) = convert_to_gitea_result(
+            "home:alice",
+            "foo",
+            "pool/foo",
+            "main",
+            Some("abc123"),
+            Some("https://example.com/pool/foo.git#main"),
+            Some(1.5),
+            Some(("foo-maintainers", &["alice".to_string(), "bob".to_string()])),
+            false,
+            None,
+        );
+        assert_eq!(payload["team"], "foo-maintainers");
+        assert_eq!(payload["members"][0], "alice");
+        assert_eq!(payload["members"][1], "bob");
+        assert!(
+            text.contains("team foo-maintainers (members alice, bob)"),
+            "unexpected result line: {text}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_result_dry_run_names_the_planned_team() {
+        let (payload, text) = convert_to_gitea_result(
+            "home:alice",
+            "foo",
+            "pool/foo",
+            "main",
+            None,
+            None,
+            None,
+            Some(("foo-maintainers", &[])),
+            true,
+            None,
+        );
+        assert_eq!(payload["team"], "foo-maintainers");
+        assert!(payload["members"].as_array().unwrap().is_empty());
+        assert!(
+            text.contains("team foo-maintainers"),
+            "unexpected result line: {text}"
+        );
+    }
+
+    #[test]
+    fn convert_org_team_setup_reuses_a_team_with_a_none_unit() {
+        // A unit granting nothing is less than the created scope,
+        // so it passes: the team is reused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[
+                    org_team_json(1, "Owners", "owner"),
+                    org_team_json_full(
+                        7,
+                        "foo-maintainers",
+                        "none",
+                        r#"{"repo.code": "write", "repo.wiki": "none"}"#,
+                        false,
+                        false,
+                    ),
+                ]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/repos/pool/foo", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/bob", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/bob",
+                r#"{"login": "bob"}"#,
+            );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string(), "bob".to_string()],
+        };
+        let (team_id, created, members) =
+            convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+                .unwrap();
+        assert_eq!(team_id, 7);
+        assert!(!created);
+        assert_eq!(members, vec!["alice".to_string(), "bob".to_string()]);
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.put_calls().len(), 2);
+    }
+
+    #[test]
+    fn convert_org_team_setup_refuses_an_unknown_access_level_unquoted() {
+        // An unknown level is named without quotes in the refusal.
+        let http = FakeHttp::new().with_get(
+            "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+            &org_team_list_json(&[
+                org_team_json(1, "Owners", "owner"),
+                org_team_json_full(
+                    7,
+                    "foo-maintainers",
+                    "none",
+                    r#"{"repo.code": "bogus"}"#,
+                    false,
+                    false,
+                ),
+            ]),
+        );
+        let (_, gitea) = convert_clients(&http);
+        let setup = ConvertOrgSetup {
+            team: "foo-maintainers".to_string(),
+            members: vec!["alice".to_string()],
+        };
+        let err = convert_org_team_setup(&gitea, "pool", "foo", &setup, true, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("unknown access level bogus"),
+            "unexpected error: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_dry_run_refuses_a_team_name_over_the_limit() {
+        // The dry-run path validates the derived team too: a repo
+        // name so long the team name exceeds 255 characters
+        // refuses instead of planning a team the live run would
+        // refuse.
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(true);
+        let repo = "r".repeat(250);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            Some(&repo),
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("invalid Gitea team name"),
+            "unexpected error: {err}"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_org_precheck_resolves_a_login_in_two_cases_once() {
+        // The same login as a person ("Alice") and a group member
+        // ("alice") resolves once: one user read, one member.
+        let http = convert_org_base_http()
+            .with_get("https://example.com/api/v1/orgs/pool", &org_json("pool"))
+            .with_get(
+                "https://example.com/api/v1/orgs/pool/teams?page=1&limit=50",
+                &org_team_list_json(&[org_team_json(1, "Owners", "owner")]),
+            )
+            .with_get("https://example.com/api/v1/user", &org_user_json("alice"))
+            .with_get(
+                "https://example.com/api/v1/teams/1/members?page=1&limit=50",
+                &org_member_list_json(&["alice"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=home%3Aalice&package=foo",
+                CONVERT_OWNERS_CASE_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/person/Alice",
+                CONVERT_PERSON_ALICE_UPPER,
+            )
+            .with_get(
+                "https://api.opensuse.org/group/factory-maintainers",
+                CONVERT_GROUP_CASE_FIXTURE,
+            )
+            .with_get(
+                "https://example.com/api/v1/users/Alice",
+                &org_user_json("alice"),
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let setup =
+            convert_org_precheck(&obs, &gitea, "pool", "home:alice", "foo", "foo", true).unwrap();
+        assert_eq!(setup.members, vec!["alice".to_string()]);
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url == "https://example.com/api/v1/users/Alice")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_post_create_failure_names_the_orphaned_repo_and_team() {
+        // The clone URL is refused before git runs, so the push
+        // itself never executes — but the failure lands in the
+        // same post-create wrapper a failed push lands in: the
+        // repo (and the team, created by this run) stay behind,
+        // and the error names both with the recovery.
+        let http = convert_org_http()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"9444ad22a238286bca9bf649b2aef01d\" size=\"10\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                b"Name: foo\n",
+            )
+            .with_post(
+                "https://example.com/api/v1/orgs/pool/repos",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git?x=1"),
+            )
+            .with_post(
+                "https://example.com/api/v1/orgs/pool/teams",
+                &org_created_team_json(7, "foo-maintainers"),
+            )
+            .with_put("https://example.com/api/v1/teams/7/repos/pool/foo", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/repos/pool/foo",
+                &org_repo_json("pool", "foo", "https://example.com/pool/foo.git"),
+            )
+            .with_get(
+                "https://example.com/api/v1/teams/7/members?page=1&limit=50",
+                "[]",
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/alice", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/alice",
+                r#"{"login": "alice"}"#,
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/bob", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/bob",
+                r#"{"login": "bob"}"#,
+            )
+            .with_put("https://example.com/api/v1/teams/7/members/carol", "")
+            .with_get(
+                "https://example.com/api/v1/teams/7/members/carol",
+                r#"{"login": "carol"}"#,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            None,
+            false,
+            true,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("foo-maintainers"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("delete the repository and the team foo-maintainers"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_poll_sync_times_out_naming_the_last_read_error() {
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(
+            err.to_string().contains("did not sync it within"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("the last sync read failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_poll_sync_returns_when_the_head_lands() {
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {head}\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let lag = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert!(lag < 1.0, "unexpected lag: {lag}");
     }
 
     #[test]
