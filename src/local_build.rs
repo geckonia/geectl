@@ -14190,6 +14190,47 @@ exit 0
         }
 
         #[test]
+        fn build_container_mount_relabel_follows_the_unset_config_default() {
+            // #896: with `build.selinux_relabel` unset, the relabel default
+            // follows the host enforcing state all the way to the bind-mount
+            // the build container gets — the vertical's flag alone does not
+            // prove the mount carries it. The expectation is the live host
+            // state, so the test pins the wiring on any host: enforcing
+            // hosts relabel, permissive hosts do not.
+            let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = TempDir::new();
+            let (podman, call_log, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let file_config = crate::config::Config::default();
+            let effective = crate::config::effective_config(&file_config).unwrap();
+            let vertical = LocalBuild::from_config(&client, &effective.config)
+                .unwrap()
+                .with_podman(podman);
+            let workdir = dir.path().join("workdir");
+            fs::create_dir_all(&workdir).unwrap();
+            let root = dir.path().join("root");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let _container =
+                BuildContainer::start(&vertical, &workdir, &root, false, deadline).unwrap();
+            let log = fs::read_to_string(&call_log).unwrap_or_default();
+            let run_line = log
+                .lines()
+                .find(|l| l.starts_with("run "))
+                .expect("no run call in log");
+            let enforcing = selinux_enforcing_at(Path::new(SELINUX_ENFORCE_PATH));
+            let mount = run_line
+                .split_whitespace()
+                .find(|a| a.starts_with(&format!("type=bind,src={},target=", workdir.display())))
+                .expect("no workdir mount in run line");
+            assert_eq!(
+                mount.ends_with(",relabel=shared"),
+                enforcing,
+                "unset relabel default does not reach the bind-mount: host enforcing={enforcing}, mount={mount}"
+            );
+        }
+
+        #[test]
         fn build_container_mount_refuses_a_comma_and_colon_workdir() {
             // Neither mount form carries both characters, so the
             // run is refused before any podman call, naming both.
