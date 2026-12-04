@@ -2,18 +2,18 @@
 .el .ds Aq '
 .TH geectl-pull-request-request-review 1  "geectl-pull-request-request-review 0.3.3" 
 .SH NAME
-geectl\-pull\-request\-request\-review \- Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; on Gitea the ask is the `requested_reviewers` POST, which carries no comment
+geectl\-pull\-request\-request\-review \- Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; a missing or empty reason is refused before any mutation. A repeated name is asked once, and a reviewer who already has a pending review is skipped — named in the text and in the payload\*(Aqs `skipped` list (`null` in dry\-run, which performs no read); when every named reviewer already has a pending review the ask is refused. A re\-ask after an accepted or declined review is a fresh ask. On Gitea the ask is the `requested_reviewers` POST, which carries no comment
 .SH SYNOPSIS
 \fBgeectl pull\-request request\-review\fR [\fB\-\-reviewer\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
 .SH DESCRIPTION
-Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; on Gitea the ask is the `requested_reviewers` POST, which carries no comment
+Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; a missing or empty reason is refused before any mutation. A repeated name is asked once, and a reviewer who already has a pending review is skipped — named in the text and in the payload\*(Aqs `skipped` list (`null` in dry\-run, which performs no read); when every named reviewer already has a pending review the ask is refused. A re\-ask after an accepted or declined review is a fresh ask. On Gitea the ask is the `requested_reviewers` POST, which carries no comment
 .SH OPTIONS
 .TP
 \fB\-\-reviewer\fR \fI<REVIEWER>\fR
 The reviewers to ask, repeatable; `@team` names a team (Gitea only)
 .TP
 \fB\-\-comment\fR \fI<COMMENT>\fR
-The reason the review is asked for (OBS only; the Gitea ask carries no comment). Values starting with `\-` are taken literally: a reason may open with a `\- ` bullet
+The reason the review is asked for (OBS only; the Gitea ask carries no comment). Required on OBS: a missing or empty reason is refused. Values starting with `\-` are taken literally: a reason may open with a `\- ` bullet
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

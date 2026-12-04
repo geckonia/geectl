@@ -437,6 +437,19 @@ pub struct PrStaging {
     pub results: BuildResults,
 }
 
+/// The outcome of a review request: the names actually asked,
+/// and the names skipped because they already had a pending
+/// review. On Gitea nothing is ever skipped: the POST records
+/// the request for any reviewer, and geectl performs no pending
+/// check there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRequestOutcome {
+    /// The names the run asked.
+    pub requested: Vec<String>,
+    /// The names the run skipped as already pending.
+    pub skipped: Vec<String>,
+}
+
 /// The staging bot's login: only a comment by this bot names the
 /// staging project — a comment by anyone else carrying the same
 /// link must not redirect the read at an arbitrary project.
@@ -1893,15 +1906,21 @@ impl<'a> PullRequestClient<'a> {
     /// carries no comment. On OBS each reviewer is asked with
     /// `add_review` by user, so a `@team` is refused there
     /// (ask a group with `request add-review --group`) and the
-    /// comment is the required reason. Returns the asked names,
-    /// or `None` in dry-run.
+    /// comment is the required reason. A repeated name is asked
+    /// once, and a reviewer with a pending review is not asked
+    /// again — OBS records one review row per add, so either
+    /// would leave duplicate pending reviews behind, and a
+    /// retry after a half-applied ask would duplicate the
+    /// reviewer the failed run already asked. Returns the asked
+    /// names and the names skipped as already pending, or
+    /// `None` in dry-run.
     pub fn request_review(
         &self,
         reference: &PullRequestRef,
         reviewers: &[String],
         comment: Option<&str>,
         dry_run: &DryRun,
-    ) -> Result<Option<Vec<String>>, GeectlError> {
+    ) -> Result<Option<ReviewRequestOutcome>, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
                 if reviewers.is_empty() {
@@ -1912,12 +1931,27 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let reason = comment.unwrap_or_default();
+                if reason.is_empty() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "a review needs a reason; an empty comment asks for a review that says nothing",
+                    ));
+                }
+                // Dedupe before anything else: OBS records one
+                // review row per add, so asking the same user twice
+                // in one command leaves two pending reviews behind.
+                let mut deduped: Vec<&str> = Vec::with_capacity(reviewers.len());
+                for reviewer in reviewers {
+                    if !deduped.contains(&reviewer.as_str()) {
+                        deduped.push(reviewer.as_str());
+                    }
+                }
                 // Validate every reviewer before the first mutation:
                 // a team refused after earlier reviewers were already
                 // asked would leave the ask half-applied while the
                 // command reports failure.
-                let mut targets = Vec::with_capacity(reviewers.len());
-                for reviewer in reviewers {
+                let mut targets = Vec::with_capacity(deduped.len());
+                for reviewer in &deduped {
                     if let Some(team) = reviewer.strip_prefix('@') {
                         return Err(GeectlError::new(
                             ErrorKind::InvalidInput,
@@ -1926,22 +1960,56 @@ impl<'a> PullRequestClient<'a> {
                             ),
                         ));
                     }
-                    targets.push(ReviewTarget::new(
-                        Some(reviewer.as_str()),
-                        None,
-                        None,
-                        None,
-                    )?);
+                    targets.push(ReviewTarget::new(Some(reviewer), None, None, None)?);
                 }
-                let mut requested = Vec::with_capacity(reviewers.len());
-                for (reviewer, target) in reviewers.iter().zip(targets.iter()) {
+                // Skip reviewers who already have a pending review:
+                // a retry after a half-applied ask must not add a
+                // second row for the reviewer the failed run already
+                // asked. Only pending (`new`) reviews count: a review
+                // that was accepted or declined is history, and
+                // asking again after it is a fresh ask. This dedupes
+                // sequential repeats and retries only: two runs that
+                // read the request at the same moment can still each
+                // add a row, because OBS has no conditional add.
+                // Live only: a dry run performs no server read.
+                let mut to_ask: Vec<(&str, &ReviewTarget)> =
+                    deduped.iter().copied().zip(targets.iter()).collect();
+                let mut skipped: Vec<String> = Vec::new();
+                if !dry_run.enabled() {
+                    let current = obs.show_request(&id.to_string())?;
+                    let pending: Vec<&str> = current
+                        .reviews
+                        .iter()
+                        .filter(|review| review.state == ReviewState::New)
+                        .filter_map(|review| review.by_user.as_deref())
+                        .collect();
+                    let already: Vec<&str> = to_ask
+                        .iter()
+                        .map(|(reviewer, _)| *reviewer)
+                        .filter(|reviewer| pending.contains(reviewer))
+                        .collect();
+                    if !already.is_empty() && already.len() == to_ask.len() {
+                        let names = already.join(", ");
+                        let verb = if already.len() == 1 { "has" } else { "have" };
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "{names} already {verb} a pending review on submit request {id}"
+                            ),
+                        ));
+                    }
+                    skipped = already.iter().map(|name| (*name).to_string()).collect();
+                    to_ask.retain(|(reviewer, _)| !pending.contains(reviewer));
+                }
+                let mut requested = Vec::with_capacity(to_ask.len());
+                for (reviewer, target) in &to_ask {
                     obs.add_review(&id.to_string(), target, reason, dry_run)?;
-                    requested.push(reviewer.clone());
+                    requested.push((*reviewer).to_string());
                 }
                 if dry_run.enabled() {
                     return Ok(None);
                 }
-                Ok(Some(requested))
+                Ok(Some(ReviewRequestOutcome { requested, skipped }))
             }
             PullRequestRef::Gitea {
                 owner,
@@ -1973,7 +2041,12 @@ impl<'a> PullRequestClient<'a> {
                     }
                 }
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-                gitea.pr_review_request(owner, repo, *number, &users, &teams, dry_run)
+                let requested =
+                    gitea.pr_review_request(owner, repo, *number, &users, &teams, dry_run)?;
+                Ok(requested.map(|requested| ReviewRequestOutcome {
+                    requested,
+                    skipped: Vec::new(),
+                }))
             }
         }
     }
@@ -7659,7 +7732,7 @@ please fix this</comment></comments>"#,
             "[]",
         );
         let gitea = gitea_client(&http);
-        let requested = act_client(None, Some(&gitea))
+        let outcome = act_client(None, Some(&gitea))
             .request_review(
                 &gitea_ref(),
                 &["bob".to_string(), "@probe-team".to_string()],
@@ -7668,7 +7741,8 @@ please fix this</comment></comments>"#,
             )
             .unwrap()
             .unwrap();
-        assert_eq!(requested, vec!["bob", "@probe-team"]);
+        assert_eq!(outcome.requested, vec!["bob", "@probe-team"]);
+        assert!(outcome.skipped.is_empty());
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(
@@ -7718,9 +7792,34 @@ please fix this</comment></comments>"#,
         assert!(http.post_calls().is_empty());
     }
 
+    /// A request XML carrying the given `<review>` elements: the
+    /// pending-review read-back for the OBS request-review tests.
+    fn request_xml_with_reviews(reviews: &str) -> String {
+        format!(
+            r#"<request creator="creator" id="1398977">
+  <action type="submit">
+    <source package="abc" project="xyz" />
+  </action>
+  <state name="review" when="2010-12-27T01:36:29" who="abc" />
+  {reviews}
+</request>"#
+        )
+    }
+
+    /// One user review element in the given state.
+    fn user_review(login: &str, state: &str) -> String {
+        format!(
+            r#"<review by_user="{login}" state="{state}" when="2010-12-28T00:11:22" who="abc"><comment>please review</comment></review>"#
+        )
+    }
+
     #[test]
     fn request_review_obs_asks_each_user_with_the_reason() {
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_with_reviews(""),
+            )
             .with_post(
                 "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=bob",
                 r#"<status code="ok" />"#,
@@ -7730,7 +7829,7 @@ please fix this</comment></comments>"#,
                 r#"<status code="ok" />"#,
             );
         let obs = obs_client(&http);
-        let requested = act_client(Some(&obs), None)
+        let outcome = act_client(Some(&obs), None)
             .request_review(
                 &obs_ref(),
                 &["bob".to_string(), "carol".to_string()],
@@ -7739,11 +7838,112 @@ please fix this</comment></comments>"#,
             )
             .unwrap()
             .unwrap();
-        assert_eq!(requested, vec!["bob", "carol"]);
+        assert_eq!(outcome.requested, vec!["bob", "carol"]);
+        assert!(outcome.skipped.is_empty());
         let calls = http.post_calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].1, "please review");
         assert_eq!(calls[1].1, "please review");
+    }
+
+    #[test]
+    fn request_review_obs_dedupes_a_repeated_reviewer() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_with_reviews(""),
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=bob",
+                r#"<status code="ok" />"#,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string(), "bob".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.requested, vec!["bob"]);
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn request_review_obs_skips_a_reviewer_with_a_pending_review() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_with_reviews(&user_review("bob", "new")),
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=carol",
+                r#"<status code="ok" />"#,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string(), "carol".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.requested, vec!["carol"]);
+        assert_eq!(outcome.skipped, vec!["bob"]);
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].0.contains("by_user=carol"));
+    }
+
+    #[test]
+    fn request_review_obs_all_pending_is_refused() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1398977?withhistory=1",
+            &request_xml_with_reviews(&user_review("bob", "new")),
+        );
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .expect_err("an already-pending reviewer must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("already has a pending review"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn request_review_obs_reask_after_an_accepted_review_is_allowed() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_with_reviews(&user_review("bob", "accepted")),
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=bob",
+                r#"<status code="ok" />"#,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string()],
+                Some("please review"),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.requested, vec!["bob"]);
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]

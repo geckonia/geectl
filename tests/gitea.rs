@@ -2680,7 +2680,7 @@ fn gitea_pull_request_review_request_round_trip() {
     // The ask is for a user other than the token owner: the POST
     // records it — the token-owner-only rule is the search filter,
     // not this POST.
-    let requested = pr
+    let outcome = pr
         .request_review(
             &reference,
             std::slice::from_ref(&reviewer),
@@ -2689,7 +2689,8 @@ fn gitea_pull_request_review_request_round_trip() {
         )
         .expect("typed request_review asks the reviewer")
         .expect("a live request returns the asked names");
-    assert_eq!(requested, vec![reviewer.clone()]);
+    assert_eq!(outcome.requested, vec![reviewer.clone()]);
+    assert!(outcome.skipped.is_empty());
     let pending = client
         .pr_reviews(&user, &repo, number)
         .expect("typed pr_reviews reads the reviews");
