@@ -84,10 +84,15 @@ use crate::auth::{
     Credentials, EnvGiteaAuth, EnvObsAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR,
     GITEA_TOKEN_VAR, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
 };
+use crate::cli_gitea;
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::{looks_like_commit_sha, parse_scmsync_url, GiteaClient, ScmsyncUrl};
+use crate::git_runner::{git_error, run_git};
+use crate::gitea::{
+    looks_like_commit_sha, parse_scmsync_url, validate_git_branch_name, validate_gitea_name,
+    GiteaClient, RepoCreateOptions, ScmsyncUrl,
+};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{parse_obsinfo_project_scmsync, parse_obsinfo_tracking_branch};
 use crate::obs::maintenance::refuse_devel_project_target;
@@ -103,9 +108,14 @@ use crate::obs::{
     FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
+use crate::url::normalize_authority;
+use crate::working_copy::{
+    check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
+};
 use clap::Subcommand;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The `remote` command group: inspection of the OBS source tree,
 /// and the mutations that change it.
@@ -422,6 +432,46 @@ pub enum RemoteCommand {
         /// (`GEECTL_GUARD_DEVEL_WRITES=1`): update the meta
         /// into the package's devel project directly. Without
         /// it, an opted-in guard refuses the update.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Convert an existing OBS package to a git-backed (Gitea)
+    /// package: create the Gitea repo, push the package's source
+    /// to it, and wire the package to sync from it (scmsync), so
+    /// the package becomes git-backed. The OBS source stays the
+    /// sync target (OBS keeps the files, synced from Gitea) — a
+    /// conversion to git-backed, not a move off OBS. A mutation:
+    /// dry-run is the default (only the plan is printed); `--live`
+    /// performs the conversion. Refuses when the package is
+    /// already git-backed or linked.
+    ConvertToGitea {
+        /// The project the package lives in.
+        project: String,
+        /// The package to convert.
+        package: String,
+        /// The Gitea repository name; the package name when unset.
+        /// Created under the token owner's account.
+        #[arg(long)]
+        repo: Option<String>,
+        /// The branch the source lands on; `main` when unset. The
+        /// repo is created with this default branch, and the
+        /// package tracks it.
+        #[arg(long)]
+        branch: Option<String>,
+        /// A short description for the new repository.
+        #[arg(long)]
+        description: Option<String>,
+        /// Create a private repository; public by default.
+        #[arg(long)]
+        private: bool,
+        /// The Gitea instance alias for the repo and the push; the
+        /// configured default when unset.
+        #[arg(long)]
+        gitea_instance: Option<String>,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for the scmsync meta
+        /// write. Without it, an opted-in guard refuses the
+        /// conversion of a package living in its devel project.
         #[arg(long)]
         force: bool,
     },
@@ -1034,6 +1084,7 @@ fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
         | RemoteCommand::SetProjectMeta { .. }
         | RemoteCommand::SetPackageMeta { .. }
         | RemoteCommand::UpdatePackageMetaFromSpec { .. }
+        | RemoteCommand::ConvertToGitea { .. }
         | RemoteCommand::DeletePackage { .. }
         | RemoteCommand::DeleteLink { .. }
         | RemoteCommand::DeleteFile { .. }
@@ -1514,6 +1565,31 @@ pub fn run_remote(
                 dry_run.enabled(),
                 plan,
             ))
+        }
+        RemoteCommand::ConvertToGitea {
+            project,
+            package,
+            repo,
+            branch,
+            description,
+            private,
+            gitea_instance,
+            force,
+        } => {
+            let gitea = cli_gitea::gitea_client(&http, debug, gitea_instance.as_deref(), live)?;
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            convert_to_gitea(
+                &client,
+                &gitea,
+                &project,
+                &package,
+                repo.as_deref(),
+                branch.as_deref(),
+                description.as_deref(),
+                private,
+                force,
+                &dry_run,
+            )
         }
         RemoteCommand::SearchPackages {
             term,
@@ -5777,6 +5853,534 @@ fn render_package_meta(meta: &PackageMeta) -> String {
         lines.push(line);
     }
     lines.join("\n")
+}
+
+/// Confirm the package reports git-backed and tracks `branch`,
+/// by reading the package's `_scmsync.obsinfo` — the server's
+/// record, not the URL just written. The obsinfo read takes
+/// `None` for the meta scmsync on purpose: passing the written
+/// URL would short-circuit the read and return it unverified,
+/// so the branch check would never run.
+fn confirm_convert_sync(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    branch: &str,
+    head: &str,
+) -> Result<(), GeectlError> {
+    let tracking_branch = match client.package_scmsync_with_obsinfo(None, project, package)? {
+        Some((_, body)) => body.as_deref().and_then(parse_obsinfo_tracking_branch),
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the sync landed (head {head}), but {project}/{package} no longer reports a scmsync URL"
+                ),
+            ));
+        }
+    };
+    match tracking_branch {
+        Some(tracking) if tracking == branch => {}
+        Some(tracking) => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "{project}/{package} synced head {head} but tracks branch {tracking} instead of {branch}"
+                ),
+            ));
+        }
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the sync landed (head {head}), but {project}/{package} reports no tracking branch"
+                ),
+            ));
+        }
+    }
+    // The poll already broke on commit == head, but the confirm
+    // re-reads the synced commit so the confirmation is against
+    // live state, not the poll's last read.
+    match client.scmsync_commit(project, package)? {
+        Some(commit) if commit == head => {}
+        Some(commit) => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!("{project}/{package} synced commit {commit}, not the pushed head {head}"),
+            ));
+        }
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the sync landed (head {head}), but {project}/{package} reports no synced commit"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How long the initial sync may take to land after the
+/// scmsync wire: the scmsync harness waits 180s for a first sync,
+/// and the first fetch of a new repo is slower than the re-syncs
+/// the working-copy push polls for (60s), so the leaf waits on
+/// the harness's value.
+const CONVERT_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
+/// How often the sync poll re-reads `_scmsync.obsinfo`: the
+/// harness's 10s.
+const CONVERT_SYNC_POLL: Duration = Duration::from_secs(10);
+
+/// Push the converted source and wire the package to it: build
+/// the git repo in `root`, push it to the created repository,
+/// write the scmsync, and wait for the OBS sync to land. The
+/// caller wraps a failure with the created repo's name, so the
+/// operator knows what to delete.
+#[allow(clippy::too_many_arguments)]
+fn convert_to_gitea_push_and_wire(
+    client: &ObsClient,
+    gitea: &GiteaClient<'_>,
+    project: &str,
+    package: &str,
+    branch: &str,
+    clone_url: &str,
+    token: &str,
+    root: &Path,
+    force: bool,
+    dry_run: &DryRun,
+) -> Result<(String, String, f64), GeectlError> {
+    // The clone URL is server data: pin it to this client's
+    // Gitea host and reject `?`/`#` — a `#` would truncate the
+    // scmsync URL built from it, and a `?` query could carry a
+    // trackingbranch that overrides the branch. The token header
+    // is scoped to this host already; this pins the push and the
+    // wire to it too. The parse also refuses a non-http(s)
+    // scheme, so no `ext::` transport reaches git.
+    if clone_url.contains('?') || clone_url.contains('#') {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected Gitea clone URL for the created repository: {clone_url:?}"),
+        ));
+    }
+    let parsed = parse_scmsync_url(clone_url)?;
+    let scheme = if gitea.base_url().starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    if !parsed
+        .authority
+        .eq_ignore_ascii_case(&normalize_authority(gitea.authority(), scheme))
+    {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "the Gitea clone URL {clone_url:?} is on another host; this client is configured for {}",
+                gitea.base_url()
+            ),
+        ));
+    }
+    let scmsync_url = format!("{clone_url}#{branch}");
+    parse_scmsync_url(&scmsync_url)?;
+    // Build the git repo and push the source. The commit uses the
+    // configured identity, or the synthesized pair written into
+    // the repo-local config when no identity is configured
+    // anywhere. The token goes into the push's environment as a
+    // scoped header, never into argv.
+    let git =
+        |subcommand: &str, args: &[&str], env: &[(&str, &str)]| -> Result<String, GeectlError> {
+            let output = run_git(root, subcommand, args, env)?;
+            if output.success {
+                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            } else {
+                Err(git_error(subcommand, &output.stderr))
+            }
+        };
+    // `--initial-branch=` carries the branch as a value, never
+    // as a bare argument: a branch starting with `-` cannot parse
+    // as an init option. The validator rejects one anyway; this
+    // is the second half of the defense.
+    let branch_arg = format!("--initial-branch={branch}");
+    git("init", &[&branch_arg], &[])?;
+    // `-f`: a shipped `.gitignore` matching the package's own
+    // source would otherwise silently drop files from the push.
+    git("add", &["-A", "-f"], &[])?;
+    ensure_commit_identity(root)?;
+    git(
+        "commit",
+        &["-m", &format!("Convert {project}/{package} to git-backed")],
+        &[],
+    )?;
+    let head = git("rev-parse", &["HEAD"], &[])?;
+    git("remote", &["add", "origin", clone_url], &[])?;
+    let auth = GiteaAuth {
+        token: Some(token),
+        url: gitea.base_url(),
+        ssh_key: None,
+    };
+    let mut header = String::new();
+    let mut key = String::new();
+    let mut env = token_env(&auth, &mut header, &mut key);
+    env.push(("GIT_ALLOW_PROTOCOL", "http:https"));
+    // The `--` keeps the branch a refspec, never an option: a
+    // branch starting with `-` cannot parse as a push option
+    // (and the validator rejects one anyway).
+    git("push", &["--no-verify", "origin", "--", branch], &env)?;
+    // Wire the package to sync from the new repo: the same
+    // scmsync write `set-package-meta --scmsync` performs, so
+    // the merge (keeping title, description, persons) and the
+    // devel-project write guard behave identically.
+    let flags = PackageMetaFlags {
+        title: None,
+        description: None,
+        url: None,
+        scmsync: Some(scmsync_url.clone()),
+        releasename: None,
+        devel_project: None,
+        devel_package: None,
+        add_person: Vec::new(),
+        remove_person: Vec::new(),
+    };
+    // The meta is re-read immediately before the merge: the read
+    // at the top of the conversion is tens of seconds old by now,
+    // and a concurrent edit merged over it would silently revert,
+    // while a concurrent scmsync wire would bypass the git-backed
+    // re-check. A package that became git-backed in the meantime
+    // is refused here, not wired over.
+    let fresh = client.package_meta_authenticated(project, package)?;
+    if let Some((url, _)) =
+        client.package_scmsync_with_obsinfo(fresh.scmsync.clone(), project, package)?
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
+            ),
+        ));
+    }
+    let merged = merge_package_meta(&fresh, &flags)?;
+    let bypass = DevelGuardBypass::from_flag(force);
+    client.set_package_meta(project, package, &merged, dry_run, bypass)?;
+    // Wait for the OBS side to sync the pushed head. A sync read
+    // that fails (the obsinfo file does not exist until the first
+    // sync lands) is "not yet", not a failure: only the timeout
+    // fails, naming the last read error when there is one.
+    let started = Instant::now();
+    let deadline = started + CONVERT_SYNC_TIMEOUT;
+    let mut last_err: Option<String>;
+    loop {
+        match client.scmsync_commit(project, package) {
+            Ok(Some(commit)) if commit == head => break,
+            Ok(_) => last_err = None,
+            Err(err) => last_err = Some(err.to_string()),
+        }
+        if Instant::now() >= deadline {
+            return Err(GeectlError::new(
+                ErrorKind::Timeout,
+                match last_err {
+                    Some(last) => format!(
+                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
+                        CONVERT_SYNC_TIMEOUT.as_secs()
+                    ),
+                    None => format!(
+                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
+                        CONVERT_SYNC_TIMEOUT.as_secs()
+                    ),
+                },
+            ));
+        }
+        std::thread::sleep(CONVERT_SYNC_POLL);
+    }
+    let lag_secs = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    confirm_convert_sync(client, project, package, branch, &head)?;
+    Ok((head, scmsync_url, lag_secs))
+}
+
+/// Convert an existing OBS package to a git-backed (Gitea)
+/// package: create the repo, push the package's source to it,
+/// wire the package scmsync to it, and wait for the OBS side to
+/// sync the pushed head. The repo is created under the token
+/// owner's account, with the package name unless `--repo` says
+/// otherwise, and the source lands on `--branch` (`main`). The
+/// OBS source stays the sync target: OBS keeps the files,
+/// synced from Gitea. In dry-run only the plan is recorded — no
+/// server is read — and the result carries the planned values
+/// with the outcome fields null. When a step after the repo
+/// creation fails, the created repo stays behind, and the error
+/// names it: delete it, or re-run with `--repo`.
+#[allow(clippy::too_many_arguments)]
+fn convert_to_gitea(
+    client: &ObsClient,
+    gitea: &GiteaClient<'_>,
+    project: &str,
+    package: &str,
+    repo: Option<&str>,
+    branch: Option<&str>,
+    description: Option<&str>,
+    private: bool,
+    force: bool,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    for (label, value) in [("project", project), ("package", package)] {
+        if !valid_obs_name(value) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS {label} name: {value:?}"),
+            ));
+        }
+    }
+    let repo = repo.unwrap_or(package);
+    let branch = branch.unwrap_or("main");
+    validate_gitea_name(repo, "repo")?;
+    validate_git_branch_name(branch)?;
+    let description = description
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Converted from OBS {project}/{package}"));
+    if dry_run.enabled() {
+        dry_run.note(&format!(
+            "would: create Gitea repository {repo} under the token owner's account ({}; default branch {branch})",
+            if private { "private" } else { "public" }
+        ));
+        dry_run.note(&format!(
+            "would: download the source files of {project}/{package}"
+        ));
+        dry_run.note(&format!(
+            "would: commit the source to branch {branch} and push it to the new repository"
+        ));
+        dry_run.note(&format!(
+            "would: set the package scmsync of {project}/{package} to the new repository {repo}#{branch}"
+        ));
+        dry_run.note("would: wait for the OBS sync to land");
+        return Ok(convert_to_gitea_result(
+            project,
+            package,
+            repo,
+            branch,
+            None,
+            None,
+            None,
+            true,
+            Some(dry_run.plan()),
+        ));
+    }
+    // The push authenticates with the Gitea token, so a missing
+    // token is refused before any repo is created.
+    let token = gitea.bearer_token().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ConfigError,
+            "no Gitea token is configured: the push authenticates with the token header, not a key",
+        )
+    })?;
+    // Refuse an already git-backed package, naming the URL it
+    // syncs from. A malformed scmsync record fails closed here
+    // instead of reading as "not git-backed".
+    let meta = client.package_meta_authenticated(project, package)?;
+    if let Some((url, _)) =
+        client.package_scmsync_with_obsinfo(meta.scmsync.clone(), project, package)?
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "package {project}/{package} is already git-backed (scmsync: {url}); nothing to convert"
+            ),
+        ));
+    }
+    // The repo pre-check: the token owner owns the new repo, so a
+    // repo of this name under that owner already existing is a
+    // refusal naming it, not a 422 from the create. Only a
+    // NotFound proceeds — any other read failure fails closed.
+    let owner = gitea.current_user_login()?;
+    match gitea.repo_get(&owner, repo) {
+        Ok(_) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "Gitea repository {owner}/{repo} already exists; pass --repo to convert into another name"
+                ),
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // Download the source before creating anything: a linked
+    // package's source lives elsewhere, and an empty package has
+    // nothing to push. The listing reads the authenticated route:
+    // a hidden package 404s on the public one, while the meta
+    // read above already proved the caller may see it.
+    let listing = client.authed_directory_listing(project, package, &[])?;
+    if listing.linkinfo.is_some() || listing.entries.iter().any(|file| file.name == "_link") {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "package {project}/{package} is linked; its source lives in another package and cannot be converted"
+            ),
+        ));
+    }
+    let files: Vec<&SourceFile> = listing
+        .entries
+        .iter()
+        .filter(|file| file.name != "_scmsync.obsinfo")
+        .collect();
+    if files.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("package {project}/{package} has no source files to convert"),
+        ));
+    }
+    // The names are server data: refuse a backslash (a path
+    // separator on Windows) and case-insensitive collisions
+    // before any name is joined into the workdir — the checkout
+    // applies the same check before it downloads.
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    check_file_names(&names)?;
+    let workdir = tempfile::Builder::new()
+        .prefix("geectl-convert-")
+        .tempdir()
+        .map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("failed to create the conversion work directory: {e}"),
+            )
+        })?;
+    let root = workdir.path();
+    // The downloads are pinned to the listing's srcmd5 and each
+    // file is md5-verified, like the checkout: a revision landing
+    // between the listing and a download must not mix revisions
+    // into the pushed snapshot. A listing without a srcmd5 fails
+    // closed instead of downloading unpinned. The downloads read
+    // the authenticated route, like the listing: a hidden package
+    // 404s on the public one. The expand variant is a no-op here
+    // — linked packages were refused above, so for a non-linked
+    // package it downloads the package's own files.
+    let pin = match listing.srcmd5.as_deref() {
+        Some(srcmd5) => RevisionSpec::parse(srcmd5).map_err(|_| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the directory listing of {project}/{package} carries an invalid srcmd5: {srcmd5:?}"
+                ),
+            )
+        })?,
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the directory listing of {project}/{package} carries no srcmd5: cannot pin the conversion downloads to one revision"
+                ),
+            ));
+        }
+    };
+    for file in &files {
+        let dest = root.join(&file.name);
+        download_verified(
+            client,
+            project,
+            package,
+            &file.name,
+            Some(&pin),
+            &dest,
+            file.md5.as_deref(),
+            true,
+        )?;
+    }
+    // Create the repo: the create verifies the response (privacy
+    // and default branch) like repo-create does.
+    let created = gitea
+        .repo_create(
+            repo,
+            &RepoCreateOptions {
+                private,
+                description: Some(description.clone()),
+                default_branch: Some(branch.to_string()),
+            },
+            dry_run,
+        )?
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("Gitea repository {repo} was not created"),
+            )
+        })?;
+    let clone_url = created.clone_url.clone();
+    // Everything after the repo creation is one fallible unit:
+    // a failure names the created repo, so the operator knows
+    // what to delete (or re-run with --repo).
+    let (head, scmsync_url, lag_secs) = convert_to_gitea_push_and_wire(
+        client,
+        gitea,
+        project,
+        package,
+        branch,
+        &clone_url,
+        token,
+        root,
+        force,
+        dry_run,
+    )
+    .map_err(|err| {
+        GeectlError::new(
+            err.kind(),
+            format!(
+                "conversion failed after creating Gitea repository {}: {err}; delete the repository, or re-run with --repo",
+                created.full_name
+            ),
+        )
+    })?;
+    Ok(convert_to_gitea_result(
+        project,
+        package,
+        &created.full_name,
+        branch,
+        Some(&head),
+        Some(&scmsync_url),
+        Some(lag_secs),
+        false,
+        None,
+    ))
+}
+
+/// The `convert-to-gitea` result line: the converted package, the
+/// repo and branch, the pushed head, and the sync lag. In
+/// dry-run the outcome fields are null and the line names the
+/// planned repo and branch.
+#[allow(clippy::too_many_arguments)]
+fn convert_to_gitea_result(
+    project: &str,
+    package: &str,
+    repo: &str,
+    branch: &str,
+    head: Option<&str>,
+    scmsync_url: Option<&str>,
+    sync_lag_secs: Option<f64>,
+    dry_run: bool,
+    plan: Option<Vec<String>>,
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "package": package,
+        "git_backed": !dry_run,
+        "repo": repo,
+        "branch": branch,
+        "head": head,
+        "scmsync_url": scmsync_url,
+        "sync_lag_secs": sync_lag_secs,
+    });
+    let result_line = if dry_run {
+        format!("dry-run: would convert package {package} in project {project} to git-backed {repo} (branch {branch})")
+    } else {
+        let head = head.unwrap_or("?");
+        let lag = sync_lag_secs
+            .map(|lag| format!(", synced in {lag:.1}s"))
+            .unwrap_or_default();
+        format!("converted package {package} in project {project} to git-backed {repo}#{branch} (head {head:.12}{lag})")
+    };
+    mutation_result(
+        payload,
+        format!("project: {project} package: {package}"),
+        result_line,
+        dry_run,
+        plan,
+    )
 }
 
 /// The `package-scmsync` answer: whether the package is
@@ -11758,5 +12362,585 @@ mod tests {
             RemoteCommand::Unlock { message, .. } => assert_eq!(message, "done"),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    fn convert_clients<'a>(http: &'a FakeHttp) -> (ObsClient<'a>, GiteaClient<'a>) {
+        let obs = ObsClient::with_credentials(http, basic_credentials()).unwrap();
+        let gitea = GiteaClient::with_base(
+            http,
+            "https://example.com",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        (obs, gitea)
+    }
+
+    #[test]
+    fn convert_to_gitea_parses() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "convert-to-gitea",
+            "home:alice",
+            "foo",
+            "--repo",
+            "bar",
+            "--branch",
+            "dev",
+            "--description",
+            "A test repo",
+            "--private",
+            "--gitea-instance",
+            "alt",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::ConvertToGitea {
+                project,
+                package,
+                repo: Some(ref repo),
+                branch: Some(ref branch),
+                description: Some(ref description),
+                private: true,
+                gitea_instance: Some(ref instance),
+                force: true,
+            } if project == "home:alice"
+                && package == "foo"
+                && repo == "bar"
+                && branch == "dev"
+                && description == "A test repo"
+                && instance == "alt"
+        ));
+        let parsed = parse(&["geectl", "remote", "convert-to-gitea", "home:alice", "foo"]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::ConvertToGitea {
+                repo: None,
+                branch: None,
+                description: None,
+                private: false,
+                gitea_instance: None,
+                force: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn convert_to_gitea_dry_run_records_the_plan_and_reads_nothing() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(true);
+        let (payload, text) = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap();
+        assert_eq!(payload["project"], "home:alice");
+        assert_eq!(payload["package"], "foo");
+        assert_eq!(payload["git_backed"], false);
+        assert_eq!(payload["repo"], "foo");
+        assert_eq!(payload["branch"], "main");
+        assert_eq!(payload["head"], Value::Null);
+        assert_eq!(payload["scmsync_url"], Value::Null);
+        assert_eq!(payload["sync_lag_secs"], Value::Null);
+        assert_eq!(payload["dry_run"], true);
+        let plan = payload["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 5);
+        assert_eq!(
+            plan[0].as_str().unwrap(),
+            "[dry-run] would: create Gitea repository foo under the token owner's account (public; default branch main)"
+        );
+        assert_eq!(
+            plan[1].as_str().unwrap(),
+            "[dry-run] would: download the source files of home:alice/foo"
+        );
+        assert_eq!(
+            plan[2].as_str().unwrap(),
+            "[dry-run] would: commit the source to branch main and push it to the new repository"
+        );
+        assert_eq!(
+            plan[3].as_str().unwrap(),
+            "[dry-run] would: set the package scmsync of home:alice/foo to the new repository foo#main"
+        );
+        assert_eq!(
+            plan[4].as_str().unwrap(),
+            "[dry-run] would: wait for the OBS sync to land"
+        );
+        assert!(text.contains(
+            "dry-run: would convert package foo in project home:alice to git-backed foo (branch main)"
+        ));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_dry_run_validates_names() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(true);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "not a project!",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            Some("bad repo!"),
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_an_already_git_backed_package() {
+        let obsinfo = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/foo\nrevision: main\ntrackingbranch: main\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                obsinfo,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("already git-backed"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("https://example.com/foo#main"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_an_existing_gitea_repo() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get("https://example.com/api/v1/user", "{\"login\": \"alice\"}")
+            .with_get(
+                "https://example.com/api/v1/repos/alice/foo",
+                "{\"owner\": {\"login\": \"alice\"}, \"name\": \"foo\", \"full_name\": \"alice/foo\", \"default_branch\": \"main\", \"private\": false, \"clone_url\": \"https://example.com/alice/foo.git\", \"ssh_url\": \"git@example.com:alice/foo.git\"}",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_a_missing_gitea_token() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let gitea = GiteaClient::with_base_planning(&http, "https://example.com").unwrap();
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_a_linked_package() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get("https://example.com/api/v1/user", "{\"login\": \"alice\"}")
+            .with_get_error(
+                "https://example.com/api/v1/repos/alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"5\" mtime=\"1700000000\"/><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("is linked"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_an_empty_package() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get("https://example.com/api/v1/user", "{\"login\": \"alice\"}")
+            .with_get_error(
+                "https://example.com/api/v1/repos/alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"></directory>",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("has no source files"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_a_backslash_filename() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get("https://example.com/api/v1/user", "{\"login\": \"alice\"}")
+            .with_get_error(
+                "https://example.com/api/v1/repos/alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"evil\\file.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"5\" mtime=\"1700000000\"/></directory>",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("invalid file name in the directory listing"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_case_colliding_filenames() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get("https://example.com/api/v1/user", "{\"login\": \"alice\"}")
+            .with_get_error(
+                "https://example.com/api/v1/repos/alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"Foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"5\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"5\" mtime=\"1700000000\"/></directory>",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("collide case-insensitively"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_a_listing_without_srcmd5() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get("https://example.com/api/v1/user", "{\"login\": \"alice\"}")
+            .with_get_error(
+                "https://example.com/api/v1/repos/alice/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"5\" mtime=\"1700000000\"/></directory>",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("carries no srcmd5"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn convert_obsinfo_body(commit: &str, tracking: Option<&str>) -> String {
+        let tracking = tracking
+            .map(|branch| format!("trackingbranch: {branch}\n"))
+            .unwrap_or_default();
+        format!(
+            "mtime: 1\ncommit: {commit}\nurl: https://example.com/foo\nrevision: main\n{tracking}"
+        )
+    }
+
+    #[test]
+    fn confirm_convert_sync_accepts_the_tracked_branch() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body("abcdef1234567890abcdef1234567890abcdef12", Some("main")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_branch_mismatch() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body("abcdef1234567890abcdef1234567890abcdef12", Some("other")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("tracks branch other instead of main"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_missing_scmsync_record() {
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("no longer reports a scmsync URL"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_missing_tracking_branch() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body("abcdef1234567890abcdef1234567890abcdef12", None),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("reports no tracking branch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_commit_mismatch() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body("1111111111111111111111111111111111111111", Some("main")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("not the pushed head"),
+            "unexpected error: {err}"
+        );
     }
 }

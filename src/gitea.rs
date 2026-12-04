@@ -1714,7 +1714,7 @@ impl<'a> GiteaClient<'a> {
 
     /// The authority (host, plus port when present) of the
     /// configured base, for the single-instance host check.
-    fn authority(&self) -> &str {
+    pub(crate) fn authority(&self) -> &str {
         self.base
             .strip_prefix("https://")
             .or_else(|| self.base.strip_prefix("http://"))
@@ -1765,6 +1765,17 @@ impl<'a> GiteaClient<'a> {
     /// search fails fast on a reviewer naming anyone else.
     pub(crate) fn current_user_login(&self) -> Result<String, GeectlError> {
         Ok(self.whoami()?.login)
+    }
+
+    /// The API token this client authenticates with, when one is
+    /// configured. For a git push only: the token goes into the
+    /// push's environment as a scoped header, never into argv, a
+    /// log line, or an error message.
+    pub(crate) fn bearer_token(&self) -> Option<&str> {
+        match &self.credentials {
+            Credentials::Bearer { token } => Some(token.as_str()),
+            _ => None,
+        }
     }
 
     /// Fork a repository (`POST
@@ -5415,7 +5426,12 @@ fn validate_gitea_team_name(name: &str) -> Result<(), GeectlError> {
 /// A git branch name for the explicit fork branch — and for the
 /// resolved branch before it is embedded in a fork's scmsync URL.
 /// The git-check-ref-format rules, for one-level names
-/// (`refs/heads/<name>`): no control characters, whitespace, `~`,
+/// (`refs/heads/<name>`): no leading `-` or `=` — a branch
+/// starting with `-` parses as an option wherever it travels as
+/// a bare argument (notably `git push <remote> <branch>`), and
+/// a leading `=` is refused alongside it so no `--opt=<value>`
+/// construction can be confused. Otherwise no control
+/// characters, whitespace, `~`,
 /// `^`, `:`, `?`, `*`, `[`, or `\`; no `..`; no `@{`; no leading
 /// or trailing `/`, no `//`; no component starting with `.` or
 /// ending with `.lock`; not `@` alone; no trailing `.`. `#` is
@@ -5452,8 +5468,10 @@ pub(crate) fn validate_git_branch_name_for_clone(branch: &str) -> Result<(), Gee
     Ok(())
 }
 
-/// The git-check-ref-format rules for a branch name: no control
-/// characters, whitespace, `~`, `^`, `:`, `?`, `*`, `[`, or
+/// The git-check-ref-format rules for a branch name: no leading
+/// `-` or `=` (a leading `-` parses as an option wherever the
+/// branch travels as a bare argument); no control characters,
+/// whitespace, `~`, `^`, `:`, `?`, `*`, `[`, or
 /// `\\`; no `..`; no `@{`; no leading or trailing `/`, no `//`;
 /// no component starting with `.` or ending with `.lock`; not
 /// `@` alone; no trailing `.`. `#` is refused unless
@@ -5461,6 +5479,8 @@ pub(crate) fn validate_git_branch_name_for_clone(branch: &str) -> Result<(), Gee
 /// verbatim in a `#fragment` would truncate the scmsync URL.
 fn valid_git_branch_name(branch: &str, allow_hash: bool) -> bool {
     !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.starts_with('=')
         && branch != "@"
         && !branch.ends_with('.')
         && !branch.contains("..")
@@ -6373,6 +6393,7 @@ mod tests {
         for invalid in [
             "", "@", "a..b", "a b", "a\tb", "a\x01b", "a#b", "a?b", "a*b", "a[b", "a~b", "a^b",
             "a:b", "a\\b", "/a", "a/", "a//b", ".a", "a/.b", "a.lock", "a/b.lock", "a@{b", "a.",
+            "-foo", "=foo",
         ] {
             assert!(
                 validate_git_branch_name(invalid).is_err(),
@@ -6390,6 +6411,10 @@ mod tests {
         // The other rules are shared: `..` is refused by both.
         assert!(validate_git_branch_name_for_clone("foo..bar").is_err());
         assert!(validate_git_branch_name_for_clone("").is_err());
+        // A leading `-` or `=` is refused by both: it parses as
+        // an option wherever the branch travels bare.
+        assert!(validate_git_branch_name_for_clone("-foo").is_err());
+        assert!(validate_git_branch_name_for_clone("=foo").is_err());
     }
 
     #[test]
