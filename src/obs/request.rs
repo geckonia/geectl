@@ -5175,7 +5175,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
-        if comment.is_empty() {
+        if comment.trim().is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "a review needs a reason; an empty comment asks for a review that says nothing",
@@ -11416,13 +11416,17 @@ description</description>
 
     #[test]
     fn add_review_refuses_an_empty_reason() {
-        let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dry = DryRun::new(false);
-        let target = ReviewTarget::new(Some("Admin"), None, None, None).unwrap();
-        let err = obs.add_review("42", &target, "", &dry).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(http.post_calls().is_empty());
+        // An empty reason and a whitespace-only reason are both
+        // refused: a reason that says nothing is not a reason.
+        for comment in ["", " "] {
+            let http = FakeHttp::new();
+            let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let dry = DryRun::new(false);
+            let target = ReviewTarget::new(Some("Admin"), None, None, None).unwrap();
+            let err = obs.add_review("42", &target, comment, &dry).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(http.post_calls().is_empty());
+        }
     }
 
     #[test]
