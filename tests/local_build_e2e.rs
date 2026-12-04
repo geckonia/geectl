@@ -25,7 +25,8 @@ use geectl::debug::Debug;
 use geectl::error::ErrorKind;
 use geectl::http::{is_loopback_url, Timeout, UreqClient};
 use geectl::local_build::{
-    BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRecord, ServiceRunRequest,
+    selinux_enforcing, BuildRequest, LocalBuild, ServiceRunMode, ServiceRunRecord,
+    ServiceRunRequest,
 };
 use geectl::obs::ObsClient;
 use geectl::url::sanitize_url_for_error;
@@ -454,7 +455,13 @@ fn service_chain_of_checked_in_service_file_runs() {
         .expect("the live base is a loopback http URL")
         .with_debug(debug.clone());
     let cache = TempDir::new();
-    let build = LocalBuild::new(&client, cache.path().to_path_buf()).with_debug(debug);
+    // The vertical resolves the bind-mount relabel from the host
+    // SELinux state, as `from_config` does: without it the
+    // container cannot read the bind-mounted source directory on
+    // an enforcing host, and every service glob matches nothing.
+    let build = LocalBuild::new(&client, cache.path().to_path_buf())
+        .with_selinux_relabel(selinux_enforcing())
+        .with_debug(debug);
     // The checked-in _service carries its services as manual
     // (they run by hand, never on the server), so the chain runs
     // under manualrun - the mode that selects stored manual
@@ -497,13 +504,16 @@ fn service_chain_of_checked_in_service_file_runs() {
 
     // A bare-dir srcdir: cargo_vendor fails instead of
     // vendoring, with the "Unsupported format found" the
-    // _service comment warns about.
+    // _service comment warns about. The directory exists, so
+    // the missing-srcdir refusal does not fire: the service's
+    // own error is what pins this case.
     let bare = TempDir::new();
     fs::copy(
         fixture.path().join(format!("geectl-{version}.tar.zst")),
         bare.path().join(format!("geectl-{version}.tar.zst")),
     )
     .expect("copy the tarball");
+    fs::create_dir(bare.path().join("geectl")).expect("create the bare srcdir");
     let service = fs::read_to_string(manifest_dir.join("packaging/obs/_service"))
         .expect("read the checked-in _service");
     fs::write(
@@ -517,4 +527,104 @@ fn service_chain_of_checked_in_service_file_runs() {
         .service_run(&request)
         .expect_err("cargo_vendor succeeded with a bare-dir srcdir");
     assert_eq!(err.kind(), ErrorKind::ServiceFailed);
+
+    // A renamed tarball: the chain produces the tarball named
+    // for the fetched revision while the srcdir names the bump
+    // target, so cargo_vendor is handed a path that no longer
+    // exists. The run refuses before invoking cargo_vendor,
+    // naming the expected path and the tarball the chain
+    // actually produced, instead of the service's cryptic
+    // "Unsupported format found" / `infer::get_from_path`
+    // ENOENT.
+    let skewed = TempDir::new();
+    let skewed_tarball = "geectl-0.3.2.tar";
+    let tar = std::process::Command::new("tar")
+        .args(["-cf", skewed_tarball, "-C"])
+        .arg(staging.path())
+        .arg(".")
+        .current_dir(skewed.path())
+        .output()
+        .expect("run tar");
+    assert!(
+        tar.status.success(),
+        "tar failed: {}",
+        String::from_utf8_lossy(&tar.stderr)
+    );
+    // The reduced chain: recompress, cargo_vendor and
+    // cargo_audit only. The full checked-in _service would also
+    // select tar_scm, which fails on the not-yet-existing
+    // release tag before the chain reaches cargo_vendor.
+    fs::write(
+        skewed.path().join("_service"),
+        format!(
+            "<services>\n    <service name=\"recompress\" mode=\"manual\">\n        <param name=\"file\">*.tar</param>\n        <param name=\"compression\">zst</param>\n    </service>\n    <service name=\"cargo_vendor\" mode=\"manual\">\n        <param name=\"srcdir\">geectl-{version}.tar.zst</param>\n        <param name=\"compression\">zst</param>\n        <param name=\"update\">false</param>\n        <param name=\"filter\">true</param>\n        <param name=\"versioned-dirs\">false</param>\n    </service>\n    <service name=\"cargo_audit\" mode=\"manual\">\n        <param name=\"srcdir\">geectl-{version}.tar.zst</param>\n    </service>\n</services>\n"
+        ),
+    )
+    .expect("write the reduced _service");
+    let request = ServiceRunRequest::new(skewed.path().to_path_buf(), ServiceRunMode::ManualRun);
+    let err = build
+        .service_run(&request)
+        .expect_err("service run succeeded with a renamed tarball");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let message = format!("{err}");
+    assert!(
+        message.contains("cargo_vendor")
+            && message.contains(&format!("geectl-{version}.tar.zst"))
+            && message.contains("geectl-0.3.2.tar.zst"),
+        "renamed-tarball refusal names the service, the expected path and the produced tarball: {message}"
+    );
+    assert!(
+        skewed.path().join("geectl-0.3.2.tar.zst").is_file(),
+        "recompress produced no tar.zst before the refusal"
+    );
+    // A symlinked srcdir: the link names the bump target while
+    // its target is a tarball outside the source directory. The
+    // host-side exists() follows the link and passes, but the
+    // service in the container cannot follow a host-side link
+    // out of the bind mount — it would fail with its own cryptic
+    // error. The run refuses before invoking cargo_vendor,
+    // naming the link.
+    let linked = TempDir::new();
+    let outside = TempDir::new();
+    let outside_tarball = "geectl-0.3.2.tar";
+    let tar = std::process::Command::new("tar")
+        .args(["-cf", outside_tarball, "-C"])
+        .arg(staging.path())
+        .arg(".")
+        .current_dir(outside.path())
+        .output()
+        .expect("run tar");
+    assert!(
+        tar.status.success(),
+        "tar failed: {}",
+        String::from_utf8_lossy(&tar.stderr)
+    );
+    std::os::unix::fs::symlink(
+        outside.path().join(outside_tarball),
+        linked.path().join(format!("geectl-{version}.tar.zst")),
+    )
+    .expect("link the outside tarball");
+    fs::write(
+        linked.path().join("_service"),
+        format!(
+            "<services>\n    <service name=\"cargo_vendor\" mode=\"manual\">\n        <param name=\"srcdir\">geectl-{version}.tar.zst</param>\n        <param name=\"compression\">zst</param>\n        <param name=\"update\">false</param>\n        <param name=\"filter\">true</param>\n        <param name=\"versioned-dirs\">false</param>\n    </service>\n</services>\n"
+        ),
+    )
+    .expect("write the linked _service");
+    let request = ServiceRunRequest::new(linked.path().to_path_buf(), ServiceRunMode::ManualRun);
+    let err = build
+        .service_run(&request)
+        .expect_err("service run succeeded with a symlinked srcdir");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    let message = format!("{err}");
+    assert!(
+        message.contains("cargo_vendor")
+            && message.contains(&format!("geectl-{version}.tar.zst"))
+            && message.contains("symlink"),
+        "symlink-srcdir refusal names the service, the expected path and the link: {message}"
+    );
+    assert!(
+        !linked.path().join("vendor.tar.zst").is_file(),
+        "cargo_vendor ran before the symlink refusal"
+    );
 }
