@@ -2065,7 +2065,7 @@ fn redirect_error(status: u16, location: Option<&str>) -> GeectlError {
         .map(sanitize_url_for_error)
         .unwrap_or_else(|| "(no Location header)".to_string());
     GeectlError::new(
-        ErrorKind::ServerError,
+        ErrorKind::Redirect,
         format!("server returned {status} and redirected to {location}; automatic redirects are disabled"),
     )
 }
@@ -4259,7 +4259,7 @@ mod tests {
         )
         .unwrap();
         let err = client.get(&redirect.url()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.kind(), ErrorKind::Redirect);
         assert!(err.context.contains("redirect"), "{err:?}");
         // The redirector saw exactly one request (the initial GET);
         // the target saw none (joining its handle waits out the

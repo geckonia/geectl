@@ -82,7 +82,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth};
 use geectl::config::Config;
 use geectl::error::ErrorKind;
-use geectl::gitea::{GiteaClient, PrCreateOptions, RepoCreateOptions};
+use geectl::gitea::{GiteaClient, GiteaPullRequestState, PrCreateOptions, RepoCreateOptions};
 use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
     BranchOptions, ChangeDevelPayload, CreatePackageOptions, DevelGuardBypass, DryRun,
@@ -2782,12 +2782,15 @@ fn e2e_flow_gitea_pr_merge_syncs_to_obs() {
 /// Flow 1, Gitea arm, negative companion: `--base factory` is
 /// refused — the `factory` branch never takes pull requests. The
 /// refusal names the devel branch and the OBS submit route. The
-/// refusal lives on the checkout-based submit path, so the test
-/// drives the CLI from a git clone stamped as a geectl git
-/// checkout: the `geectl.*` record keys are setup only, so
-/// `pull-request submit` can open the working copy — the refusal
-/// under test comes from the submit path itself, before anything
-/// files.
+/// flags name the whole target, so the flags-only path is
+/// exercised: the head must be qualified (`owner:branch`), because
+/// the flags path has no checkout to qualify a bare head with — a
+/// bare head is refused before the factory rule is reached. The
+/// test drives the CLI from a git clone stamped as a geectl git
+/// checkout, but the stamped record is setup only: with all three
+/// flags given, `pull-request submit` never opens the working
+/// copy. The refusal under test comes from the submit path itself,
+/// before anything files.
 #[test]
 fn e2e_flow_gitea_factory_base_is_refused() {
     let Some(base) = gitea_url() else {
@@ -2872,7 +2875,7 @@ fn e2e_flow_gitea_factory_base_is_refused() {
             "--repo",
             &format!("{owner}/{repo}"),
             "--head",
-            "feature",
+            &format!("{owner}:feature"),
             "--base",
             "factory",
             "--title",
@@ -2898,6 +2901,144 @@ fn e2e_flow_gitea_factory_base_is_refused() {
         stderr.contains("OBS submit request"),
         "the refusal must name the OBS submit route; stderr: {stderr}"
     );
+}
+
+/// Flow 1, Gitea arm: filing from a renamed fork. The flags-only
+/// submit resolves the head repo by the fork relationship, not by
+/// name: the fork is renamed after forking, so a lookup by
+/// `{head_owner}/{target-repo-name}` would 404, and the pull
+/// request still lands with the renamed fork as its head repo. The
+/// leg runs from a plain directory with no working copy at all:
+/// with all three flags given, `pull-request submit` never opens
+/// one.
+#[test]
+fn e2e_flow_gitea_submit_from_a_renamed_fork() {
+    let Some(base) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &base);
+    let owner = gitea_user();
+    let target = unique_repo_name();
+    let renamed = format!("{target}-renamed");
+    // The target lives in the pool org: a user cannot fork their
+    // own repo (Gitea 409s), so the target must belong to someone
+    // else — the pool org, which the maintenance leg already uses
+    // as a repo home.
+    ensure_pool_org(&http, &base);
+    let _target_guard = LiveRepo::new(&client, "pool", &target);
+    let _fork_guard = LiveRepo::new(&client, &owner, &renamed);
+    client
+        .repo_create(
+            &target,
+            &RepoCreateOptions {
+                private: false,
+                description: None,
+                default_branch: Some("main".to_string()),
+                org: Some("pool".to_string()),
+            },
+            &DryRun::new(false),
+        )
+        .expect("create the target repo in the pool org")
+        .expect("a non-dry-run create returns the repo");
+    let target_addr = RepoAddr {
+        base: &base,
+        owner: "pool",
+        repo: &target,
+    };
+    create_commit_raw(
+        &http,
+        &target_addr,
+        "README.md",
+        "e2e-flow test\n",
+        "main",
+        None,
+    );
+    // Fork the target, then rename the fork: the fork's name no
+    // longer matches the target's.
+    let forked = http
+        .post_json(&format!("{base}/api/v1/repos/pool/{target}/forks"), "{}")
+        .expect("fork the target repo on the Gitea instance");
+    let forked: serde_json::Value =
+        serde_json::from_str(&forked).expect("the fork call returns a repo");
+    let expected_full_name = format!("{owner}/{target}");
+    assert_eq!(
+        forked["full_name"].as_str(),
+        Some(expected_full_name.as_str()),
+        "a fresh fork keeps the target's name; body: {forked}"
+    );
+    http.patch_json_with(
+        &format!("{base}/api/v1/repos/{owner}/{target}"),
+        &format!(r#"{{"name": "{renamed}"}}"#),
+        &Credentials::Bearer {
+            token: gitea_token(),
+        },
+    )
+    .expect("rename the fork on the Gitea instance");
+    let fork_addr = RepoAddr {
+        base: &base,
+        owner: &owner,
+        repo: &renamed,
+    };
+    create_commit_raw(
+        &http,
+        &fork_addr,
+        "feature.txt",
+        "renamed fork change\n",
+        "main",
+        Some("feature"),
+    );
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, None, Some(&base))
+        .current_dir(dir.path())
+        .args([
+            "--live",
+            "pull-request",
+            "submit",
+            "--repo",
+            &format!("pool/{target}"),
+            "--head",
+            &format!("{owner}:feature"),
+            "--base",
+            "main",
+            "--title",
+            "Renamed fork: e2e-flow test",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    assert!(
+        output.status.success(),
+        "filing from a renamed fork must succeed; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let prs = client
+        .pr_list("pool", &target, GiteaPullRequestState::Open)
+        .expect("list the open pull requests on the target repo");
+    let pr = prs
+        .iter()
+        .find(|pr| pr.title == "Renamed fork: e2e-flow test")
+        .expect("the filed pull request is listed on the target repo");
+    assert_eq!(
+        pr.head.branch, "feature",
+        "the head branch is the feature branch"
+    );
+    // The head label stays unasserted: the provisioned 1.24.7
+    // answers the bare branch name ("feature") for the head label
+    // on both the list and the single read, even for a fork head
+    // — the model doc's qualified form ("owner:branch on a fork")
+    // does not hold for this reader — so the label is display-only
+    // here and the repo + branch assertions pin the behaviour.
+    assert_eq!(
+        pr.head
+            .repo
+            .as_ref()
+            .expect("the head repo is present while the fork exists")
+            .full_name,
+        format!("{owner}/{renamed}"),
+        "the head repo is the renamed fork, not the target name"
+    );
+    assert_eq!(pr.base.branch, "main", "the base branch is main");
 }
 
 /// Run `git` in `dir` and return its trimmed stdout. Panics when
