@@ -383,7 +383,7 @@ _arguments "${_arguments_options[@]}" : \
 (convert-to-gitea)
 _arguments "${_arguments_options[@]}" : \
 '--repo=[The Gitea repository name; the package name when unset. Created under the token owner'\''s account, or in the named org with \`--org\`]:REPO:_default' \
-'--org=[Create the repository in this organization instead of under the token owner'\''s account. An org repo has more than one owner who can unblock it; a repo under one account has a single owner, so the org form is the valid one for shared devel git source. The conversion copies the package'\''s OBS maintainers into a team in the org with write access to the repo; pass --force to confirm the grant]:ORG:_default' \
+'--org=[Create the repository in this organization instead of under the token owner'\''s account. An org repo has more than one owner who can unblock it; a repo under one account has a single owner, so the org form is the valid one for shared devel git source. The conversion copies the package'\''s OBS maintainers into a team in the org with write access to the repo; pass --force to confirm the grant. A same-named team is reused only when it grants exactly write on the repo code, and no read, admin or owner grant on any other permission unit, with no members outside the package'\''s maintainers]:ORG:_default' \
 '--branch=[The branch the source lands on; \`main\` when unset. The repo is created with this default branch, and the package tracks it]:BRANCH:_default' \
 '--description=[A short description for the new repository]:DESCRIPTION:_default' \
 '--gitea-instance=[The Gitea instance alias for the repo and the push; the configured default when unset]:GITEA_INSTANCE:_default' \

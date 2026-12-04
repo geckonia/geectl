@@ -465,7 +465,10 @@ pub enum RemoteCommand {
         /// one for shared devel git source. The conversion copies
         /// the package's OBS maintainers into a team in the org
         /// with write access to the repo; pass --force to confirm
-        /// the grant.
+        /// the grant. A same-named team is reused only when it grants
+        /// exactly write on the repo code, and no read, admin or owner
+        /// grant on any other permission unit, with no members outside
+        /// the package's maintainers.
         #[arg(long)]
         org: Option<String>,
         /// The branch the source lands on; `main` when unset. The
@@ -6694,7 +6697,7 @@ fn team_setup_error(team: &str, org: &str, repo: &str, err: &GeectlError) -> Gee
     GeectlError::new(
         err.kind(),
         format!(
-            "conversion failed while setting up team {team} for Gitea repository {org}/{repo}: {err}; delete the repository {org}/{repo} and re-run with the same --repo (a re-run with the same --repo retries the team setup; a different --repo creates a second team and orphans the first)"
+            "conversion failed while setting up team {team} for Gitea repository {org}/{repo}: {err}; delete the repository {org}/{repo} and re-run with the same --repo (a re-run with the same --repo retries the team setup; a different --repo creates a second team and leaves the first team as it was)"
         ),
     )
 }
@@ -6712,7 +6715,7 @@ fn team_setup_failure(
     GeectlError::new(
         err.kind(),
         format!(
-            "conversion failed while setting up team {team} for Gitea repository {org}/{repo}: {err}; {}; or delete the repository and re-run with the same --repo (a re-run with the same --repo reuses an existing team and adds only the missing members; a different --repo creates a second team and orphans the first)",
+            "conversion failed while setting up team {team} for Gitea repository {org}/{repo}: {err}; {}; or delete the repository and re-run with the same --repo (a re-run with the same --repo reuses an existing team and adds only the missing members; a different --repo creates a second team and leaves the first team as it was)",
             if created {
                 format!("delete the repository and the team {team}")
             } else {
@@ -7144,12 +7147,12 @@ fn convert_to_gitea(
             Some((team, _, true)) => (
                 format!(" and team {team}"),
                 format!(
-                    "delete the repository and the team {team}, or delete the repository and re-run with the same --repo (a different --repo creates a second team and orphans the first)"
+                    "delete the repository and the team {team}, or delete the repository and re-run with the same --repo (a different --repo creates a second team and leaves the first team as it was)"
                 ),
             ),
             Some((team, _, false)) => (
                 format!("; team {team} already existed before this run"),
-                "delete the repository and re-run with the same --repo (a different --repo creates a second team and orphans the first)"
+                "delete the repository and re-run with the same --repo (a different --repo creates a second team and leaves the first team as it was)"
                     .to_string(),
             ),
             None => (
