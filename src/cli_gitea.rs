@@ -304,6 +304,10 @@ pub struct RepoCreateArgs {
     /// The default branch; the server default when unset.
     #[arg(long)]
     default_branch: Option<String>,
+    /// Create the repository in this organization instead of
+    /// under the token owner's account.
+    #[arg(long)]
+    org: Option<String>,
 }
 
 /// Arguments for `gitea repo-fork`.
@@ -458,6 +462,7 @@ pub fn run_gitea(
                 private: args.private,
                 description: args.description.clone(),
                 default_branch: args.default_branch.clone(),
+                org: args.org.clone(),
             };
             let created = client.repo_create(&args.name, &options, &dry_run)?;
             let payload = json!({
@@ -465,13 +470,19 @@ pub fn run_gitea(
                 "private": args.private,
                 "description": args.description,
                 "default_branch": args.default_branch,
+                "org": args.org,
                 "repository": created.as_ref().map(gitea_repository_json),
             });
+            let target = match &args.org {
+                Some(org) => format!("{org}/{}", args.name),
+                None => args.name.clone(),
+            };
             let result_line = repo_create_result_line(
                 created.as_ref(),
                 &args.name,
                 args.private,
                 &args.default_branch,
+                &args.org,
             );
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -480,7 +491,7 @@ pub fn run_gitea(
             };
             Ok(mutation_result(
                 payload,
-                format!("repo: {}", args.name),
+                format!("repo: {target}"),
                 result_line,
                 dry_run.enabled(),
                 plan,
@@ -912,12 +923,15 @@ pub(crate) fn gitea_client<'a>(
 /// The `repo-create` result line: the created repository's full
 /// name when live, the requested name in dry-run — plus `(private)`
 /// when the `--private` flag is passed and the default branch when
-/// given. The description is long free text and stays JSON-only.
+/// given. With `--org` the dry-run line names the org
+/// (`org/name`); live, the full name already carries it. The
+/// description is long free text and stays JSON-only.
 fn repo_create_result_line(
     created: Option<&GiteaRepository>,
     name: &str,
     private: bool,
     default_branch: &Option<String>,
+    org: &Option<String>,
 ) -> String {
     let mut options = Vec::new();
     if private {
@@ -933,7 +947,13 @@ fn repo_create_result_line(
     };
     match created {
         Some(repository) => format!("created repository {}{suffix}", repository.full_name),
-        None => format!("dry-run: would create repository {name}{suffix}"),
+        None => {
+            let target = match org {
+                Some(org) => format!("{org}/{name}"),
+                None => name.to_string(),
+            };
+            format!("dry-run: would create repository {target}{suffix}")
+        }
     }
 }
 
@@ -1953,6 +1973,8 @@ mod tests {
             "Vim, the editor",
             "--default-branch",
             "factory",
+            "--org",
+            "pool",
         ]);
         assert!(matches!(
             parsed,
@@ -1960,8 +1982,9 @@ mod tests {
                 private: true,
                 description: Some(description),
                 default_branch: Some(branch),
+                org: Some(org),
                 ..
-            }) if description == "Vim, the editor" && branch == "factory"
+            }) if description == "Vim, the editor" && branch == "factory" && org == "pool"
         ));
         assert!(matches!(
             parse(&["geectl", "gitea", "repo-delete", "pool", "vim", "--force"]),
@@ -2395,20 +2418,47 @@ mod tests {
     fn repo_create_result_line_carries_privacy_and_default_branch() {
         let fork = sample_fork();
         assert_eq!(
-            repo_create_result_line(Some(&fork), "systemd", false, &None),
+            repo_create_result_line(Some(&fork), "systemd", false, &None, &None),
             "created repository alice/systemd"
         );
         assert_eq!(
-            repo_create_result_line(Some(&fork), "systemd", true, &Some("factory".to_string())),
+            repo_create_result_line(
+                Some(&fork),
+                "systemd",
+                true,
+                &Some("factory".to_string()),
+                &None
+            ),
             "created repository alice/systemd (private, default branch factory)"
         );
         assert_eq!(
-            repo_create_result_line(None, "systemd", false, &None),
+            repo_create_result_line(None, "systemd", false, &None, &None),
             "dry-run: would create repository systemd"
         );
         assert_eq!(
-            repo_create_result_line(None, "systemd", true, &Some("main".to_string())),
+            repo_create_result_line(None, "systemd", true, &Some("main".to_string()), &None),
             "dry-run: would create repository systemd (private, default branch main)"
+        );
+    }
+
+    #[test]
+    fn repo_create_result_line_names_the_org_in_dry_run() {
+        // Live, the full name already carries the org; in
+        // dry-run the org has to be named explicitly, or the
+        // plan would read as a personal-account create.
+        assert_eq!(
+            repo_create_result_line(None, "systemd", false, &None, &Some("pool".to_string())),
+            "dry-run: would create repository pool/systemd"
+        );
+        assert_eq!(
+            repo_create_result_line(
+                None,
+                "systemd",
+                true,
+                &Some("main".to_string()),
+                &Some("pool".to_string())
+            ),
+            "dry-run: would create repository pool/systemd (private, default branch main)"
         );
     }
 

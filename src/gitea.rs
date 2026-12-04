@@ -1123,9 +1123,16 @@ pub struct RepoCreateOptions {
     pub description: Option<String>,
     /// The default branch; the server default when unset.
     pub default_branch: Option<String>,
+    /// Create the repository in this organization instead of
+    /// under the token owner's account. An org repo has more
+    /// than one owner who can unblock it; a repo under one
+    /// account has a single owner, so the org form is the valid
+    /// one for shared devel git source.
+    pub org: Option<String>,
 }
 
-/// The body of `POST /api/v1/user/repos`: the name and the
+/// The body of the repo-create POST (`/api/v1/user/repos`, or
+/// `/api/v1/orgs/{org}/repos` when an org is named): the name and the
 /// privacy flag always; the description and default branch only
 /// when set.
 #[derive(Debug, Serialize)]
@@ -2050,16 +2057,18 @@ impl<'a> GiteaClient<'a> {
         Ok(repos)
     }
 
-    /// Create a repository (`POST /api/v1/user/repos`) and return
-    /// the created repo. The fixture primitive the live tests use,
+    /// Create a repository (`POST /api/v1/user/repos`, or `POST
+    /// /api/v1/orgs/{org}/repos` with an org) and return the
+    /// created repo. The fixture primitive the live tests use,
     /// and the repo the git-backed new-package flow's sources will
     /// live in. DryRun-guarded like `fork_repo`: the guard runs
     /// before any server read, and the result is `None` in
     /// dry-run. The response is checked against what was asked
     /// for — the name, the privacy flag, and the default branch
-    /// when one was named: the owner is the token owner, unknown
-    /// here without a read, so the name (not the full name) is the
-    /// identity guard.
+    /// when one was named. Without an org the owner is the token
+    /// owner, unknown here without a read, so the name (not the
+    /// full name) is the identity guard; with an org the owner
+    /// is the org, and it is verified too.
     pub fn repo_create(
         &self,
         name: &str,
@@ -2070,8 +2079,15 @@ impl<'a> GiteaClient<'a> {
         if let Some(branch) = &options.default_branch {
             validate_git_branch_name(branch)?;
         }
+        if let Some(org) = &options.org {
+            validate_gitea_name(org, "org")?;
+        }
         let private = if options.private { " (private)" } else { "" };
-        if !dry_run.allow(&format!("create repository {name}{private}")) {
+        let target = match &options.org {
+            Some(org) => format!("{org}/{name}"),
+            None => name.to_string(),
+        };
+        if !dry_run.allow(&format!("create repository {target}{private}")) {
             return Ok(None);
         }
         let request = RepoCreateRequest {
@@ -2086,7 +2102,10 @@ impl<'a> GiteaClient<'a> {
                 format!("cannot serialize the Gitea repo-create request: {err}"),
             )
         })?;
-        let url = build_url(&self.base, &["api", "v1", "user", "repos"], &[]);
+        let url = match &options.org {
+            Some(org) => build_url(&self.base, &["api", "v1", "orgs", org, "repos"], &[]),
+            None => build_url(&self.base, &["api", "v1", "user", "repos"], &[]),
+        };
         let response = self.http.post_json_with(&url, &body, &self.credentials)?;
         let created =
             parse_repository_body(&response, &format!("for the created repository {name}"))?;
@@ -2103,6 +2122,20 @@ impl<'a> GiteaClient<'a> {
                     created.full_name
                 ),
             ));
+        }
+        // With an org the owner is known upfront, so it is
+        // verified too: a server that created the repo under
+        // another account did not do what was asked for.
+        if let Some(org) = &options.org {
+            if !created.owner.login.eq_ignore_ascii_case(org) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea repository response for the created repository {name}: the server answered with owner {}, not {org}",
+                        created.owner.login
+                    ),
+                ));
+            }
         }
         // The create is verified against what was asked for: a
         // server that silently created a public repo, or one with
@@ -7044,6 +7077,7 @@ mod tests {
             private: false,
             description: Some("sources for a new package".to_string()),
             default_branch: Some("factory".to_string()),
+            org: None,
         };
         let created = client(&http)
             .repo_create("new-package", &options, &DryRun::new(false))
@@ -7097,6 +7131,7 @@ mod tests {
             private: true,
             description: None,
             default_branch: Some("factory".to_string()),
+            org: None,
         };
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/user/repos",
@@ -7231,6 +7266,90 @@ mod tests {
             .repo_create("new-package", &options, &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_create_in_org_posts_to_the_org_endpoint() {
+        // With an org the create goes to the org endpoint, with
+        // the same body shape — and the answer is verified
+        // against the org as well as the name.
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/orgs/pool/repos",
+            &repo_json("pool", "new-package", None),
+        );
+        let options = RepoCreateOptions {
+            org: Some("pool".to_string()),
+            ..Default::default()
+        };
+        let created = client(&http)
+            .repo_create("new-package", &options, &DryRun::new(false))
+            .unwrap()
+            .expect("a non-dry-run create returns the repo");
+        assert_eq!(created.full_name, "pool/new-package");
+        assert_eq!(created.owner.login, "pool");
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/orgs/pool/repos".to_string(),
+                r#"{"name":"new-package","private":false}"#.to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn repo_create_in_org_response_with_another_owner_is_a_server_error() {
+        // The org endpoint answered for a repo under another
+        // account: the create did not do what was asked for.
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/orgs/pool/repos",
+            &repo_json("geectl", "new-package", None),
+        );
+        let options = RepoCreateOptions {
+            org: Some("pool".to_string()),
+            ..Default::default()
+        };
+        let err = client(&http)
+            .repo_create("new-package", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("owner geectl, not pool"),
+            "the owner mismatch must name both owners; got {err}"
+        );
+    }
+
+    #[test]
+    fn repo_create_in_org_validates_the_org_name_before_any_call() {
+        let http = FakeHttp::new();
+        let options = RepoCreateOptions {
+            org: Some("up/stream".to_string()),
+            ..Default::default()
+        };
+        let err = client(&http)
+            .repo_create("new-package", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_create_in_org_dry_run_names_the_org_and_creates_nothing() {
+        let http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let options = RepoCreateOptions {
+            org: Some("pool".to_string()),
+            ..Default::default()
+        };
+        let result = client(&http)
+            .repo_create("new-package", &options, &dry_run)
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: create repository pool/new-package".to_string()]
+        );
         assert!(http.post_calls().is_empty());
     }
 
