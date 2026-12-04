@@ -78,6 +78,7 @@
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth};
 use geectl::config::Config;
@@ -3054,6 +3055,236 @@ fn e2e_flow_maintenance_submit_update_accept_creates_incident() {
     );
     wait_until_present(&base, &incident_project);
     wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+}
+
+/// The open maintenance-incident request ids for one source
+/// package and target project, from the OBS search API: the
+/// maintenance incident identity (target + source package +
+/// release project is narrowed by the library's own search shape;
+/// the probe reads the same match the filing uses).
+fn open_maintenance_incident_ids(base: &str, target_project: &str, package: &str) -> Vec<String> {
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let match_expr = format!(
+        "(state/@name='new' or state/@name='review') and action[@type='maintenance_incident' and source/@package='{package}' and target/@project='{target_project}']"
+    );
+    let encoded: String = match_expr
+        .chars()
+        .flat_map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => vec![c],
+            _ => format!("%{:02X}", c as u32).chars().collect(),
+        })
+        .collect();
+    let body = http
+        .get_with(
+            &format!("{base}/search/request?match={encoded}"),
+            &live_credentials(),
+        )
+        .expect("search open maintenance incidents on the live instance");
+    let mut ids = Vec::new();
+    let mut rest = body.as_str();
+    while let Some(pos) = rest.find("<request ") {
+        let after = &rest[pos + "<request ".len()..];
+        // `<request id="123" ...>` — read the id attribute directly.
+        if let Some(v) = after.strip_prefix("id=\"") {
+            if let Some((id, _)) = v.split_once('"') {
+                ids.push(id.to_string());
+            }
+        }
+        rest = after;
+    }
+    ids
+}
+
+/// The filed incident id of a `maintenance submit --backend obs` CLI
+/// run, or the failure, without panicking: concurrent filings need
+/// both outcomes observed, not the first failure aborting the test.
+#[allow(clippy::too_many_arguments)]
+fn try_file_maintenance_incident_cli(
+    dir: &LiveTempDir,
+    base: &str,
+    source_project: &str,
+    source_packages: &[&str],
+    target_project: &str,
+    release_project: &str,
+    description: &str,
+) -> Result<String, String> {
+    let mut cmd = live_geectl_both(dir, Some(base), None);
+    cmd.args([
+        "--live",
+        "maintenance",
+        "submit",
+        "--backend",
+        "obs",
+        "--source-project",
+        source_project,
+        "--target-project",
+        target_project,
+        "--release-project",
+        release_project,
+        "--description",
+        description,
+    ]);
+    for package in source_packages {
+        cmd.arg("--source-package").arg(package);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("run the geectl binary: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "maintenance submit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let value = cli_stdout_json(output, "maintenance submit");
+    Ok(cli_obs_reference_id(&value))
+}
+
+/// File the same maintenance incident from `count` threads at once:
+/// a barrier releases them together, so the filings start at the same
+/// time — it does not guarantee their check-create windows overlap,
+/// so one round can still serialize end to end and pass through the
+/// pre-create supersede without exercising the post-create sweep.
+/// Callers repeat the round so serialization across every round is
+/// negligible. Returns one result per filing, in spawn order.
+fn file_maintenance_incident_concurrently(
+    base: &str,
+    source_project: &str,
+    target_project: &str,
+    release_project: &str,
+    package: &str,
+    desc: &str,
+    count: usize,
+) -> Vec<Result<String, String>> {
+    let barrier = Arc::new(Barrier::new(count));
+    let mut handles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let barrier = Arc::clone(&barrier);
+        let base = base.to_string();
+        let source_project = source_project.to_string();
+        let target_project = target_project.to_string();
+        let release_project = release_project.to_string();
+        let package = package.to_string();
+        let desc = desc.to_string();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let dir = LiveTempDir::new();
+            try_file_maintenance_incident_cli(
+                &dir,
+                &base,
+                &source_project,
+                &[&package],
+                &target_project,
+                &release_project,
+                &desc,
+            )
+        }));
+    }
+    handles
+        .into_iter()
+        .enumerate()
+        .map(|(index, handle)| {
+            handle
+                .join()
+                .unwrap_or_else(|_| panic!("concurrent submit thread {index} panicked"))
+        })
+        .collect()
+}
+
+/// Flow 2, OBS arm: two concurrent `maintenance submit --backend obs`
+/// filings for the same package converge to exactly one open incident.
+/// The pre-create check and the create are not atomic, so without the
+/// post-create sweep both filings stay open; the sweep supersedes the
+/// older of the two, and the newer filing wins, whichever order the
+/// sweeps run in. The barrier only synchronizes the threads' start:
+/// overlap of the check-create windows is what exercises the sweep,
+/// so the filing runs three rounds — serialization across every
+/// round is negligible — and the sweep logic itself is pinned by the
+/// deterministic unit tests.
+#[test]
+fn e2e_flow_maintenance_submit_concurrent_same_package_converges() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
+    let desc = format!("Maintenance incident for {package}: e2e-flow test");
+    // The barrier only synchronizes the threads' start, so one round
+    // can serialize end to end and pass via the pre-create supersede
+    // without exercising the sweep. Three rounds make serialization
+    // across every round negligible.
+    for round in 0..3 {
+        let results = file_maintenance_incident_concurrently(
+            &base,
+            &source_project,
+            &target_project,
+            &release_project,
+            &package,
+            &desc,
+            2,
+        );
+        assert_eq!(results.len(), 2);
+        for (index, result) in results.iter().enumerate() {
+            assert!(
+                result.is_ok(),
+                "concurrent submit {index} must file: {result:?}"
+            );
+        }
+        let open = open_maintenance_incident_ids(&base, &target_project, &package);
+        assert_eq!(
+            open.len(),
+            1,
+            "round {round}: concurrent submits must leave exactly one open incident; got {open:?} (results={results:?})"
+        );
+    }
+}
+
+/// Flow 2, OBS arm: three concurrent `maintenance submit --backend
+/// obs` filings for the same package converge to exactly one open
+/// incident. Two-way convergence does not prove three-way: with three
+/// filings, two sweeps can queue the same oldest incident, and the
+/// second supersede of it fails on the server (a transition out of a
+/// final state is refused), so the sweep must skip the already-closed
+/// target and supersede the rest instead of aborting the list. Like
+/// the two-way leg, the filing runs three rounds: the barrier only
+/// synchronizes the threads' start, so serialization across every
+/// round is negligible.
+#[test]
+fn e2e_flow_maintenance_submit_concurrent_three_way_same_package_converges() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
+    let desc = format!("Maintenance incident for {package}: e2e-flow test");
+    // Three rounds, as in the two-way leg: one round can serialize
+    // end to end without exercising the sweep.
+    for round in 0..3 {
+        let results = file_maintenance_incident_concurrently(
+            &base,
+            &source_project,
+            &target_project,
+            &release_project,
+            &package,
+            &desc,
+            3,
+        );
+        assert_eq!(results.len(), 3);
+        for (index, result) in results.iter().enumerate() {
+            assert!(
+                result.is_ok(),
+                "concurrent submit {index} must file: {result:?}"
+            );
+        }
+        let open = open_maintenance_incident_ids(&base, &target_project, &package);
+        assert_eq!(
+            open.len(),
+            1,
+            "round {round}: concurrent submits must leave exactly one open incident; got {open:?} (results={results:?})"
+        );
+    }
 }
 
 /// Flow 2, OBS arm: a new package through `maintenance submit

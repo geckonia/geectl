@@ -4063,16 +4063,19 @@ impl<'a> SrFiling<'a> {
         self.dry_run.note("--- end of would-be submit request ---");
     }
 
-    /// Supersede each id in `ids` with `new_id`, in order, returning
-    /// the superseded ids. On the first failure the error names the
+    /// Supersede each of `ids` with `new_id`, in order, returning
+    /// the superseded ids; `kind` names the request type in the
+    /// failure message ("submit request", "maintenance incident
+    /// request"). A target a concurrent filing already closed is
+    /// skipped, not aborted on: the server refuses any transition
+    /// out of a final state, so a supersede of an already-superseded
+    /// target fails even though the goal — the target closed — is
+    /// met, and aborting on it would leave the rest of the list
+    /// open. The re-read decides, not the error text: a failure
+    /// whose target still reads open aborts the list, naming the
     /// new id, the id that failed, and every id still open (the
     /// failed one plus the ones not yet attempted), so the caller
     /// finishes the supersede manually.
-    /// Supersede each of `ids` with `new_id`, in order; `kind` names
-    /// the request type in the failure message ("submit request",
-    /// "maintenance incident request"). A failure names the new id
-    /// and the ids still open, so the caller finishes the supersede
-    /// manually.
     fn supersede_all(
         &self,
         ids: &[String],
@@ -4084,6 +4087,12 @@ impl<'a> SrFiling<'a> {
             match self.obs.supersede_request(old_id, new_id) {
                 Ok(()) => done.push(old_id.clone()),
                 Err(err) => {
+                    if self.request_already_closed(old_id) {
+                        self.debug.emit(&format!(
+                            "decision: {kind} {old_id} already closed; skipping its supersede with {new_id}"
+                        ));
+                        continue;
+                    }
                     let remaining: Vec<&str> = ids[index..].iter().map(String::as_str).collect();
                     return Err(GeectlError::new(
                         err.kind(),
@@ -4099,6 +4108,100 @@ impl<'a> SrFiling<'a> {
         Ok(done)
     }
 
+    /// Whether `id` is already in a final state (superseded,
+    /// accepted, revoked, or deleted): the target a concurrent
+    /// filing closed first. A re-read failure reads as not closed
+    /// — the original supersede error stands, so a transport
+    /// failure never masks as convergence.
+    fn request_already_closed(&self, id: &str) -> bool {
+        match self.obs.show_request(id) {
+            Ok(request) => matches!(
+                request.state.name,
+                RequestState::Superseded
+                    | RequestState::Accepted
+                    | RequestState::Revoked
+                    | RequestState::Deleted
+            ),
+            Err(_) => false,
+        }
+    }
+
+    /// The sweep's read failed after the create: the queued
+    /// supersedes still run — a failed read must not silently drop
+    /// the ids the pre-create check (or an earlier package's sweep)
+    /// already queued — and the error names the new incident and
+    /// says how to converge. When the queued supersede itself
+    /// fails, its error stands: it names the new id and the ids
+    /// still open, which is what the caller must act on. A re-run
+    /// converges via the pre-create check with a username; with
+    /// token credentials the pre-create check refuses while any
+    /// open incident stands, so the advice is the manual supersede —
+    /// and the older incident's id is unknown because the read
+    /// failed, so the advice names the search that lists the open
+    /// incidents for this source instead of naming an id.
+    fn sweep_read_failed(
+        &self,
+        err: GeectlError,
+        to_supersede: &[String],
+        new_id: &str,
+        foreign: &[String],
+        target: &ActionTarget<'_>,
+        token: bool,
+    ) -> GeectlError {
+        let superseded =
+            match self.supersede_all(to_supersede, new_id, "maintenance incident request") {
+                Ok(superseded) => superseded,
+                Err(supersede_err) => return supersede_err,
+            };
+        let advice = if token {
+            format!(
+                "supersede the older open incident manually with the new id — its id is unknown because the re-read failed; list the open incidents for this source with `geectl request search --type maintenance_incident --state new --state review --target-project {} --source-package {}` and supersede the older one: the pre-create check refuses while an open incident stands",
+                target.target_project,
+                target.source_package.unwrap_or_default(),
+            )
+        } else {
+            "re-run the filing and the pre-create check supersedes the older open incident"
+                .to_string()
+        };
+        let mut message = format!(
+            "filed maintenance incident request {new_id} but the post-create sweep could not re-read the open incidents: {}; the filed request stands — {advice}",
+            err.context,
+        );
+        if !superseded.is_empty() {
+            message.push_str(&format!(
+                "; superseded {} despite the failed read",
+                superseded.join(", ")
+            ));
+        }
+        if !foreign.is_empty() {
+            message.push_str(&format!(
+                "; foreign open maintenance_incident request(s) {} for the same identity were already seen",
+                foreign.join(", ")
+            ));
+        }
+        GeectlError::new(err.kind(), message)
+    }
+
+    /// Re-verify each foreign id at report time: an incident that
+    /// left the open set between the sweep's `open` and `own` reads
+    /// is classified foreign by subtraction, but it is already
+    /// closed, so reporting it would name an id that is no longer
+    /// open. Only a re-read that proves it closed drops it — a
+    /// re-read failure keeps it, so a transport failure never
+    /// silently drops a duplicate.
+    fn foreign_still_open(&self, foreign: &[String]) -> Vec<String> {
+        foreign
+            .iter()
+            .filter(|id| match self.obs.show_request(id) {
+                Ok(request) => {
+                    matches!(request.state.name, RequestState::New | RequestState::Review)
+                }
+                Err(_) => true,
+            })
+            .cloned()
+            .collect()
+    }
+
     /// File `payload` as a maintenance incident request. Returns the
     /// filed request in live mode, or None in dry-run (nothing was
     /// filed). The payload is validated before either path is taken.
@@ -4111,7 +4214,11 @@ impl<'a> SrFiling<'a> {
     /// to — that over-supersedes the narrow cases where the
     /// link-derived release project differs. A foreign open incident
     /// still refuses the filing, and with token credentials (no
-    /// username) any open incident refuses. The filing pins
+    /// username) any open incident refuses. After the create the
+    /// sweep re-reads the open incidents and supersedes any own
+    /// incident the pre-check did not see — only an older one, so
+    /// the newer filing wins; under token credentials the filer is
+    /// the creator the create response named. The filing pins
     /// `source_rev` (`addrevision=1`), so the incident freezes the
     /// exact source it was filed against. The payload carries no
     /// sourceupdate by default; see
@@ -4122,6 +4229,67 @@ impl<'a> SrFiling<'a> {
         payload: &MaintenanceIncidentPayload,
     ) -> Result<Option<FiledMaintenanceIncident>, GeectlError> {
         self.file_maintenance_incident_with_except(payload, None)
+    }
+
+    /// The search target for one source package's maintenance
+    /// incident identity: the target, the source package, and the
+    /// release project — the server's incident identity
+    /// (`uniq_key`); the source project is not part of it, so an
+    /// equivalent incident from another branch matches too.
+    fn maintenance_incident_target<'p>(
+        payload: &'p MaintenanceIncidentPayload,
+        package: &'p str,
+    ) -> ActionTarget<'p> {
+        ActionTarget {
+            action_type: "maintenance_incident",
+            source_project: None,
+            source_package: Some(package),
+            target_project: &payload.target_project,
+            target_package: None,
+            target_repository: None,
+            shape: ActionShape::ReleaseProject(payload.target_releaseproject.as_deref()),
+        }
+    }
+
+    /// The open maintenance-incident request ids for `target`,
+    /// minus the exempted refile id.
+    fn open_maintenance_incident_ids(
+        &self,
+        target: &ActionTarget<'_>,
+        except: Option<u64>,
+    ) -> Result<Vec<String>, GeectlError> {
+        let open = self.obs.open_action_request_ids(target)?;
+        Ok(Self::without_except(open, except))
+    }
+
+    /// The authenticated user's own open maintenance-incident
+    /// request ids for `target`, minus the exempted refile id.
+    /// The caller checks the username exists first: with token
+    /// credentials (no username) ownership cannot be checked, so
+    /// there is no own list to read.
+    fn own_maintenance_incident_ids(
+        &self,
+        target: &ActionTarget<'_>,
+        except: Option<u64>,
+        username: &str,
+    ) -> Result<Vec<String>, GeectlError> {
+        let own = self
+            .obs
+            .open_action_request_ids_for_creator(target, Some(username))?;
+        Ok(Self::without_except(own, except))
+    }
+
+    /// Drop the exempted refile id from a list of open request
+    /// ids. An id that does not parse cannot be the exempted one:
+    /// it blocks, rather than being skipped on a failed
+    /// comparison.
+    fn without_except(ids: Vec<String>, except: Option<u64>) -> Vec<String> {
+        ids.into_iter()
+            .filter(|id| match except {
+                None => true,
+                Some(n) => id.parse::<u64>() != Ok(n),
+            })
+            .collect()
     }
 
     fn file_maintenance_incident_with_except(
@@ -4185,27 +4353,9 @@ impl<'a> SrFiling<'a> {
         // would not catch it (no cross-request duplicate check).
         let mut to_supersede: Vec<String> = Vec::new();
         for package in &payload.source_packages {
-            let target = ActionTarget {
-                action_type: "maintenance_incident",
-                source_project: None,
-                source_package: Some(package),
-                target_project: &payload.target_project,
-                target_package: None,
-                target_repository: None,
-                shape: ActionShape::ReleaseProject(payload.target_releaseproject.as_deref()),
-            };
+            let target = Self::maintenance_incident_target(payload, package);
             let what = format!("{} for {}", payload.target_project, package);
-            let open = self.obs.open_action_request_ids(&target)?;
-            let open: Vec<String> = open
-                .into_iter()
-                .filter(|id| match except {
-                    None => true,
-                    // An id that does not parse cannot be the exempted
-                    // one: it blocks, rather than being skipped on a
-                    // failed comparison.
-                    Some(n) => id.parse::<u64>() != Ok(n),
-                })
-                .collect();
+            let open = self.open_maintenance_incident_ids(&target, except)?;
             if open.is_empty() {
                 self.debug.emit(&format!(
                     "decision: no open maintenance_incident request targets {what}; filing"
@@ -4225,16 +4375,7 @@ impl<'a> SrFiling<'a> {
                     ),
                 ));
             };
-            let own = self
-                .obs
-                .open_action_request_ids_for_creator(&target, Some(username))?;
-            let own: Vec<String> = own
-                .into_iter()
-                .filter(|id| match except {
-                    None => true,
-                    Some(n) => id.parse::<u64>() != Ok(n),
-                })
-                .collect();
+            let own = self.own_maintenance_incident_ids(&target, except, username)?;
             let foreign: Vec<&String> = open.iter().filter(|id| !own.contains(id)).collect();
             if !foreign.is_empty() {
                 let foreign = foreign
@@ -4263,8 +4404,127 @@ impl<'a> SrFiling<'a> {
             }
         }
         let xml = payload.to_xml();
-        let id = self.obs.create_request_with_add_revision(&xml)?;
+        let (id, filer) = self.obs.create_request_with_add_revision(&xml)?;
+        // The new filing's numeric id, for the sweep's ordering
+        // rule below. Server-assigned ids increase, so an incident
+        // created before this filing has a lower id; one that does
+        // not parse cannot be ordered and is never superseded here.
+        // The filer is the creator the create response named: the
+        // identity the sweep classifies against when the credentials
+        // carry no username of their own.
+        let new_id = id.parse::<u64>().ok();
+        // The post-create sweep: the pre-create check and the
+        // create are not atomic — a concurrent filing for the same
+        // identity can land between them, and the server runs no
+        // cross-request duplicate check, so both filings would stay
+        // open. Re-read the open incidents per source and supersede
+        // any own incident the pre-check did not see (other than
+        // this filing itself): a retry after a half-applied filing
+        // and a concurrent filing converge to one open incident
+        // instead of two. A foreign incident found here is
+        // reported, not silently left standing next to the new
+        // filing. A sweep read failure does not strand the queued
+        // supersedes: they still run, and the error names the new
+        // incident and says how to converge.
+        let mut foreign: Vec<String> = Vec::new();
+        // With token credentials (no username) the pre-create check
+        // refuses on any open incident, so a re-run does not
+        // converge the way it does with a username: the sweep
+        // failure advice says so.
+        let token = self.obs.credentials.username().is_none();
+        for package in &payload.source_packages {
+            let target = Self::maintenance_incident_target(payload, package);
+            let open = match self.open_maintenance_incident_ids(&target, except) {
+                Ok(open) => open,
+                Err(err) => {
+                    return Err(self.sweep_read_failed(
+                        err,
+                        &to_supersede,
+                        &id,
+                        &foreign,
+                        &target,
+                        token,
+                    ));
+                }
+            };
+            // The new filing matches its own identity: never
+            // supersede it with itself.
+            let open: Vec<String> = open
+                .into_iter()
+                .filter(|oid| oid != &id && !to_supersede.contains(oid))
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            // Ownership is the filer's login, or the creator the
+            // create response named when the credentials carry no
+            // username: a foreign incident is classified out here,
+            // never queued for a supersede the server refuses.
+            let username = self.obs.credentials.username().unwrap_or(filer.as_str());
+            let own = match self.own_maintenance_incident_ids(&target, except, username) {
+                Ok(own) => own,
+                Err(err) => {
+                    return Err(self.sweep_read_failed(
+                        err,
+                        &to_supersede,
+                        &id,
+                        &foreign,
+                        &target,
+                        token,
+                    ));
+                }
+            };
+            // The foreign check uses ownership, not age: a newer own
+            // incident is still own, even though the sweep leaves it
+            // standing below.
+            for oid in &open {
+                if !own.contains(oid) && !foreign.contains(oid) {
+                    foreign.push(oid.clone());
+                }
+            }
+            // Only an older incident is superseded: a newer own
+            // incident belongs to a concurrent filing that is
+            // converging on it, and superseding it here while that
+            // filing supersedes this one would leave zero open
+            // incidents instead of one.
+            let older: Vec<String> = own
+                .into_iter()
+                .filter(|oid| {
+                    oid != &id
+                        && !to_supersede.contains(oid)
+                        && new_id.is_some_and(|n| oid.parse::<u64>().is_ok_and(|o| o < n))
+                })
+                .collect();
+            if !older.is_empty() {
+                self.debug.emit(&format!(
+                    "decision: open maintenance_incident request(s) {} already target {}; superseding them with the new request",
+                    older.join(", "),
+                    payload.target_project
+                ));
+                for oid in older {
+                    to_supersede.push(oid);
+                }
+            }
+        }
         let superseded = self.supersede_all(&to_supersede, &id, "maintenance incident request")?;
+        // A foreign incident is re-verified still open at report
+        // time: one that closed between the sweep's reads is not
+        // reported as a duplicate standing next to the new filing.
+        let foreign = self.foreign_still_open(&foreign);
+        if !foreign.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "filed maintenance incident request {id} but it duplicates foreign open maintenance_incident request(s) {} for the same identity; the duplicate stands — decline the new request or coordinate with the other filer{}",
+                    foreign.join(", "),
+                    if token {
+                        "; this token cannot supersede a foreign request"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
         Ok(Some(FiledMaintenanceIncident { id, superseded }))
     }
 
@@ -4347,7 +4607,7 @@ impl<'a> SrFiling<'a> {
             None,
         )?;
         let xml = payload.to_xml();
-        let id = self
+        let (id, _) = self
             .obs
             .create_request_with_query(&xml, &[("cmd", "create")], "submit")?;
         Ok(Some(id))
@@ -4410,7 +4670,7 @@ impl<'a> SrFiling<'a> {
             None,
         )?;
         let xml = payload.to_xml();
-        let id = self
+        let (id, _) = self
             .obs
             .create_request_with_query(&xml, &[("cmd", "create")], "add_role")?;
         Ok(Some(id))
@@ -4485,7 +4745,7 @@ impl<'a> SrFiling<'a> {
             refuse_delete_of_devel_package(self.obs, &payload.target_project, package)?;
         }
         let xml = payload.to_xml();
-        let id = self
+        let (id, _) = self
             .obs
             .create_request_with_query(&xml, &[("cmd", "create")], "submit")?;
         Ok(Some(id))
@@ -13283,7 +13543,7 @@ mod tests {
         );
         // The dedup search ran first, then the filing POST — with
         // addrevision=1, which pins source_rev to the filed source.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
         assert_eq!(
@@ -13323,6 +13583,609 @@ mod tests {
                 .contains("branch the package from the :Update project instead"),
             "error names the :Update fallback: {err}",
         );
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweeps_a_concurrent_filing() {
+        // The race the post-create sweep closes: the pre-create
+        // check saw nothing, but a concurrent filing for the same
+        // identity landed before the create POST. The sweep
+        // re-reads the open incidents after the create and
+        // supersedes the concurrent one, so exactly one incident
+        // stays open — and the new filing is never superseded with
+        // itself.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1399002".to_string()],
+            })
+        );
+        // The pre-create search, the sweep search, and the sweep
+        // ownership lookup: three reads of the same search URL.
+        assert_eq!(http.get_calls().len(), 3);
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_leaves_a_newer_concurrent_filing() {
+        // The sweep supersedes only older incidents: a concurrent
+        // filing with a higher id is converging on its own incident,
+        // and superseding it here while that filing supersedes this
+        // one would leave zero open incidents instead of one.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1400002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
+        );
+        // The create ran; no supersede ran.
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_reports_a_foreign_concurrent_filing() {
+        // A concurrent filing from another user landed between the
+        // check and the create: the sweep cannot supersede it, so
+        // the filing reports the duplicate instead of leaving two
+        // open incidents standing silently.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399003\" creator=\"bob\"><action type=\"maintenance_incident\"><source project=\"home:bob:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_get(
+                "https://api.opensuse.org/request/1399003?withhistory=1",
+                "<request id=\"1399003\" creator=\"bob\"><action type=\"maintenance_incident\"><source project=\"home:bob:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" who=\"bob\" when=\"2026-12-04T00:00:00Z\" /></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_incident(&incident_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("1400001"),
+            "the error must name the filed request: {err}",
+        );
+        assert!(
+            err.to_string().contains("1399003"),
+            "the error must name the foreign open incident: {err}",
+        );
+        // The create ran; no supersede ran (nothing own to supersede).
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_with_token_credentials_classifies_by_the_filer() {
+        // Token credentials carry no username, so the sweep cannot
+        // check ownership against the login: it classifies against
+        // the filer the create response named instead — the
+        // concurrent filing from the same filer is superseded, and
+        // a foreign one is reported, never queued.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "abc".to_string(),
+            },
+        )
+        .unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1399002".to_string()],
+            })
+        );
+        // The pre-create search, the sweep search, and the sweep
+        // ownership lookup against the filer: three reads of the
+        // same search URL.
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    /// A `show_request` document for a maintenance incident in the
+    /// given state: what the sweep's re-reads assert on.
+    fn incident_request_doc(id: &str, creator: &str, state: &str) -> String {
+        format!(
+            "<request id=\"{id}\" creator=\"{creator}\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"{state}\" who=\"{creator}\" when=\"2026-12-04T00:00:00Z\" /></request>"
+        )
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_skips_an_already_superseded_target_and_supersedes_the_rest(
+    ) {
+        // Three concurrent filings: this filing's sweep queues two
+        // older own incidents, but another filing superseded the
+        // first before this sweep ran. The supersede fails on the
+        // server — a transition out of a final state is refused —
+        // and the sweep re-reads the target, sees it closed, skips
+        // it, and supersedes the rest instead of aborting the list.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"3\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_get(
+                "https://api.opensuse.org/request/1399001?withhistory=1",
+                &incident_request_doc("1399001", "scarabeus_iv", "superseded"),
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                ErrorKind::AuthFailed,
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec!["1399002".to_string()],
+            })
+        );
+        // The create ran, the supersede of the already-closed
+        // incident failed, and the supersede of the rest still ran.
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 3);
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+        assert_eq!(
+            posted[2].0,
+            "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+        // The pre-create search, the sweep search, the sweep
+        // ownership lookup, and the re-read of the closed target.
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_supersede_failure_on_a_still_open_target_aborts() {
+        // The re-read decides, not the error: a supersede failure
+        // whose target still reads open aborts the list as before,
+        // and the ids behind it are never attempted.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"3\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_get(
+                "https://api.opensuse.org/request/1399001?withhistory=1",
+                &incident_request_doc("1399001", "scarabeus_iv", "new"),
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                ErrorKind::AuthFailed,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_incident(&incident_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            err.context.contains("1400001"),
+            "error names the new id: {err}"
+        );
+        assert!(
+            err.context.contains("1399001"),
+            "error names the failed id: {err}"
+        );
+        assert!(
+            err.context.contains("1399002"),
+            "error names the id still open behind it: {err}"
+        );
+        // The create ran and the failed supersede ran; the supersede
+        // behind it never ran.
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_read_failure_still_supersedes_the_queued_incident() {
+        // The sweep's open-incident read for the second package
+        // fails after the create: the incident the pre-create check
+        // queued is still superseded, and the error names the new
+        // incident and says a re-run converges via the pre-create
+        // check.
+        let foo_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let bar_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='bar'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let foo_open = "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let foo_swept = "<collection matches=\"1\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(&foo_url, &[foo_open, foo_open, foo_swept])
+            .with_get_sequence(&bar_url, &["<collection matches=\"0\"></collection>"])
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = MaintenanceIncidentPayload::new(
+            "home:alice:branches:OBS_Maintained:foo",
+            &["foo", "bar"],
+            "openSUSE:Maintenance",
+            "Maintenance incident for foo and bar",
+        )
+        .expect("test incident payload");
+        let err = filing.file_maintenance_incident(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(
+            err.context.contains("1400001"),
+            "error names the new incident: {err}"
+        );
+        assert!(
+            err.context.contains("1399001"),
+            "error names the incident superseded despite the failed read: {err}"
+        );
+        assert!(
+            err.context.contains("re-run"),
+            "error says a re-run converges: {err}"
+        );
+        // The create ran and the queued supersede ran.
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_read_failure_with_token_credentials_names_the_search() {
+        // The sweep's open-incident read fails after the create
+        // under token credentials: the older incident's id is
+        // unknown because the read failed, so the error names the
+        // search that lists the open incidents for this source
+        // instead of naming an id.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let http = FakeHttp::new()
+            .with_get_sequence(&search_url, &["<collection matches=\"0\"></collection>"])
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "abc".to_string(),
+            },
+        )
+        .unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_incident(&incident_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(
+            err.context.contains("1400001"),
+            "error names the new incident: {err}"
+        );
+        assert!(
+            err.context.contains("its id is unknown"),
+            "error says the older incident's id is unknown: {err}"
+        );
+        assert!(
+            err.context.contains(
+                "geectl request search --type maintenance_incident --state new --state review --target-project openSUSE:Maintenance --source-package foo"
+            ),
+            "error names the search that lists the open incidents: {err}"
+        );
+        // Only the create ran: nothing was queued to supersede.
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_ownership_read_failure_still_supersedes_the_queued_incident(
+    ) {
+        // The sweep's ownership read fails after the create: the
+        // incident the pre-create check queued is still superseded,
+        // and the error names the new incident and says a re-run
+        // converges via the pre-create check.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let pre_open = "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let swept = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(&search_url, &[pre_open, pre_open, swept])
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_incident(&incident_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(
+            err.context.contains("1400001"),
+            "error names the new incident: {err}"
+        );
+        assert!(
+            err.context.contains("1399001"),
+            "error names the incident superseded despite the failed read: {err}"
+        );
+        assert!(
+            err.context.contains("re-run"),
+            "error says a re-run converges: {err}"
+        );
+        // The create ran and the queued supersede ran.
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_with_token_credentials_reports_a_foreign_concurrent_filing(
+    ) {
+        // Token credentials carry no username, so the sweep
+        // classifies against the filer the create response named:
+        // the filer's own concurrent filing is superseded and the
+        // foreign one is reported — never queued for a supersede
+        // the server refuses — with the token named as unable to
+        // supersede it.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"3\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399003\" creator=\"bob\"><action type=\"maintenance_incident\"><source project=\"home:bob:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_get(
+                "https://api.opensuse.org/request/1399003?withhistory=1",
+                &incident_request_doc("1399003", "bob", "new"),
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_incident(&incident_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("1400001"),
+            "error names the filed request: {err}"
+        );
+        assert!(
+            err.context.contains("1399003"),
+            "error names the foreign open incident: {err}"
+        );
+        assert!(
+            err.context
+                .contains("this token cannot supersede a foreign request"),
+            "error says the token cannot supersede it: {err}"
+        );
+        // The create ran and the filer's own incident was
+        // superseded; the foreign incident was never queued.
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    #[test]
+    fn file_maintenance_incident_live_sweep_does_not_report_a_foreign_incident_that_closed() {
+        // A foreign incident that closed between the sweep's `open`
+        // and `own` reads is classified foreign by subtraction, but
+        // the re-verification at report time reads it closed, so
+        // the filing succeeds instead of reporting a duplicate that
+        // no longer stands.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399003\" creator=\"bob\"><action type=\"maintenance_incident\"><source project=\"home:bob:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                &search_url,
+                &["<collection matches=\"0\"></collection>", concurrent],
+            )
+            .with_get(&search_url, concurrent)
+            .with_get(
+                "https://api.opensuse.org/request/1399003?withhistory=1",
+                &incident_request_doc("1399003", "bob", "superseded"),
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .file_maintenance_incident(&incident_payload())
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
+        );
+        // The create ran; no supersede ran (nothing own to supersede).
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -13481,7 +14344,7 @@ mod tests {
                 superseded: vec![],
             })
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13526,7 +14389,7 @@ mod tests {
         // The old incident is open for the same source package,
         // but the refile exempts it: the guard reads it first, then
         // the dedup, then the filing POST, then the supersede POST.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -13577,7 +14440,7 @@ mod tests {
         );
         // The all-creator search ran, then the own-creator search on
         // the same URL, then the filing POST, then the supersede POST.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
