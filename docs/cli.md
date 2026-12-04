@@ -351,7 +351,7 @@ without evaluating trust.
 
 - `geectl service list <PROJECT> <PACKAGE>` — List the services defined in a package's `_service` file.
 - `geectl service state <PROJECT> <PACKAGE>` — Show the last service run state of a package.
-- `geectl service trigger <PROJECT> <PACKAGE>` — Trigger a server-side run of a package's services; key flags: --service <SERVICE>. The trigger only queues the run; check the outcome with `service state`. A git-backed (scmsync) package with no `_service` file triggers the scmsync re-sync instead; the re-sync records no service state, so its outcome is the `_scmsync.obsinfo` `commit:` line matching the pushed head.
+- `geectl service trigger <PROJECT> <PACKAGE>` — Trigger a server-side run of a package's services; key flags: --service <SERVICE>. The trigger only queues the run; how the outcome is checked depends on what ran: `service state` for a service run, or the `_scmsync.obsinfo` `commit:` line matching the pushed head for a git-backed (scmsync) package with no `_service` file, which triggers the scmsync re-sync instead — the re-sync records no service state.
 
 ## `gitea` — Gitea operations
 
