@@ -735,6 +735,49 @@ pub enum RemoteCommand {
         /// The repository name.
         name: String,
     },
+    /// Disable a repository for one package's builds. A mutation:
+    /// dry-run is the default (only the plan is printed); `--live`
+    /// performs the disable. The repository stays in the project
+    /// and every other package is unaffected: only the named
+    /// package stops building in it. The repository must be one of
+    /// the project's repositories. Disabling a repository that is
+    /// already disabled for the package succeeds and reports no
+    /// change. The inverse is `repo-enable`.
+    RepoDisable {
+        /// The project the package lives in.
+        project: String,
+        /// The package to disable the repository for.
+        package: String,
+        /// The repository name.
+        name: String,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): write the meta into
+        /// the package's devel project directly. Without it, an
+        /// opted-in guard refuses the write.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Re-enable a repository for one package's builds. A mutation:
+    /// dry-run is the default (only the plan is printed); `--live`
+    /// performs the re-enable. The repository-scoped disable for
+    /// the package is removed, so the package builds in it again.
+    /// Re-enabling a repository that is not disabled for the
+    /// package succeeds and reports no change. The inverse is
+    /// `repo-disable`.
+    RepoEnable {
+        /// The project the package lives in.
+        project: String,
+        /// The package to re-enable the repository for.
+        package: String,
+        /// The repository name.
+        name: String,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): write the meta into
+        /// the package's devel project directly. Without it, an
+        /// opted-in guard refuses the write.
+        #[arg(long)]
+        force: bool,
+    },
     /// Upload a file into a package. A mutation: dry-run is the
     /// default (only the plan is printed); `--live` performs the
     /// upload. The local file is read from `--from`; `--binary`
@@ -1075,6 +1118,8 @@ fn remote_is_mutation(command: &RemoteCommand) -> bool {
         command,
         RemoteCommand::RepoAdd { .. }
             | RemoteCommand::RepoRemove { .. }
+            | RemoteCommand::RepoDisable { .. }
+            | RemoteCommand::RepoEnable { .. }
             | RemoteCommand::UploadFile { .. }
             | RemoteCommand::CreateProject { .. }
             | RemoteCommand::CreatePackage { .. }
@@ -1129,6 +1174,8 @@ fn remote_requires_credentials(command: &RemoteCommand, live: bool) -> bool {
     match command {
         RemoteCommand::RepoAdd { .. }
         | RemoteCommand::RepoRemove { .. }
+        | RemoteCommand::RepoDisable { .. }
+        | RemoteCommand::RepoEnable { .. }
         | RemoteCommand::UploadFile { .. }
         | RemoteCommand::CreateProject { .. }
         | RemoteCommand::CreatePackage { .. }
@@ -2090,6 +2137,78 @@ pub fn run_remote(
             Ok(mutation_result(
                 payload,
                 format!("project: {project} repository: {name}"),
+                result_line,
+                dry_run.enabled(),
+                plan,
+            ))
+        }
+        RemoteCommand::RepoDisable {
+            project,
+            package,
+            name,
+            force,
+        } => {
+            let bypass = DevelGuardBypass::from_flag(force);
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            let changed =
+                client.disable_package_repository(&project, &package, &name, &dry_run, bypass)?;
+            let payload = json!({
+                "project": project,
+                "package": package,
+                "repository": name,
+                "changed": changed,
+            });
+            let result_line = if dry_run.enabled() {
+                format!("dry-run: would disable repository {name} for package {project}/{package}")
+            } else if changed {
+                format!("disabled repository {name} for package {project}/{package}")
+            } else {
+                format!("repository {name} already disabled for package {project}/{package}")
+            };
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            Ok(mutation_result(
+                payload,
+                format!("project: {project} package: {package} repository: {name}"),
+                result_line,
+                dry_run.enabled(),
+                plan,
+            ))
+        }
+        RemoteCommand::RepoEnable {
+            project,
+            package,
+            name,
+            force,
+        } => {
+            let bypass = DevelGuardBypass::from_flag(force);
+            let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            let changed =
+                client.enable_package_repository(&project, &package, &name, &dry_run, bypass)?;
+            let payload = json!({
+                "project": project,
+                "package": package,
+                "repository": name,
+                "changed": changed,
+            });
+            let result_line = if dry_run.enabled() {
+                format!("dry-run: would enable repository {name} for package {project}/{package}")
+            } else if changed {
+                format!("enabled repository {name} for package {project}/{package}")
+            } else {
+                format!("repository {name} already enabled for package {project}/{package}")
+            };
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            Ok(mutation_result(
+                payload,
+                format!("project: {project} package: {package} repository: {name}"),
                 result_line,
                 dry_run.enabled(),
                 plan,
@@ -7463,6 +7582,14 @@ mod tests {
             parse(&["geectl", "remote", "repo-remove", "P", "standard"]),
             RemoteCommand::RepoRemove { .. }
         ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "repo-disable", "P", "K", "standard"]),
+            RemoteCommand::RepoDisable { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "repo-enable", "P", "K", "standard"]),
+            RemoteCommand::RepoEnable { .. }
+        ));
     }
 
     #[test]
@@ -9242,6 +9369,8 @@ mod tests {
                 "geectl", "remote", "repo-add", "P", "R", "--arch", "x86_64", "--path", "P/R",
             ]),
             parse(&["geectl", "remote", "repo-remove", "P", "R"]),
+            parse(&["geectl", "remote", "repo-disable", "P", "K", "R"]),
+            parse(&["geectl", "remote", "repo-enable", "P", "K", "R"]),
             parse(&[
                 "geectl",
                 "remote",
@@ -9315,7 +9444,7 @@ mod tests {
         ];
         assert_eq!(
             mutations.len(),
-            24,
+            26,
             "the mutations list must cover every variant `remote_is_mutation` enumerates"
         );
         for command in [

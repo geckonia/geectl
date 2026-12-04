@@ -704,6 +704,36 @@ _arguments "${_arguments_options[@]}" : \
 ':name -- The repository name:_default' \
 && ret=0
 ;;
+(repo-disable)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: write the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the write]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to disable the repository for:_default' \
+':name -- The repository name:_default' \
+&& ret=0
+;;
+(repo-enable)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--force[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: write the meta into the package'\''s devel project directly. Without it, an opted-in guard refuses the write]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project the package lives in:_default' \
+':package -- The package to re-enable the repository for:_default' \
+':name -- The repository name:_default' \
+&& ret=0
+;;
 (upload-file)
 _arguments "${_arguments_options[@]}" : \
 '--from=[The local file to read the content from]:FROM:_files' \
@@ -1151,6 +1181,14 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (repo-remove)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(repo-disable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(repo-enable)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4564,6 +4602,14 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(repo-disable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(repo-enable)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (upload-file)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7128,6 +7174,8 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
+'repo-disable:Disable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the disable. The repository stays in the project and every other package is unaffected\: only the named package stops building in it. The repository must be one of the project'\''s repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. The inverse is \`repo-enable\`' \
+'repo-enable:Re-enable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the re-enable. The repository-scoped disable for the package is removed, so the package builds in it again. Re-enabling a repository that is not disabled for the package succeeds and reports no change. The inverse is \`repo-disable\`' \
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
 'create-project:Create a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation' \
 'create-package:Create a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. Without \`--scmsync\` and \`--force\` the package is created directly; with either, the creation goes through the options form, which refuses an existing package unless \`--force\` is set and refuses a project managed in git' \
@@ -7354,6 +7402,16 @@ _geectl__subcmd__help__subcmd__remote__subcmd__release-project_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__repo-add_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote repo-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__repo-disable_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__repo-disable_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote repo-disable commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__repo-enable_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__repo-enable_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote repo-enable commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__repo-remove_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__repo-remove_commands() {
@@ -8238,6 +8296,8 @@ _geectl__subcmd__remote_commands() {
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
+'repo-disable:Disable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the disable. The repository stays in the project and every other package is unaffected\: only the named package stops building in it. The repository must be one of the project'\''s repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. The inverse is \`repo-enable\`' \
+'repo-enable:Re-enable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the re-enable. The repository-scoped disable for the package is removed, so the package builds in it again. Re-enabling a repository that is not disabled for the package succeeds and reports no change. The inverse is \`repo-disable\`' \
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
 'create-project:Create a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation' \
 'create-package:Create a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. Without \`--scmsync\` and \`--force\` the package is created directly; with either, the creation goes through the options form, which refuses an existing package unless \`--force\` is set and refuses a project managed in git' \
@@ -8402,6 +8462,8 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
 'repo-remove:Remove a repository from a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the removal. Removing a repository that is not there succeeds' \
+'repo-disable:Disable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the disable. The repository stays in the project and every other package is unaffected\: only the named package stops building in it. The repository must be one of the project'\''s repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. The inverse is \`repo-enable\`' \
+'repo-enable:Re-enable a repository for one package'\''s builds. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the re-enable. The repository-scoped disable for the package is removed, so the package builds in it again. Re-enabling a repository that is not disabled for the package succeeds and reports no change. The inverse is \`repo-disable\`' \
 'upload-file:Upload a file into a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the upload. The local file is read from \`--from\`; \`--binary\` uploads bytes instead of text' \
 'create-project:Create a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation' \
 'create-package:Create a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. Without \`--scmsync\` and \`--force\` the package is created directly; with either, the creation goes through the options form, which refuses an existing package unless \`--force\` is set and refuses a project managed in git' \
@@ -8635,6 +8697,16 @@ _geectl__subcmd__remote__subcmd__help__subcmd__repo-add_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help repo-add commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__repo-disable_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__repo-disable_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help repo-disable commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__repo-enable_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__repo-enable_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help repo-enable commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__repo-remove_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__repo-remove_commands() {
     local commands; commands=()
@@ -8819,6 +8891,16 @@ _geectl__subcmd__remote__subcmd__release-project_commands() {
 _geectl__subcmd__remote__subcmd__repo-add_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote repo-add commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__repo-disable_commands] )) ||
+_geectl__subcmd__remote__subcmd__repo-disable_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote repo-disable commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__repo-enable_commands] )) ||
+_geectl__subcmd__remote__subcmd__repo-enable_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote repo-enable commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__repo-remove_commands] )) ||
 _geectl__subcmd__remote__subcmd__repo-remove_commands() {

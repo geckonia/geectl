@@ -218,6 +218,8 @@ directory's `.env` only.
 - `geectl remote versions <PACKAGE>` — Show the package's version in every still-supported product. A macro `Version:` (such as `%{version}`) is reported literally: the leaf reads the spec text without expanding macros.
 - `geectl remote repo-add --arch <ARCH> --path <PATH> <PROJECT> <NAME>` — Add a repository to a project; key flags: --disable-publish
 - `geectl remote repo-remove <PROJECT> <NAME>` — Remove a repository from a project.
+- `geectl remote repo-disable <PROJECT> <PACKAGE> <NAME>` — Disable a repository for one package's builds; the repository stays in the project and every other package is unaffected; key flags: --force
+- `geectl remote repo-enable <PROJECT> <PACKAGE> <NAME>` — Re-enable a repository for one package's builds; key flags: --force
 - `geectl remote upload-file --from <FROM> <PROJECT> <PACKAGE> <FILE>` — Upload a file into a package; key flags: --binary, --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl remote create-project --title <TITLE> --description <DESCRIPTION> <PROJECT>` — Create a project.
 - `geectl remote create-package --title <TITLE> --description <DESCRIPTION> <PROJECT> <PACKAGE>` — Create a package; key flags: --scmsync <SCMSYNC>, --force
