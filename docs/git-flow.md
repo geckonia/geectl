@@ -1,0 +1,516 @@
+# Git flow: diagrams and command flow
+
+The flows geectl supports across OBS and Gitea, one diagram and one
+command sequence per flow. The companion reference is
+[docs/gitea-flow.md](gitea-flow.md) (what each command does on each
+backend) and [docs/cli.md](cli.md) (the full command reference). The
+binary's `--help` is the source of truth for flags; every command
+below is as the binary spells it.
+
+Mutations are dry-run by default: without `--live` only the plan is
+printed. Every mutating command below carries `--live` where it
+performs the step. `<package>`, `<project>` and the other
+`<...>` placeholders are values the caller fills in.
+
+## How routing works
+
+The package's scmsync is the routing signal. Read it before
+choosing a flow:
+
+```sh
+geectl remote package-scmsync <project> <package>
+```
+
+- `git_backed: true` with a repo and branch: the package is
+  git-backed; route to the Gitea flow, or to the hybrid flow when
+  the target is Factory or SLFO:Main.
+- `git_backed: false`: the package is OBS-native; route to the OBS
+  flow.
+- Factory packages carry no `<scmsync>` in their meta. Detection
+  falls back to the `_scmsync.obsinfo` file, so a Factory package
+  still reports as git-backed when it syncs from a repo.
+
+For a Leap release, the pool repo and branch come from the release,
+not from the caller:
+
+```sh
+geectl gitea pool-resolve <package> leap-16.0
+```
+
+The repo is always `pool/<package>`; the branch is the release's
+codestream branch (`leap-16.0` lives on `slfo-1.2`, `leap-16.1` on
+`slfo-1.3`). A codestream name or `factory` is its own branch. A
+release with no branch on the repo is an error naming the branches
+the repo does carry — that release is not git-maintained for the
+package.
+
+```mermaid
+flowchart TD
+    A["geectl remote package-scmsync <project> <package>"] --> B{"git_backed?"}
+    B -->|"yes"| C["Git-backed: Gitea flow, or hybrid for Factory / SLFO:Main"]
+    B -->|"no"| D["OBS-native: OBS flow"]
+    C --> E["geectl gitea pool-resolve <package> <release>"]
+    E --> F{"Branch exists on pool/<package>?"}
+    F -->|"yes"| G["Git-maintained for that release"]
+    F -->|"no"| H["Not maintained for that release"]
+```
+
+Three rules hold across every flow below:
+
+- Factory and SLFO:Main are not native git. The flow there is a
+  hybrid: Gitea fork, scmsync in the package meta, OBS submit
+  request — never a Gitea pull request. The `factory` branch does
+  not take pull requests.
+- The staging bots act automatically. Staging setup and the
+  PR-to-target step are the bots'; geectl only reads the outcome.
+- Never file both. For non-native-git targets, filing a Gitea pull
+  request in parallel with the OBS submit request is undecided with
+  the release managers. File the one agreed mechanism, never both.
+
+## 1. OBS flow: home -> devel -> factory
+
+The OBS-native update: branch from the devel project, submit back
+to it, and the accept forwards to Factory.
+
+```mermaid
+flowchart TD
+    A["Branch: branch-package from the devel project"] --> B["Check out the branch project"]
+    B --> C["Edit sources; run the precommit gate"]
+    C --> D["Upload changed files to the branch project"]
+    D --> E["File SR: branch -> devel project"]
+    E --> F["Review; accept in devel"]
+    F --> G["Accept forwards the SR: devel -> Factory"]
+    G --> H["Review; accept in Factory"]
+    H --> I["Package lands in Factory; branch cleaned up"]
+```
+
+```sh
+# 1. Branch the package from its devel project (OBS-native branch).
+#    Without --target-project the server picks
+#    home:<user>:branches:<devel-project>.
+geectl --live branch branch-package --project <devel-project> --package <package>
+
+# 2. Check out the branch project.
+geectl --live checkout home:<user>:branches:<devel-project> <package>
+
+# 3. Edit the sources, then run the precommit gate in the checkout.
+geectl --live local-build precommit .
+
+# 4. Upload each changed file to the branch project.
+geectl remote upload-file --live --from <file> home:<user>:branches:<devel-project> <package> <file>
+
+# 5. File the submit request: branch -> devel project.
+geectl --live request file \
+  --source-project home:<user>:branches:<devel-project> \
+  --source-package <package> \
+  --target-project <devel-project> \
+  --description "<headline>" \
+  --changes-entry "- <entry>"
+
+# 6. A reviewer accepts it in devel; the accept forwards to Factory.
+geectl request accept --live <id>
+
+# 7. A reviewer accepts the forwarded request in Factory.
+geectl request accept --live <factory-id>
+```
+
+The forwarded request is filed without cleanup: cleanup applies to
+home sources only, and the devel project is not one. Pass
+`--no-forward` on the accept to skip the forward; a refused forward
+is reported and the accepted request stands, with the work staying
+queued in the devel project.
+
+## 2. Git flow: git -> OBS -> factory leaf
+
+The git-backed update: resolve the pool repo and branch, fork it,
+verify the change in OBS, and land it in Factory through the submit
+request the merge files.
+
+```mermaid
+flowchart TD
+    A["Resolve pool repo + branch: gitea pool-resolve"] --> B["Branch: branch create (Gitea fork + OBS test project)"]
+    B --> C["Check out; edit; precommit gate"]
+    C --> D["Commit + push to the fork; scmsync syncs into the home package"]
+    D --> E{"Target native git?"}
+    E -->|"Yes: codestream branch"| F["Open a Gitea PR: pull-request submit"]
+    E -->|"No: Factory / SLFO:Main"| G["File an OBS SR: request file"]
+    F --> H["Staging bot builds the PR; reviewer reads the outcome"]
+    G --> I["OBS builds the branch; reviewer reads the outcome"]
+    H --> J["Merge the PR; the forward files the Factory SR"]
+    I --> K["Accept the SR in its target"]
+    J --> L["Review; accept the Factory SR"]
+```
+
+```sh
+# 1. Resolve the pool repo and the branch for the release.
+geectl gitea pool-resolve <package> leap-16.0
+# -> repo: pool/<package>, branch: slfo-1.2
+
+# 2. Branch it: Gitea fork + OBS test project with the source
+#    project's repositories.
+geectl --live branch create --project <project> --package <package> --git-branch slfo-1.2
+
+# 3. Check out the test project, edit, run the precommit gate.
+geectl --live checkout home:<user>:branches:<project> <package>
+geectl --live local-build precommit .
+
+# 4. Commit and push to the fork; scmsync syncs the pushed branch
+#    into the home package and OBS rebuilds.
+geectl --live add <file>
+geectl --live commit --message "<message>"
+geectl --live push
+
+# 5a. Native-git target: open the pull request from the checkout.
+#     The base defaults to the branch the checkout tracks.
+geectl --live pull-request submit --title "<title>"
+
+# 5b. Factory / SLFO:Main target: file the OBS submit request
+#     instead — never both. This direct filing works only when the
+#     target records no devel for the package: a first submission,
+#     or a package the target does not carry yet. For an established
+#     package the target records a devel, and the filing is refused
+#     — file to the devel project instead (the section 1 shape) and
+#     let the accept forward to Factory, or take the PR path (5a/7a).
+#     SLFO:Main variant: --target-project SLFO:Main; a non-Factory
+#     target from a home source skips the devel check.
+geectl --live request file \
+  --source-project home:<user>:branches:<project> \
+  --source-package <package> \
+  --target-project openSUSE:Factory \
+  --description "<headline>" \
+  --changes-entry "- <entry>"
+
+# 6. Link the OBS build results on the pull request (PR case).
+geectl --live gitea build-comment \
+  --project home:<user>:branches:<project> --package <package> \
+  gitea:pool/<package>#<n>
+
+# 7a. PR case: merge the pull request; the forward files the Factory
+#     submit request, and a reviewer accepts it there — the accept's
+#     forward attempt is skipped the same way as in 7b.
+geectl --live pull-request merge gitea:pool/<package>#<n>
+geectl request accept --live <id>
+
+# 7b. SR case: a reviewer accepts the submit request in its target
+#     (Factory, or SLFO:Main). It already targets the release
+#     project, so there is no further hop — the accept still attempts
+#     the forward, which is skipped and reported (there is no link
+#     parent to forward to), and the accepted request stands.
+geectl request accept --live <id>
+```
+
+## 3. New package in both flows
+
+A new package enters through either flow. The OBS entry creates
+the package on OBS first; the Gitea entry creates the repo first
+and points the OBS package at it. Section 6 walks the Gitea entry
+in full.
+
+```mermaid
+flowchart TD
+    A["New package"] --> B{"Entry point?"}
+    B -->|"OBS"| C["Create the package on OBS: remote create-package"]
+    B -->|"Gitea"| D["Create the repo: gitea repo-create"]
+    C --> E["Upload the sources; submit to devel, then Factory"]
+    D --> F["Create the OBS package with --scmsync; first change via section 2"]
+```
+
+### 3a. New package via OBS
+
+```sh
+# 1. Create the package in your home project.
+geectl --live remote create-package \
+  --title "<title>" --description "<description>" \
+  home:<user> <package>
+
+# 2. Check it out, write the sources, run the precommit gate.
+geectl --live checkout home:<user> <package>
+geectl --live local-build precommit .
+
+# 3. Upload the files (spec, .changes, sources).
+geectl remote upload-file --live --from <file> home:<user> <package> <file>
+
+# 4. File the submit request to the devel project.
+geectl --live request file \
+  --source-project home:<user> \
+  --source-package <package> \
+  --target-project <devel-project> \
+  --description "<headline>" \
+  --changes-entry "- <entry>"
+
+# 5. A reviewer accepts it in devel; the accept forwards to Factory.
+geectl request accept --live <id>
+
+# 6. A reviewer accepts the forwarded request in Factory.
+geectl request accept --live <factory-id>
+```
+
+With devel-project rights the package can be created directly in
+the devel project instead; then it is filed straight to Factory,
+with `--without-cleanup` — cleanup applies to home sources only,
+and a non-home source is refused without the flag.
+
+### 3b. New package via Gitea
+
+See section 6.
+
+## 4. Maintenance request -> update -> OBS -> validation
+
+The OBS maintenance update: branch a maintained package into its
+maintenance branch project, file the incident, and validate the
+released update.
+
+```mermaid
+flowchart TD
+    A["List maintained instances: maintained-instances"] --> B["Branch into the maintenance branch project"]
+    B --> C["Check out; edit; precommit gate"]
+    C --> D["Upload changed files"]
+    D --> E["File the incident: maintenance submit --backend obs"]
+    E --> F["Review; accept the incident"]
+    F --> G["Update released to the update project; validate with build verdict"]
+```
+
+```sh
+# 1. List the maintained instances of the package: the projects
+#    carrying the OBS:Maintained attribute that the package is in.
+geectl maintenance maintained-instances --package <package>
+
+# 2. Branch into the maintenance branch project. Without
+#    --target-project the server derives
+#    home:<user>:branches:OBS_Maintained:<package>.
+geectl --live maintenance maintenance-branch --package <package>
+
+# 3. Check out, edit, run the precommit gate.
+geectl --live checkout home:<user>:branches:OBS_Maintained:<package> <package>
+geectl --live local-build precommit .
+
+# 4. Upload the changed files.
+geectl remote upload-file --live --from <file> home:<user>:branches:OBS_Maintained:<package> <package> <file>
+
+# 5. File the maintenance incident.
+geectl --live maintenance submit --backend obs \
+  --source-project home:<user>:branches:OBS_Maintained:<package> \
+  --source-package <package> \
+  --target-project <maintenance-project> \
+  --description "<description>"
+
+# 6. A reviewer accepts the incident; the update releases into the
+#    update project.
+geectl request accept --live <id>
+
+# 7. Validate the released update.
+geectl build verdict <update-project> <package>
+```
+
+`maintained-instances` lists `:Update` projects, which cover the
+15.x releases. Leap 16 has no `:Update` project: for a Leap 16
+maintenance update the git side is the source, and the flow is
+section 5 or 7 instead.
+
+## 5. Maintenance on Gitea -> OBS
+
+The git-backed maintenance update: the change is made on the
+pool repo's maintained branch and filed as a pull request; the
+merge files the maintenance incident, and OBS builds and releases
+the update.
+
+```mermaid
+flowchart TD
+    A["Resolve pool repo + maintained branch: gitea pool-resolve"] --> B["Branch: branch create (Gitea fork + OBS test project)"]
+    B --> C["Check out; edit; precommit gate"]
+    C --> D["Commit + push to the fork"]
+    D --> E["File the PR: maintenance submit --backend gitea"]
+    E --> F["Staging bot builds; reviewer reads the outcome"]
+    F --> G["Merge the PR; the incident files automatically"]
+    G --> H["Review; accept the incident; validate the release"]
+```
+
+```sh
+# 1. Resolve the pool repo and the maintained branch for the release.
+geectl gitea pool-resolve <package> leap-16.0
+# -> repo: pool/<package>, branch: slfo-1.2
+
+# 2. Branch it: Gitea fork + OBS test project.
+geectl --live branch create --project <project> --package <package> --git-branch slfo-1.2
+
+# 3. Check out, edit, run the precommit gate.
+geectl --live checkout home:<user>:branches:<project> <package>
+geectl --live local-build precommit .
+
+# 4. Commit and push to the fork.
+geectl --live add <file>
+geectl --live commit --message "<message>"
+geectl --live push
+
+# 5. File the pull request against the maintained branch.
+geectl --live maintenance submit --backend gitea \
+  --repo pool/<package> --head <fork-branch> --base slfo-1.2 \
+  --title "<title>"
+
+# 6. Link the OBS build results on the pull request.
+geectl --live gitea build-comment \
+  --project home:<user>:branches:<project> --package <package> \
+  gitea:pool/<package>#<n>
+
+# 7. Merge the pull request; the maintenance incident files
+#    automatically (the forward to the maintained target). The
+#    forward needs the package's recorded devel project and
+#    package: a target with no `<devel>` record refuses the
+#    forward (open — Leap:Update packages carry none).
+geectl --live pull-request merge gitea:pool/<package>#<n>
+
+# 8. A reviewer accepts the incident; validate the released update.
+#    The update releases into the release project the incident names;
+#    read it from the incident.
+geectl request accept --live <incident-id>
+geectl request show <incident-id>
+geectl build verdict <release-project> <package>
+```
+
+`maintenance submit` takes the forge with `--backend` and refuses
+the other arm's flags: the OBS arm's `--source-project`,
+`--source-package`, `--target-project` and `--description` do not
+apply here, and the Gitea arm's `--repo`, `--head`, `--base` and
+`--title` do not apply on the OBS arm. `--head` is the fork branch
+the change comes from, as reported by the `branch create` output.
+
+## 6. New package -> Gitea
+
+A new package entering through git: create the repo, push the
+sources, point an OBS package at the repo through scmsync, and the
+first change goes through the git flow (section 2).
+
+```mermaid
+flowchart TD
+    A["Create the repo: gitea repo-create"] --> B["Push the package sources to the repo"]
+    B --> C["Create the OBS package with --scmsync"]
+    C --> D["Verify: remote package-scmsync reports git_backed"]
+    D --> E["First change via section 2"]
+```
+
+```sh
+# 1. Create the repository. It lands under the token owner's
+#    account: there is no org flag, so a repo in the pool org needs
+#    org access (create it there outside geectl).
+geectl --live gitea repo-create <package>
+
+# 2. Push the package sources (spec, .changes, sources) to the new
+#    repo. The repo is a plain Gitea repo; push with git.
+
+# 3. Create the OBS package tracking the repo: the scmsync URL is
+#    the repo URL with the branch after '#'. For a pool package the
+#    repo lives in the pool org (created there outside geectl) and
+#    the URL is https://src.opensuse.org/pool/<package>#<branch>.
+geectl --live remote create-package \
+  --title "<title>" --description "<description>" \
+  --scmsync https://src.opensuse.org/<owner>/<package>#<branch> \
+  <project> <package>
+
+# 4. Verify the package reports as git-backed.
+geectl remote package-scmsync <project> <package>
+# -> git_backed: true, repo: <owner>/<package>, branch: <branch>
+
+# 5. The first change goes through the git flow (section 2).
+```
+
+The pool-template creation (a new package from the pool template,
+with the Git Content files) is not yet available in geectl; the
+sequence above is the current path.
+
+## 7. Maintenance package in OBS, updating from Factory -> Gitea leaf branch -> OBS build verification
+
+A fix that landed in Factory, ported to a maintenance release: the
+change is made on a leaf branch of the pool repo's maintained
+branch, filed as a pull request, and verified by the OBS build
+before the incident lands.
+
+```mermaid
+flowchart TD
+    A["Factory carries the fix; the maintenance release needs it"] --> B["Confirm git-backed: remote package-scmsync"]
+    B --> C["Resolve the maintained branch: gitea pool-resolve"]
+    C --> D["Branch the pool repo at the maintained branch: the leaf branch"]
+    D --> E["Check out; apply the Factory fix; precommit gate"]
+    E --> F["Commit + push to the fork"]
+    F --> G["File the PR: maintenance submit --backend gitea"]
+    G --> H["Verify the OBS build of the leaf branch; link it on the PR"]
+    H --> I["Merge the PR; the incident files"]
+    I --> J["Accept the incident; validate the release"]
+```
+
+```sh
+# 1. Confirm the Factory package is git-backed and find its repo
+#    and branch.
+geectl remote package-scmsync openSUSE:Factory <package>
+
+# 2. Resolve the pool repo and the maintained branch for the release.
+geectl gitea pool-resolve <package> leap-16.0
+# -> repo: pool/<package>, branch: slfo-1.2
+
+# 3. Branch the pool repo at the maintained branch: the leaf branch
+#    is a Gitea fork plus an OBS test project.
+geectl --live branch create --project openSUSE:Factory --package <package> --git-branch slfo-1.2
+
+# 4. Check out, apply the Factory fix on the leaf branch, run the
+#    precommit gate.
+geectl --live checkout home:<user>:branches:openSUSE:Factory <package>
+geectl --live local-build precommit .
+
+# 5. Commit and push to the fork.
+geectl --live add <file>
+geectl --live commit --message "<message>"
+geectl --live push
+
+# 6. File the pull request against the maintained branch.
+geectl --live maintenance submit --backend gitea \
+  --repo pool/<package> --head <leaf-branch> --base slfo-1.2 \
+  --title "<title>"
+
+# 7. Verify the OBS build of the leaf branch, and link it on the
+#    pull request.
+geectl build verdict home:<user>:branches:openSUSE:Factory <package>
+geectl --live gitea build-comment \
+  --project home:<user>:branches:openSUSE:Factory --package <package> \
+  gitea:pool/<package>#<n>
+
+# 8. Merge the pull request; the incident files; accept it and
+#    validate the released update. The forward needs the package's
+#    recorded devel project and package: a target with no `<devel>`
+#    record refuses the forward (open — Leap:Update packages
+#    carry none). The update releases into the release project the
+#    incident names; read it from the incident.
+geectl --live pull-request merge gitea:pool/<package>#<n>
+geectl request accept --live <incident-id>
+geectl request show <incident-id>
+geectl build verdict <release-project> <package>
+```
+
+`build verdict` judges the package's build over the judged scope
+(the plain build and each multibuild flavour, on Tumbleweed and
+Leap 16 by default): GREEN needs a green build from the current
+sources and no red that is this change's failure. The typed
+pull-request build-status and staging reads do not exist yet (see
+below); until they land, the verdict is read with `build verdict`
+or `build results` and linked on the pull request with
+`build-comment`.
+
+## Not yet available
+
+These leaves are designed but not implemented; the doc names them
+so the flows above do not pretend they exist.
+
+- Gitea maintenance-branch setup. `maintenance maintenance-branch`
+  is OBS only; the git-backed setup (fork the pool repo, set up
+  scmsync tracking for the maintenance branch) is planned.
+- `gitea pr-build-status` and `gitea pr-staging`: the typed reads
+  of a Gitea pull request's build status and staging-project state.
+  Until they land, read the build with `build verdict` or
+  `build results` and link it with `gitea build-comment`. Both
+  reads parse the staging bot's comments, which are
+  upstream-controlled; if the format blocks a typed read, the gap
+  goes to the bots as an issue or pull request instead of being
+  papered over in geectl.
+- `gitea pr-review-request`: the POST that asks a user to review a
+  pull request. The workflow bot auto-assigns reviewers from
+  maintainership, so this is not on the critical path.
+- Pool-template new-package creation: creating a package from the
+  pool template with its Git Content files. Use section 6 meanwhile.
