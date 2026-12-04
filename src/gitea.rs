@@ -16588,6 +16588,10 @@ mod tests {
             &cleanup_fork_search_url(CLEANUP_GAMES_PROJECT, "descent3"),
             "<collection matches=\"0\"></collection>",
         )
+        .with_get(
+            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27",
+            "<collection matches=\"0\"></collection>",
+        )
         .with_delete(
             "https://api.opensuse.org/source/home:scarabeus_iv:branches:games/descent3",
             "<status code=\"ok\" />",
@@ -16852,6 +16856,10 @@ mod tests {
             )
             .with_get(
                 &cleanup_fork_search_url("home:fbui:branches:games", "descent3"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Afbui%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27",
                 "<collection matches=\"0\"></collection>",
             )
             .with_delete(

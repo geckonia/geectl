@@ -1,6 +1,7 @@
 use super::action_tag_type;
 use super::changelog_names_cve;
 use super::common::parse_obsinfo_commit;
+use super::maintenance::refuse_delete_of_devel_package;
 use super::remote::SpecVersion;
 use super::request_block_matches_action;
 use super::valid_attribute_name;
@@ -4421,7 +4422,11 @@ impl<'a> SrFiling<'a> {
     /// payload is validated before either path is taken. In live mode
     /// an open delete request already targeting the same project (and
     /// package or repository, when the payload names one) is refused
-    /// (dedup). The server deletes the target on accept.
+    /// (dedup). The server deletes the target on accept. A package
+    /// target that is the devel package of another package is
+    /// refused, naming the dependents: filing is the delete once
+    /// the request is accepted, so the guard runs at filing time.
+    /// Move the devel link first with change_devel.
     pub fn file_delete_request(
         &self,
         payload: &DeletePayload,
@@ -4471,6 +4476,14 @@ impl<'a> SrFiling<'a> {
             &target,
             None,
         )?;
+        // The devel guard, package targets only: a package that is
+        // the devel package of another package is refused, naming
+        // the dependents — filing the request deletes it on accept.
+        // Repository and whole-project targets carry no package to
+        // resolve dependents from.
+        if let DeleteTarget::Package(package) = &payload.target {
+            refuse_delete_of_devel_package(self.obs, &payload.target_project, package)?;
+        }
         let xml = payload.to_xml();
         let id = self
             .obs
@@ -14030,11 +14043,20 @@ mod tests {
         );
     }
 
+    /// The devel-package search URL `file_delete_request` builds
+    /// for an `openSUSE:Factory/foo` package target, written out in
+    /// full: the test pins the exact URL the client sends.
+    const DELETE_DEVEL_SEARCH_URL: &str = "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27openSUSE%3AFactory%27%20and%20devel%2F%40package%3D%27foo%27";
+
     #[test]
     fn file_delete_request_live_returns_id_for_package() {
         let search_url = action_match_url("delete", &["target/@project='openSUSE:Factory'"]);
         let http = FakeHttp::new()
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(
+                DELETE_DEVEL_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"alice\"></request>",
@@ -14048,7 +14070,8 @@ mod tests {
                 .unwrap(),
             Some("1400001".to_string())
         );
-        assert_eq!(http.get_calls().len(), 1);
+        // The dedup search ran first, then the devel search.
+        assert_eq!(http.get_calls().len(), 2);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14066,6 +14089,29 @@ mod tests {
             .file_delete_request(&delete_package_payload())
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_delete_request_live_refuses_when_target_is_a_devel_package() {
+        // The package is the devel package of
+        // openSUSE:Leap:15.6:Update/foo: filing is refused and no
+        // request is created, so accepting it cannot delete the
+        // dependent's devel package.
+        let search_url = action_match_url("delete", &["target/@project='openSUSE:Factory'"]);
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(DELETE_DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Leap:15.6:Update\"><title>Foo package</title></package></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_delete_request(&delete_package_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // The error names the dependent and the way out.
+        assert!(err.context.contains("openSUSE:Leap:15.6:Update/foo"));
+        assert!(err.context.contains("change_devel"));
         assert!(http.post_calls().is_empty());
     }
 

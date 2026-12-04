@@ -6976,7 +6976,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'create-token:Create an operation-scoped trigger token for the authenticated user. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The secret prints once, at creation\: store it now. Project and package go together\: give both to scope the token to a package, or neither for a global token' \
 'list-tokens:List the authenticated user'\''s operation-scoped tokens. A read, always live' \
 'delete-token:Delete one of the authenticated user'\''s operation-scoped tokens, by id. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion' \
-'delete-package:Delete a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--force\` a package with open submit requests is refused' \
+'delete-package:Delete a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--force\` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without \`--force\`\: move the devel link first with change_devel' \
 'delete-link:Delete a \`_link\` file from a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. The package keeps its files and meta, but stops tracking the source' \
 'delete-file:Delete a file from a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. The general form of \`delete-link\`\: deleting \`_link\` here issues the same delete as \`delete-link\`. Deleting a file that is already gone is refused by the server (NotFound). The server records the delete with the fixed comment \`removed <file>\`; there is no \`--comment\` option, unlike \`delete-package\` — the asymmetry is intentional' \
 'delete-project:Delete a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--recursive\` a project holding packages is refused' \
@@ -7295,7 +7295,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
-'file-delete:File a delete request\: delete a package, a repository, or a whole project' \
+'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
     )
@@ -8044,7 +8044,7 @@ _geectl__subcmd__remote_commands() {
 'create-token:Create an operation-scoped trigger token for the authenticated user. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The secret prints once, at creation\: store it now. Project and package go together\: give both to scope the token to a package, or neither for a global token' \
 'list-tokens:List the authenticated user'\''s operation-scoped tokens. A read, always live' \
 'delete-token:Delete one of the authenticated user'\''s operation-scoped tokens, by id. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion' \
-'delete-package:Delete a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--force\` a package with open submit requests is refused' \
+'delete-package:Delete a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--force\` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without \`--force\`\: move the devel link first with change_devel' \
 'delete-link:Delete a \`_link\` file from a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. The package keeps its files and meta, but stops tracking the source' \
 'delete-file:Delete a file from a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. The general form of \`delete-link\`\: deleting \`_link\` here issues the same delete as \`delete-link\`. Deleting a file that is already gone is refused by the server (NotFound). The server records the delete with the fixed comment \`removed <file>\`; there is no \`--comment\` option, unlike \`delete-package\` — the asymmetry is intentional' \
 'delete-project:Delete a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--recursive\` a project holding packages is refused' \
@@ -8202,7 +8202,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'create-token:Create an operation-scoped trigger token for the authenticated user. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the creation. The secret prints once, at creation\: store it now. Project and package go together\: give both to scope the token to a package, or neither for a global token' \
 'list-tokens:List the authenticated user'\''s operation-scoped tokens. A read, always live' \
 'delete-token:Delete one of the authenticated user'\''s operation-scoped tokens, by id. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion' \
-'delete-package:Delete a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--force\` a package with open submit requests is refused' \
+'delete-package:Delete a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--force\` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without \`--force\`\: move the devel link first with change_devel' \
 'delete-link:Delete a \`_link\` file from a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. The package keeps its files and meta, but stops tracking the source' \
 'delete-file:Delete a file from a package. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. The general form of \`delete-link\`\: deleting \`_link\` here issues the same delete as \`delete-link\`. Deleting a file that is already gone is refused by the server (NotFound). The server records the delete with the fixed comment \`removed <file>\`; there is no \`--comment\` option, unlike \`delete-package\` — the asymmetry is intentional' \
 'delete-project:Delete a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the deletion. Without \`--recursive\` a project holding packages is refused' \
@@ -8712,7 +8712,7 @@ _geectl__subcmd__request_commands() {
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
-'file-delete:File a delete request\: delete a package, a repository, or a whole project' \
+'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -8807,7 +8807,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'supersede:Supersede one request with another existing one. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs it' \
 'file-add-role:File an add-role request\: grant a person or a group a role on a project or a package' \
 'file-change-devel:File a change-devel request\: change a package'\''s devel project' \
-'file-delete:File a delete request\: delete a package, a repository, or a whole project' \
+'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
 'help:Print this message or the help of the given subcommand(s)' \

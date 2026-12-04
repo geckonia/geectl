@@ -134,6 +134,42 @@ pub(crate) fn refuse_devel_project_target(
     }
 }
 
+/// Refuse deleting a package that is the devel package of another
+/// package: the devel link lives on the dependent package's meta
+/// (`devel project package` in the dependent), so the guard searches
+/// for packages naming `project`/`package` as their devel package
+/// and refuses while any exist, naming them sorted. Deleting the
+/// devel package breaks the dependent's link to it, and the way
+/// out is to move the devel link first with change_devel (source =
+/// the new devel project, target = the package). `force` does not
+/// bypass it: the server's weak-dependency guard is bypassed by
+/// `force=1`, so this guard is what stands between a forced delete
+/// and a broken dependent leaf. A failed search is an error, never
+/// a silent allow.
+pub(crate) fn refuse_delete_of_devel_package(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<(), GeectlError> {
+    let mut dependents: Vec<String> = client
+        .search_packages_by_devel_package(project, package)?
+        .into_iter()
+        .map(|match_| format!("{}/{}", match_.project, match_.name))
+        .collect();
+    dependents.sort();
+    dependents.dedup();
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    Err(GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "refusing to delete {project}/{package}: it is the devel package of {}; move the devel link first with change_devel (source = the new devel project, target = the package)",
+            dependents.join(", ")
+        ),
+    ))
+}
+
 /// The maintained instances in a dry-run branch report:
 /// `<collection><package project package><devel project package/>?
 /// <target project package/></package>...</collection>`. None when

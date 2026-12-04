@@ -437,7 +437,8 @@ pub enum RequestCommand {
         description: String,
     },
     /// File a delete request: delete a package, a repository, or a
-    /// whole project.
+    /// whole project. A package that is the devel package of another
+    /// package is refused: move the devel link first with change_devel.
     FileDelete {
         /// The project the deletion targets.
         #[arg(long)]

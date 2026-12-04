@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-request-file-delete 1  "geectl-request-file-delete 0.3.3" 
 .SH NAME
-geectl\-request\-file\-delete \- File a delete request: delete a package, a repository, or a whole project
+geectl\-request\-file\-delete \- File a delete request: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused: move the devel link first with change_devel
 .SH SYNOPSIS
 \fBgeectl request file\-delete\fR [\fB\-\-package\fR] [\fB\-\-repository\fR] [\fB\-\-whole\-project\fR] [\fB\-\-accept\-in\-hours\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-target\-project\fR> <\fB\-\-description\fR> 
 .SH DESCRIPTION
-File a delete request: delete a package, a repository, or a whole project
+File a delete request: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused: move the devel link first with change_devel
 .SH OPTIONS
 .TP
 \fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
