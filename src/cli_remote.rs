@@ -450,9 +450,17 @@ pub enum RemoteCommand {
         /// The package to convert.
         package: String,
         /// The Gitea repository name; the package name when unset.
-        /// Created under the token owner's account.
+        /// Created under the token owner's account, or in the
+        /// named org with `--org`.
         #[arg(long)]
         repo: Option<String>,
+        /// Create the repository in this organization instead of
+        /// under the token owner's account. An org repo has more
+        /// than one owner who can unblock it; a repo under one
+        /// account has a single owner, so the org form is the valid
+        /// one for shared devel git source.
+        #[arg(long)]
+        org: Option<String>,
         /// The branch the source lands on; `main` when unset. The
         /// repo is created with this default branch, and the
         /// package tracks it.
@@ -1696,6 +1704,7 @@ pub fn run_remote(
             project,
             package,
             repo,
+            org,
             branch,
             description,
             private,
@@ -1710,6 +1719,7 @@ pub fn run_remote(
                 &project,
                 &package,
                 repo.as_deref(),
+                org.as_deref(),
                 branch.as_deref(),
                 description.as_deref(),
                 private,
@@ -6241,6 +6251,7 @@ fn convert_to_gitea(
     project: &str,
     package: &str,
     repo: Option<&str>,
+    org: Option<&str>,
     branch: Option<&str>,
     description: Option<&str>,
     private: bool,
@@ -6258,13 +6269,22 @@ fn convert_to_gitea(
     let repo = repo.unwrap_or(package);
     let branch = branch.unwrap_or("main");
     validate_gitea_name(repo, "repo")?;
+    if let Some(org) = org {
+        validate_gitea_name(org, "org")?;
+    }
     validate_git_branch_name(branch)?;
+    // The repo the result names: with an org it is `org/repo`,
+    // else the bare repo name under the token owner.
+    let target = match org {
+        Some(org) => format!("{org}/{repo}"),
+        None => repo.to_string(),
+    };
     let description = description
         .map(str::to_string)
         .unwrap_or_else(|| format!("Converted from OBS {project}/{package}"));
     if dry_run.enabled() {
         dry_run.note(&format!(
-            "would: create Gitea repository {repo} under the token owner's account ({}; default branch {branch})",
+            "would: create Gitea repository {target} ({}; default branch {branch})",
             if private { "private" } else { "public" }
         ));
         dry_run.note(&format!(
@@ -6274,13 +6294,13 @@ fn convert_to_gitea(
             "would: commit the source to branch {branch} and push it to the new repository"
         ));
         dry_run.note(&format!(
-            "would: set the package scmsync of {project}/{package} to the new repository {repo}#{branch}"
+            "would: set the package scmsync of {project}/{package} to the new repository {target}#{branch}"
         ));
         dry_run.note("would: wait for the OBS sync to land");
         return Ok(convert_to_gitea_result(
             project,
             package,
-            repo,
+            &target,
             branch,
             None,
             None,
@@ -6311,11 +6331,15 @@ fn convert_to_gitea(
             ),
         ));
     }
-    // The repo pre-check: the token owner owns the new repo, so a
-    // repo of this name under that owner already existing is a
-    // refusal naming it, not a 422 from the create. Only a
-    // NotFound proceeds — any other read failure fails closed.
-    let owner = gitea.current_user_login()?;
+    // The repo pre-check: with an org the org owns the new repo,
+    // else the token owner does. A repo of this name under that
+    // owner already existing is a refusal naming it, not a 422
+    // from the create. Only a NotFound proceeds — any other read
+    // failure fails closed.
+    let owner = match org {
+        Some(org) => org.to_string(),
+        None => gitea.current_user_login()?,
+    };
     match gitea.repo_get(&owner, repo) {
         Ok(_) => {
             return Err(GeectlError::new(
@@ -6418,6 +6442,7 @@ fn convert_to_gitea(
                 private,
                 description: Some(description.clone()),
                 default_branch: Some(branch.to_string()),
+                org: org.map(str::to_string),
             },
             dry_run,
         )?
@@ -13005,6 +13030,8 @@ mod tests {
             "--description",
             "A test repo",
             "--private",
+            "--org",
+            "pool",
             "--gitea-instance",
             "alt",
             "--force",
@@ -13015,6 +13042,7 @@ mod tests {
                 project,
                 package,
                 repo: Some(ref repo),
+                org: Some(ref org),
                 branch: Some(ref branch),
                 description: Some(ref description),
                 private: true,
@@ -13023,6 +13051,7 @@ mod tests {
             } if project == "home:alice"
                 && package == "foo"
                 && repo == "bar"
+                && org == "pool"
                 && branch == "dev"
                 && description == "A test repo"
                 && instance == "alt"
@@ -13052,6 +13081,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13098,6 +13128,95 @@ mod tests {
     }
 
     #[test]
+    fn convert_to_gitea_dry_run_with_org_names_the_org_repo() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(true);
+        let (payload, text) = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap();
+        assert_eq!(payload["repo"], "pool/foo");
+        assert_eq!(payload["branch"], "main");
+        let plan = payload["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 5);
+        assert_eq!(
+            plan[0].as_str().unwrap(),
+            "[dry-run] would: create Gitea repository pool/foo (public; default branch main)"
+        );
+        assert_eq!(
+            plan[3].as_str().unwrap(),
+            "[dry-run] would: set the package scmsync of home:alice/foo to the new repository pool/foo#main"
+        );
+        assert!(text.contains(
+            "dry-run: would convert package foo in project home:alice to git-backed pool/foo (branch main)"
+        ));
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_to_gitea_org_precheck_uses_the_org_owner() {
+        // With an org the pre-check reads the repo under the org,
+        // not under the token owner: no whoami read happens, and
+        // an existing org repo is refused naming the org.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/foo",
+                "{\"owner\": {\"login\": \"pool\"}, \"name\": \"foo\", \"full_name\": \"pool/foo\", \"default_branch\": \"main\", \"private\": false, \"clone_url\": \"https://example.com/pool/foo.git\", \"ssh_url\": \"git@example.com:pool/foo.git\"}",
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("pool"),
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("pool/foo"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|url| url.contains("/api/v1/user")),
+            "the org pre-check must not read the token owner"
+        );
+    }
+
+    #[test]
     fn convert_to_gitea_dry_run_validates_names() {
         let http = FakeHttp::new();
         let (obs, gitea) = convert_clients(&http);
@@ -13107,6 +13226,7 @@ mod tests {
             &gitea,
             "not a project!",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13122,6 +13242,22 @@ mod tests {
             "home:alice",
             "foo",
             Some("bad repo!"),
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            Some("bad org!"),
             None,
             None,
             false,
@@ -13151,6 +13287,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13196,6 +13333,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -13219,6 +13357,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13258,6 +13397,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13303,6 +13443,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -13342,6 +13483,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
@@ -13388,6 +13530,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             &dry_run,
@@ -13427,6 +13570,7 @@ mod tests {
             &gitea,
             "home:alice",
             "foo",
+            None,
             None,
             None,
             None,
