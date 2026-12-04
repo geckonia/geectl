@@ -11304,9 +11304,10 @@ fn service_outdir(source_dir: &Path, service: &str, index: usize) -> PathBuf {
 }
 
 /// Whether a name is safe as a single container path component:
-/// non-empty, not `.` or `..`, and carrying no separator or comma
-/// (a comma in the mount target would force the `-v` mount form,
-/// which splits on `:`).
+/// non-empty, not `.` or `..`, and carrying no separator or comma.
+/// A comma in the mount target would break the `--mount`
+/// `type=bind,src=...,target=...` form, whose options are
+/// comma-separated; the `-v` form splits on `:`, not on commas.
 fn is_safe_workdir_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -11317,11 +11318,12 @@ fn is_safe_workdir_name(name: &str) -> bool {
 }
 
 /// The package name a service container runs under, when one
-/// resolves: the OBS package when known, else the single `.spec`
-/// file's stem in the source directory, else the source
-/// directory's own name. A name that is not a safe single path
-/// component resolves to nothing, and the caller keeps the plain
-/// `/work`.
+/// resolves: the OBS package when known and safe, else the single
+/// `.spec` file's stem in the source directory when safe, else
+/// the source directory's own name when safe. An unsafe name
+/// falls through to the next source; only when no source yields
+/// a safe name does it resolve to nothing, and the caller keeps
+/// the plain `/work`.
 fn service_workdir_name(source_dir: &Path, context: Option<&ServiceContext>) -> Option<String> {
     if let Some(package) = context.and_then(|c| c.package.as_deref()) {
         if is_safe_workdir_name(package) {
@@ -26055,7 +26057,21 @@ exit 0
             assert_eq!(plan.services.len(), 1);
             assert_eq!(plan.services[0].name, "alpha");
             assert_eq!(plan.services[0].argv[0], "/usr/lib/obs/service/alpha");
-            assert!(plan.services[0].argv.contains(&"--outdir".to_string()));
+            // The plan outdir pins the resolved workdir: the
+            // value, not just the flag, so plan and live run
+            // cannot drift.
+            let outdir_pos = plan.services[0]
+                .argv
+                .iter()
+                .position(|a| a == "--outdir")
+                .expect("argv carries --outdir");
+            assert_eq!(
+                plan.services[0].argv[outdir_pos + 1],
+                format!(
+                    "/work/source/.geectl-service-alpha-{}-0",
+                    std::process::id()
+                )
+            );
             // No container was started and no file appeared: the
             // call log does not exist when podman never ran.
             assert!(!fs::read_to_string(&call_log)
@@ -26253,6 +26269,60 @@ exit 0
                 log.lines()
                     .any(|l| l.starts_with("exec ") && l.contains("-w /work/widget")),
                 "exec calls carry no -w /work/widget: {log}"
+            );
+        }
+
+        #[test]
+        fn service_container_workdir_falls_back_to_plain_work() {
+            // Every name source fails or is unsafe: the OBS
+            // package name carries a comma, two `.spec` files
+            // leave no single stem, and the source directory's
+            // own name carries a comma. The container then runs
+            // under the plain `/work`, and the mount target is
+            // `/work` exactly — not a package-named workdir.
+            let dir = TempDir::new();
+            let src = dir.path().join("so,urce");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/></services>",
+            )
+            .unwrap();
+            fs::write(src.join("one.spec"), "Name: one\n").unwrap();
+            fs::write(src.join("two.spec"), "Name: two\n").unwrap();
+            make_working_copy(&src, "home:alice", "foo,bar", "git");
+            let (podman, call_log) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            req.project = Some("home:alice".to_string());
+            let record = vertical.service_run(&req).unwrap();
+            assert_eq!(record.ran.len(), 1);
+            let log = fs::read_to_string(&call_log).unwrap();
+            assert!(
+                log.lines()
+                    .any(|l| l.starts_with("exec ") && l.contains("-w /work ")),
+                "exec calls carry no -w /work: {log}"
+            );
+            let run_line = log.lines().find(|l| l.starts_with("run "));
+            let Some(run_line) = run_line else {
+                panic!("no run call in log: {log}");
+            };
+            // The comma in the source path mounts through the
+            // stable symlink, as in the comma-path test — and
+            // the target is the plain `/work`, no named subdir.
+            let link = mount_source(&vertical.cache_dir, &src).unwrap();
+            assert!(
+                run_line.contains(&format!(
+                    "--mount type=bind,src={},target=/work",
+                    link.display()
+                )),
+                "run line mounts no plain /work: {run_line}"
+            );
+            assert!(
+                !run_line.contains("target=/work/"),
+                "run line mounts a named workdir: {run_line}"
             );
         }
 
