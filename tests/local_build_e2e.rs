@@ -577,19 +577,26 @@ fn service_chain_of_checked_in_service_file_runs() {
         skewed.path().join("geectl-0.3.2.tar.zst").is_file(),
         "recompress produced no tar.zst before the refusal"
     );
-    // A symlinked srcdir: the link names the bump target while
-    // its target is a tarball outside the source directory. The
-    // host-side exists() follows the link and passes, but the
-    // service in the container cannot follow a host-side link
-    // out of the bind mount — it would fail with its own cryptic
-    // error. The run refuses before invoking cargo_vendor,
-    // naming the link.
+    // A symlinked srcdir is Unix-only: creating the link needs
+    // std::os::unix, which does not exist on Windows.
+    #[cfg(unix)]
+    symlinked_srcdir_is_refused(&build, staging.path(), version);
+}
+
+/// A symlinked srcdir: the link names the bump target while its
+/// target is a tarball outside the source directory. The host-side
+/// exists() follows the link and passes, but the service in the
+/// container cannot follow a host-side link out of the bind mount —
+/// it would fail with its own cryptic error. The run refuses before
+/// invoking cargo_vendor, naming the link.
+#[cfg(unix)]
+fn symlinked_srcdir_is_refused(build: &LocalBuild, staging: &Path, version: &str) {
     let linked = TempDir::new();
     let outside = TempDir::new();
     let outside_tarball = "geectl-0.3.2.tar";
     let tar = std::process::Command::new("tar")
         .args(["-cf", outside_tarball, "-C"])
-        .arg(staging.path())
+        .arg(staging)
         .arg(".")
         .current_dir(outside.path())
         .output()
