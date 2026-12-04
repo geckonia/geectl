@@ -6775,16 +6775,21 @@ fn copy_package_to_apiurl_dry_run_text_echoes_the_target_instance() {
 // --- build commands integration tests (isolated env) ---
 
 #[test]
-fn build_help_lists_all_sixteen_subcommands() {
+fn build_help_lists_all_subcommands() {
     let out = geectl().args(["build", "--help"]).output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    for name in [
+    let names = [
         "results",
         "wait-for-results",
+        "verdict",
         "build-log",
         "build-status",
         "job-status",
+        "rebuild-package",
+        "restart-build",
+        "abort-build",
+        "wipe-binaries",
         "buildinfo",
         "buildconfig",
         "build-history",
@@ -6794,11 +6799,32 @@ fn build_help_lists_all_sixteen_subcommands() {
         "fileinfo",
         "dependson",
         "whatdependson",
+        "whatdependson-substring",
         "check-constraints",
         "list-repositories",
-    ] {
+        "check-sonames",
+    ];
+    for name in names {
         assert!(text.contains(name), "build --help misses {name}");
     }
+    // The list is the whole surface, not just a sample: count the
+    // Commands entries (an entry line is two spaces plus a name;
+    // wrapped descriptions are deeper-indented continuations). The
+    // +1 is clap's auto-generated `help` subcommand.
+    let entries = text
+        .lines()
+        .skip_while(|line| !line.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter(|line| {
+            line.starts_with("  ") && line.chars().nth(2).is_some_and(|c| !c.is_whitespace())
+        })
+        .count();
+    assert_eq!(
+        entries,
+        names.len() + 1,
+        "build --help lists a subcommand the test does not name"
+    );
 }
 
 #[test]
@@ -6909,6 +6935,52 @@ fn build_buildconfig_rejects_a_bad_alternative_project_before_any_request() {
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn build_whatdependson_substring_filters_the_whole_table() {
+    // The substring form reads the whole dependson table and filters
+    // client-side: the request carries no package, and only the
+    // consumers whose dependencies contain the needle come back,
+    // with only the matching dep tokens.
+    let dir = TempDir::new();
+    let (addr, target) = serve_once_recording(
+        "<builddepinfo><package name=\"mbedtls\"><pkgdep>libmbedtls14</pkgdep><pkgdep>libmbedcrypto7</pkgdep><pkgdep>zlib</pkgdep></package><package name=\"other\"><pkgdep>zlib</pkgdep></package></builddepinfo>",
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "build",
+            "whatdependson-substring",
+            "testproject",
+            "mbed",
+            "standard",
+            "x86_64",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "s3cr3t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        target
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the stub saw one request"),
+        "/build/testproject/standard/x86_64/_builddepinfo?view=pkgnames"
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["needle"], "mbed");
+    assert_eq!(value["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(value["packages"][0]["name"], "mbedtls");
+    assert_eq!(
+        value["packages"][0]["dependencies"],
+        serde_json::json!(["libmbedtls14", "libmbedcrypto7"])
+    );
 }
 
 #[test]

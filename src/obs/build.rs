@@ -4451,6 +4451,51 @@ impl<'a> ObsClient<'a> {
         parse_builddepinfo(&body)
     }
 
+    /// The packages in `repository`/`arch` whose build dependencies
+    /// contain `needle` as a substring: the rebuild scope of a soname
+    /// bump. The typed form of the packaging skill's `rdeps.sh`
+    /// substring pass over the whole dependson table. Each entry's
+    /// `dependencies` are only the tokens containing the needle, so a
+    /// consumer reports with the matching dep tokens. The match is a
+    /// case-sensitive substring, as in `rdeps.sh`. Requires OBS
+    /// credentials. A 404 is an error (unknown
+    /// project/repository/architecture), never "no consumers": an
+    /// empty list means no package's build dependencies contain the
+    /// needle. An empty needle is invalid input: it would match every
+    /// dependency.
+    pub fn whatdependson_substring(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        needle: &str,
+    ) -> Result<Vec<PackageDeps>, GeectlError> {
+        if needle.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "invalid substring needle: empty".to_string(),
+            ));
+        }
+        let table = self.dependson(project, repository, arch, None)?;
+        Ok(table
+            .into_iter()
+            .filter_map(|mut pkg| {
+                let matching: Vec<String> = pkg
+                    .dependencies
+                    .iter()
+                    .filter(|dep| dep.contains(needle))
+                    .cloned()
+                    .collect();
+                if matching.is_empty() {
+                    None
+                } else {
+                    pkg.dependencies = matching;
+                    Some(pkg)
+                }
+            })
+            .collect())
+    }
+
     /// The worker ids that satisfy `constraints` for `package` in
     /// `repository`/`arch`: a query, not a build — it creates or
     /// modifies nothing, so it takes no dry-run guard. `constraints`
@@ -12016,6 +12061,58 @@ mod tests {
             .unwrap();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "foo");
+    }
+
+    #[test]
+    fn whatdependson_substring_filters_the_whole_table_to_matching_tokens() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/_builddepinfo?view=pkgnames",
+            "<builddepinfo><package name=\"mbedtls\"><pkgdep>libmbedtls14</pkgdep><pkgdep>libmbedcrypto7</pkgdep><pkgdep>zlib</pkgdep><subpkg>mbedtls</subpkg></package><package name=\"other\"><pkgdep>zlib</pkgdep></package></builddepinfo>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let deps = client
+            .whatdependson_substring("testproject", "standard", "x86_64", "mbed")
+            .unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "mbedtls");
+        assert_eq!(deps[0].source, None);
+        assert_eq!(deps[0].subpackages, vec!["mbedtls".to_string()]);
+        assert_eq!(
+            deps[0].dependencies,
+            vec!["libmbedtls14".to_string(), "libmbedcrypto7".to_string()]
+        );
+    }
+
+    #[test]
+    fn whatdependson_substring_empty_needle_is_invalid_input() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .whatdependson_substring("testproject", "standard", "x86_64", "")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn whatdependson_substring_no_match_is_an_empty_list_and_a_404_is_an_error() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/_builddepinfo?view=pkgnames",
+            "<builddepinfo><package name=\"other\"><pkgdep>zlib</pkgdep></package></builddepinfo>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let deps = client
+            .whatdependson_substring("testproject", "standard", "x86_64", "mbed")
+            .unwrap();
+        assert!(deps.is_empty());
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/build/testproject/standard/x86_64/_builddepinfo?view=pkgnames",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .whatdependson_substring("testproject", "standard", "x86_64", "mbed")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
