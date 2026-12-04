@@ -60,7 +60,8 @@ use crate::pull_request::{
     ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome,
     PrBuildStatus, PrStaging, PullRequest, PullRequestBackend, PullRequestClient,
     PullRequestEndpoint, PullRequestRef, PullRequestSearch, PullRequestStatus, PullRequestSummary,
-    ReviewComment, ReviewOpinion, SkippedSearchItem, SubmitFiling, SubmitTarget, Submitted,
+    ReviewComment, ReviewOpinion, ReviewRequestOutcome, SkippedSearchItem, SubmitFiling,
+    SubmitTarget, Submitted,
 };
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
@@ -138,8 +139,16 @@ pub enum PullRequestCommand {
     /// Ask reviewers to review a pull request. Dry-run by
     /// default; mutates only with `--live`. On OBS the review
     /// is asked of each reviewer by user, with `--comment` as
-    /// the required reason; on Gitea the ask is the
-    /// `requested_reviewers` POST, which carries no comment.
+    /// the required reason; a missing or empty reason is
+    /// refused before any mutation. A repeated name is asked
+    /// once, and a reviewer who already has a pending review
+    /// is skipped — named in the text and in the payload's
+    /// `skipped` list (`null` in dry-run, which performs no
+    /// read); when every named reviewer already has a pending
+    /// review the ask is refused. A re-ask after an accepted
+    /// or declined review is a fresh ask. On Gitea the ask is
+    /// the `requested_reviewers` POST, which carries no
+    /// comment.
     RequestReview(RequestReviewArgs),
     /// Cancel pending review requests on a pull request. Dry-run
     /// by default; mutates only with `--live`. On OBS the cancel
@@ -387,9 +396,10 @@ pub struct RequestReviewArgs {
     #[arg(long)]
     reviewer: Vec<String>,
     /// The reason the review is asked for (OBS only; the
-    /// Gitea ask carries no comment). Values starting with
-    /// `-` are taken literally: a reason may open with a
-    /// `- ` bullet.
+    /// Gitea ask carries no comment). Required on OBS: a
+    /// missing or empty reason is refused. Values starting
+    /// with `-` are taken literally: a reason may open with
+    /// a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
     comment: Option<String>,
 }
@@ -682,28 +692,28 @@ pub fn run_pull_request(
             match &reference {
                 PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
-                    let requested = client.request_review(
+                    let outcome = client.request_review(
                         &reference,
                         &args.reviewer,
                         args.comment.as_deref(),
                         &dry_run,
                     )?;
                     Ok((
-                        request_review_payload(&reference, &requested, &dry_run)?,
-                        request_review_text(&reference, &args.reviewer, &requested, &dry_run),
+                        request_review_payload(&reference, &outcome, &dry_run)?,
+                        request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
                     ))
                 }),
                 PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
                     let client = PullRequestClient::new(None, Some(gitea));
-                    let requested = client.request_review(
+                    let outcome = client.request_review(
                         &reference,
                         &args.reviewer,
                         args.comment.as_deref(),
                         &dry_run,
                     )?;
                     Ok((
-                        request_review_payload(&reference, &requested, &dry_run)?,
-                        request_review_text(&reference, &args.reviewer, &requested, &dry_run),
+                        request_review_payload(&reference, &outcome, &dry_run)?,
+                        request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
                     ))
                 }),
             }
@@ -2753,17 +2763,34 @@ fn staging_text(reference: &PullRequestRef, staging: &PrStaging) -> String {
 }
 
 /// The payload for a review request: the reference, the asked
-/// names (`null` in dry-run), and `dry_run`, plus the plan in dry-run.
+/// names (`null` in dry-run), the names skipped as already
+/// pending (`null` in dry-run: no read runs, so the pending
+/// set is unknown, not empty), and `dry_run`, plus the plan
+/// in dry-run.
 fn request_review_payload(
     reference: &PullRequestRef,
-    requested: &Option<Vec<String>>,
+    outcome: &Option<ReviewRequestOutcome>,
     dry_run: &DryRun,
 ) -> Result<Value, GeectlError> {
     let mut payload = json!({
         "reference": reference.to_string(),
-        "requested": match requested {
-            Some(requested) => Value::Array(
-                requested.iter().map(|name| Value::String(name.clone())).collect(),
+        "requested": match outcome {
+            Some(outcome) => Value::Array(
+                outcome
+                    .requested
+                    .iter()
+                    .map(|name| Value::String(name.clone()))
+                    .collect(),
+            ),
+            None => Value::Null,
+        },
+        "skipped": match outcome {
+            Some(outcome) => Value::Array(
+                outcome
+                    .skipped
+                    .iter()
+                    .map(|name| Value::String(name.clone()))
+                    .collect(),
             ),
             None => Value::Null,
         },
@@ -2773,22 +2800,54 @@ fn request_review_payload(
     Ok(payload)
 }
 
+/// Dedupe the `--reviewer` names, keeping the first occurrence:
+/// the dry-run text must agree with the live ask, which asks a
+/// repeated name once on OBS. Gitea keeps the raw list: its POST
+/// carries every name as given.
+fn dedupe_reviewers(reviewers: &[String]) -> Vec<&str> {
+    let mut kept = Vec::new();
+    for reviewer in reviewers {
+        if !kept.contains(&reviewer.as_str()) {
+            kept.push(reviewer.as_str());
+        }
+    }
+    kept
+}
+
 /// The text for a review request: the reference first, then the
 /// asked names in live mode, or the requested names in dry-run.
+/// A partial skip names the skipped reviewers: the asked line
+/// alone would hide that the ask narrowed.
 fn request_review_text(
     reference: &PullRequestRef,
     reviewers: &[String],
-    requested: &Option<Vec<String>>,
+    outcome: &Option<ReviewRequestOutcome>,
     dry_run: &DryRun,
 ) -> String {
     if dry_run.enabled() {
-        format!(
-            "dry-run: would ask {} to review {reference}",
-            reviewers.join(", ")
-        )
+        let names = match reference {
+            PullRequestRef::Obs(_) => dedupe_reviewers(reviewers).join(", "),
+            PullRequestRef::Gitea { .. } => reviewers.join(", "),
+        };
+        format!("dry-run: would ask {names} to review {reference}")
     } else {
-        match requested {
-            Some(requested) => format!("asked {} to review {reference}", requested.join(", ")),
+        match outcome {
+            Some(outcome) => {
+                let mut text = format!(
+                    "asked {} to review {reference}",
+                    outcome.requested.join(", ")
+                );
+                if !outcome.skipped.is_empty() {
+                    let names = outcome.skipped.join(", ");
+                    let verb = if outcome.skipped.len() == 1 {
+                        "has"
+                    } else {
+                        "have"
+                    };
+                    text.push_str(&format!("; {names} already {verb} a pending review"));
+                }
+                text
+            }
             None => format!("asked reviewers to review {reference}"),
         }
     }
@@ -3167,7 +3226,8 @@ mod tests {
         PackageBuildStatus, SrPayload, VerdictOutcome,
     };
     use crate::pull_request::{
-        git_submit_parts, resolve_git_submit_target, StagingCoordinates, SubmittedProvenance,
+        git_submit_parts, resolve_git_submit_target, ReviewRequestOutcome, StagingCoordinates,
+        SubmittedProvenance,
     };
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -3209,6 +3269,73 @@ mod tests {
         let reviews: Vec<GiteaReview> =
             serde_json::from_str(REVIEWS_JSON).expect("fixture reviews parse");
         PullRequest::from_gitea("openSUSE", "geectl", &pr, &reviews).expect("fixture PR maps")
+    }
+
+    #[test]
+    fn request_review_text_dry_run_dedupes_repeated_obs_reviewers() {
+        let reference = PullRequestRef::Obs(1398977);
+        let reviewers = vec!["bob".to_string(), "bob".to_string()];
+        let text = request_review_text(&reference, &reviewers, &None, &DryRun::new(true));
+        assert_eq!(text, "dry-run: would ask bob to review obs:1398977");
+    }
+
+    #[test]
+    fn request_review_text_dry_run_keeps_gitea_reviewers_verbatim() {
+        let reference = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 122,
+        };
+        let reviewers = vec!["bob".to_string(), "bob".to_string()];
+        let text = request_review_text(&reference, &reviewers, &None, &DryRun::new(true));
+        assert_eq!(
+            text,
+            "dry-run: would ask bob, bob to review gitea:openSUSE/geectl#122"
+        );
+    }
+
+    #[test]
+    fn request_review_text_live_names_the_skipped_reviewers() {
+        let reference = PullRequestRef::Obs(1398977);
+        let outcome = Some(ReviewRequestOutcome {
+            requested: vec!["carol".to_string()],
+            skipped: vec!["bob".to_string()],
+        });
+        let text = request_review_text(&reference, &[], &outcome, &DryRun::new(false));
+        assert_eq!(
+            text,
+            "asked carol to review obs:1398977; bob already has a pending review"
+        );
+    }
+
+    #[test]
+    fn request_review_payload_carries_the_skipped_names() {
+        let reference = PullRequestRef::Obs(1398977);
+        let outcome = Some(ReviewRequestOutcome {
+            requested: vec!["carol".to_string()],
+            skipped: vec!["bob".to_string()],
+        });
+        let payload = request_review_payload(&reference, &outcome, &DryRun::new(false)).unwrap();
+        assert_eq!(payload["requested"], json!(["carol"]));
+        assert_eq!(payload["skipped"], json!(["bob"]));
+        assert_eq!(payload["dry_run"], false);
+    }
+
+    #[test]
+    fn request_review_payload_dry_run_reports_unknown_skips_as_null() {
+        let reference = PullRequestRef::Obs(1398977);
+        let payload = request_review_payload(&reference, &None, &DryRun::new(true)).unwrap();
+        assert!(payload["requested"].is_null());
+        assert!(payload["skipped"].is_null());
+        assert_eq!(payload["dry_run"], true);
+    }
+
+    #[test]
+    fn dedupe_reviewers_keeps_the_first_occurrence() {
+        assert_eq!(
+            dedupe_reviewers(&["bob".to_string(), "alice".to_string(), "bob".to_string()]),
+            vec!["bob", "alice"]
+        );
     }
 
     #[test]
