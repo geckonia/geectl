@@ -473,7 +473,7 @@ named `<repo>-maintainers` in the org with write access to the
 new repo, and copies the package's OBS maintainers into it. A
 same-named team is reused only when it grants exactly that
 scope — write on the repo code, no access to every org repo, no
-repo creation, no admin or owner — and holds no members outside
+repo creation, no admin or owner, and no read, admin or owner grant on any other permission unit — and holds no members outside
 the package's maintainers; the team name and its description
 are validated before the repo is created.
 
@@ -519,12 +519,12 @@ Failure modes, all refused before any side effect unless noted:
   this run created it, or delete the repo and re-run with the
   same `--repo` (a re-run with the same `--repo` reuses an
   existing team and adds only the missing members; a different
-  `--repo` creates a second team and orphans the first).
+  `--repo` creates a second team and leaves the first team as it was).
 - The push fails after the repo is created: the repo and the team
   stay behind, and the error names both. Delete the repo and the
   team, or delete the repo and re-run with the same `--repo` (a
-  different `--repo` creates a second team and orphans the
-  first).
+  different `--repo` creates a second team and leaves the first team
+  as it was).
 - The OBS sync does not land within 180 seconds: the push landed
   but the sync timed out, naming the last sync read error. Check
   the backend fetch (the scmsync base) and re-point scmsync when
