@@ -2934,9 +2934,9 @@ impl<'a> PullRequestClient<'a> {
                 "a git-backed submit needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
             ));
         }
-        // The parts build already validated the head shape, so this
-        // split only destructures it — the bare-head refusal lives
-        // in git_submit_parts, the single validation point.
+        // The parts build already validated the head shape through
+        // this same split, so it only re-validates here — the
+        // shape refusal for this path lives in git_submit_parts.
         let (head_owner, head_branch) = split_flags_head(&parts.head)
             .map(|(owner, branch)| (owner.to_string(), branch.to_string()))?;
         let target = resolve_git_submit_target(parts, gitea)?;
@@ -3977,8 +3977,11 @@ pub(crate) fn git_submit_parts(
     // CLI validates the parts before resolving the token, so a live
     // filing with a bare head and no token reports the bare head,
     // not the missing token. With a working copy a bare head is the
-    // current branch, qualified by the checkout.
-    if wc.is_none() {
+    // current branch, qualified by the checkout — but an explicit
+    // qualified head is checked the same way, so a malformed one
+    // reports the shape before any network read instead of failing
+    // later in phase two with the generic branch-name error.
+    if wc.is_none() || head.contains(':') {
         split_flags_head(&head)?;
     }
     // Without a working copy there is no scmsync branch to
@@ -4066,19 +4069,31 @@ fn qualify_head(head: &str, owner: &str) -> String {
 }
 
 /// Split an `owner:branch` head, refusing a bare `--head` with
-/// no working copy to resolve it from: a bare head needs a working
-/// copy to qualify the fork owner, so the flags-only path names
-/// `owner:branch` up front. The flags path refuses it in
-/// `git_submit_parts` too, before any credential resolution — a
-/// live filing with a bare head and no token reports the bare head,
-/// not the missing token.
-fn split_flags_head(head: &str) -> Result<(&str, &str), GeectlError> {
-    head.split_once(':').ok_or_else(|| {
+/// no working copy to resolve it from, and refusing a malformed
+/// one: exactly one `:`, non-empty owner and branch. A bare head
+/// needs a working copy to qualify the fork owner, so the
+/// flags-only path names `owner:branch` up front; a malformed head
+/// reports the shape instead of reaching the fork/branch
+/// verification, which would 404 on it. The flags path refuses it
+/// in `git_submit_parts` too, before any credential resolution — a
+/// live filing with a bare or malformed head and no token reports
+/// the head, not the missing token.
+pub(crate) fn split_flags_head(head: &str) -> Result<(&str, &str), GeectlError> {
+    let (owner, branch) = head.split_once(':').ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
             "a bare --head needs a working copy to resolve the fork owner: pass --head as owner:branch",
         )
-    })
+    })?;
+    if owner.is_empty() || branch.is_empty() || branch.contains(':') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid --head {head:?}: expected owner:branch (exactly one ':', non-empty owner and branch)"
+            ),
+        ));
+    }
+    Ok((owner, branch))
 }
 
 /// The Gitea filing target from the filing, phase two: the
@@ -10799,7 +10814,79 @@ please fix this</comment></comments>"#,
                 "a malformed --head without a token must report the flag, not the missing token",
             );
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("invalid git branch name"));
+        assert!(err.to_string().contains("expected owner:branch"));
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_git_from_flags_refuses_a_head_with_two_colons() {
+        // The head shape is exactly one `:`: a second colon names no
+        // branch, so it reports the shape instead of reaching the
+        // fork/branch verification, which would 404 on the branch.
+        let http = FakeHttp::new();
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let mut filing = flags_submit_filing();
+        filing.head = Some("scarabeus_iv:feature:extra".to_string());
+        let err = act_client(None, Some(&gitea))
+            .submit_git_from_flags(&filing, &DryRun::new(false))
+            .expect_err("a --head with two colons must report the shape, not 404");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected owner:branch"));
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_git_from_flags_refuses_a_head_with_an_empty_owner() {
+        // An empty owner names no fork, so it reports the shape
+        // instead of reaching the fork verification, which would 404.
+        let http = FakeHttp::new();
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let mut filing = flags_submit_filing();
+        filing.head = Some(":feature".to_string());
+        let err = act_client(None, Some(&gitea))
+            .submit_git_from_flags(&filing, &DryRun::new(false))
+            .expect_err("a --head with an empty owner must report the shape, not 404");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected owner:branch"));
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_git_from_flags_refuses_a_head_with_only_a_colon() {
+        // A lone `:` is both empty sides at once, so it reports the
+        // shape like each side does separately.
+        let http = FakeHttp::new();
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let mut filing = flags_submit_filing();
+        filing.head = Some(":".to_string());
+        let err = act_client(None, Some(&gitea))
+            .submit_git_from_flags(&filing, &DryRun::new(false))
+            .expect_err("a --head of only a colon must report the shape, not 404");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected owner:branch"));
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn submit_from_checkout_refuses_a_malformed_qualified_head() {
+        // With a working copy a bare head is the current branch, but
+        // an explicit qualified head is checked the same way as the
+        // flags path: a malformed one reports the shape before any
+        // network read, instead of failing later in phase two.
+        let (_dir, wc) = git_submit_checkout();
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let mut filing = gitea_submit_filing();
+        filing.head = Some("scarabeus_iv:main:extra".to_string());
+        let err = act_client(None, Some(&gitea))
+            .submit_from_checkout(&wc, &filing, Some("test-token"), None, &DryRun::new(true))
+            .expect_err("a malformed qualified --head with a checkout must report the shape");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected owner:branch"));
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }

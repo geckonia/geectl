@@ -559,6 +559,12 @@ fn submit_target(args: &SubmitArgs) -> Result<MaintenanceTarget, GeectlError> {
             let head = required_flag(&args.head, "--head", "open a Gitea pull request")?;
             let base = required_flag(&args.base, "--base", "open a Gitea pull request")?;
             let title = required_flag(&args.title, "--title", "open a Gitea pull request")?;
+            // A qualified head reports the shape here, like the
+            // pull-request submit path does — a bare head stays
+            // legal, resolved against the base repo by Gitea.
+            if head.contains(':') {
+                crate::pull_request::split_flags_head(head)?;
+            }
             let mut options = PrCreateOptions::new(head, base, title)?;
             options.body = args.body.clone();
             options.draft = args.draft;
@@ -1194,6 +1200,17 @@ mod tests {
             body: None,
             draft: false,
         }
+    }
+
+    #[test]
+    fn submit_target_refuses_a_malformed_gitea_head() {
+        // A qualified maintenance head reports the shape, like the
+        // pull-request submit path — a bare head stays legal.
+        let mut args = gitea_submit_args();
+        args.head = Some("pool:leap-16.0:extra".to_string());
+        let err = submit_target(&args).expect_err("a malformed --head must report the shape");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("expected owner:branch"));
     }
 
     #[test]
