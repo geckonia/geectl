@@ -9231,7 +9231,91 @@ mod tests {
             "--annotate-requests",
         ]);
         let maintainers_union = parse(&["geectl", "remote", "maintainers-union", "P", "K"]);
-        let set_project_meta = parse(&["geectl", "remote", "set-project-meta", "P"]);
+        // Every mutation, not just one of them: no credentials in
+        // dry-run, credentials required when live. The enumeration
+        // must stay in sync with `remote_is_mutation` — a mutation
+        // missing here is unpinned, and one missing there is
+        // unclassified.
+        let mutations = [
+            parse(&[
+                "geectl", "remote", "repo-add", "P", "R", "--arch", "x86_64", "--path", "P/R",
+            ]),
+            parse(&["geectl", "remote", "repo-remove", "P", "R"]),
+            parse(&[
+                "geectl",
+                "remote",
+                "upload-file",
+                "P",
+                "K",
+                "f",
+                "--from",
+                "/tmp/x",
+            ]),
+            parse(&[
+                "geectl",
+                "remote",
+                "create-project",
+                "P",
+                "--title",
+                "T",
+                "--description",
+                "D",
+            ]),
+            parse(&[
+                "geectl",
+                "remote",
+                "create-package",
+                "P",
+                "K",
+                "--title",
+                "T",
+                "--description",
+                "D",
+            ]),
+            parse(&[
+                "geectl",
+                "remote",
+                "create-token",
+                "--operation",
+                "runservice",
+            ]),
+            parse(&["geectl", "remote", "delete-token", "123"]),
+            parse(&["geectl", "remote", "set-project-meta", "P"]),
+            parse(&["geectl", "remote", "set-package-meta", "P", "K"]),
+            parse(&[
+                "geectl",
+                "remote",
+                "update-package-meta-from-spec",
+                "P",
+                "K",
+            ]),
+            parse(&["geectl", "remote", "delete-package", "P", "K"]),
+            parse(&["geectl", "remote", "delete-link", "P", "K"]),
+            parse(&["geectl", "remote", "delete-file", "P", "K", "f"]),
+            parse(&["geectl", "remote", "delete-project", "P"]),
+            parse(&["geectl", "remote", "undelete-package", "P", "K"]),
+            parse(&["geectl", "remote", "undelete-project", "P"]),
+            parse(&[
+                "geectl",
+                "remote",
+                "aggregate-package",
+                "SP",
+                "SK",
+                "TP",
+                "TK",
+            ]),
+            parse(&["geectl", "remote", "release-package", "P", "K"]),
+            parse(&["geectl", "remote", "release-project", "P"]),
+            parse(&["geectl", "remote", "lock", "P"]),
+            parse(&["geectl", "remote", "unlock", "P", "--comment", "C"]),
+            parse(&["geectl", "remote", "add-channels", "P"]),
+            parse(&["geectl", "remote", "add-containers", "P", "K"]),
+        ];
+        assert_eq!(
+            mutations.len(),
+            23,
+            "the mutations list must cover every variant `remote_is_mutation` enumerates"
+        );
         for command in [
             &project_meta,
             &package_meta,
@@ -9281,8 +9365,20 @@ mod tests {
                 "{command:?} must require credentials when live"
             );
         }
-        assert!(!remote_requires_credentials(&set_project_meta, false));
-        assert!(remote_requires_credentials(&set_project_meta, true));
+        for command in &mutations {
+            assert!(
+                remote_is_mutation(command),
+                "{command:?} must be classified as a mutation"
+            );
+            assert!(
+                !remote_requires_credentials(command, false),
+                "{command:?} must not require credentials in dry-run"
+            );
+            assert!(
+                remote_requires_credentials(command, true),
+                "{command:?} must require credentials when live"
+            );
+        }
     }
 
     #[test]
