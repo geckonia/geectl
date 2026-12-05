@@ -29,7 +29,7 @@ use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
 use crate::xml::XmlDoc;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 /// The build-results matrix for a project: one entry per
@@ -3344,7 +3344,7 @@ impl<'a> ObsClient<'a> {
                     ..Default::default()
                 };
                 let origin_results = self.results(origin_project, &origin_query)?;
-                origin_result_codes(&origin_results, origin_package)
+                origin_result_cells(&origin_results, origin_package)
             }
             None => HashMap::new(),
         };
@@ -4982,10 +4982,42 @@ fn pending_pairs(pending: &[VerdictPending]) -> Vec<(String, String, String)> {
 }
 
 /// The verdict judge's answer: the verdict, its human line, and
-/// the classified cells the payload carries. The red and
-/// pre-existing entries are (code, label, detail); the pending
-/// entries are (state, label, detail); the not-judged entries are
-/// (code, label).
+/// the classified cells the payload carries. The red entries are
+/// (code, label, detail); the pre-existing entries carry the
+/// judged cell plus the origin cell they were compared with; the
+/// pending entries are (state, label, detail); the not-judged
+/// entries are (code, label).
+/// A red the link origin has too: the judged cell, and the origin
+/// cell it was compared with, so a consumer can restore the
+/// comparison from the payload. The origin side is absent when
+/// the origin never built this key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreExistingCell {
+    /// The judged cell's code.
+    pub code: String,
+    /// The judged cell's label (`repository/arch[:flavor]`).
+    pub label: String,
+    /// The judged cell's clipped detail.
+    pub detail: String,
+    /// The origin cell's code at the same key; None when the
+    /// origin never built this key.
+    pub origin_code: Option<String>,
+    /// The origin cell's detail, controls stripped and
+    /// whitespace collapsed but not truncated, so the comparison
+    /// restores exactly from the payload; None when the origin
+    /// never built this key, empty when it had no detail.
+    pub origin_detail: Option<String>,
+}
+
+/// The pre-existing entries as (code, label, detail) triples for
+/// the verdict line.
+fn pre_existing_triples(pre_existing: &[PreExistingCell]) -> Vec<(String, String, String)> {
+    pre_existing
+        .iter()
+        .map(|cell| (cell.code.clone(), cell.label.clone(), cell.detail.clone()))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictOutcome {
     pub verdict: BuildVerdict,
@@ -4997,19 +5029,23 @@ pub struct VerdictOutcome {
     pub red: Vec<(String, String, String)>,
     /// (state, label, detail) cells still in flight, or built from older sources.
     pub pending: Vec<(String, String, String)>,
-    /// (code, label, detail) reds the link origin has too.
-    pub pre_existing: Vec<(String, String, String)>,
+    /// Reds the link origin has too, each with the origin cell it
+    /// was compared with.
+    pub pre_existing: Vec<PreExistingCell>,
     /// (code, label) rows outside the judged scope, plus rows the
     /// origin does not build.
     pub not_judged: Vec<(String, String)>,
 }
 
 impl VerdictOutcome {
-    fn pre_note(pre_existing: &[(String, String, String)]) -> String {
+    fn pre_note(pre_existing: &[PreExistingCell]) -> String {
         if pre_existing.is_empty() {
             String::new()
         } else {
-            format!("; PRE-EXISTING: {}", summarize(pre_existing, 4))
+            format!(
+                "; PRE-EXISTING: {}",
+                summarize(&pre_existing_triples(pre_existing), 4)
+            )
         }
     }
 
@@ -5036,7 +5072,7 @@ impl VerdictOutcome {
         who: &str,
         red: Vec<(String, String, String)>,
         pending: Vec<(String, String, String)>,
-        pre_existing: Vec<(String, String, String)>,
+        pre_existing: Vec<PreExistingCell>,
         not_judged: Vec<(String, String)>,
     ) -> Self {
         let line = format!(
@@ -5077,7 +5113,7 @@ impl VerdictOutcome {
         who: &str,
         green: Vec<String>,
         pending: Vec<(String, String, String)>,
-        pre_existing: Vec<(String, String, String)>,
+        pre_existing: Vec<PreExistingCell>,
         not_judged: Vec<(String, String)>,
     ) -> Self {
         let green_items: Vec<(String, String, String)> = green
@@ -5125,13 +5161,13 @@ impl VerdictOutcome {
     pub fn pending(
         who: &str,
         pending: Vec<(String, String, String)>,
-        pre_existing: Vec<(String, String, String)>,
+        pre_existing: Vec<PreExistingCell>,
         not_judged: Vec<(String, String)>,
     ) -> Self {
         let line = if pending.is_empty() {
             format!(
                 "PENDING — {who}: PRE-EXISTING: {}{}",
-                summarize(&pre_existing, 4),
+                summarize(&pre_existing_triples(&pre_existing), 4),
                 Self::notes(&not_judged)
             )
         } else {
@@ -5174,7 +5210,7 @@ impl VerdictOutcome {
         who: &str,
         pending: Vec<(String, String, String)>,
         minutes: u64,
-        pre_existing: Vec<(String, String, String)>,
+        pre_existing: Vec<PreExistingCell>,
         not_judged: Vec<(String, String)>,
     ) -> Self {
         let line = format!(
@@ -5200,7 +5236,7 @@ impl VerdictOutcome {
         who: &str,
         pending: Vec<(String, String, String)>,
         origin: &str,
-        pre_existing: Vec<(String, String, String)>,
+        pre_existing: Vec<PreExistingCell>,
         not_judged: Vec<(String, String)>,
     ) -> Self {
         let line = format!(
@@ -5263,22 +5299,85 @@ fn is_queued_state(state: &str) -> bool {
     matches!(state, "scheduled" | "scheduling")
 }
 
-/// A build code that counts as pre-existing when the link origin
-/// has it too: a red the change did not introduce.
-fn is_pre_code(code: &str) -> bool {
-    matches!(code, "failed" | "unresolvable" | "broken")
+/// The capability a solver token names: the token up to a
+/// version comparison, with a parenthesised alternative's
+/// leading paren — and its matching trailing paren — stripped.
+fn capability_name(token: &str) -> Option<String> {
+    let mut token = token.split(['=', '<', '>']).next().unwrap_or("");
+    if let Some(stripped) = token.strip_prefix('(') {
+        token = stripped.trim_end_matches([')', ',', '.', ';', ':']);
+    } else {
+        token = token.trim_end_matches([',', '.', ';', ':']);
+    }
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
 }
 
-/// The server detail text for a red cell, clipped to 79
-/// characters plus an ellipsis and stripped of terminal
-/// controls, with whitespace runs collapsed, for the verdict
-/// line. A truncated detail reads as truncated.
-fn clip_detail(details: Option<&str>) -> String {
+/// The missing capabilities an `unresolvable` detail names: the
+/// capability after each `nothing provides` or `have choice for`
+/// — the two solver phrasings OBS reports a missing dependency
+/// with — version tokens and surrounding wording aside. A detail
+/// naming none yields an empty set.
+fn unresolvable_capabilities(details: Option<&str>) -> BTreeSet<String> {
+    let Some(details) = details else {
+        return BTreeSet::new();
+    };
+    let clean = strip_terminal_controls_marked(details);
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    let mut capabilities = BTreeSet::new();
+    for window in words.windows(3) {
+        if window[0] == "nothing" && window[1] == "provides" {
+            if let Some(capability) = capability_name(window[2]) {
+                capabilities.insert(capability);
+            }
+        }
+    }
+    for window in words.windows(4) {
+        if window[0] == "have" && window[1] == "choice" && window[2] == "for" {
+            if let Some(capability) = capability_name(window[3]) {
+                capabilities.insert(capability);
+            }
+        }
+    }
+    capabilities
+}
+
+/// Whether a judged red cell is pre-existing against the origin
+/// cell at the same key: the codes must match, and an
+/// unresolvable pair must miss the same capabilities.
+fn is_pre_existing_against(cell: &VerdictCell, origin: &OriginCell) -> bool {
+    if cell.code != origin.code {
+        return false;
+    }
+    if cell.code == "unresolvable" {
+        return unresolvable_capabilities(cell.details.as_deref())
+            == unresolvable_capabilities(origin.details.as_deref());
+    }
+    true
+}
+
+/// The server detail text with terminal controls stripped and
+/// whitespace runs collapsed, without truncation: what the
+/// payload carries for the origin cell, so a consumer can
+/// restore the capability comparison exactly.
+fn clean_detail(details: Option<&str>) -> String {
     let Some(details) = details else {
         return String::new();
     };
-    let clean = strip_terminal_controls_marked(details);
-    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    strip_terminal_controls_marked(details)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The server detail text for a red cell, clipped to 79
+/// characters plus an ellipsis, for the verdict line. A
+/// truncated detail reads as truncated.
+fn clip_detail(details: Option<&str>) -> String {
+    let collapsed = clean_detail(details);
     if collapsed.chars().count() > 80 {
         format!("{}…", collapsed.chars().take(79).collect::<String>())
     } else {
@@ -5355,13 +5454,22 @@ fn verdict_cells(
     (cells, not_judged, dirty_repo)
 }
 
-/// The link origin's build codes per (repository, architecture,
+/// One link-origin cell per (repository, architecture, flavor):
+/// the code the origin reports there, and the server detail text
+/// behind it, for the pre-existing comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OriginCell {
+    code: String,
+    details: Option<String>,
+}
+
+/// The link origin's build cells per (repository, architecture,
 /// flavor), for the pre-existing and not-judged checks.
-fn origin_result_codes(
+fn origin_result_cells(
     results: &BuildResults,
     package: &str,
-) -> HashMap<(String, String, String), String> {
-    let mut codes = HashMap::new();
+) -> HashMap<(String, String, String), OriginCell> {
+    let mut cells = HashMap::new();
     // One prefix for the multibuild match, not one allocation per
     // status row.
     let flavor_prefix = format!("{package}:");
@@ -5371,13 +5479,16 @@ fn origin_result_codes(
                 continue;
             }
             let flavor = status.package[package.len()..].to_string();
-            codes.insert(
+            cells.insert(
                 (result.repository.clone(), result.arch.clone(), flavor),
-                status.code.clone(),
+                OriginCell {
+                    code: status.code.clone(),
+                    details: status.details.clone(),
+                },
             );
         }
     }
-    codes
+    cells
 }
 
 /// The classified judged cells: reds this change introduced,
@@ -5395,8 +5506,9 @@ struct VerdictClassification {
     ok: Vec<VerdictCell>,
     /// Cells still in flight.
     pending: Vec<VerdictPending>,
-    /// (code, label, detail) reds the link origin has too.
-    pre_existing: Vec<(String, String, String)>,
+    /// Reds the link origin has too, each with the origin cell it
+    /// was compared with.
+    pre_existing: Vec<PreExistingCell>,
     /// (code, label) rows outside the judged scope, plus rows the
     /// origin does not build.
     not_judged: Vec<(String, String)>,
@@ -5405,7 +5517,7 @@ struct VerdictClassification {
 fn classify_verdict_cells(
     cells: Vec<VerdictCell>,
     not_judged: Vec<(String, String)>,
-    origin_codes: &HashMap<(String, String, String), String>,
+    origin_codes: &HashMap<(String, String, String), OriginCell>,
     origin: Option<&str>,
 ) -> VerdictClassification {
     let mut classification = VerdictClassification {
@@ -5429,7 +5541,7 @@ fn classify_verdict_cells(
         if !is_skip_code(&cell.code)
             && origin_codes
                 .get(&key)
-                .is_some_and(|code| code == "disabled")
+                .is_some_and(|origin| origin.code == "disabled")
         {
             classification.not_judged.push((
                 format!("disabled in {}", origin.unwrap_or_default()),
@@ -5455,10 +5567,34 @@ fn classify_verdict_cells(
         if is_red_code(&cell.code) {
             let detail = clip_detail(cell.details.as_deref());
             let label = cell.label();
-            if origin_codes.get(&key).is_some_and(|code| is_pre_code(code)) {
-                classification.pre_existing.push((cell.code, label, detail));
-            } else {
-                classification.red.push((cell.code, label, detail));
+            match origin_codes.get(&key) {
+                // The same code — and, for unresolvable, the same
+                // missing capabilities — is pre-existing, never
+                // this change's failure.
+                Some(origin_cell) if is_pre_existing_against(&cell, origin_cell) => {
+                    classification.pre_existing.push(PreExistingCell {
+                        code: cell.code,
+                        label,
+                        detail,
+                        origin_code: Some(origin_cell.code.clone()),
+                        origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
+                    });
+                }
+                // A red on a key the origin never built has no
+                // baseline: pre-existing too, but with no origin
+                // cell to compare against.
+                None if origin.is_some() => {
+                    classification.pre_existing.push(PreExistingCell {
+                        code: cell.code,
+                        label,
+                        detail,
+                        origin_code: None,
+                        origin_detail: None,
+                    });
+                }
+                _ => {
+                    classification.red.push((cell.code, label, detail));
+                }
             }
             continue;
         }
@@ -5625,9 +5761,9 @@ struct VerdictFinish {
     /// `succeeded` cells with their job currency.
     ok: Vec<(VerdictCell, JobCurrency)>,
     pending: Vec<VerdictPending>,
-    pre_existing: Vec<(String, String, String)>,
+    pre_existing: Vec<PreExistingCell>,
     not_judged: Vec<(String, String)>,
-    origin_codes: HashMap<(String, String, String), String>,
+    origin_codes: HashMap<(String, String, String), OriginCell>,
     origin: Option<String>,
     who: String,
     last_commit: Option<u64>,
@@ -5658,21 +5794,36 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                 flavor: cell.flavor,
             }),
             // Current sources, or no recorded job: red at once, or
-            // pre-existing when the origin has it too.
+            // pre-existing when the origin has the same `failed`
+            // code — or never built this key at all.
             _ => {
                 let key = (
                     cell.repository.clone(),
                     cell.arch.clone(),
                     cell.flavor.clone(),
                 );
-                if input
-                    .origin_codes
-                    .get(&key)
-                    .is_some_and(|code| is_pre_code(code))
-                {
-                    pre_existing.push(("failed".to_string(), cell.label(), String::new()));
-                } else {
-                    red.push(("failed".to_string(), cell.label(), String::new()));
+                match input.origin_codes.get(&key) {
+                    Some(origin_cell) if origin_cell.code == "failed" => {
+                        pre_existing.push(PreExistingCell {
+                            code: "failed".to_string(),
+                            label: cell.label(),
+                            detail: String::new(),
+                            origin_code: Some(origin_cell.code.clone()),
+                            origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
+                        });
+                    }
+                    None if input.origin.is_some() => {
+                        pre_existing.push(PreExistingCell {
+                            code: "failed".to_string(),
+                            label: cell.label(),
+                            detail: String::new(),
+                            origin_code: None,
+                            origin_detail: None,
+                        });
+                    }
+                    _ => {
+                        red.push(("failed".to_string(), cell.label(), String::new()));
+                    }
                 }
             }
         }
@@ -5771,7 +5922,7 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                     cell.arch.clone(),
                     cell.flavor.clone(),
                 ))
-                .is_some_and(|code| code == "blocked")
+                .is_some_and(|origin| origin.code == "blocked")
         })
     {
         return Ok(VerdictOutcome::blocked_upstream(
@@ -7048,15 +7199,19 @@ mod tests {
         }
     }
 
-    fn origin_code(
+    fn origin_cell(
         repository: &str,
         arch: &str,
         flavor: &str,
         code: &str,
-    ) -> HashMap<(String, String, String), String> {
+        details: Option<&str>,
+    ) -> HashMap<(String, String, String), OriginCell> {
         HashMap::from([(
             (repository.to_string(), arch.to_string(), flavor.to_string()),
-            code.to_string(),
+            OriginCell {
+                code: code.to_string(),
+                details: details.map(str::to_string),
+            },
         )])
     }
 
@@ -7086,7 +7241,7 @@ mod tests {
         classification: VerdictClassification,
         failed: Vec<(VerdictCell, Option<JobCurrency>)>,
         ok: Vec<(VerdictCell, JobCurrency)>,
-        origin_codes: HashMap<(String, String, String), String>,
+        origin_codes: HashMap<(String, String, String), OriginCell>,
         origin: Option<String>,
     ) -> Result<VerdictOutcome, GeectlError> {
         finish_verdict(VerdictFinish {
@@ -7309,23 +7464,299 @@ mod tests {
         )]);
         let (cells, not_judged, _) =
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
-        let origin = origin_code("openSUSE_Factory", "x86_64", "", "unresolvable");
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "unresolvable", None);
         let classification =
             classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
         assert!(classification.red.is_empty());
         assert_eq!(
             classification.pre_existing,
-            vec![(
-                "unresolvable".to_string(),
-                "openSUSE_Factory/x86_64".to_string(),
-                String::new(),
-            )]
+            vec![PreExistingCell {
+                code: "unresolvable".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: Some("unresolvable".to_string()),
+                origin_detail: Some(String::new()),
+            }]
         );
         let outcome = finish_simple(classification, vec![], vec![]).unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Pending);
         assert!(outcome
             .line
             .contains("PRE-EXISTING: unresolvable: openSUSE_Factory/x86_64"));
+    }
+
+    #[test]
+    fn unresolvable_capabilities_reads_nothing_provides() {
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides libfoo")),
+            BTreeSet::from(["libfoo".to_string()])
+        );
+        assert_eq!(
+            unresolvable_capabilities(Some(
+                "nothing provides libbar >= 1.0\nnothing provides libfoo"
+            )),
+            BTreeSet::from(["libbar".to_string(), "libfoo".to_string()])
+        );
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides libfoo>=2.0")),
+            BTreeSet::from(["libfoo".to_string()])
+        );
+        assert_eq!(unresolvable_capabilities(None), BTreeSet::new());
+        assert_eq!(
+            unresolvable_capabilities(Some("have choice for libfoo")),
+            BTreeSet::from(["libfoo".to_string()])
+        );
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides (foo or bar) needed by libbaz")),
+            BTreeSet::from(["foo".to_string()])
+        );
+        assert_eq!(
+            unresolvable_capabilities(Some("nothing provides libfoo.so.1()(64bit)")),
+            BTreeSet::from(["libfoo.so.1()(64bit)".to_string()])
+        );
+    }
+
+    #[test]
+    fn classify_verdict_cross_code_origin_is_not_pre_existing() {
+        // A judged `unresolvable` the origin reports as `failed`
+        // — or `broken` — is this change's failure, not
+        // pre-existing: the codes must match.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("nothing provides libfoo"),
+        )]);
+        for origin_code in ["failed", "broken"] {
+            let (cells, not_judged, _) =
+                verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+            let origin = origin_cell("openSUSE_Factory", "x86_64", "", origin_code, None);
+            let classification =
+                classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+            assert!(classification.pre_existing.is_empty());
+            assert_eq!(
+                classification.red,
+                vec![(
+                    "unresolvable".to_string(),
+                    "openSUSE_Factory/x86_64".to_string(),
+                    "nothing provides libfoo".to_string(),
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn classify_verdict_unresolvable_details_must_match() {
+        // Different missing capabilities are not pre-existing,
+        // even under the same code; the same set is, whatever
+        // order the server lists them in, and version tokens aside.
+        let judged = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("nothing provides libfoo"),
+        )]);
+        let classify_against = |origin: &HashMap<(String, String, String), OriginCell>| {
+            let (cells, not_judged, _) =
+                verdict_cells(&judged, "testpkg", &VerdictScope::default(), "testproject");
+            classify_verdict_cells(cells, not_judged, origin, Some("openSUSE:Factory"))
+        };
+        // Different capabilities: red.
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("nothing provides libbar"),
+        );
+        let classification = classify_against(&origin);
+        assert!(classification.pre_existing.is_empty());
+        assert_eq!(
+            classification.red,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "nothing provides libfoo".to_string(),
+            )]
+        );
+        // Same capabilities: pre-existing, with the origin cell.
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("nothing provides libfoo"),
+        );
+        let classification = classify_against(&origin);
+        assert!(classification.red.is_empty());
+        assert_eq!(
+            classification.pre_existing,
+            vec![PreExistingCell {
+                code: "unresolvable".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: "nothing provides libfoo".to_string(),
+                origin_code: Some("unresolvable".to_string()),
+                origin_detail: Some("nothing provides libfoo".to_string()),
+            }]
+        );
+        // Same set in the other order, version tokens aside:
+        // pre-existing.
+        let judged = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("nothing provides libfoo\nnothing provides libbar"),
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&judged, "testpkg", &VerdictScope::default(), "testproject");
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("nothing provides libbar >= 1.0\nnothing provides libfoo"),
+        );
+        let classification =
+            classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+        assert!(classification.red.is_empty());
+        assert_eq!(classification.pre_existing.len(), 1);
+        assert_eq!(
+            classification.pre_existing[0].origin_code.as_deref(),
+            Some("unresolvable")
+        );
+        // A subset is not the same set: red.
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("nothing provides libfoo"),
+        );
+        let (cells, not_judged, _) =
+            verdict_cells(&judged, "testpkg", &VerdictScope::default(), "testproject");
+        let classification =
+            classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+        assert!(classification.pre_existing.is_empty());
+        assert_eq!(classification.red.len(), 1);
+    }
+
+    #[test]
+    fn classify_verdict_have_choice_capabilities_must_match() {
+        // The `have choice for` phrasing names the same missing
+        // capability as `nothing provides`: different capabilities
+        // are red under either phrasing, the same one is
+        // pre-existing across phrasings.
+        let judged = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("have choice for libfoo needed by libbar"),
+        )]);
+        let classify_against = |origin: &HashMap<(String, String, String), OriginCell>| {
+            let (cells, not_judged, _) =
+                verdict_cells(&judged, "testpkg", &VerdictScope::default(), "testproject");
+            classify_verdict_cells(cells, not_judged, origin, Some("openSUSE:Factory"))
+        };
+        // Different capabilities under have-choice: red.
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("have choice for libbaz needed by libbar"),
+        );
+        let classification = classify_against(&origin);
+        assert!(classification.pre_existing.is_empty());
+        assert_eq!(classification.red.len(), 1);
+        // Same capability across phrasings: pre-existing.
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("nothing provides libfoo"),
+        );
+        let classification = classify_against(&origin);
+        assert!(classification.red.is_empty());
+        assert_eq!(classification.pre_existing.len(), 1);
+        assert_eq!(
+            classification.pre_existing[0].origin_code.as_deref(),
+            Some("unresolvable")
+        );
+        // The reverse direction pins too: judged `nothing
+        // provides` against an origin `have choice for`.
+        let judged = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("nothing provides libfoo"),
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&judged, "testpkg", &VerdictScope::default(), "testproject");
+        let origin = origin_cell(
+            "openSUSE_Factory",
+            "x86_64",
+            "",
+            "unresolvable",
+            Some("have choice for libfoo needed by libbar"),
+        );
+        let classification =
+            classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+        assert!(classification.red.is_empty());
+        assert_eq!(classification.pre_existing.len(), 1);
+    }
+
+    #[test]
+    fn classify_verdict_never_built_origin_is_pre_existing() {
+        // A red on a key the origin never built has no baseline:
+        // pre-existing, with no origin cell — but only when there
+        // is an origin at all. With no origin, the red stays red.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "broken",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification =
+            classify_verdict_cells(cells, not_judged, &HashMap::new(), Some("openSUSE:Factory"));
+        assert!(classification.red.is_empty());
+        assert_eq!(
+            classification.pre_existing,
+            vec![PreExistingCell {
+                code: "broken".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: None,
+                origin_detail: None,
+            }]
+        );
+        // No origin at all: the same cell is this change's failure.
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        assert!(classification.pre_existing.is_empty());
+        assert_eq!(
+            classification.red,
+            vec![(
+                "broken".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
     }
 
     #[test]
@@ -7340,7 +7771,7 @@ mod tests {
         )]);
         let (cells, not_judged, _) =
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
-        let origin = origin_code("openSUSE_Factory", "x86_64", "", "disabled");
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "disabled", None);
         let classification =
             classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
         assert!(classification.ok.is_empty());
@@ -7629,6 +8060,90 @@ mod tests {
     }
 
     #[test]
+    fn finish_verdict_failed_cross_code_origin_is_not_pre_existing() {
+        // A judged `failed` the origin reports as `unresolvable`
+        // is red: the same-code rule applies to the failed arm too.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, None))
+            .collect();
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "unresolvable", None);
+        let outcome = finish_with_origin(
+            classification,
+            failed,
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome.pre_existing.is_empty());
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_failed_never_built_origin_is_pre_existing() {
+        // A judged `failed` on a key the origin never built is
+        // pre-existing, with no origin cell.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, None))
+            .collect();
+        let outcome = finish_with_origin(
+            classification,
+            failed,
+            vec![],
+            HashMap::new(),
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pre_existing,
+            vec![PreExistingCell {
+                code: "failed".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: None,
+                origin_detail: None,
+            }]
+        );
+    }
+
+    #[test]
     fn finish_verdict_failed_without_a_job_is_pre_existing_when_origin_has_it() {
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
@@ -7647,7 +8162,7 @@ mod tests {
             .into_iter()
             .map(|cell| (cell, None))
             .collect();
-        let origin = origin_code("openSUSE_Factory", "x86_64", "", "failed");
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "failed", None);
         let outcome = finish_with_origin(
             classification,
             failed,
@@ -7659,11 +8174,13 @@ mod tests {
         assert_eq!(outcome.verdict, BuildVerdict::Pending);
         assert_eq!(
             outcome.pre_existing,
-            vec![(
-                "failed".to_string(),
-                "openSUSE_Factory/x86_64".to_string(),
-                String::new(),
-            )]
+            vec![PreExistingCell {
+                code: "failed".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: Some("failed".to_string()),
+                origin_detail: Some(String::new()),
+            }]
         );
     }
 
@@ -7804,7 +8321,7 @@ mod tests {
         let (cells, not_judged, _) =
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
         let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
-        let origin = origin_code("openSUSE_Factory", "x86_64", "", "blocked");
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "blocked", None);
         let outcome = finish_with_origin(
             classification,
             vec![],
@@ -8302,11 +8819,13 @@ mod tests {
         assert_eq!(outcome.verdict, BuildVerdict::Pending);
         assert_eq!(
             outcome.pre_existing,
-            vec![(
-                "unresolvable".to_string(),
-                "openSUSE_Factory/x86_64".to_string(),
-                String::new(),
-            )]
+            vec![PreExistingCell {
+                code: "unresolvable".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: Some("unresolvable".to_string()),
+                origin_detail: Some(String::new()),
+            }]
         );
         assert_eq!(http.get_calls().len(), 6);
     }
