@@ -23,7 +23,10 @@
 //! `read`). Direct collaborator access on a repository outside
 //! any team is not enumerable through the Gitea API, so those
 //! repositories are not listed — the arm names its scope instead
-//! of pretending otherwise.
+//! of pretending otherwise. The same holds for a login other than
+//! the caller's own: Gitea shows only that login's public
+//! repositories and public org memberships, so private access the
+//! caller cannot see is omitted, not reported as skipped.
 //!
 //! A meta read that 404s means the item is missing for this
 //! caller — deleted, or hidden from this caller (OBS answers 404
@@ -61,6 +64,7 @@ use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaAccessMode, GiteaClient, GiteaRepository, GiteaTeam};
 use crate::obs::{ObsClient, PackageMatch, ProjectMatch};
+use crate::person::PersonBackend;
 use serde::Serialize;
 use std::str::FromStr;
 
@@ -146,6 +150,9 @@ pub struct MembershipsByPerson {
     pub roles: Vec<String>,
     /// Keep only this kind; `None` means all kinds.
     pub kind: Option<MembershipKind>,
+    /// Only list this backend; `None` means both arms. A kind
+    /// that lives on the other backend cannot be listed with it.
+    pub backend: Option<PersonBackend>,
 }
 
 impl MembershipsByPerson {
@@ -167,6 +174,24 @@ impl MembershipsByPerson {
                 ErrorKind::InvalidInput,
                 "memberships role must not be empty",
             ));
+        }
+        match (self.backend, self.kind) {
+            (Some(PersonBackend::Obs), Some(MembershipKind::Repository)) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "kind 'repository' needs the Gitea backend: --backend obs lists OBS projects and packages only",
+                ));
+            }
+            (Some(PersonBackend::Gitea), Some(kind)) if kind != MembershipKind::Repository => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "kind '{}' needs the OBS backend: --backend gitea lists Gitea repositories only",
+                        kind.as_str()
+                    ),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -397,6 +422,18 @@ impl<'a> MembershipClient<'a> {
         let orgs = match gitea.orgs_for_user(&query.login) {
             Ok(orgs) => orgs,
             Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+            // The org list refuses the caller: the owned repos
+            // already listed still stand, and the skip is
+            // recorded — the same treatment as a team list that
+            // refuses the caller.
+            Err(err) if err.kind() == ErrorKind::AuthFailed => {
+                skipped.push(SkippedMembership {
+                    reference: format!("gitea orgs for {}", query.login),
+                    kind: err.kind(),
+                    error: err.to_string(),
+                });
+                Vec::new()
+            }
             Err(err) => return Err(err),
         };
         for org in orgs {
@@ -677,6 +714,14 @@ mod tests {
 
     const TEAM_8_REPOS_FIXTURE: &str = r#"[{"owner": {"login": "geckonia"}, "name": "freshcrab", "full_name": "geckonia/freshcrab", "default_branch": "main", "private": false, "description": "The freshcrab updater", "clone_url": "https://src.opensuse.org/geckonia/freshcrab.git", "ssh_url": "git@src.opensuse.org:geckonia/freshcrab.git"}]"#;
 
+    /// Team 8's repos plus the geectl repo: the same repository
+    /// through two teams with different grants.
+    const TEAM_8_REPOS_WITH_GEECTL_FIXTURE: &str = r#"[{"owner": {"login": "geckonia"}, "name": "freshcrab", "full_name": "geckonia/freshcrab", "default_branch": "main", "private": false, "description": "The freshcrab updater", "clone_url": "https://src.opensuse.org/geckonia/freshcrab.git", "ssh_url": "git@src.opensuse.org:geckonia/freshcrab.git"}, {"owner": {"login": "geckonia"}, "name": "geectl", "full_name": "geckonia/geectl", "default_branch": "main", "private": false, "description": "The geectl CLI", "clone_url": "https://src.opensuse.org/geckonia/geectl.git", "ssh_url": "git@src.opensuse.org:geckonia/geectl.git"}]"#;
+
+    /// Team 7 (owners) plus a team with no repo grant at all:
+    /// permission `none`, no `repo.code` entry.
+    const GECKONIA_TEAMS_WITH_GRANTLESS_FIXTURE: &str = r#"[{"id": 7, "name": "owners", "description": "", "permission": "owner", "units": [], "units_map": {}, "includes_all_repositories": true, "can_create_org_repo": true}, {"id": 9, "name": "no-repo-access", "description": "", "permission": "none", "units": [], "units_map": {}, "includes_all_repositories": false, "can_create_org_repo": false}]"#;
+
     const ALICE_MEMBER_FIXTURE: &str = r#"{"login": "alice"}"#;
 
     fn obs_client<'a>(http: &'a dyn HttpClient) -> ObsClient<'a> {
@@ -738,6 +783,33 @@ mod tests {
             login: login.to_string(),
             roles: Vec::new(),
             kind: None,
+            backend: None,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_an_obs_backend_with_a_repository_kind() {
+        let mut query = query("alice");
+        query.backend = Some(PersonBackend::Obs);
+        query.kind = Some(MembershipKind::Repository);
+        let err = query
+            .validate()
+            .expect_err("repository is Gitea-only, not OBS");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("needs the Gitea backend"));
+    }
+
+    #[test]
+    fn validate_rejects_a_gitea_backend_with_an_obs_kind() {
+        for kind in [MembershipKind::Project, MembershipKind::Package] {
+            let mut query = query("alice");
+            query.backend = Some(PersonBackend::Gitea);
+            query.kind = Some(kind);
+            let err = query
+                .validate()
+                .expect_err("project/package is OBS-only, not Gitea");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("needs the OBS backend"));
         }
     }
 
@@ -1209,6 +1281,149 @@ mod tests {
         assert_eq!(list.rows[0].name, "alice/dotfiles");
         assert_eq!(list.skipped_items.len(), 1);
         assert_eq!(list.skipped_items[0].reference, "gitea org geckonia");
+        assert_eq!(list.skipped_items[0].kind, ErrorKind::AuthFailed);
+    }
+
+    #[test]
+    fn list_gitea_arm_merges_distinct_roles_from_two_teams() {
+        // geectl is in team 7 (owner) and in team 8 (read):
+        // one row, both roles, sorted.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                ALICE_REPOS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50",
+                ALICE_ORGS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/orgs/geckonia/teams?page=1&limit=50",
+                GECKONIA_TEAMS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/members/alice",
+                ALICE_MEMBER_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/repos?page=1&limit=50",
+                TEAM_7_REPOS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/8/members/alice",
+                ALICE_MEMBER_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/8/repos?page=1&limit=50",
+                TEAM_8_REPOS_WITH_GEECTL_FIXTURE,
+            );
+        let gitea = gitea_client(&http);
+        let client = MembershipClient::new(None, Some(&gitea));
+        let list = client.list(&query("alice")).unwrap();
+        assert_eq!(list.rows.len(), 3);
+        assert_eq!(list.rows[2].name, "geckonia/geectl");
+        assert_eq!(list.rows[2].roles, vec!["owner", "read"]);
+        assert!(list.skipped_items.is_empty());
+    }
+
+    #[test]
+    fn list_gitea_arm_skips_a_team_whose_repos_it_cannot_read() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                ALICE_REPOS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50",
+                ALICE_ORGS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/orgs/geckonia/teams?page=1&limit=50",
+                GECKONIA_TEAMS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/members/alice",
+                ALICE_MEMBER_FIXTURE,
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/teams/7/repos?page=1&limit=50",
+                ErrorKind::AuthFailed,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/8/members/alice",
+                ALICE_MEMBER_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/8/repos?page=1&limit=50",
+                TEAM_8_REPOS_FIXTURE,
+            );
+        let gitea = gitea_client(&http);
+        let client = MembershipClient::new(None, Some(&gitea));
+        let list = client.list(&query("alice")).unwrap();
+        // Team 7's repos are skipped, named; team 8 still lists.
+        assert_eq!(list.rows.len(), 2);
+        assert_eq!(list.rows[0].name, "alice/dotfiles");
+        assert_eq!(list.rows[1].name, "geckonia/freshcrab");
+        assert_eq!(list.skipped_items.len(), 1);
+        assert_eq!(list.skipped_items[0].reference, "gitea team 7 (geckonia)");
+        assert_eq!(list.skipped_items[0].kind, ErrorKind::AuthFailed);
+    }
+
+    #[test]
+    fn list_gitea_arm_skips_a_team_with_no_repo_grant() {
+        // Team 9 has permission `none` and no `repo.code` grant:
+        // it contributes no repositories and no skip — there is
+        // nothing it could have listed.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                ALICE_REPOS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50",
+                ALICE_ORGS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/orgs/geckonia/teams?page=1&limit=50",
+                GECKONIA_TEAMS_WITH_GRANTLESS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/members/alice",
+                ALICE_MEMBER_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/repos?page=1&limit=50",
+                TEAM_7_REPOS_FIXTURE,
+            );
+        let gitea = gitea_client(&http);
+        let client = MembershipClient::new(None, Some(&gitea));
+        let list = client.list(&query("alice")).unwrap();
+        assert_eq!(list.rows.len(), 2);
+        assert_eq!(list.rows[0].name, "alice/dotfiles");
+        assert_eq!(list.rows[1].name, "geckonia/geectl");
+        assert!(list.skipped_items.is_empty());
+    }
+
+    #[test]
+    fn list_gitea_arm_skips_org_discovery_it_cannot_read() {
+        // The org list refuses the caller: the owned repos still
+        // list, and the skip is recorded.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                ALICE_REPOS_FIXTURE,
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50",
+                ErrorKind::AuthFailed,
+            );
+        let gitea = gitea_client(&http);
+        let client = MembershipClient::new(None, Some(&gitea));
+        let list = client.list(&query("alice")).unwrap();
+        assert_eq!(list.rows.len(), 1);
+        assert_eq!(list.rows[0].name, "alice/dotfiles");
+        assert_eq!(list.skipped_items.len(), 1);
+        assert_eq!(list.skipped_items[0].reference, "gitea orgs for alice");
         assert_eq!(list.skipped_items[0].kind, ErrorKind::AuthFailed);
     }
 
