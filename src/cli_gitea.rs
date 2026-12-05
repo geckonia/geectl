@@ -432,6 +432,14 @@ pub struct BuildCommentArgs {
     /// The package in the test project.
     #[arg(long)]
     package: String,
+    /// The base URL of the OBS web UI the build link points at;
+    /// the production `https://build.opensuse.org` mapping when
+    /// unset. Set it when the instance's web UI lives under
+    /// another name than the API host maps to: a test instance
+    /// serves its web UI on loopback (`http://127.0.0.1:3000`),
+    /// which the production-only mapping refuses.
+    #[arg(long)]
+    web_base: Option<String>,
 }
 
 /// Run a `gitea` command, returning the JSON payload and its text
@@ -469,8 +477,14 @@ pub fn run_gitea(
             let reference: PullRequestRef = args.reference.parse()?;
             let (base, instances) = crate::cli_build::obs_endpoint(instance)?;
             // The link forms before the results read: a
-            // non-production host fails before any network.
-            let link = package_show_url(&args.project, &args.package, &base)?;
+            // non-production host fails before any network, and
+            // a non-bare override fails the same way.
+            let link = package_show_url(
+                &args.project,
+                &args.package,
+                &base,
+                args.web_base.as_deref(),
+            )?;
             let query = ResultsQuery {
                 package: Some(args.package.clone()),
                 ..Default::default()

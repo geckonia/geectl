@@ -343,6 +343,39 @@ pub(crate) fn is_bare_authority(authority: &str) -> bool {
         && port_is_valid(authority)
 }
 
+/// Validate a bare base URL — scheme plus authority only, no path,
+/// query, fragment, or userinfo — and return it with trailing
+/// slashes stripped. `what` names the base in the refusal
+/// (`scmsync base URL`, `web base URL`): the base is
+/// string-concatenated into the URLs built from it, so a path or
+/// userinfo in it would corrupt every one. Unlike a Gitea client
+/// base, an `http://` base need not be loopback: it names where the
+/// OBS backend — or the reader following the link — fetches from,
+/// which on a test instance is another name on the shared network.
+/// The base carries no credentials, so no loopback restriction
+/// applies.
+pub(crate) fn validate_bare_base(base: &str, what: &str) -> Result<String, GeectlError> {
+    let base = base.trim_end_matches('/');
+    let authority = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("{what} must start with https:// (or http:// for a test instance)"),
+            )
+        })?;
+    if !is_bare_authority(authority) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{what} must be a bare URL (scheme + host, no path, query, fragment, or userinfo)"
+            ),
+        ));
+    }
+    Ok(base.to_string())
+}
+
 /// Strip what does not change which instance an authority names:
 /// userinfo (`user@host`) and the scheme's default port
 /// (`:443` for https, `:80` for http). A non-default port is

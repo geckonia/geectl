@@ -18,6 +18,7 @@ use crate::http::HttpClient;
 use crate::obs_name::valid_obs_name;
 use crate::text::decode_mixed_utf8;
 use crate::url::build_url;
+use crate::url::validate_bare_base;
 use crate::xml::find_tag_end;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
@@ -479,10 +480,15 @@ pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordina
 /// configured API host must be `api.opensuse.org`, the same
 /// host-mapping discipline as [`parse_build_log_url`]: any other
 /// host fails closed naming it, never a guessed web host.
+/// `web_base` overrides the mapping: the link is built under the
+/// base the caller names, so a test instance whose web UI lives
+/// on loopback links instead of failing closed. The override is
+/// validated as a bare base before any link is built.
 pub fn package_show_url(
     project: &str,
     package: &str,
     api_base: &str,
+    web_base: Option<&str>,
 ) -> Result<String, GeectlError> {
     if !valid_obs_name(project) {
         return Err(GeectlError::new(
@@ -495,6 +501,10 @@ pub fn package_show_url(
             ErrorKind::InvalidInput,
             format!("invalid OBS package name: {package:?}"),
         ));
+    }
+    if let Some(base) = web_base {
+        let base = validate_bare_base(base, "web base URL")?;
+        return Ok(format!("{base}/package/show/{project}/{package}"));
     }
     let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or("");
     if api_host != "api.opensuse.org" {
@@ -9612,14 +9622,15 @@ mod tests {
             package_show_url(
                 "home:test:branches:openSUSE:Factory",
                 "vim",
-                "https://api.opensuse.org"
+                "https://api.opensuse.org",
+                None,
             )
             .unwrap(),
             "https://build.opensuse.org/package/show/home:test:branches:openSUSE:Factory/vim"
         );
         // A trailing slash on the API base changes nothing.
         assert_eq!(
-            package_show_url("openSUSE:Factory", "vim", "https://api.opensuse.org/").unwrap(),
+            package_show_url("openSUSE:Factory", "vim", "https://api.opensuse.org/", None).unwrap(),
             "https://build.opensuse.org/package/show/openSUSE:Factory/vim"
         );
     }
@@ -9631,7 +9642,7 @@ mod tests {
             ("https://obs.example.com", "obs.example.com"),
             ("https://build.opensuse.org", "build.opensuse.org"),
         ] {
-            let err = package_show_url("openSUSE:Factory", "vim", base).unwrap_err();
+            let err = package_show_url("openSUSE:Factory", "vim", base, None).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(err.to_string().contains(host), "{}", err);
             assert!(err.to_string().contains("api.opensuse.org"), "{}", err);
@@ -9640,15 +9651,79 @@ mod tests {
 
     #[test]
     fn package_show_url_refuses_an_invalid_name() {
-        let err = package_show_url("not a project", "vim", "https://api.opensuse.org").unwrap_err();
+        let err =
+            package_show_url("not a project", "vim", "https://api.opensuse.org", None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let err = package_show_url(
             "openSUSE:Factory",
             "not a package!",
             "https://api.opensuse.org",
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn package_show_url_web_base_override_links_a_loopback_instance() {
+        // The production-only mapping refuses a loopback API host,
+        // so a test instance has no package page to link. With
+        // the override the link is built under the named base.
+        assert_eq!(
+            package_show_url(
+                "openSUSE:Factory",
+                "vim",
+                "http://127.0.0.1:3000",
+                Some("http://127.0.0.1:3000"),
+            )
+            .unwrap(),
+            "http://127.0.0.1:3000/package/show/openSUSE:Factory/vim"
+        );
+        // A trailing slash on the override changes nothing.
+        assert_eq!(
+            package_show_url(
+                "openSUSE:Factory",
+                "vim",
+                "http://127.0.0.1:3000",
+                Some("http://127.0.0.1:3000/"),
+            )
+            .unwrap(),
+            "http://127.0.0.1:3000/package/show/openSUSE:Factory/vim"
+        );
+        // The override wins over the production mapping too: the
+        // caller names the web UI directly.
+        assert_eq!(
+            package_show_url(
+                "openSUSE:Factory",
+                "vim",
+                "https://api.opensuse.org",
+                Some("https://build.example.com"),
+            )
+            .unwrap(),
+            "https://build.example.com/package/show/openSUSE:Factory/vim"
+        );
+    }
+
+    #[test]
+    fn package_show_url_web_base_override_refuses_a_non_bare_base() {
+        for base in [
+            "http://127.0.0.1:3000/extra",
+            "http://user:pass@127.0.0.1:3000",
+            "127.0.0.1:3000",
+        ] {
+            let err = package_show_url(
+                "openSUSE:Factory",
+                "vim",
+                "http://127.0.0.1:3000",
+                Some(base),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("web base URL"),
+                "a non-bare web base must be refused naming it; base: {base}, error: {err}"
+            );
+        }
     }
 
     #[test]
