@@ -1807,9 +1807,10 @@ mod tests {
         // has a release for another source and a submit from this
         // one, and neither action is the release being filed — the
         // request-level search would still match it, so the shape
-        // is what keeps it from spuriously blocking. Request 5
-        // carries no package, so it never blocks a per-package
-        // filing. A release action with no source at all (request 4)
+        // is what keeps it from spuriously blocking. Request 5 is a
+        // stored project-level release (source, no package): it
+        // covers every package, so it blocks a per-package filing
+        // too. A release action with no source at all (request 4)
         // blocks fail-closed: it is malformed, and slipping past
         // the dedup would file a duplicate.
         assert_eq!(
@@ -1823,7 +1824,7 @@ mod tests {
                 None
             )
             .unwrap(),
-            vec!["1".to_string(), "4".to_string()]
+            vec!["1".to_string(), "4".to_string(), "5".to_string()]
         );
         // A project-level check matches any release from the
         // project, whatever the package — including a stored
