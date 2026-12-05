@@ -13371,6 +13371,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_scmsync_url_error_names_the_url_sanitized() {
+        // A malformed credential-bearing URL must not leak its
+        // userinfo through the parse error: the error names the
+        // sanitized URL, never the credential.
+        let err = parse_scmsync_url("https://user:pass@example.com/pool/systemd/extra#factory")
+            .err()
+            .expect("a three-segment path should be invalid");
+        let text = err.to_string();
+        assert!(
+            !text.contains("user:pass") && !text.contains("pass@"),
+            "a parse error must never echo a credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.com/pool/systemd/extra"),
+            "the parse error names the sanitized URL; error: {text}"
+        );
+    }
+    #[test]
     fn scmsync_tracking_branch_reads_the_query() {
         // The query names the branch a SHA fragment tracks, and
         // is read without requiring the URL to parse as

@@ -6,6 +6,7 @@
 //! half-harden it.
 
 use crate::error::{ErrorKind, GeectlError};
+use crate::url::redact_credentials_in_text;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -274,11 +275,76 @@ pub(crate) fn classify_git_failure(stderr: &str) -> ErrorKind {
 
 pub(crate) fn git_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
     let text = String::from_utf8_lossy(stderr);
-    let bounded: String = text.chars().take(2048).collect();
+    // Git names the remote URL in a failure line, so a URL with
+    // embedded credentials would reach the error message verbatim:
+    // redact before surfacing — and before the bound, so a
+    // credential past the cut cannot leak its userinfo prefix.
+    // Classification still reads the raw text — its tokens survive
+    // redaction, and the kind must not change with the message.
+    let redacted = redact_credentials_in_text(&text);
+    let bounded: String = redacted.chars().take(2048).collect();
     let message = if bounded.trim().is_empty() {
         format!("git {subcommand} failed")
     } else {
         format!("git {subcommand} failed: {}", bounded.trim())
     };
     GeectlError::new(classify_git_failure(&text), message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_error_redacts_a_credential_bearing_remote_url() {
+        // A failed push names the remote URL in stderr; the
+        // credential in it must not reach the error message, while
+        // the host and path still name the resource and the kind
+        // still classifies the failure.
+        let err = git_error(
+            "push",
+            b"fatal: unable to access 'https://user:pass@example.com/pool/repo.git/': The requested URL returned error: 403",
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("user:pass") && !text.contains("pass@"),
+            "git stderr must never carry a credential into the error; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.com/pool/repo.git/"),
+            "the redacted URL still names the resource; error: {text}"
+        );
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+    }
+
+    #[test]
+    fn git_error_leaves_credential_free_stderr_alone() {
+        let err = git_error(
+            "fetch",
+            b"fatal: repository 'https://example.com/pool/repo.git/' not found",
+        );
+        assert!(
+            err.to_string()
+                .contains("fatal: repository 'https://example.com/pool/repo.git/' not found"),
+            "credential-free stderr passes through unchanged; error: {err}"
+        );
+    }
+
+    #[test]
+    fn git_error_message_stays_within_the_bound() {
+        // The surfaced message is capped at 2048 chars of stderr:
+        // a long failure line must not pass unbounded text into
+        // the error.
+        let stderr = vec![b'x'; 3000];
+        let err = git_error("fetch", &stderr);
+        assert!(
+            err.to_string().contains(&"x".repeat(2048)),
+            "the bound keeps the first 2048 chars; error len: {}",
+            err.to_string().len()
+        );
+        assert!(
+            !err.to_string().contains(&"x".repeat(2049)),
+            "the message must stay bounded at 2048 chars of stderr"
+        );
+    }
 }
