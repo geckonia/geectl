@@ -25785,7 +25785,7 @@ if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   exit 0
 fi
 if [ "$1" = "pull" ]; then exit 0; fi
-if [ "$1" = "run" ]; then if [ -f "{DIR}/fail-run-cgroup-warning" ]; then echo "WARN[0000] cgroup: memory controller not available in this slice, continuing without limits" >&2; echo "Error: image not known" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup" ]; then echo "Error: runc: runc create failed: unable to start container process: error during container init: error setting cgroup config for procHooks process: openat2 /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/memory.max: no such file or directory" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-pids" ]; then echo 'Error: crun: controller `pids` is not available under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/cgroup.controllers' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-controller" ]; then echo 'Error: OCI runtime error: crun: the requested cgroup controller `pids` is not available' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-open-memory" ]; then echo "Error: crun: open memory.max: No such file or directory" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-write-memory" ]; then echo "Error: crun: write memory.max: Permission denied" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-setting" ]; then echo "Error: setting cgroup config for procHooks process: failed to write 536870912 to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/memory.max: permission denied" >&2; exit 1; fi; echo "fake-container-id"; exit 0; fi
+if [ "$1" = "run" ]; then if [ -f "{DIR}/fail-run-cgroup-warning" ]; then echo "WARN[0000] cgroup: memory controller not available in this slice, continuing without limits" >&2; echo "Error: image not known" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup" ]; then echo "Error: runc: runc create failed: unable to start container process: error during container init: error setting cgroup config for procHooks process: openat2 /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/memory.max: no such file or directory" >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-pids" ]; then echo 'Error: crun: controller `pids` is not available under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/cgroup.controllers' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-controller" ]; then echo 'Error: OCI runtime error: crun: the requested cgroup controller `pids` is not available' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-open-memory" ]; then echo 'Error: crun: open `memory.max` for writing: No such file or directory' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-write-memory" ]; then echo 'Error: crun: write to `memory.max`: Permission denied' >&2; exit 1; fi; if [ -f "{DIR}/fail-run-cgroup-crun-setting" ]; then echo "Error: setting cgroup config for procHooks process: failed to write 536870912 to /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fake.scope/memory.max: permission denied" >&2; exit 1; fi; echo "fake-container-id"; exit 0; fi
 if [ "$1" = "stop" ]; then exit 0; fi
 if [ "$1" = "exec" ]; then
   shift 1
@@ -27924,10 +27924,10 @@ exit 0
         #[test]
         fn service_container_cgroup_crun_open_memory_max() {
             // crun's memory.max write goes through write_cgroup_file,
-            // whose errors are `open memory.max` / `write memory.max`
-            // plus strerror — capitalised, so the old lowercase
-            // match missed it. A failed cgroup write is a host
-            // delegation problem, not an image problem.
+            // whose errors are "open `memory.max` for writing" and
+            // "write to `memory.max`" plus strerror — capitalised,
+            // so the old lowercase match missed it. A failed cgroup
+            // write is a host delegation problem, not an image problem.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
@@ -27953,8 +27953,8 @@ exit 0
 
         #[test]
         fn service_container_cgroup_crun_write_memory_max() {
-            // crun's `write memory.max: Permission denied` is the
-            // EACCES half of the capitalised-strerror shape: a
+            // crun's "write to `memory.max`: Permission denied" is
+            // the EACCES half of the capitalised-strerror shape: a
             // failed cgroup write is a host delegation problem,
             // not an image problem.
             let dir = TempDir::new();
