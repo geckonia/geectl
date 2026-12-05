@@ -1992,7 +1992,10 @@ fn pool_create_wire_and_verify(
         Some(found) => found.commit.id.clone(),
         None => {
             let message = if branches.is_empty() {
-                format!("no branch {branch} on {}", created.full_name)
+                format!(
+                    "no branch {branch} on {}: the branch list came back empty",
+                    created.full_name
+                )
             } else {
                 format!(
                     "no branch {branch} on {}: available branches: {}",
@@ -3069,6 +3072,10 @@ mod tests {
             "message: {message}"
         );
         assert!(!message.contains("OBS package"), "message: {message}");
+        assert!(
+            message.contains("the branch list came back empty"),
+            "message: {message}"
+        );
     }
 
     #[test]
