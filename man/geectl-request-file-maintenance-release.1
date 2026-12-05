@@ -1,0 +1,30 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-file-maintenance-release 1  "geectl-request-file-maintenance-release 0.3.3" 
+.SH NAME
+geectl\-request\-file\-maintenance\-release \- File a maintenance release request: ask the maintenance team to release an accepted maintenance incident into its update project
+.SH SYNOPSIS
+\fBgeectl request file\-maintenance\-release\fR [\fB\-\-source\-package\fR] [\fB\-\-target\-package\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-target\-project\fR> <\fB\-\-description\fR> 
+.SH DESCRIPTION
+File a maintenance release request: ask the maintenance team to release an accepted maintenance incident into its update project
+.SH OPTIONS
+.TP
+\fB\-\-source\-project\fR \fI<SOURCE_PROJECT>\fR
+The incident project the release comes from
+.TP
+\fB\-\-source\-package\fR \fI<SOURCE_PACKAGE>\fR
+A package in the incident project. Repeatable: one action per package; at least one is required
+.TP
+\fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR
+The release (update) project the release goes to
+.TP
+\fB\-\-target\-package\fR \fI<TARGET_PACKAGE>\fR
+The package in the release project, one per `\-\-source\-package`, in order. Omit it to derive each target from its source package by stripping the incident suffix
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+The request description. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.3.3

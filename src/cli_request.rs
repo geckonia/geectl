@@ -77,10 +77,10 @@ use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest,
     ForwardActionResult, ForwardCheckResult, ForwardResult, FreshnessOutcome,
-    MaintenanceIncidentPayload, NoRecordedDevel, ObsClient, Request, RequestAction, RequestComment,
-    RequestHistory, RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict,
-    RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling, SrPayload,
-    FACTORY_PROJECT,
+    MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel, ObsClient, Request,
+    RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestStaleness,
+    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling,
+    SrPayload, FACTORY_PROJECT,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -484,6 +484,13 @@ pub enum RequestCommand {
         #[arg(long)]
         supersede: String,
     },
+    /// File a maintenance release request: ask the maintenance team
+    /// to release an accepted maintenance incident into its update
+    /// project.
+    FileMaintenanceRelease {
+        #[command(flatten)]
+        release: MaintenanceReleaseArgs,
+    },
 }
 
 /// The flags shared by `request file` and `request refile`: the
@@ -566,6 +573,37 @@ pub struct MaintenanceIncidentArgs {
     /// default the branch survives the incident.
     #[arg(long)]
     with_cleanup: bool,
+}
+
+/// The flags for `request file-maintenance-release`: the maintenance
+/// release payload, mirroring `MaintenanceReleasePayload::new`. Unlike
+/// an incident, the target package is always named: the server refuses
+/// a release without one, so each target defaults to its source
+/// package with the incident suffix stripped. There is no refile:
+/// the server refuses a release while an open one targets the same
+/// package and project, so a duplicate filing is declined first
+/// (`request decline`) and filed again.
+#[derive(Debug, Args)]
+pub struct MaintenanceReleaseArgs {
+    /// The incident project the release comes from.
+    #[arg(long)]
+    source_project: String,
+    /// A package in the incident project. Repeatable: one action per
+    /// package; at least one is required.
+    #[arg(long)]
+    source_package: Vec<String>,
+    /// The release (update) project the release goes to.
+    #[arg(long)]
+    target_project: String,
+    /// The package in the release project, one per `--source-package`,
+    /// in order. Omit it to derive each target from its source
+    /// package by stripping the incident suffix.
+    #[arg(long)]
+    target_package: Vec<String>,
+    /// The request description. Values starting with `-` are
+    /// taken literally: a description may open with a `- ` bullet.
+    #[arg(long, allow_hyphen_values = true)]
+    description: String,
 }
 
 /// Run one `request` subcommand, returning the (payload, text) pair:
@@ -1061,6 +1099,9 @@ pub fn run(
             incident,
             supersede,
         } => file_maintenance_incident(debug, live, instance, &incident, Some(&supersede)),
+        RequestCommand::FileMaintenanceRelease { release } => {
+            file_maintenance_release(debug, live, instance, &release)
+        }
         RequestCommand::Supersede { old_id, new_id } => {
             // The ids are validated before the client is built: a
             // malformed, zero, or identical pair must fail here,
@@ -1877,6 +1918,75 @@ fn file_maintenance_incident_text(
         (None, None) => {
             format!("dry-run: would file maintenance incident request for {coords}")
         }
+    }
+}
+
+/// File a maintenance release request: build the payload from
+/// the flags, then file it. The target package defaults per source
+/// package to the incident suffix stripped; `--target-package`
+/// names it explicitly instead.
+fn file_maintenance_release(
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    release: &MaintenanceReleaseArgs,
+) -> Result<(Value, String), GeectlError> {
+    let source_packages: Vec<&str> = release.source_package.iter().map(String::as_str).collect();
+    let target_packages: Vec<&str> = release.target_package.iter().map(String::as_str).collect();
+    let payload = MaintenanceReleasePayload::new(
+        &release.source_project,
+        &source_packages,
+        &release.target_project,
+        &target_packages,
+        &release.description,
+    )?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    with_client(debug, !live, instance, |client| {
+        let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
+        let id = filing.file_maintenance_release(&payload)?;
+        let filed = filed_payload(&id, &dry_run, |id| {
+            file_maintenance_release_json(id, &payload)
+        });
+        let text = file_maintenance_release_text(id.as_deref(), &payload);
+        Ok((filed, text))
+    })
+}
+
+/// The filed JSON for `file-maintenance-release`: the filed (or
+/// would-file) request id and the filing coordinates, with the
+/// effective target packages — the derived ones when the flags name
+/// none.
+fn file_maintenance_release_json(id: Option<&str>, payload: &MaintenanceReleasePayload) -> Value {
+    json!({
+        "id": id.map(request_id_json).unwrap_or(Value::Null),
+        "source_project": payload.source_project(),
+        "source_packages": payload.source_packages(),
+        "target_project": payload.target_project(),
+        "target_packages": payload.target_packages(),
+        "description": payload.description(),
+    })
+}
+
+/// The filing text for `file-maintenance-release`: the filed (or
+/// would-file) request id, every source package with its target
+/// package, and the source and target projects. The description is
+/// long free text and stays JSON-only.
+fn file_maintenance_release_text(id: Option<&str>, payload: &MaintenanceReleasePayload) -> String {
+    let packages = payload
+        .source_packages()
+        .iter()
+        .zip(payload.target_packages().iter())
+        .map(|(source, target)| format!("{source} as {target}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let coords = format!(
+        "{packages} from {} to {}",
+        payload.source_project(),
+        payload.target_project()
+    );
+    match id {
+        Some(id) => format!("filed maintenance release request {id} for {coords}"),
+        None => format!("dry-run: would file maintenance release request for {coords}"),
     }
 }
 
@@ -4475,6 +4585,33 @@ mod tests {
     }
 
     #[test]
+    fn clap_parses_the_maintenance_release_flags() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file-maintenance-release",
+            "--source-project",
+            "openSUSE:Maintenance:1234",
+            "--source-package",
+            "foo.openSUSE_Leap_15.6_Update",
+            "--target-project",
+            "openSUSE:Leap:15.6:Update",
+            "--description",
+            "Release foo",
+        ])
+        .expect("file-maintenance-release parses");
+        match cli.command {
+            RequestCommand::FileMaintenanceRelease { release } => {
+                assert_eq!(
+                    release.source_package,
+                    vec!["foo.openSUSE_Leap_15.6_Update"]
+                );
+                assert!(release.target_package.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn clap_refuses_the_old_per_command_live_flag() {
         // The leaf defines no `--live` (it is a global on the
         // top-level `Cli`).
@@ -5668,6 +5805,49 @@ mod tests {
         let value = file_maintenance_incident_json(None, None, &incident);
         assert_eq!(value["id"], serde_json::Value::Null);
         assert_eq!(value["superseded"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn file_maintenance_release_text_names_source_and_target_packages() {
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &[
+                "foo.openSUSE_Leap_15.6_Update",
+                "bar.openSUSE_Leap_15.6_Update",
+            ],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Release foo and bar",
+        )
+        .expect("test release payload");
+        assert_eq!(
+            file_maintenance_release_text(Some("123"), &payload),
+            "filed maintenance release request 123 for foo.openSUSE_Leap_15.6_Update as foo, bar.openSUSE_Leap_15.6_Update as bar from openSUSE:Maintenance:1234 to openSUSE:Leap:15.6:Update"
+        );
+        assert_eq!(
+            file_maintenance_release_text(None, &payload),
+            "dry-run: would file maintenance release request for foo.openSUSE_Leap_15.6_Update as foo, bar.openSUSE_Leap_15.6_Update as bar from openSUSE:Maintenance:1234 to openSUSE:Leap:15.6:Update"
+        );
+    }
+
+    #[test]
+    fn file_maintenance_release_json_carries_derived_targets() {
+        // The target packages are the effective ones — derived here,
+        // since the flags name none — and the id is null in dry-run.
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Release foo",
+        )
+        .expect("test release payload");
+        let value = file_maintenance_release_json(Some("1400001"), &payload);
+        assert_eq!(value["id"], json!(1400001));
+        assert_eq!(value["target_packages"], json!(["foo"]));
+        let value = file_maintenance_release_json(None, &payload);
+        assert_eq!(value["id"], serde_json::Value::Null);
+        assert_eq!(value["target_packages"], json!(["foo"]));
     }
 
     /// The design doc's worked example for `request show`, pinned
