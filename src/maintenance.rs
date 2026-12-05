@@ -1732,6 +1732,7 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
     }
 
