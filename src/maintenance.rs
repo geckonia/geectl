@@ -36,7 +36,7 @@ use crate::gitea::{
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
-    MaintenanceIncidentPayload, ObsClient,
+    MaintenanceIncidentPayload, MaintenanceIncidentResult, ObsClient,
 };
 use crate::pull_request::{MaintenanceTarget, PullRequestBackend, PullRequestClient, Submitted};
 use clap::{Args, Subcommand};
@@ -55,6 +55,12 @@ pub enum MaintenanceCommand {
     /// (only the plan is printed); the global `--live` performs the
     /// branch.
     MaintenanceBranch(BranchArgs),
+    /// Create a maintenance incident directly in the maintenance
+    /// project and report the incident project it opened. The team
+    /// side of the incident flow: only a responsible maintenance
+    /// team may do this. A mutation: dry-run is the default (only
+    /// the plan is printed); the global `--live` creates it.
+    CreateIncident(CreateIncidentArgs),
     /// File a maintenance update on the named forge: an OBS
     /// maintenance incident or a Gitea pull request against a
     /// maintained branch. One operation for both forges, through
@@ -183,6 +189,24 @@ pub struct BranchArgs {
     version: bool,
 }
 
+/// Arguments for `maintenance create-incident`.
+#[derive(Debug, Args)]
+pub struct CreateIncidentArgs {
+    /// The maintenance project to open the incident in. When
+    /// omitted, the project carrying the `OBS:MaintenanceProject`
+    /// attribute is resolved from the server (live mode only;
+    /// dry-run does not search for it).
+    #[arg(long)]
+    project: Option<String>,
+    /// Create a hidden incident project.
+    #[arg(long)]
+    noaccess: bool,
+    /// The message sent as the create request body. Values
+    /// starting with `-` are taken literally.
+    #[arg(long, allow_hyphen_values = true)]
+    message: Option<String>,
+}
+
 /// Run a `maintenance` subcommand: returns `(payload, text)` — the JSON
 /// payload and its human rendering. The caller selects by `--format`;
 /// both arms carry the same data. `live` is the global `--live` flag:
@@ -200,6 +224,7 @@ pub fn run(
         MaintenanceCommand::MaintenanceBranch(args) => {
             maintenance_branch(args, debug, live, instance)
         }
+        MaintenanceCommand::CreateIncident(args) => create_incident(args, debug, live, instance),
         MaintenanceCommand::Submit(args) => submit(args, debug, live, instance),
     }
 }
@@ -495,6 +520,80 @@ fn maintenance_branch_obs(
             Ok((payload, text))
         }
     }
+}
+
+/// The `maintenance create-incident` leaf: open an empty
+/// maintenance incident in the maintenance project.
+fn create_incident(
+    args: CreateIncidentArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let dry_run = dry_run_for(live, debug);
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let client = obs_client(&http, debug, !live, instance)?;
+    match client.create_maintenance_incident(
+        args.project.as_deref(),
+        args.message.as_deref(),
+        args.noaccess,
+        &dry_run,
+    )? {
+        // Dry-run: the guard returned None and recorded the plan —
+        // the plan is the payload.
+        None => {
+            let project = args.project.as_deref();
+            let plan = dry_run.plan();
+            let payload = json!({
+                "project": project,
+                "dry_run": true,
+                "plan": plan,
+            });
+            Ok((payload, render_create_incident_dry_run_text(project, &plan)))
+        }
+        Some(result) => {
+            let payload = create_incident_result_json(&result);
+            let text = render_create_incident_result_text(&result);
+            Ok((payload, text))
+        }
+    }
+}
+
+/// A live create-incident result as JSON: the maintenance project
+/// and the incident project the server opened.
+fn create_incident_result_json(result: &MaintenanceIncidentResult) -> Value {
+    json!({
+        "project": result.project,
+        "dry_run": false,
+        "incident_project": result.incident_project,
+    })
+}
+
+/// Render a dry-run create-incident result as text: the coordinate
+/// header when the project was named, the dry-run mode, then the
+/// plan verbatim. Without a named project the plan itself carries
+/// the unverified target.
+fn render_create_incident_dry_run_text(project: Option<&str>, plan: &[String]) -> String {
+    let mut lines = Vec::new();
+    if let Some(project) = project {
+        lines.push(format!("project: {project}"));
+    }
+    lines.push("dry_run: true".to_string());
+    lines.extend(plan.iter().cloned());
+    lines.join("\n")
+}
+
+/// Render a live create-incident result as `key: value` lines, one
+/// fact per line. The project and the live mode come first, so a
+/// pasted transcript names where the incident was opened and that
+/// it was live.
+fn render_create_incident_result_text(result: &MaintenanceIncidentResult) -> String {
+    [
+        format!("project: {}", result.project),
+        "dry_run: false".to_string(),
+        format!("incident_project: {}", result.incident_project),
+    ]
+    .join("\n")
 }
 
 /// The `--version` form of `maintenance maintenance-branch`:
@@ -1043,6 +1142,7 @@ mod tests {
             }
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1067,6 +1167,46 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn create_incident_parses_project_and_flags() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "create-incident",
+            "--project",
+            "openSUSE:Maintenance",
+            "--noaccess",
+            "--message",
+            "maintenance update",
+        ]) {
+            MaintenanceCommand::CreateIncident(args) => {
+                assert_eq!(args.project.as_deref(), Some("openSUSE:Maintenance"));
+                assert!(args.noaccess);
+                assert_eq!(args.message.as_deref(), Some("maintenance update"));
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn create_incident_parses_without_project() {
+        // No project: the leaf resolves the maintenance project
+        // from the server (live mode only).
+        match maintenance_command(&["geectl", "maintenance", "create-incident"]) {
+            MaintenanceCommand::CreateIncident(args) => {
+                assert_eq!(args.project, None);
+                assert!(!args.noaccess);
+                assert_eq!(args.message, None);
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1090,6 +1230,7 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1109,6 +1250,7 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1306,6 +1448,7 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
         match maintenance_command(&[
             "geectl",
@@ -1331,6 +1474,7 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1536,6 +1680,7 @@ mod tests {
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
         }
         assert!(dry_run_for(false, &Debug::disabled()).enabled());
         assert!(!dry_run_for(true, &Debug::disabled()).enabled());

@@ -7,6 +7,7 @@ use super::DryRun;
 use super::MaintainedInstance;
 use super::MaintenanceBranchOptions;
 use super::MaintenanceBranchResult;
+use super::MaintenanceIncidentResult;
 use super::ObsClient;
 use super::FACTORY_PROJECT;
 use crate::auth::snapshot_env;
@@ -335,6 +336,69 @@ pub(crate) fn parse_maintenance_branch_result(body: &str) -> Option<MaintenanceB
     })
 }
 
+/// The create-incident result in a `render_ok` response:
+/// `<status code="ok"><data name="targetproject">...</data></status>`.
+/// `targetproject` is required. None when the status is not ok or
+/// the incident project is missing. A nameless or self-closing
+/// `<data>` element is skipped — the parser anticipates extensions,
+/// so an element it cannot read must not abort the whole parse —
+/// and a network name that is not a valid OBS name is malformed,
+/// never stored.
+pub(crate) fn parse_create_maintenance_incident_result(
+    body: &str,
+) -> Option<MaintenanceIncidentResult> {
+    if !parse_status_ok(body) {
+        return None;
+    }
+    let mut target_project = None;
+    let mut rest = body;
+    while let Some(pos) = rest.find("<data") {
+        let after_tag = &rest[pos + "<data".len()..];
+        let first = after_tag.chars().next()?;
+        if !(first.is_whitespace() || first == '>') {
+            rest = after_tag;
+            continue;
+        }
+        let end = after_tag.find('>')?;
+        let tag = &after_tag[..end];
+        if tag.trim_end().ends_with('/') {
+            // Self-closing: no value to read; skip the element.
+            rest = &after_tag[end + 1..];
+            continue;
+        }
+        let inner = &after_tag[end + 1..];
+        let close = inner.find("</data>")?;
+        // osc strips the value: a padded response still parses.
+        // Without the trim a padded value fails validation after
+        // the server already created the incident, and a retry
+        // would open a duplicate.
+        let value = inner[..close].trim();
+        // Nameless: skip the element instead of aborting the parse.
+        let Some(name) = tag_attr(tag, "name") else {
+            rest = &inner[close + "</data>".len()..];
+            continue;
+        };
+        if !value.is_empty() && name.as_str() == "targetproject" {
+            target_project = Some(value.to_string());
+        }
+        rest = &inner[close + "</data>".len()..];
+    }
+    // Every network name is validated before it is stored: an invalid
+    // name from the server is a malformed response, not a result to
+    // hand back.
+    let target_project = target_project?;
+    if !valid_obs_name(&target_project) {
+        return None;
+    }
+    // The caller fills in `project` (the maintenance project the
+    // incident was opened in); the parser only reads the incident
+    // project from the response.
+    Some(MaintenanceIncidentResult {
+        project: String::new(),
+        incident_project: target_project,
+    })
+}
+
 /// The server's diagnosis for the one 404 the branch dry-run
 /// answers with no maintained instances: `BranchPackage` raises
 /// `NotFoundError` with exactly this message when the attribute
@@ -517,6 +581,73 @@ impl<'a> ObsClient<'a> {
         let result = parse_maintenance_branch_result(&body).ok_or_else(|| {
             GeectlError::new(ErrorKind::ServerError, "unexpected OBS branch response")
         })?;
+        Ok(Some(result))
+    }
+
+    /// Create a maintenance incident directly in the maintenance
+    /// project and return the incident project it opened
+    /// (`openSUSE:Maintenance:<id>`). The team side of the incident
+    /// flow: `request file-maintenance-incident` asks the team to
+    /// start one; this opens the empty incident itself, which only
+    /// a responsible maintenance team may do. `project` names the
+    /// maintenance project; when omitted it is resolved from the
+    /// server (`maintenance_project()`, the project carrying the
+    /// `OBS:MaintenanceProject` attribute) — live mode only, since
+    /// dry-run performs no reads at all. A mutation: the project
+    /// name is validated first, then the DryRun guard — in dry-run
+    /// nothing is created and None is returned. No
+    /// maintained-product refusal: the target IS the maintenance
+    /// project — this is the server-mediated incident creation,
+    /// not a direct source write (the #977 carve-out pattern).
+    /// Requires credentials; an unexpected response is an error.
+    pub fn create_maintenance_incident(
+        &self,
+        project: Option<&str>,
+        message: Option<&str>,
+        noaccess: bool,
+        dry_run: &DryRun,
+    ) -> Result<Option<MaintenanceIncidentResult>, GeectlError> {
+        if let Some(project) = project {
+            if !valid_obs_name(project) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS project name: {project:?}"),
+                ));
+            }
+        }
+        let what = match project {
+            Some(project) => format!("create maintenance incident in {project}"),
+            None => "create maintenance incident in the maintenance project (unverified: dry-run does not search for it)"
+                .to_string(),
+        };
+        if !dry_run.allow(&what) {
+            return Ok(None);
+        }
+        let target = match project {
+            Some(project) => project.to_string(),
+            None => self.maintenance_project()?,
+        };
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "creating a maintenance incident requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let mut query = vec![("cmd", "createmaintenanceincident")];
+        if noaccess {
+            query.push(("noaccess", "1"));
+        }
+        let url = build_url(&self.base, &["source", target.as_str()], &query);
+        let body = self
+            .http
+            .post(&url, message.unwrap_or(""), &self.credentials)?;
+        let mut result = parse_create_maintenance_incident_result(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS create-incident response",
+            )
+        })?;
+        result.project = target;
         Ok(Some(result))
     }
 }
@@ -1043,6 +1174,261 @@ mod tests {
         // result is still missing its target.
         assert!(parse_maintenance_branch_result(
             "<status code=\"ok\"><data name=\"target_project\"/></status>"
+        )
+        .is_none());
+    }
+
+    /// The live-shaped create-incident response, as returned by
+    /// the test instance: `<status code="ok">` with a `<data
+    /// name="targetproject">`.
+    const CREATE_INCIDENT_OK: &str = "<status code=\"ok\"><summary>Ok</summary><data name=\"targetproject\">openSUSE:Maintenance:1234</data></status>";
+
+    #[test]
+    fn create_incident_posts_message_and_reports_incident_project() {
+        // openSUSE:Maintenance is the maintenance project itself:
+        // no maintained-product refusal (the #977 carve-out
+        // pattern) — the target IS the maintenance project.
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident",
+            CREATE_INCIDENT_OK,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        assert_eq!(
+            client
+                .create_maintenance_incident(
+                    Some("openSUSE:Maintenance"),
+                    Some("maintenance update"),
+                    false,
+                    &dry
+                )
+                .unwrap(),
+            Some(MaintenanceIncidentResult {
+                project: "openSUSE:Maintenance".to_string(),
+                incident_project: "openSUSE:Maintenance:1234".to_string(),
+            })
+        );
+        // The create is a POST with the message as the body, and it
+        // carried the credentials.
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident"
+        );
+        assert_eq!(posted[0].1, "maintenance update");
+        assert!(posted[0].2);
+    }
+
+    #[test]
+    fn create_incident_noaccess_adds_the_query_param() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident&noaccess=1",
+            CREATE_INCIDENT_OK,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        assert_eq!(
+            client
+                .create_maintenance_incident(Some("openSUSE:Maintenance"), None, true, &dry)
+                .unwrap(),
+            Some(MaintenanceIncidentResult {
+                project: "openSUSE:Maintenance".to_string(),
+                incident_project: "openSUSE:Maintenance:1234".to_string(),
+            })
+        );
+        // No message: the body is empty, like the other leaves.
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].1, "");
+    }
+
+    #[test]
+    fn create_incident_resolves_the_maintenance_project_when_unnamed() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3AMaintenanceProject%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident",
+                CREATE_INCIDENT_OK,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        assert_eq!(
+            client
+                .create_maintenance_incident(None, Some("maintenance update"), false, &dry)
+                .unwrap(),
+            Some(MaintenanceIncidentResult {
+                project: "openSUSE:Maintenance".to_string(),
+                incident_project: "openSUSE:Maintenance:1234".to_string(),
+            })
+        );
+        // The search ran first, then the create.
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn create_incident_dry_run_returns_none_and_touches_nothing() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        assert_eq!(
+            client
+                .create_maintenance_incident(
+                    Some("openSUSE:Maintenance"),
+                    Some("maintenance update"),
+                    false,
+                    &dry
+                )
+                .unwrap(),
+            None
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: create maintenance incident in openSUSE:Maintenance"]
+        );
+        // Unnamed in dry-run: no search runs, and the plan says the
+        // target is unverified.
+        let dry = DryRun::new(true);
+        assert_eq!(
+            client
+                .create_maintenance_incident(None, Some("maintenance update"), false, &dry)
+                .unwrap(),
+            None
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: create maintenance incident in the maintenance project (unverified: dry-run does not search for it)"]
+        );
+    }
+
+    #[test]
+    fn create_incident_rejects_an_invalid_project_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = client
+            .create_maintenance_incident(
+                Some("openSUSE:Maintenance!"),
+                Some("maintenance update"),
+                false,
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn create_incident_without_credentials_fails_closed() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let dry = DryRun::new(false);
+        let err = client
+            .create_maintenance_incident(
+                Some("openSUSE:Maintenance"),
+                Some("maintenance update"),
+                false,
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn create_incident_unexpected_response_is_a_server_error() {
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident",
+            "not xml",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = client
+            .create_maintenance_incident(
+                Some("openSUSE:Maintenance"),
+                Some("maintenance update"),
+                false,
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // An ok status without the incident project is just as
+        // unexpected.
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident",
+            "<status code=\"ok\"><summary>Ok</summary></status>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_maintenance_incident(
+                Some("openSUSE:Maintenance"),
+                Some("maintenance update"),
+                false,
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn parse_create_maintenance_incident_result_rejects_non_ok_and_missing_target() {
+        assert!(parse_create_maintenance_incident_result(
+            "<status code=\"error\"><summary>nope</summary></status>"
+        )
+        .is_none());
+        assert!(parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><summary>Ok</summary></status>"
+        )
+        .is_none());
+        assert!(parse_create_maintenance_incident_result("not xml").is_none());
+    }
+
+    #[test]
+    fn parse_create_maintenance_incident_result_rejects_an_invalid_network_name() {
+        // An incident project that is not a valid OBS name is a
+        // malformed response, never a result.
+        assert!(parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><data name=\"targetproject\">openSUSE:Maintenance:12 34</data></status>"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parse_create_maintenance_incident_result_trims_the_target() {
+        // osc strips the value; a padded response still parses —
+        // without the trim it would fail validation after the
+        // server already created the incident, and a retry would
+        // open a duplicate.
+        let parsed = parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><data name=\"targetproject\"> openSUSE:Maintenance:1234 </data></status>",
+        )
+        .unwrap();
+        assert_eq!(parsed.incident_project, "openSUSE:Maintenance:1234");
+    }
+
+    #[test]
+    fn parse_create_maintenance_incident_result_skips_nameless_and_self_closing_data() {
+        // A nameless element, a self-closing element, and an
+        // unrelated element are skipped, not fatal: the incident
+        // project still parses.
+        let parsed = parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><data>unlabelled</data><data name=\"other\">x</data><data name=\"targetproject\"/><data name=\"targetproject\">openSUSE:Maintenance:1234</data></status>",
+        )
+        .unwrap();
+        assert_eq!(parsed.incident_project, "openSUSE:Maintenance:1234");
+        // A self-closing target project carries no value, so the
+        // result is still missing its target.
+        assert!(parse_create_maintenance_incident_result(
+            "<status code=\"ok\"><data name=\"targetproject\"/></status>"
         )
         .is_none());
     }

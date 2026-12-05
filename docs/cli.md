@@ -164,7 +164,7 @@ directory's `.env` only.
 - `geectl build` — OBS only. Build-status commands: results, logs, histories, binaries, buildconfig.
 - `geectl check` — OBS only. Pre-submit checks: the install-conflict file-list diff over built packages, and the Source:/Patch: cross-check against committed files.
 - `geectl local-build` — Local builds in the podman build vertical: build a package, run its `_service` services, the precommit gate, `spec-cleaner`, wipe a build root, prune the cache, manage the daily periodic cleanup, enter the preserved build root, and read the log of the last local build.
-- `geectl maintenance` — Maintenance operations: maintained-instances listing, maintenance branching (one operation for both forges), and maintenance submission (one operation for both forges).
+- `geectl maintenance` — Maintenance operations: maintained-instances listing, maintenance branching (one operation for both forges), direct incident creation, and maintenance submission (one operation for both forges).
 - `geectl service` — OBS only. Service reads and trigger: list a package's services, their run state, and trigger a server-side run.
 - `geectl gitea` — Gitea operations: repository and branch reads and mutations on the configured instance.
 - `geectl pull-request` — Read and act on pull requests: OBS submit requests and Gitea pull requests as one surface.
@@ -342,10 +342,11 @@ The accepted foreign `home:` projects are recorded in the build record
 (`trusted_foreign_projects`). A dry run records the flag in the plan
 without evaluating trust.
 
-## `maintenance` — maintained instances, branching + submission
+## `maintenance` — maintained instances, branching, incident creation + submission
 
 - `geectl maintenance maintained-instances --package <PACKAGE>` — List the maintained instances of a package: the projects carrying the OBS:Maintained attribute that the package exists in, with where a branch would land; key flags: --attribute <ATTRIBUTE>, --update-project-attribute <UPDATE_PROJECT_ATTRIBUTE>
 - `geectl maintenance maintenance-branch --package <PACKAGE>` — Branch a maintained package into its maintenance branch project and report where it landed; key flags: --backend <BACKEND> (default `obs`), --target-project <TARGET_PROJECT>; OBS: --attribute <ATTRIBUTE>, --update-project-attribute <UPDATE_PROJECT_ATTRIBUTE>, --version (read-only: print each maintained instance's version from its source revision); Gitea (`--backend gitea`): --release <RELEASE> — fork the pool repo for the release and create the maintenance branch package tracking the fork; refuses a maintained-product target, exit 40
+- `geectl maintenance create-incident --project <PROJECT>` — Create a maintenance incident directly in the maintenance project and report the incident project it opened; the project defaults to the one carrying the `OBS:MaintenanceProject` attribute (resolved live; dry-run does not search for it); key flags: --noaccess, --message <MESSAGE>
 - `geectl maintenance submit --backend <BACKEND>` — File a maintenance update on the named forge: an OBS maintenance incident (`--backend obs`) or a Gitea pull request against a maintained branch (`--backend gitea`, and the arm refuses a `--base` the target repo does not carry); key flags: OBS: --source-project <SOURCE_PROJECT>, --source-package <SOURCE_PACKAGE>, --target-project <TARGET_PROJECT>, --description <DESCRIPTION>; Gitea: --repo <OWNER/REPO>, --head <HEAD>, --base <BASE>, --title <TITLE>
 
 ## `service` — service reads and trigger

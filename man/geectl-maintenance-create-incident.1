@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-maintenance-create-incident 1  "geectl-maintenance-create-incident 0.3.3" 
+.SH NAME
+geectl\-maintenance\-create\-incident \- Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow: only a responsible maintenance team may do this. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` creates it
+.SH SYNOPSIS
+\fBgeectl maintenance create\-incident\fR [\fB\-\-project\fR] [\fB\-\-noaccess\fR] [\fB\-\-message\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow: only a responsible maintenance team may do this. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` creates it
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<PROJECT>\fR
+The maintenance project to open the incident in. When omitted, the project carrying the `OBS:MaintenanceProject` attribute is resolved from the server (live mode only; dry\-run does not search for it)
+.TP
+\fB\-\-noaccess\fR
+Create a hidden incident project
+.TP
+\fB\-\-message\fR \fI<MESSAGE>\fR
+The message sent as the create request body. Values starting with `\-` are taken literally
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.3.3
