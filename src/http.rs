@@ -168,6 +168,19 @@ pub fn is_retryable_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "PUT")
 }
 
+/// The kind and attempt label for a ureq error that is not TLS, a
+/// timeout, or an io error: pre-send failures (DNS, connection,
+/// proxy) are network errors — the request never left, so nothing
+/// could have applied — and anything else is a server error.
+fn ureq_other_error(error: &ureq::Error) -> (ErrorKind, &'static str) {
+    match error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::InvalidProxyUrl => (ErrorKind::NetworkError, "network error"),
+        _ => (ErrorKind::ServerError, "server error"),
+    }
+}
+
 /// True when a body-read failure may retry within [`RETRY_POLICY`]:
 /// a transport failure always retries; a timeout retries only for
 /// a download (`retry_timeouts`) — the read already consumed the
@@ -971,19 +984,20 @@ impl UreqClient {
                     last_error = Some(GeectlError::new(ErrorKind::NetworkError, e.to_string()));
                 }
                 Err(e) => {
+                    let (kind, label) = ureq_other_error(&e);
                     if emit_debug_attempts {
                         let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                         self.debug_attempt(
                             "GET",
                             url,
-                            "server error",
+                            label,
                             started.elapsed(),
                             attempt + 1,
-                            Some((backoff, "server error")),
+                            Some((backoff, label)),
                         );
                     }
-                    last_desc = "server error".to_string();
-                    last_error = Some(GeectlError::new(ErrorKind::ServerError, e.to_string()));
+                    last_desc = label.to_string();
+                    last_error = Some(GeectlError::new(kind, e.to_string()));
                 }
             }
             // Only idempotent methods retry. This function only ever
@@ -1133,7 +1147,10 @@ impl UreqClient {
             Err(ureq::Error::Io(e)) => {
                 Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
             }
-            Err(e) => Err(GeectlError::new(ErrorKind::ServerError, e.to_string())),
+            Err(e) => {
+                let (kind, _) = ureq_other_error(&e);
+                Err(GeectlError::new(kind, e.to_string()))
+            }
         }
     }
 
@@ -1371,8 +1388,9 @@ impl UreqClient {
                 Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
             }
             Err(e) => {
-                self.debug_single_attempt("POST", url, "server error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::ServerError, e.to_string()))
+                let (kind, label) = ureq_other_error(&e);
+                self.debug_single_attempt("POST", url, label, started.elapsed());
+                Err(GeectlError::new(kind, e.to_string()))
             }
         }
     }
@@ -1466,8 +1484,9 @@ impl UreqClient {
                 Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
             }
             Err(e) => {
-                self.debug_single_attempt("PATCH", url, "server error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::ServerError, e.to_string()))
+                let (kind, label) = ureq_other_error(&e);
+                self.debug_single_attempt("PATCH", url, label, started.elapsed());
+                Err(GeectlError::new(kind, e.to_string()))
             }
         }
     }
@@ -1640,6 +1659,13 @@ impl UreqClient {
                     ));
                 }
                 Err(ureq::Error::Io(e)) => {
+                    // A socket error after connect: ureq raises
+                    // connect failures as ConnectionFailed and DNS
+                    // failures as HostNotFound, so an Io error means
+                    // the request was sent and the outcome is
+                    // unknown — the PUT may have applied while its
+                    // response was lost. It carries the signal via
+                    // a server error, and the probe settles it.
                     let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                     self.debug_attempt(
                         "PUT",
@@ -1650,20 +1676,21 @@ impl UreqClient {
                         Some((backoff, "network error")),
                     );
                     last_desc = "network error".to_string();
-                    last_error = Some(GeectlError::new(ErrorKind::NetworkError, e.to_string()));
+                    last_error = Some(GeectlError::new(ErrorKind::ServerError, e.to_string()));
                 }
                 Err(e) => {
+                    let (kind, label) = ureq_other_error(&e);
                     let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
                     self.debug_attempt(
                         "PUT",
                         url,
-                        "server error",
+                        label,
                         started.elapsed(),
                         attempt + 1,
-                        Some((backoff, "server error")),
+                        Some((backoff, label)),
                     );
-                    last_desc = "server error".to_string();
-                    last_error = Some(GeectlError::new(ErrorKind::ServerError, e.to_string()));
+                    last_desc = label.to_string();
+                    last_error = Some(GeectlError::new(kind, e.to_string()));
                 }
             }
             // Only idempotent methods retry. This function only ever
@@ -1827,8 +1854,9 @@ impl UreqClient {
                 Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
             }
             Err(e) => {
-                self.debug_single_attempt("DELETE", url, "server error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::ServerError, e.to_string()))
+                let (kind, label) = ureq_other_error(&e);
+                self.debug_single_attempt("DELETE", url, label, started.elapsed());
+                Err(GeectlError::new(kind, e.to_string()))
             }
         }
     }
@@ -2347,7 +2375,10 @@ fn open_event_stream(
                 GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}"))
             }
             ureq::Error::Pem(e) => GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
-            e => GeectlError::new(ErrorKind::ServerError, e.to_string()),
+            e => {
+                let (kind, _) = ureq_other_error(&e);
+                GeectlError::new(kind, e.to_string())
+            }
         })?;
     let status = response.status();
     if !(200..300).contains(&status.as_u16()) {
@@ -2773,6 +2804,32 @@ mod tests {
         // by design: a retried delete cannot tell a lost response
         // from a delete that never ran.
         assert!(!is_retryable_method("DELETE"));
+    }
+
+    #[test]
+    fn ureq_other_error_distinguishes_pre_send_failures() {
+        // Pre-send failures never left the machine — DNS, the
+        // connection, or the proxy URL — so they are network
+        // errors, not server errors. Anything else stays a server
+        // error. The one mapping for the verb sites and the
+        // event-stream open, so this pin covers every ureq
+        // catch-all.
+        assert_eq!(
+            ureq_other_error(&ureq::Error::HostNotFound),
+            (ErrorKind::NetworkError, "network error")
+        );
+        assert_eq!(
+            ureq_other_error(&ureq::Error::ConnectionFailed),
+            (ErrorKind::NetworkError, "network error")
+        );
+        assert_eq!(
+            ureq_other_error(&ureq::Error::InvalidProxyUrl),
+            (ErrorKind::NetworkError, "network error")
+        );
+        assert_eq!(
+            ureq_other_error(&ureq::Error::RedirectFailed),
+            (ErrorKind::ServerError, "server error")
+        );
     }
 
     #[test]
@@ -4833,6 +4890,65 @@ mod tests {
     /// A loopback server that answers 200 with `body` once and
     /// captures the request head (method line + headers) it received.
     /// Returns the port, the server thread, and the captured head.
+    /// A loopback server that takes a request and closes without
+    /// answering: the client sent the request and loses the
+    /// response mid-transfer, so the PUT fails with an io error
+    /// (unexpected EOF while awaiting the response). Closes up to
+    /// `max_closes` connections, then exits; the accept loop is
+    /// bounded (15s) so a test that never connects fails instead
+    /// of hanging the suite.
+    fn serve_close_without_response(max_closes: usize) -> (u16, std::thread::JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut closes = 0;
+            loop {
+                if closes >= max_closes {
+                    return closes;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = read_request(&mut stream);
+                        drop(stream);
+                        closes += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return closes;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => return closes,
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn put_lost_response_carries_server_error() {
+        // The server takes the PUT and closes without answering:
+        // the request may have applied, so the failure is a server
+        // error (the signal kind), not a network error — a
+        // pre-send failure would be one, but this one left the
+        // machine. Every attempt hits the closing server.
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let (port, server) = serve_close_without_response(RETRY_POLICY.max_retries as usize + 1);
+        let url = format!("http://127.0.0.1:{port}/test");
+        let err = client
+            .put(&url, "<package/>", &Credentials::None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            server.join().expect("server thread"),
+            RETRY_POLICY.max_retries as usize + 1
+        );
+    }
+
     fn serve_bytes_once_capture_request(
         body: Vec<u8>,
     ) -> (

@@ -7043,21 +7043,32 @@ impl<'a> ObsClient<'a> {
         // package, a failed project-meta read) happens before any
         // mutation. A lost PUT response leaves the outcome unknown,
         // so only a failed PUT carries the may-have-applied signal
-        // — and only when the failure is ambiguous: a transport
-        // failure (timeout, network error) or a transient server
-        // error after retries, where the outcome is unknown. A
-        // definitive refusal — a 4xx the server answered, a
-        // redirect, a TLS failure — proves nothing applied, so it
-        // carries no signal; a non-ok body below is the server
-        // answering, so the create was refused, not applied.
+        // — and only when the failure is ambiguous: a timeout, a
+        // transient server error after retries, or a socket error
+        // after connect, where the outcome is unknown. A network
+        // error is pre-send by construction — the http layer maps
+        // DNS, connection, and proxy failures there — so the
+        // request never left and nothing applied. A definitive
+        // refusal — a 4xx the server answered, a TLS failure —
+        // proves nothing applied, so it carries no signal. A
+        // redirect splits two ways: a ureq-level redirect failure
+        // (too many redirects, a 307/308 with a body) maps to a
+        // server error and carries the signal, while a 3xx
+        // response is the server answering, so it carries no
+        // signal. A non-ok body below is the server answering, so
+        // the response is in hand rather than lost.
         let body = self
             .http
             .put(&package_url, &meta, &self.credentials)
             .map_err(|err| {
-                if matches!(
-                    err.kind(),
-                    ErrorKind::Timeout | ErrorKind::NetworkError | ErrorKind::ServerError
-                ) {
+                // Only a lost response carries the signal. A
+                // network error is pre-send (see above), so it
+                // proves nothing applied. A socket error after
+                // connect lands in ServerError — the outcome is
+                // unknown, so it carries the signal, and the probe
+                // settles it when it can; when it cannot, the
+                // maybe-created path names the package.
+                if matches!(err.kind(), ErrorKind::Timeout | ErrorKind::ServerError) {
                     err.with_may_have_applied()
                 } else {
                     err
@@ -11401,10 +11412,13 @@ mod tests {
     fn create_package_with_options_definitive_put_refusal_carries_no_mutation_signal() {
         // The PUT reaches the server and the server refuses it
         // outright — an invalid-input refusal, a 403, a TLS
-        // failure, a redirect — so nothing applied, and the error
-        // carries no may-have-applied signal. Each case made
-        // exactly one PUT call: the refusal came from the PUT
-        // itself, not from a pre-request check.
+        // failure, a 3xx response — so nothing applied, and the
+        // error carries no may-have-applied signal. A 3xx is the
+        // server answering, not a lost response; only a ureq-level
+        // redirect failure (too many redirects, a 307/308 with a
+        // body) maps to a server error and carries the signal.
+        // Each case made exactly one PUT call: the refusal came
+        // from the PUT itself, not from a pre-request check.
         let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
         for kind in [
             ErrorKind::InvalidInput,
@@ -11443,12 +11457,13 @@ mod tests {
 
     #[test]
     fn create_package_with_options_transport_put_failure_carries_the_mutation_signal() {
-        // The PUT fails at the transport — a timeout, a network
-        // error — so the create may have applied while its
-        // response was lost, and the error carries the signal.
-        // Each case made exactly one PUT call.
+        // The PUT fails at the transport — a timeout, or a server
+        // error after retries (including a redirect failure, which
+        // the transport maps to a server error) — so the create may
+        // have applied while its response was lost, and the error
+        // carries the signal. Each case made exactly one PUT call.
         let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
-        for kind in [ErrorKind::Timeout, ErrorKind::NetworkError] {
+        for kind in [ErrorKind::Timeout, ErrorKind::ServerError] {
             let http = FakeHttp::new()
                 .with_get(
                     "https://api.opensuse.org/source/home:Admin/_meta",
@@ -11476,6 +11491,43 @@ mod tests {
             assert!(err.may_have_applied(), "{kind:?} must carry the signal");
             assert_eq!(http.put_calls().len(), 1);
         }
+    }
+
+    #[test]
+    fn create_package_with_options_pre_send_put_failure_carries_no_mutation_signal() {
+        // The PUT fails before the request leaves — a network
+        // error (DNS, connection refused, bad proxy URL) — so
+        // nothing applied, and the error carries no
+        // may-have-applied signal. The case made exactly one PUT
+        // call: the failure came from the PUT itself, not from a
+        // pre-request check.
+        let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:Admin/_meta",
+                project_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_put_error_sequence(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                &[ErrorKind::NetworkError],
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_package_with_options(
+                "home:Admin",
+                "test-GitPkgA",
+                "",
+                "",
+                &CreatePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(!err.may_have_applied());
+        assert_eq!(http.put_calls().len(), 1);
     }
 
     #[test]
