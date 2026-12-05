@@ -267,13 +267,16 @@ fn memberships_with(
     searched: &[MembershipKind],
 ) -> Result<(Value, String), GeectlError> {
     let list = client.list(query)?;
-    // A skipped arm is reported only when the query's kind could
-    // have run it: a `--kind project` list never runs the Gitea
-    // arm, so a missing Gitea token is not a skip for that list.
+    // A skipped arm is reported only when the query could have
+    // run it: a `--kind project` list never runs the Gitea arm,
+    // and a `--backend obs` list never runs it either, so a
+    // missing Gitea token is not a skip for either list.
     let skipped: Vec<PersonBackend> = skipped
         .iter()
         .copied()
-        .filter(|backend| backend_serves_kind(*backend, query.kind))
+        .filter(|backend| {
+            backend_serves_kind(*backend, query.kind) && backend_in_scope(*backend, query.backend)
+        })
         .collect();
     let payload = json!({
         "login": query.login,
@@ -309,6 +312,13 @@ fn backend_serves_kind(backend: PersonBackend, kind: Option<MembershipKind>) -> 
         (PersonBackend::Gitea, Some(kind)) if kind != MembershipKind::Repository => false,
         _ => true,
     }
+}
+
+/// Whether a backend arm is in the query's backend scope: an
+/// unscoped list runs both arms, a scoped list only its own arm.
+/// A skipped arm is reported only for a backend in scope.
+fn backend_in_scope(backend: PersonBackend, scope: Option<PersonBackend>) -> bool {
+    scope.is_none_or(|scope| scope == backend)
 }
 
 /// The kinds a memberships list searched, for the empty-case
@@ -1331,8 +1341,10 @@ mod tests {
             !text.contains("skipped the gitea arm"),
             "a kind the Gitea arm could not serve names no skip:\n{text}"
         );
-        // A scoped backend is carried in the payload, and an
-        // unscoped list reports the skip it actually incurred.
+        // A scoped backend is carried in the payload, and the
+        // out-of-scope arm is not a skip for it: `--backend obs`
+        // never runs the Gitea arm, so a missing Gitea token
+        // names no skip.
         query.kind = None;
         query.backend = Some(PersonBackend::Obs);
         let (payload, text) = memberships_with(
@@ -1343,6 +1355,21 @@ mod tests {
         )
         .expect("the empty list builds");
         assert_eq!(payload["backend"], "obs");
+        assert_eq!(payload["skipped"], json!([]));
+        assert!(
+            !text.contains("skipped the gitea arm"),
+            "an out-of-scope arm names no skip:\n{text}"
+        );
+        // An unscoped list reports the skip it actually incurred.
+        query.backend = None;
+        let (payload, text) = memberships_with(
+            &client,
+            &query,
+            &[PersonBackend::Gitea],
+            &[MembershipKind::Project, MembershipKind::Package],
+        )
+        .expect("the empty list builds");
+        assert_eq!(payload["backend"], Value::Null);
         assert_eq!(payload["skipped"][0]["backend"], "gitea");
         assert!(
             text.contains("note: skipped the gitea arm:"),

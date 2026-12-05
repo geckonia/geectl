@@ -2142,6 +2142,16 @@ fn is_search_collection(body: &str) -> bool {
     body.contains("<collection") && parse_search_matches(body).is_some()
 }
 
+/// Whether a search page that parsed no rows is a well-formed
+/// empty page past the end of the results: the body is a search
+/// collection and the requested offset is at or past its total, so
+/// zero rows are expected there. Below the total, zero rows stay
+/// suspicious — the server changed shape underneath us.
+fn is_past_end_search_page(body: &str, offset: usize) -> bool {
+    is_search_collection(body)
+        && parse_search_matches(body).is_some_and(|total| offset >= total as usize)
+}
+
 /// Parse a package search response (`<collection matches="N">` of
 /// `<package name project>` elements with `<title>` and
 /// `<description>` children). None when the response is not a
@@ -2218,7 +2228,7 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
 /// reuses the literal as a SQL LIKE pattern, where it escapes the
 /// next character — a trailing backslash escapes the appended `%`
 /// and silently turns a prefix search into an exact match.
-fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
+pub(crate) fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
     if term.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -4764,12 +4774,21 @@ impl<'a> ObsClient<'a> {
                 ],
             );
             let body = self.http.get_with(&url, &self.credentials)?;
-            let page = parse_project_search(&body).ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!("unexpected OBS project search response for person {userid:?}"),
-                )
-            })?;
+            let page = match parse_project_search(&body) {
+                Some(page) => page,
+                // A well-formed page at or past the total is empty,
+                // not malformed: the loop only reaches this offset
+                // after a full page, so the total says the trailing
+                // read holds zero rows. Below the total, zero rows
+                // stay suspicious and error, as before.
+                None if is_past_end_search_page(&body, offset) => Vec::new(),
+                None => {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("unexpected OBS project search response for person {userid:?}"),
+                    ));
+                }
+            };
             let full = page.len() == 1000;
             offset += page.len();
             all.extend(page);
@@ -4801,12 +4820,19 @@ impl<'a> ObsClient<'a> {
                 ],
             );
             let body = self.http.get_with(&url, &self.credentials)?;
-            let page = parse_package_search(&body).ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!("unexpected OBS package search response for person {userid:?}"),
-                )
-            })?;
+            let page = match parse_package_search(&body) {
+                Some(page) => page,
+                // Same past-end rule as the project form: a
+                // well-formed page at or past the total is empty,
+                // not malformed.
+                None if is_past_end_search_page(&body, offset) => Vec::new(),
+                None => {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!("unexpected OBS package search response for person {userid:?}"),
+                    ));
+                }
+            };
             let full = page.len() == 1000;
             offset += page.len();
             all.extend(page);
@@ -16077,6 +16103,61 @@ mod tests {
     }
 
     #[test]
+    fn search_packages_by_person_or_groups_exact_page_boundary_reads_the_empty_trailing_page() {
+        // Same page-boundary rule as the project form: the page
+        // at offset 1000 over 1000 matches holds zero rows, and
+        // that is an empty page, not a malformed response.
+        let match_expr = "person/@userid='alice'";
+        let first_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let second_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "1000")],
+        );
+        let mut first_page = String::from("<collection matches=\"1000\">");
+        for i in 0..1000 {
+            first_page.push_str(&format!(
+                "<package name=\"p{i}\" project=\"home:alice\"><title>t{i}</title></package>"
+            ));
+        }
+        first_page.push_str("</collection>");
+        let http = FakeHttp::new()
+            .with_get(&first_url, &first_page)
+            .with_get(&second_url, "<collection matches=\"1000\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_person_or_groups("alice", &[])
+            .unwrap();
+        assert_eq!(matches.len(), 1000);
+        assert_eq!(matches[0].name, "p0");
+        assert_eq!(matches[999].name, "p999");
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn search_packages_by_person_or_groups_zero_rows_below_the_total_is_an_error() {
+        // Below the total, zero rows are genuinely suspicious and
+        // still fail the list.
+        let match_expr = "person/@userid='alice'";
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let http = FakeHttp::new().with_get(&url, "<collection matches=\"1001\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_packages_by_person_or_groups("alice", &[])
+            .expect_err("zero rows below the total fail the list");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
     fn search_projects_by_person_or_groups_sends_the_or_match() {
         let match_expr = "person/@userid='alice' or group/@groupid='factory-maintainers'";
         let url = build_url(
@@ -16146,6 +16227,63 @@ mod tests {
         assert_eq!(matches[0].name, "p0");
         assert_eq!(matches[1000].name, "p1000");
         assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn search_projects_by_person_or_groups_exact_page_boundary_reads_the_empty_trailing_page() {
+        // A total landing exactly on a page boundary costs one
+        // empty trailing read: the page at offset 1000 over 1000
+        // matches holds zero rows, and that is an empty page, not
+        // a malformed response — the list_scmsync_projects
+        // past-end rule.
+        let match_expr = "person/@userid='alice'";
+        let first_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "project"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let second_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "project"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "1000")],
+        );
+        let mut first_page = String::from("<collection matches=\"1000\">");
+        for i in 0..1000 {
+            first_page.push_str(&format!(
+                "<project name=\"p{i}\"><title>t{i}</title></project>"
+            ));
+        }
+        first_page.push_str("</collection>");
+        let http = FakeHttp::new()
+            .with_get(&first_url, &first_page)
+            .with_get(&second_url, "<collection matches=\"1000\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_projects_by_person_or_groups("alice", &[])
+            .unwrap();
+        assert_eq!(matches.len(), 1000);
+        assert_eq!(matches[0].name, "p0");
+        assert_eq!(matches[999].name, "p999");
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn search_projects_by_person_or_groups_zero_rows_below_the_total_is_an_error() {
+        // The past-end rule's other half: below the total, zero
+        // rows are genuinely suspicious and still fail the list.
+        let match_expr = "person/@userid='alice'";
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "project"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let http = FakeHttp::new().with_get(&url, "<collection matches=\"1001\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_projects_by_person_or_groups("alice", &[])
+            .expect_err("zero rows below the total fail the list");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.get_calls().len(), 1);
     }
 
     #[test]
