@@ -1421,6 +1421,167 @@ impl MaintenanceReleasePayload {
     }
 }
 
+/// The validated release payload: which project (and packages) a
+/// plain `release` action releases, and the description. The target
+/// is resolved by the server from the source project's release
+/// targets (`trigger="manual"`), so the payload names no target:
+/// osc's `releaserequest` files the same source-only shape, and the
+/// server materializes the target (project, package, repository)
+/// into the action on create. An empty package list releases the
+/// whole project: the server expands it into one action per package
+/// in the source project. No source-update: the release carries no
+/// `<options>` — the release transfers the sources and binaries as
+/// built. The fields are private: a payload can only be built
+/// through [`ReleasePayload::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasePayload {
+    /// The project the release comes from.
+    source_project: String,
+    /// The packages in the source project, one action each; empty
+    /// releases the whole project.
+    source_packages: Vec<String>,
+    /// The release description text.
+    description: String,
+}
+
+impl ReleasePayload {
+    /// Build and validate a payload. Every name must be a valid OBS
+    /// project/package name, with no duplicates, and the description
+    /// must be non-empty. An empty package list releases the whole
+    /// project. Returns Err instead of building a payload that could
+    /// not be filed.
+    pub fn new(
+        source_project: &str,
+        source_packages: &[&str],
+        description: &str,
+    ) -> Result<Self, GeectlError> {
+        let payload = ReleasePayload {
+            source_project: source_project.to_string(),
+            source_packages: source_packages.iter().map(|p| p.to_string()).collect(),
+            description: description.to_string(),
+        };
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        Ok(payload)
+    }
+
+    /// The project the release comes from.
+    pub fn source_project(&self) -> &str {
+        &self.source_project
+    }
+
+    /// The packages in the source project, one action each; empty
+    /// releases the whole project.
+    pub fn source_packages(&self) -> &[String] {
+        &self.source_packages
+    }
+
+    /// The release description text.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The semantic checks [`ReleasePayload::new`] runs: every name
+    /// must be a valid OBS project/package name, with no duplicates,
+    /// and the description must be non-empty.
+    /// [`SrFiling::file_release`] runs the same checks again on the
+    /// filing path.
+    pub fn validate_semantics(&self) -> Result<(), GeectlError> {
+        if !valid_obs_name(&self.source_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid OBS project name for source project: {:?}",
+                    self.source_project
+                ),
+            ));
+        }
+        let mut seen: Vec<&String> = Vec::new();
+        for package in &self.source_packages {
+            if !valid_obs_name(package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS package name for source package: {package:?}"),
+                ));
+            }
+            if seen.contains(&package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("a release lists source package {package:?} twice"),
+                ));
+            }
+            seen.push(package);
+        }
+        if self.description.trim().is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "release description must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Render the OBS request XML for this payload: one `release`
+    /// action per source package, each with its source only — the
+    /// server resolves the release target from the source project's
+    /// release targets — or a single project-level action when no
+    /// package is named, plus the description. All text is
+    /// XML-escaped.
+    pub fn to_xml(&self) -> String {
+        let mut actions = String::new();
+        if self.source_packages.is_empty() {
+            actions.push_str("  <action type=\"release\">\n");
+            actions.push_str(&format!(
+                "    <source project=\"{}\" />\n",
+                xml_escape(&self.source_project),
+            ));
+            actions.push_str("  </action>\n");
+        } else {
+            for package in &self.source_packages {
+                actions.push_str("  <action type=\"release\">\n");
+                actions.push_str(&format!(
+                    "    <source project=\"{}\" package=\"{}\" />\n",
+                    xml_escape(&self.source_project),
+                    xml_escape(package),
+                ));
+                actions.push_str("  </action>\n");
+            }
+        }
+        format!(
+            "<request>\n{actions}  <description>{}</description>\n</request>",
+            xml_escape(&self.description),
+        )
+    }
+
+    /// Verify the rendered XML is well-formed and carries exactly
+    /// one `release` action per source package — or one
+    /// project-level action when no package is named — plus the
+    /// description.
+    pub fn validate_xml(&self) -> Result<(), GeectlError> {
+        let xml = self.to_xml();
+        check_well_formed(
+            &xml,
+            &[
+                "request/action",
+                "request/action/source",
+                "request/description",
+            ],
+        )?;
+        let types = action_types(&xml)?;
+        let expected = self.source_packages.len().max(1);
+        if types.len() != expected || types.iter().any(|t| t != "release") {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "malformed release XML: expected {expected} release action(s), found {} action(s) of type(s) {types:?}",
+                    types.len(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The validated change-devel payload: which package's devel
 /// project changes, and to what.
 ///
@@ -4983,6 +5144,115 @@ impl<'a> SrFiling<'a> {
         Ok(Some(id))
     }
 
+    /// File `payload` as a new release request: release a normal
+    /// project (or packages in it) through its manual release
+    /// targets, without rebuilding. Returns the new OBS request id
+    /// in live mode, or None in dry-run (nothing was filed). The
+    /// payload is validated before either path is taken. In live mode
+    /// an open release already targeting the same source refuses the
+    /// filing (dedup); the server does not refuse duplicates — it
+    /// files a second identical release — so the client-side check is
+    /// the only guard, and the remedy names the next step: decline
+    /// the open release first, then file again. The filing pins
+    /// `source_rev` (`addrevision=1`), so the release freezes the
+    /// exact source revision it was filed against. The payload
+    /// carries no sourceupdate and no target: the server resolves
+    /// the release target from the source project's release targets.
+    pub fn file_release(&self, payload: &ReleasePayload) -> Result<Option<String>, GeectlError> {
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        let sources = if payload.source_packages.is_empty() {
+            payload.source_project.clone()
+        } else {
+            payload
+                .source_packages
+                .iter()
+                .map(|package| format!("{}/{}", payload.source_project, package))
+                .collect::<Vec<String>>()
+                .join(", ")
+        };
+        if !self
+            .dry_run
+            .allow(&format!("file release request for {sources}"))
+        {
+            self.dry_run
+                .note("--- would-be release request (dry-run) ---");
+            if payload.source_packages.is_empty() {
+                self.dry_run
+                    .note(&format!("source: {}", payload.source_project));
+            } else {
+                for package in &payload.source_packages {
+                    self.dry_run
+                        .note(&format!("source: {}/{package}", payload.source_project));
+                }
+            }
+            self.dry_run.note(
+                "target: resolved by the server from the source project's release targets (unverified: dry-run does not read the server)",
+            );
+            self.dry_run
+                .note(&format!("description: {}", payload.description));
+            self.dry_run.note(&payload.to_xml());
+            self.dry_run.note("--- end of would-be release request ---");
+            return Ok(None);
+        }
+        // Live: an open release for the same source refuses the
+        // filing, like a maintenance release. The server files a
+        // duplicate happily, so the client-side refusal is the only
+        // guard — and the remedy names the next step: decline the
+        // open release, then file again. One check per source
+        // package, or one check on the project when no package is
+        // named: the server expands a project-level release into one
+        // action per package, so any open release from the project
+        // blocks it.
+        if payload.source_packages.is_empty() {
+            self.check_no_open_release(None, &payload.source_project)?;
+        } else {
+            for package in &payload.source_packages {
+                self.check_no_open_release(Some(package), &payload.source_project)?;
+            }
+        }
+        let xml = payload.to_xml();
+        let (id, _) = self.obs.create_request_with_query(
+            &xml,
+            &[("cmd", "create"), ("addrevision", "1")],
+            "release",
+        )?;
+        Ok(Some(id))
+    }
+
+    /// Refuse when an open release request already targets the same
+    /// source: the per-source dedup for [`SrFiling::file_release`],
+    /// mirroring [`check_no_open_action_request`] but searched on the
+    /// source — a release names no target at filing time, so the
+    /// target-scoped search cannot see it.
+    fn check_no_open_release(
+        &self,
+        package: Option<&str>,
+        source_project: &str,
+    ) -> Result<(), GeectlError> {
+        let what = match package {
+            Some(package) => format!("{source_project}/{package}"),
+            None => source_project.to_string(),
+        };
+        let open = self.obs.open_release_request_ids(source_project, package)?;
+        if !open.is_empty() {
+            let blocking = open.join(", ");
+            self.debug.emit(&format!(
+                "decision: open release request(s) {blocking} already target {what}; refusing to file"
+            ));
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "an open release request already targets {what} ({blocking}); not filing a duplicate; decline the open request first, then file again"
+                ),
+            ));
+        }
+        self.debug.emit(&format!(
+            "decision: no open release request targets {what}; filing"
+        ));
+        Ok(())
+    }
+
     /// File `payload` as a change devel request: move the devel
     /// project of a package. Returns the new OBS request id in live
     /// mode, or None in dry-run (nothing was filed). The payload is
@@ -6951,6 +7221,50 @@ mod tests {
         .expect("test incident payload");
         assert!(payload.to_xml().contains("Fix foo &amp; bar &lt;baz&gt;"));
         assert!(payload.validate_xml().is_ok());
+    }
+
+    fn plain_release_payload() -> ReleasePayload {
+        ReleasePayload::new("home:alice", &["foo", "bar"], "Release foo and bar")
+            .expect("test release payload")
+    }
+
+    #[test]
+    fn release_to_xml_renders_one_action_per_package() {
+        assert_eq!(
+            plain_release_payload().to_xml(),
+            "<request>\n  <action type=\"release\">\n    <source project=\"home:alice\" package=\"foo\" />\n  </action>\n  <action type=\"release\">\n    <source project=\"home:alice\" package=\"bar\" />\n  </action>\n  <description>Release foo and bar</description>\n</request>",
+        );
+    }
+
+    #[test]
+    fn release_to_xml_without_packages_renders_one_project_action() {
+        let payload = ReleasePayload::new("home:alice", &[], "Release everything")
+            .expect("test release payload");
+        assert_eq!(
+            payload.to_xml(),
+            "<request>\n  <action type=\"release\">\n    <source project=\"home:alice\" />\n  </action>\n  <description>Release everything</description>\n</request>",
+        );
+        assert!(payload.validate_xml().is_ok());
+    }
+
+    #[test]
+    fn release_to_xml_escapes_description() {
+        let payload = ReleasePayload::new("home:alice", &["foo"], "Fix foo & bar <baz>")
+            .expect("test release payload");
+        assert!(payload.to_xml().contains("Fix foo &amp; bar &lt;baz&gt;"));
+        assert!(payload.validate_xml().is_ok());
+    }
+
+    #[test]
+    fn release_new_refuses_invalid_names_duplicates_and_empty_description() {
+        assert!(ReleasePayload::new("home:alice:foo bar", &["foo"], "Release").is_err());
+        assert!(ReleasePayload::new("home:alice", &["foo bar"], "Release").is_err());
+        let err = ReleasePayload::new("home:alice", &["foo", "foo"], "Release").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("twice"));
+        let err = ReleasePayload::new("home:alice", &["foo"], "  ").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("must not be empty"));
     }
 
     fn release_payload() -> MaintenanceReleasePayload {
@@ -15563,6 +15877,137 @@ mod tests {
         )
         .expect("test release payload");
         let err = filing.file_maintenance_release(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("decline the open request first, then file again"),
+            "refusal names the remedy: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_release_dry_run_returns_none_and_makes_no_requests() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = plain_release_payload();
+        assert_eq!(filing.file_release(&payload).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: file release request for home:alice/foo, home:alice/bar"
+                    .to_string(),
+                "[dry-run] --- would-be release request (dry-run) ---".to_string(),
+                "[dry-run] source: home:alice/foo".to_string(),
+                "[dry-run] source: home:alice/bar".to_string(),
+                "[dry-run] target: resolved by the server from the source project's release targets (unverified: dry-run does not read the server)"
+                    .to_string(),
+                "[dry-run] description: Release foo and bar".to_string(),
+                format!("[dry-run] {}", payload.to_xml()),
+                "[dry-run] --- end of would-be release request ---".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_release_dry_run_project_level_names_the_project_only() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ReleasePayload::new("home:alice", &[], "Release everything")
+            .expect("test release payload");
+        assert_eq!(filing.file_release(&payload).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: file release request for home:alice"
+        );
+        assert!(dry
+            .plan()
+            .iter()
+            .any(|line| line == "[dry-run] source: home:alice"));
+    }
+
+    #[test]
+    fn file_release_live_files_with_add_revision() {
+        let search_url = action_match_url(
+            "release",
+            &["source/@project='home:alice'", "source/@package='foo'"],
+        );
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
+            .expect("test release payload");
+        assert_eq!(
+            filing.file_release(&payload).unwrap(),
+            Some("1400001".to_string())
+        );
+        // The dedup search ran first, then the filing POST — with
+        // addrevision=1, which pins source_rev to the filed source.
+        // No post-create sweep: a release is filed once per source,
+        // so an open duplicate refuses instead of being superseded.
+        assert_eq!(http.get_calls().len(), 1);
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
+        assert_eq!(posted[0].1, payload.to_xml());
+    }
+
+    #[test]
+    fn file_release_live_files_project_level_with_source_only_search() {
+        let search_url = action_match_url("release", &["source/@project='home:alice'"]);
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ReleasePayload::new("home:alice", &[], "Release everything")
+            .expect("test release payload");
+        assert_eq!(
+            filing.file_release(&payload).unwrap(),
+            Some("1400001".to_string())
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.post_calls()[0].1, payload.to_xml());
+    }
+
+    #[test]
+    fn file_release_live_refuses_when_open_release_exists() {
+        let search_url = action_match_url(
+            "release",
+            &["source/@project='home:alice'", "source/@package='foo'"],
+        );
+        let http = FakeHttp::new().with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1399001\" creator=\"alice\"><action type=\"release\"><source project=\"home:alice\" package=\"foo\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
+            .expect("test release payload");
+        let err = filing.file_release(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
