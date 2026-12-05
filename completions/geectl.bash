@@ -1135,6 +1135,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__request,file-maintenance-incident)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__incident"
                 ;;
+            geectl__subcmd__help__subcmd__request,file-maintenance-release)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__release"
+                ;;
             geectl__subcmd__help__subcmd__request,forward-check)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__forward__subcmd__check"
                 ;;
@@ -1834,6 +1837,9 @@ _geectl() {
             geectl__subcmd__request,file-maintenance-incident)
                 cmd="geectl__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__incident"
                 ;;
+            geectl__subcmd__request,file-maintenance-release)
+                cmd="geectl__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__release"
+                ;;
             geectl__subcmd__request,forward-check)
                 cmd="geectl__subcmd__request__subcmd__forward__subcmd__check"
                 ;;
@@ -1905,6 +1911,9 @@ _geectl() {
                 ;;
             geectl__subcmd__request__subcmd__help,file-maintenance-incident)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__file__subcmd__maintenance__subcmd__incident"
+                ;;
+            geectl__subcmd__request__subcmd__help,file-maintenance-release)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__file__subcmd__maintenance__subcmd__release"
                 ;;
             geectl__subcmd__request__subcmd__help,forward-check)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__forward__subcmd__check"
@@ -7789,7 +7798,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request)
-            opts="show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident"
+            opts="show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7957,6 +7966,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__incident)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__release)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -12781,7 +12804,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request)
-            opts="-h --format --debug --debug-body --live --instance --help show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident help"
+            opts="-h --format --debug --debug-body --live --instance --help show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13258,6 +13281,48 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__file__subcmd__maintenance__subcmd__release)
+            opts="-h --source-project --source-package --target-project --target-package --description --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --source-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --source-package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --target-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --target-package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --description)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__forward__subcmd__check)
             opts="-h --mine --batch --since --user --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -13293,7 +13358,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__help)
-            opts="show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident help"
+            opts="show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13461,6 +13526,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__help__subcmd__file__subcmd__maintenance__subcmd__incident)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__help__subcmd__file__subcmd__maintenance__subcmd__release)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

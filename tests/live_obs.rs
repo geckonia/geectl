@@ -90,10 +90,11 @@ use geectl::obs::{
     CopyOptions, CopyProjectOptions, CreatePackageOptions, DeletePackageOptions, DeletePayload,
     DeleteProjectOptions, DeleteTarget, DevelGuardBypass, DownloadMaster, DryRun, FilePatchStatus,
     HistoryEntry, LinkOptions, LinkRevision, MaintenanceBranchOptions, MaintenanceIncidentPayload,
-    NamedRole, ObsClient, PackageDiffStatus, PrjconfFindingKind, ReleaseOptions, ReleaseTarget,
-    Repository, RepositoryDownload, Request, RequestAction, RequestSearch, RequestState,
-    ResultsQuery, ReviewState, ReviewTarget, RevisionRange, RevisionSpec, RoleGrant,
-    ScmsyncProjectList, SourceUpdate, SrFiling, SrPayload, StagingReadOptions,
+    MaintenanceReleasePayload, NamedRole, ObsClient, PackageDiffStatus, PrjconfFindingKind,
+    ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, Request, RequestAction,
+    RequestSearch, RequestState, ResultsQuery, ReviewState, ReviewTarget, RevisionRange,
+    RevisionSpec, RoleGrant, ScmsyncProjectList, SourceUpdate, SrFiling, SrPayload,
+    StagingReadOptions,
 };
 use geectl::pull_request::{
     OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus, SubmitTarget,
@@ -6049,6 +6050,148 @@ fn live_maintenance_incident_without_release_project_resolves_via_link_on_server
     );
     wait_until_present(&base, &incident_project);
     wait_until_present(&base, &format!("{incident_project}/{incident_package}"));
+}
+
+/// File an incident and accept it, then read the incident project
+/// and package the accept created: the release setup. Returns
+/// `(incident_project, incident_package, release_project, package)`.
+fn setup_release(client: &ObsClient<'_>, base: &str) -> (String, String, String, String) {
+    let (source_project, target_project, release_project, package) = setup_incident(client, base);
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(client, &dry);
+    let id = filing
+        .file_maintenance_incident(&incident_payload(
+            &source_project,
+            &package,
+            &target_project,
+            &release_project,
+        ))
+        .expect("file a maintenance incident on the live instance")
+        .map(|filed| filed.id)
+        .expect("live filing returns a request id");
+    client
+        .accept_request(&id, "accepted by the geectl live test", false, &dry)
+        .expect("accept the incident on the live instance");
+    let accepted = request_xml(base, &id);
+    let incident_project = xml_attr_after(&accepted, "<target ", "project")
+        .expect("the accepted incident must name its incident project");
+    let incident_package = xml_attr_after(&accepted, "<target ", "package")
+        .expect("the accepted incident must name its incident package");
+    (incident_project, incident_package, release_project, package)
+}
+
+/// A maintenance release payload for the live tests: the incident
+/// project to the release project.
+fn release_payload(
+    incident_project: &str,
+    incident_package: &str,
+    release_project: &str,
+) -> MaintenanceReleasePayload {
+    MaintenanceReleasePayload::new(
+        incident_project,
+        &[incident_package],
+        release_project,
+        &[],
+        &format!("Maintenance release for {incident_package}: live test"),
+    )
+    .expect("live maintenance release payload")
+}
+
+/// Filing a real maintenance release request and reading it back
+/// from the server, then filing the same release again: the second
+/// filing refuses — a release is filed once per incident, so an open
+/// duplicate is never superseded with a new one.
+#[test]
+fn live_maintenance_release_filed_and_dedup_on_server() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (incident_project, incident_package, release_project, package) =
+        setup_release(&client, &base);
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(&client, &dry);
+    let payload = release_payload(&incident_project, &incident_package, &release_project);
+    let id = filing
+        .file_maintenance_release(&payload)
+        .expect("file a maintenance release on the live instance")
+        .expect("live filing returns a request id");
+    let body = request_xml(&base, &id);
+    // The filed release is open, from the incident project, to the
+    // release project under the plain package name — and the filing
+    // pinned source_rev, so the source carries a rev.
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed release {id} must be new; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<action ", "type").as_deref(),
+        Some("maintenance_release"),
+        "filed request {id} must be a maintenance release; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "project").as_deref(),
+        Some(incident_project.as_str()),
+        "filed release {id} must come from the incident project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "package").as_deref(),
+        Some(incident_package.as_str()),
+        "filed release {id} must carry the incident package; body: {body}"
+    );
+    assert!(
+        xml_attr_after(&body, "<source ", "rev").is_some(),
+        "filed release {id} must pin source_rev (addrevision=1); body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "project").as_deref(),
+        Some(release_project.as_str()),
+        "filed release {id} must target the release project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "package").as_deref(),
+        Some(package.as_str()),
+        "filed release {id} must land the plain package name; body: {body}"
+    );
+    // Filing the same release again refuses: the open release stands.
+    let err = filing
+        .file_maintenance_release(&payload)
+        .expect_err("filing the same maintenance release again must refuse");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+/// Accepting a maintenance release request lands the package in
+/// the release project under its plain name: the incident package
+/// carries the release-project suffix, the released one does not.
+#[test]
+fn live_maintenance_release_accept_lands_package_on_server() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (incident_project, incident_package, release_project, package) =
+        setup_release(&client, &base);
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(&client, &dry);
+    let id = filing
+        .file_maintenance_release(&release_payload(
+            &incident_project,
+            &incident_package,
+            &release_project,
+        ))
+        .expect("file a maintenance release on the live instance")
+        .expect("live filing returns a request id");
+    client
+        .accept_request(&id, "accepted by the geectl live test", false, &dry)
+        .expect("accept the release on the live instance");
+    let accepted = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&accepted).as_deref(),
+        Some("accepted"),
+        "release {id} must be accepted; body: {accepted}"
+    );
+    wait_until_present(&base, &format!("{release_project}/{package}"));
 }
 
 /// The login of the live credentials (the bootstrap admin by

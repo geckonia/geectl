@@ -1671,6 +1671,22 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(file-maintenance-release)
+_arguments "${_arguments_options[@]}" : \
+'--source-project=[The incident project the release comes from]:SOURCE_PROJECT:_default' \
+'*--source-package=[A package in the incident project. Repeatable\: one action per package; at least one is required]:SOURCE_PACKAGE:_default' \
+'--target-project=[The release (update) project the release goes to]:TARGET_PROJECT:_default' \
+'*--target-package=[The package in the release project, one per \`--source-package\`, in order. Omit it to derive each target from its source package by stripping the incident suffix]:TARGET_PACKAGE:_default' \
+'--description=[The request description. Values starting with \`-\` are taken literally\: a description may open with a \`- \` bullet]:DESCRIPTION:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__request__subcmd__help_commands" \
@@ -1772,6 +1788,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (refile-maintenance-incident)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(file-maintenance-release)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4833,6 +4853,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(file-maintenance-release)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -7602,6 +7626,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
+'file-maintenance-release:File a maintenance release request\: ask the maintenance team to release an accepted maintenance incident into its update project' \
     )
     _describe -t commands 'geectl help request commands' commands "$@"
 }
@@ -7664,6 +7689,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__file-delete_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__file-maintenance-incident_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request file-maintenance-incident commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__file-maintenance-release_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__file-maintenance-release_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request file-maintenance-release commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__forward-check_commands() {
@@ -9091,6 +9121,7 @@ _geectl__subcmd__request_commands() {
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
+'file-maintenance-release:File a maintenance release request\: ask the maintenance team to release an accepted maintenance incident into its update project' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl request commands' commands "$@"
@@ -9155,6 +9186,11 @@ _geectl__subcmd__request__subcmd__file-maintenance-incident_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request file-maintenance-incident commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__file-maintenance-release_commands] )) ||
+_geectl__subcmd__request__subcmd__file-maintenance-release_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request file-maintenance-release commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__forward-check_commands] )) ||
 _geectl__subcmd__request__subcmd__forward-check_commands() {
     local commands; commands=()
@@ -9186,6 +9222,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'file-delete:File a delete request\: delete a package, a repository, or a whole project. A package that is the devel package of another package is refused\: move the devel link first with change_devel' \
 'file-maintenance-incident:File a maintenance incident request\: ask the maintenance team to start a maintenance incident from a maintenance update' \
 'refile-maintenance-incident:File a maintenance incident request and supersede an old one with it\: the new request is filed first, and only then is the old one superseded pointing at it' \
+'file-maintenance-release:File a maintenance release request\: ask the maintenance team to release an accepted maintenance incident into its update project' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl request help commands' commands "$@"
@@ -9249,6 +9286,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__file-delete_commands() {
 _geectl__subcmd__request__subcmd__help__subcmd__file-maintenance-incident_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help file-maintenance-incident commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__file-maintenance-release_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__file-maintenance-release_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help file-maintenance-release commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__forward-check_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__forward-check_commands() {

@@ -1130,6 +1130,296 @@ impl MaintenanceIncidentPayload {
     }
 }
 
+/// The validated maintenance-release payload: which packages from
+/// which incident project go into which release (update) project,
+/// and what the release says.
+///
+/// One action per source package: a single request carries the whole
+/// release, so the packages land together. The target is the release
+/// project itself; the target package is the plain package name — the
+/// incident package names `<package>.<release-project>` (with `:` as
+/// `_`), and the release lands it under the plain name, so each
+/// target package is derived from its source package by stripping
+/// that suffix, unless the caller names it explicitly. The server
+/// refuses a release that names no target package
+/// (`missing_patchinfo`), so there is no package-less form here: a
+/// source package without the suffix, and no explicit target, refuses
+/// at construction with the override named.
+///
+/// No source-update: the release carries no `<options>` — the
+/// incident project is the maintenance record, not a throwaway
+/// branch. The fields are private: a payload can only be built
+/// through [`MaintenanceReleasePayload::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceReleasePayload {
+    /// The incident project the release comes from.
+    source_project: String,
+    /// The packages in the incident project, one action each.
+    source_packages: Vec<String>,
+    /// The release (update) project the release targets.
+    target_project: String,
+    /// The package in the target project, one per source package,
+    /// in source order.
+    target_packages: Vec<String>,
+    /// The release description text.
+    description: String,
+}
+
+impl MaintenanceReleasePayload {
+    /// Build and validate a payload. Every name must be a valid OBS
+    /// project/package name, at least one source package is required,
+    /// with no duplicates, and the description must be non-empty.
+    /// `target_packages` names the target package per source package,
+    /// in order; pass an empty slice to derive each one from its
+    /// source package by stripping the incident suffix
+    /// (`.<target-project>` with `:` as `_`). A non-empty slice must
+    /// name one target per source package. Returns Err instead of
+    /// building a payload that could not be filed.
+    pub fn new(
+        source_project: &str,
+        source_packages: &[&str],
+        target_project: &str,
+        target_packages: &[&str],
+        description: &str,
+    ) -> Result<Self, GeectlError> {
+        let resolved =
+            Self::resolve_target_packages(source_packages, target_project, target_packages)?;
+        let payload = MaintenanceReleasePayload {
+            source_project: source_project.to_string(),
+            source_packages: source_packages.iter().map(|p| p.to_string()).collect(),
+            target_project: target_project.to_string(),
+            target_packages: resolved,
+            description: description.to_string(),
+        };
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        Ok(payload)
+    }
+
+    /// Resolve the target package per source package: the explicit
+    /// names when given, else the derived plain name. A non-empty
+    /// explicit list must name one target per source package.
+    fn resolve_target_packages(
+        source_packages: &[&str],
+        target_project: &str,
+        target_packages: &[&str],
+    ) -> Result<Vec<String>, GeectlError> {
+        if target_packages.is_empty() {
+            return source_packages
+                .iter()
+                .map(|package| Self::derive_target_package(package, target_project))
+                .collect();
+        }
+        if target_packages.len() != source_packages.len() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "a maintenance release names {} target package(s) for {} source package(s): one target per source, in order",
+                    target_packages.len(),
+                    source_packages.len(),
+                ),
+            ));
+        }
+        Ok(target_packages.iter().map(|p| p.to_string()).collect())
+    }
+
+    /// Derive one target package from its source package: strip the
+    /// incident suffix — `.` plus the target project with `:` as `_`.
+    /// The accept of the incident names the incident package
+    /// `<package>.<release-project>`, so the suffix is the release
+    /// project; a source package without it is not an incident
+    /// package, and the error names the override.
+    fn derive_target_package(
+        source_package: &str,
+        target_project: &str,
+    ) -> Result<String, GeectlError> {
+        let suffix = format!(".{}", target_project.replace(':', "_"));
+        match source_package.strip_suffix(&suffix) {
+            Some(plain) if !plain.is_empty() => Ok(plain.to_string()),
+            _ => Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "source package {source_package:?} carries no incident suffix {suffix:?} for release into {target_project}: pass --target-package for the plain package name",
+                ),
+            )),
+        }
+    }
+
+    /// The incident project the release comes from.
+    pub fn source_project(&self) -> &str {
+        &self.source_project
+    }
+
+    /// The packages in the incident project, one action each.
+    pub fn source_packages(&self) -> &[String] {
+        &self.source_packages
+    }
+
+    /// The release (update) project the release targets.
+    pub fn target_project(&self) -> &str {
+        &self.target_project
+    }
+
+    /// The package in the target project, one per source package,
+    /// in source order.
+    pub fn target_packages(&self) -> &[String] {
+        &self.target_packages
+    }
+
+    /// The release description text.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The semantic checks [`MaintenanceReleasePayload::new`] runs:
+    /// every name must be a valid OBS project/package name, at least
+    /// one source package is required, with no duplicates, the target
+    /// packages match the sources one-to-one with no duplicates, and
+    /// the description must be non-empty.
+    /// [`SrFiling::file_maintenance_release`] runs the
+    /// same checks again on the filing path.
+    pub fn validate_semantics(&self) -> Result<(), GeectlError> {
+        if !valid_obs_name(&self.source_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid OBS project name for source project: {:?}",
+                    self.source_project
+                ),
+            ));
+        }
+        if self.source_packages.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a maintenance release needs at least one source package",
+            ));
+        }
+        // One action per source package: a duplicate would render two
+        // identical actions, which the server refuses
+        // (`ConflictingActions` on the release `uniq_key`).
+        let mut seen: Vec<&String> = Vec::new();
+        for package in &self.source_packages {
+            if !valid_obs_name(package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS package name for source package: {package:?}"),
+                ));
+            }
+            if seen.contains(&package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("a maintenance release lists source package {package:?} twice"),
+                ));
+            }
+            seen.push(package);
+        }
+        if !valid_obs_name(&self.target_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid OBS project name for target project: {:?}",
+                    self.target_project
+                ),
+            ));
+        }
+        // One target per source, in order, with no duplicates: two
+        // actions landing under the same target package would collide
+        // on accept.
+        if self.target_packages.len() != self.source_packages.len() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "a maintenance release names {} target package(s) for {} source package(s): one target per source, in order",
+                    self.target_packages.len(),
+                    self.source_packages.len(),
+                ),
+            ));
+        }
+        let mut seen_targets: Vec<&String> = Vec::new();
+        for package in &self.target_packages {
+            if !valid_obs_name(package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS package name for target package: {package:?}"),
+                ));
+            }
+            if seen_targets.contains(&package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("a maintenance release lists target package {package:?} twice"),
+                ));
+            }
+            seen_targets.push(package);
+        }
+        if self.description.trim().is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "maintenance release description must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Render the OBS request XML for this payload: one
+    /// `maintenance_release` action per source package, each with
+    /// its source and the shared target plus the target package, and
+    /// no `<options>` — the release carries none. All text is
+    /// XML-escaped.
+    pub fn to_xml(&self) -> String {
+        let mut actions = String::new();
+        for (package, target_package) in
+            self.source_packages.iter().zip(self.target_packages.iter())
+        {
+            actions.push_str("  <action type=\"maintenance_release\">\n");
+            actions.push_str(&format!(
+                "    <source project=\"{}\" package=\"{}\" />\n",
+                xml_escape(&self.source_project),
+                xml_escape(package),
+            ));
+            actions.push_str(&format!(
+                "    <target project=\"{}\" package=\"{}\" />\n",
+                xml_escape(&self.target_project),
+                xml_escape(target_package),
+            ));
+            actions.push_str("  </action>\n");
+        }
+        format!(
+            "<request>\n{actions}  <description>{}</description>\n</request>",
+            xml_escape(&self.description),
+        )
+    }
+
+    /// Verify the rendered XML is well-formed and carries exactly
+    /// one `maintenance_release` action per source package, each
+    /// with its source and target, plus the description.
+    pub fn validate_xml(&self) -> Result<(), GeectlError> {
+        let xml = self.to_xml();
+        check_well_formed(
+            &xml,
+            &[
+                "request/action",
+                "request/action/source",
+                "request/action/target",
+                "request/description",
+            ],
+        )?;
+        let types = action_types(&xml)?;
+        if types.len() != self.source_packages.len()
+            || types.iter().any(|t| t != "maintenance_release")
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "malformed maintenance release XML: expected {} maintenance_release action(s), found {} action(s) of type(s) {types:?}",
+                    self.source_packages.len(),
+                    types.len(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The validated change-devel payload: which package's devel
 /// project changes, and to what.
 ///
@@ -4573,6 +4863,113 @@ impl<'a> SrFiling<'a> {
         )
     }
 
+    /// The search target for one source package's maintenance
+    /// release identity: the target and the source package — the
+    /// server's release identity (`uniq_key`); the source project is
+    /// not part of it, so an equivalent release from another incident
+    /// matches too. The target package is not part of the search: a
+    /// release of the same source package to the same target under
+    /// another name is still the same release to block.
+    fn maintenance_release_target<'p>(
+        payload: &'p MaintenanceReleasePayload,
+        package: &'p str,
+    ) -> ActionTarget<'p> {
+        ActionTarget {
+            action_type: "maintenance_release",
+            source_project: None,
+            source_package: Some(package),
+            target_project: &payload.target_project,
+            target_package: None,
+            target_repository: None,
+            shape: ActionShape::Any,
+        }
+    }
+
+    /// File `payload` as a new maintenance release request: release
+    /// an accepted maintenance incident into its update project.
+    /// Returns the new OBS request id in live mode, or None in dry-run
+    /// (nothing was filed). The payload is validated before either
+    /// path is taken. In live mode an open maintenance release
+    /// already targeting the same source package and target refuses
+    /// the filing (dedup); a release is filed once per incident, and
+    /// there is no refile for it — the server refuses to create a
+    /// release while an open one targets the same package and
+    /// project, so a file-first refile can never succeed. Decline the
+    /// open release first (`request decline`), then file again. The
+    /// filing pins `source_rev` (`addrevision=1`), so the release
+    /// freezes the exact incident revision it was filed against. The
+    /// payload carries no sourceupdate: the incident project is the
+    /// maintenance record, not a throwaway branch.
+    pub fn file_maintenance_release(
+        &self,
+        payload: &MaintenanceReleasePayload,
+    ) -> Result<Option<String>, GeectlError> {
+        payload.validate_semantics()?;
+        payload.validate_xml()?;
+        let sources = payload
+            .source_packages
+            .iter()
+            .map(|package| format!("{}/{}", payload.source_project, package))
+            .collect::<Vec<String>>()
+            .join(", ");
+        if !self.dry_run.allow(&format!(
+            "file maintenance release request for {sources} to {}",
+            payload.target_project
+        )) {
+            self.dry_run
+                .note("--- would-be maintenance release request (dry-run) ---");
+            for (package, target_package) in payload
+                .source_packages
+                .iter()
+                .zip(payload.target_packages.iter())
+            {
+                self.dry_run
+                    .note(&format!("source: {}/{package}", payload.source_project));
+                self.dry_run.note(&format!(
+                    "target: {}/{}",
+                    payload.target_project, target_package
+                ));
+            }
+            self.dry_run
+                .note(&format!("description: {}", payload.description));
+            self.dry_run.note(&payload.to_xml());
+            self.dry_run
+                .note("--- end of would-be maintenance release request ---");
+            return Ok(None);
+        }
+        // Live: an open maintenance release for the same identity
+        // refuses the filing, like a change-devel or add-role filing.
+        // The server refuses the create too (400 on an open release
+        // for the same target), so the client-side refusal is the
+        // clearer error, and the remedy names the next step: decline
+        // the open release, then file again. One check per source
+        // package — a release carries one action per source. The match
+        // mirrors the server's release identity (target, source
+        // package) — the source project is not part of it, so an
+        // equivalent release from another incident blocks too.
+        for package in &payload.source_packages {
+            let target = Self::maintenance_release_target(payload, package);
+            let what = format!("{} for {}", payload.target_project, package);
+            self.check_no_open_action_request(&target, &what, None)
+                .map_err(|err| {
+                    GeectlError::new(
+                        err.kind(),
+                        format!(
+                            "{}; decline the open request first, then file again",
+                            err.context
+                        ),
+                    )
+                })?;
+        }
+        let xml = payload.to_xml();
+        let (id, _) = self.obs.create_request_with_query(
+            &xml,
+            &[("cmd", "create"), ("addrevision", "1")],
+            "maintenance release",
+        )?;
+        Ok(Some(id))
+    }
+
     /// File `payload` as a change devel request: move the devel
     /// project of a package. Returns the new OBS request id in live
     /// mode, or None in dry-run (nothing was filed). The payload is
@@ -6539,6 +6936,187 @@ mod tests {
             "Fix foo & bar <baz>",
         )
         .expect("test incident payload");
+        assert!(payload.to_xml().contains("Fix foo &amp; bar &lt;baz&gt;"));
+        assert!(payload.validate_xml().is_ok());
+    }
+
+    fn release_payload() -> MaintenanceReleasePayload {
+        MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release for foo",
+        )
+        .expect("test release payload")
+    }
+
+    #[test]
+    fn maintenance_release_to_xml_renders_one_action_per_package() {
+        assert_eq!(
+            release_payload().to_xml(),
+            "<request>\n  <action type=\"maintenance_release\">\n    <source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" />\n    <target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" />\n  </action>\n  <description>Maintenance release for foo</description>\n</request>",
+        );
+    }
+
+    #[test]
+    fn maintenance_release_to_xml_with_explicit_target_packages() {
+        // Explicit targets bypass the derivation: a source with no
+        // incident suffix files under the named target package.
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo", "bar"],
+            "openSUSE:Leap:15.6:Update",
+            &["foo", "bar"],
+            "Maintenance release for foo and bar",
+        )
+        .expect("test release payload");
+        assert_eq!(
+            payload.to_xml(),
+            "<request>\n  <action type=\"maintenance_release\">\n    <source project=\"openSUSE:Maintenance:1234\" package=\"foo\" />\n    <target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" />\n  </action>\n  <action type=\"maintenance_release\">\n    <source project=\"openSUSE:Maintenance:1234\" package=\"bar\" />\n    <target project=\"openSUSE:Leap:15.6:Update\" package=\"bar\" />\n  </action>\n  <description>Maintenance release for foo and bar</description>\n</request>",
+        );
+        assert!(payload.validate_xml().is_ok());
+    }
+
+    #[test]
+    fn maintenance_release_derivation_strips_only_the_incident_suffix() {
+        // A dotted base keeps its dots: only the trailing incident
+        // suffix goes.
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.bar.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release for foo.bar",
+        )
+        .expect("test release payload");
+        assert_eq!(payload.target_packages(), ["foo.bar"]);
+    }
+
+    #[test]
+    fn maintenance_release_derivation_refuses_a_source_without_the_suffix() {
+        // A source package with no incident suffix, and no explicit
+        // target, refuses — and the error names the override.
+        let err = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release for foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("--target-package"),
+            "error names the override: {err}"
+        );
+        // A suffix for another release project does not count.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.OBS_Maintained_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release for foo",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn maintenance_release_validation_refuses_bad_input() {
+        // No source packages: a project-level release is out of scope.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &[],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release",
+        )
+        .is_err());
+        // Bad names anywhere.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance/1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release",
+        )
+        .is_err());
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo?.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release",
+        )
+        .is_err());
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo"],
+            "openSUSE:Leap:15.6:Update?",
+            &["foo"],
+            "Maintenance release",
+        )
+        .is_err());
+        // Empty description.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "   ",
+        )
+        .is_err());
+        // A non-empty explicit list must name one target per source.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo", "bar"],
+            "openSUSE:Leap:15.6:Update",
+            &["foo"],
+            "Maintenance release",
+        )
+        .is_err());
+        // Bad explicit target name.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo"],
+            "openSUSE:Leap:15.6:Update",
+            &["foo/bar"],
+            "Maintenance release",
+        )
+        .is_err());
+        // Duplicate explicit targets would collide on accept.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo", "bar"],
+            "openSUSE:Leap:15.6:Update",
+            &["foo", "foo"],
+            "Maintenance release",
+        )
+        .is_err());
+        // Duplicate source packages would render two identical actions.
+        assert!(MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &[
+                "foo.openSUSE_Leap_15.6_Update",
+                "foo.openSUSE_Leap_15.6_Update"
+            ],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Maintenance release",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn maintenance_release_xml_escapes_description() {
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &[],
+            "Fix foo & bar <baz>",
+        )
+        .expect("test release payload");
         assert!(payload.to_xml().contains("Fix foo &amp; bar &lt;baz&gt;"));
         assert!(payload.validate_xml().is_ok());
     }
@@ -14812,6 +15390,97 @@ mod tests {
             .refile_maintenance_incident(&incident_payload(), "1397357")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_maintenance_release_dry_run_returns_none_and_makes_no_requests() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = release_payload();
+        assert_eq!(filing.file_maintenance_release(&payload).unwrap(), None);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: file maintenance release request for openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update to openSUSE:Leap:15.6:Update"
+                    .to_string(),
+                "[dry-run] --- would-be maintenance release request (dry-run) ---".to_string(),
+                "[dry-run] source: openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update"
+                    .to_string(),
+                "[dry-run] target: openSUSE:Leap:15.6:Update/foo".to_string(),
+                "[dry-run] description: Maintenance release for foo".to_string(),
+                format!("[dry-run] {}", payload.to_xml()),
+                "[dry-run] --- end of would-be maintenance release request ---".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_maintenance_release_live_files_with_add_revision() {
+        let search_url = action_match_url(
+            "maintenance_release",
+            &[
+                "source/@package='foo.openSUSE_Leap_15.6_Update'",
+                "target/@project='openSUSE:Leap:15.6:Update'",
+            ],
+        );
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = release_payload();
+        assert_eq!(
+            filing.file_maintenance_release(&payload).unwrap(),
+            Some("1400001".to_string())
+        );
+        // The dedup search ran first, then the filing POST — with
+        // addrevision=1, which pins source_rev to the filed source.
+        // No post-create sweep: a release is filed once per incident,
+        // so an open duplicate refuses instead of being superseded.
+        assert_eq!(http.get_calls().len(), 1);
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
+        assert_eq!(posted[0].1, payload.to_xml());
+    }
+
+    #[test]
+    fn file_maintenance_release_live_refuses_when_open_release_exists() {
+        let search_url = action_match_url(
+            "maintenance_release",
+            &[
+                "source/@package='foo.openSUSE_Leap_15.6_Update'",
+                "target/@project='openSUSE:Leap:15.6:Update'",
+            ],
+        );
+        let http = FakeHttp::new().with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1399001\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing
+            .file_maintenance_release(&release_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("decline the open request first, then file again"),
+            "refusal names the remedy: {err}"
+        );
         assert!(http.post_calls().is_empty());
     }
 
