@@ -281,8 +281,9 @@ impl<'a> MembershipClient<'a> {
             // arm in scope names the missing credentials: the
             // backend when one is set, else the kind's arm.
             return Err(match (query.backend, query.kind) {
-                (Some(PersonBackend::Gitea), _)
-                | (None, Some(MembershipKind::Repository)) => missing_gitea_arm(),
+                (Some(PersonBackend::Gitea), _) | (None, Some(MembershipKind::Repository)) => {
+                    missing_gitea_arm()
+                }
                 _ => missing_obs_arm(),
             });
         }
@@ -1287,7 +1288,7 @@ mod tests {
     #[test]
     fn list_gitea_arm_merges_distinct_roles_from_two_teams() {
         // geectl is in team 7 (owner) and in team 8 (read):
-        // one row, both roles, sorted.
+        // one row, both roles, in team-list order.
         let http = FakeHttp::new()
             .with_get(
                 "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
@@ -1367,6 +1368,46 @@ mod tests {
         assert_eq!(list.skipped_items.len(), 1);
         assert_eq!(list.skipped_items[0].reference, "gitea team 7 (geckonia)");
         assert_eq!(list.skipped_items[0].kind, ErrorKind::AuthFailed);
+    }
+
+    #[test]
+    fn list_gitea_arm_skips_a_team_the_login_is_not_a_member_of() {
+        // Team 8's member read 404s: alice is not in that team,
+        // so its repositories are not read at all — no row, and
+        // no skip recorded, since nothing was refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/repos?page=1&limit=50",
+                ALICE_REPOS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50",
+                ALICE_ORGS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/orgs/geckonia/teams?page=1&limit=50",
+                GECKONIA_TEAMS_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/members/alice",
+                ALICE_MEMBER_FIXTURE,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/teams/7/repos?page=1&limit=50",
+                TEAM_7_REPOS_FIXTURE,
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/teams/8/members/alice",
+                ErrorKind::NotFound,
+            );
+        let gitea = gitea_client(&http);
+        let client = MembershipClient::new(None, Some(&gitea));
+        let list = client.list(&query("alice")).unwrap();
+        assert_eq!(list.rows.len(), 2);
+        assert_eq!(list.rows[0].name, "alice/dotfiles");
+        assert_eq!(list.rows[1].name, "geckonia/geectl");
+        assert!(list.skipped_items.is_empty());
+        assert_eq!(list.matched, 2);
     }
 
     #[test]
@@ -1485,6 +1526,70 @@ mod tests {
         let err = client
             .list(&query)
             .expect_err("a repository list without a Gitea arm must fail closed");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("Gitea"));
+    }
+
+    #[test]
+    fn list_backend_obs_runs_only_the_obs_arm() {
+        let obs_http = http_with_all();
+        let obs = obs_client(&obs_http);
+        let gitea_http = gitea_http_with_orgs();
+        let gitea = gitea_client(&gitea_http);
+        let client = MembershipClient::new(Some(&obs), Some(&gitea));
+        let mut query = query("alice");
+        query.backend = Some(PersonBackend::Obs);
+        let list = client.list(&query).unwrap();
+        assert_eq!(list.rows.len(), 3);
+        assert!(list
+            .rows
+            .iter()
+            .all(|row| row.kind != MembershipKind::Repository));
+        assert!(gitea_http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn list_backend_gitea_runs_only_the_gitea_arm() {
+        let obs_http = http_with_all();
+        let obs = obs_client(&obs_http);
+        let gitea_http = gitea_http_with_orgs();
+        let gitea = gitea_client(&gitea_http);
+        let client = MembershipClient::new(Some(&obs), Some(&gitea));
+        let mut query = query("alice");
+        query.backend = Some(PersonBackend::Gitea);
+        let list = client.list(&query).unwrap();
+        assert_eq!(list.rows.len(), 3);
+        assert!(list
+            .rows
+            .iter()
+            .all(|row| row.kind == MembershipKind::Repository));
+        assert!(obs_http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn list_backend_obs_without_an_obs_arm_fails_closed() {
+        let gitea_http = gitea_http_with_orgs();
+        let gitea = gitea_client(&gitea_http);
+        let client = MembershipClient::new(None, Some(&gitea));
+        let mut query = query("alice");
+        query.backend = Some(PersonBackend::Obs);
+        let err = client
+            .list(&query)
+            .expect_err("an OBS-scoped list without an OBS arm must fail closed");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("OBS credentials"));
+    }
+
+    #[test]
+    fn list_backend_gitea_without_a_gitea_arm_fails_closed() {
+        let http = http_with_all();
+        let obs = obs_client(&http);
+        let client = MembershipClient::new(Some(&obs), None);
+        let mut query = query("alice");
+        query.backend = Some(PersonBackend::Gitea);
+        let err = client
+            .list(&query)
+            .expect_err("a Gitea-scoped list without a Gitea arm must fail closed");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.to_string().contains("Gitea"));
     }
