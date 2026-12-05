@@ -649,6 +649,122 @@ pub(crate) fn parse_request_ids_for_action(
     })
 }
 
+/// The target package of the first action in `block` whose type is
+/// `action_type` and which matches `shape` — the family member a
+/// dedup refusal names, so the message says which open release
+/// blocks the filing instead of repeating the filing target. None
+/// when no action matches, the matching action carries no target
+/// package, or the block truncates: the scan order is the same as
+/// [`request_block_matches_action`], so both see the same first
+/// match, and the caller checks the match there first — a truncated
+/// block fails closed there, never silently here.
+pub(crate) fn matching_action_target_package(
+    block: &str,
+    action_type: &str,
+    shape: ActionShape<'_>,
+) -> Option<String> {
+    let mut rest = block;
+    while let Some(pos) = rest.find("<action") {
+        let after_tag = &rest[pos + "<action".len()..];
+        let Some(first) = after_tag.chars().next() else {
+            // The block ends mid-tag: truncated.
+            return None;
+        };
+        if !(first.is_whitespace() || first == '/' || first == '>') {
+            rest = after_tag;
+            continue;
+        }
+        let Some(end) = after_tag.find('>') else {
+            // An action tag with no closing `>` is truncated.
+            return None;
+        };
+        let tag = &after_tag[..end];
+        if action_tag_type(tag).as_deref() == Some(action_type) {
+            if tag.trim_end().ends_with('/') {
+                // Self-closing: no children, so no target.
+                if shape.matches_action(None) {
+                    return None;
+                }
+            } else {
+                let inner = &after_tag[end + 1..];
+                let Some(close) = inner.find("</action>") else {
+                    // A type-matching action without a close tag is
+                    // truncated.
+                    return None;
+                };
+                // No shadowing: `rest` advances past this action on
+                // the uncut `inner`, the way
+                // `request_block_matches_action` does — shadowing
+                // `inner` to `&inner[..close]` first would slice
+                // past its end below.
+                if shape.matches_action(Some(&inner[..close])) {
+                    return find_element_tag(&inner[..close], "target")
+                        .and_then(|tag| tag_attr(tag, "package"));
+                }
+                rest = &inner[close + "</action>".len()..];
+                continue;
+            }
+        }
+        rest = &after_tag[end..];
+    }
+    None
+}
+
+/// The ids in a search-response collection whose action is of type
+/// `action_type` and matches `shape`, each with the target package
+/// of the action that matched (`None` when the matching action
+/// carries none): the same parse as
+/// [`parse_request_ids_with_creators`], carrying the member a dedup
+/// refusal names. None on the same malformed responses.
+pub(crate) fn parse_request_ids_with_targets(
+    body: &str,
+    action_type: &str,
+    shape: ActionShape<'_>,
+) -> Option<Vec<(String, Option<String>)>> {
+    if !body.contains("<collection") {
+        return None;
+    }
+    let matches = parse_search_matches(body)?;
+    let mut ids = Vec::new();
+    let mut parsed = 0usize;
+    let mut rest = body;
+    while let Some(pos) = rest.find("<request") {
+        let after_tag = &rest[pos + "<request".len()..];
+        // The tag name must end here: `<requests>` is not a request
+        // element. The next character is whitespace, `/`, or `>`.
+        let first = after_tag.chars().next()?;
+        if !(first.is_whitespace() || first == '/' || first == '>') {
+            rest = after_tag;
+            continue;
+        }
+        // The tag ends at the first `>`: an unterminated request tag
+        // is a malformed collection, not a skippable element.
+        let end = after_tag.find('>')?;
+        let tag = &after_tag[..end];
+        let id = request_tag_id(tag)?;
+        parsed += 1;
+        if tag.trim_end().ends_with('/') {
+            // Self-closing: no children, so no action.
+            rest = &after_tag[end..];
+            continue;
+        }
+        let inner = &after_tag[end + 1..];
+        let close = inner.find("</request>")?;
+        // A truncated action block is a malformed response, not a
+        // match: the parse fails so the caller reports a server
+        // error instead of treating the request as blocking.
+        if request_block_matches_action(&inner[..close], action_type, shape)? {
+            let target = matching_action_target_package(&inner[..close], action_type, shape);
+            ids.push((id, target));
+        }
+        rest = &inner[close + "</request>".len()..];
+    }
+    if matches > 0 && parsed == 0 {
+        return None;
+    }
+    Some(ids)
+}
+
 /// True when a `<request>` element's inner XML contains an `<action>`
 /// element whose `type` attribute is `action_type` and which matches
 /// `shape`. The `type` is read from inside the action tag, so its
@@ -1892,6 +2008,188 @@ mod tests {
             )
             .unwrap(),
             vec!["2".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_request_ids_for_action_matches_release_prefix_family() {
+        let body = "<collection matches=\"5\"><request id=\"1\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.19707\" /></action><state name=\"new\" /></request><request id=\"3\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"bar.19707\" /></action><state name=\"new\" /></request><request id=\"4\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foobar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foobar\" /></action><state name=\"new\" /></request><request id=\"5\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /></action><state name=\"new\" /></request></collection>";
+        // The server refuses a release on the exact target and, for
+        // a non-patchinfo source, on the target's prefix family:
+        // `foo` and `foo.19707` count, `bar.19707` is another
+        // family, `foobar` only shares the prefix without the dot
+        // boundary, and a target-less action cannot be verified as
+        // the same release.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo",
+                    prefix_family: true,
+                },
+                None
+            )
+            .unwrap(),
+            vec!["1".to_string(), "2".to_string()]
+        );
+        // A patchinfo source refuses on the exact target only: the
+        // prefixed release does not count.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo",
+                    prefix_family: false,
+                },
+                None
+            )
+            .unwrap(),
+            vec!["1".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_request_ids_for_action_matches_release_prefix_family_numeric_suffix_only() {
+        let body = "<collection matches=\"8\"><request id=\"1\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.bar\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.bar.19707\" /></action><state name=\"new\" /></request><request id=\"3\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.qux.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.qux\" /></action><state name=\"new\" /></request><request id=\"4\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"5\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.bar.19708\" /></action><state name=\"new\" /></request><request id=\"6\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"fooxbar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"fooxbar.1\" /></action><state name=\"new\" /></request><request id=\"7\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo_bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo_bar.1\" /></action><state name=\"new\" /></request><request id=\"8\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foobar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foobar.1\" /></action><state name=\"new\" /></request></collection>";
+        // Only a numeric last segment is an incident suffix: filing
+        // the dotted base `foo.bar` blocks on its own family
+        // (`foo.bar`, `foo.bar.19707`, `foo.bar.19708`), not on the
+        // sibling `foo.qux` or the bare stem `foo`.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo.bar",
+                    prefix_family: true,
+                },
+                None
+            )
+            .unwrap(),
+            vec!["1".to_string(), "2".to_string(), "5".to_string()]
+        );
+        // The same family from the suffixed side: filing
+        // `foo.bar.19707` strips the incident number, so the other
+        // incident counts and the sibling does not. The plain base
+        // does not: the family test is one-directional — an open
+        // release counts when it starts with the prefix plus `.`,
+        // and the bare `foo.bar` has nothing after the prefix. The
+        // server reads it the same way (`like 'foo.bar.%'`).
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo.bar.19707",
+                    prefix_family: true,
+                },
+                None
+            )
+            .unwrap(),
+            vec!["2".to_string(), "5".to_string()]
+        );
+        // A plain target keeps the server's wider family: filing
+        // `foo` blocks on every dotted `foo.*` release.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo",
+                    prefix_family: true,
+                },
+                None
+            )
+            .unwrap(),
+            vec![
+                "1".to_string(),
+                "2".to_string(),
+                "3".to_string(),
+                "4".to_string(),
+                "5".to_string()
+            ]
+        );
+        // The server's `like '<prefix>.%'` treats `_` in the prefix
+        // as a one-character wildcard: filing `foo_bar` blocks on
+        // `fooxbar.1` as well as `foo_bar.1`, but not on `foobar.1`.
+        // `_` matches `.` too, so the dotted `foo.bar.19707` and
+        // `foo.bar.19708` count for `foo_bar` as well — the server
+        // reads the same pattern.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo_bar",
+                    prefix_family: true,
+                },
+                None
+            )
+            .unwrap(),
+            vec![
+                "2".to_string(),
+                "5".to_string(),
+                "6".to_string(),
+                "7".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_request_ids_with_targets_names_the_matched_target_package() {
+        let body = "<collection matches=\"2\"><request id=\"1399001\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.19707\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"bar.19707\" /></action><state name=\"new\" /></request></collection>";
+        // The refusal names the matched family member, not the
+        // filing target: the blocking request's target is
+        // `foo.19707`, and the other family's release is not listed.
+        assert_eq!(
+            parse_request_ids_with_targets(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo",
+                    prefix_family: true,
+                },
+            )
+            .unwrap(),
+            vec![("1399001".to_string(), Some("foo.19707".to_string()))]
+        );
+    }
+
+    #[test]
+    fn parse_request_ids_with_targets_names_target_of_second_action_in_multi_action_request() {
+        // A request with two maintenance_release actions (one per
+        // source package, as file_maintenance_release files them):
+        // the first action targets another family, the second
+        // matches — the naming scan must reach the second action,
+        // not panic on the first.
+        let body = "<collection matches=\"1\"><request id=\"1399001\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"bar.19707\" /></action><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"foo.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo.19707\" /></action><state name=\"new\" /></request></collection>";
+        assert_eq!(
+            parse_request_ids_with_targets(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo",
+                    prefix_family: true,
+                },
+            )
+            .unwrap(),
+            vec![("1399001".to_string(), Some("foo.19707".to_string()))]
+        );
+        // The id-only parse agrees: the same request blocks.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "maintenance_release",
+                ActionShape::MaintenanceReleaseTarget {
+                    target_package: "foo",
+                    prefix_family: true,
+                },
+                None
+            )
+            .unwrap(),
+            vec!["1399001".to_string()]
         );
     }
 
