@@ -2,18 +2,18 @@
 .el .ds Aq '
 .TH geectl-person-memberships 1  "geectl-person-memberships 0.3.3" 
 .SH NAME
-geectl\-person\-memberships \- List the OBS projects and packages naming a login, each with the login\*(Aqs roles on it — one unified list, projects first. Filter with `\-\-role` (repeatable) or `\-\-kind`
+geectl\-person\-memberships \- List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login\*(Aqs roles on it — one unified list, projects first, then packages, then repositories. Filter with `\-\-role` (repeatable), `\-\-kind`, or `\-\-backend`
 .SH SYNOPSIS
-\fBgeectl person memberships\fR [\fB\-\-role\fR] [\fB\-\-kind\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fILOGIN\fR> 
+\fBgeectl person memberships\fR [\fB\-\-role\fR] [\fB\-\-kind\fR] [\fB\-\-backend\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fILOGIN\fR> 
 .SH DESCRIPTION
-List the OBS projects and packages naming a login, each with the login\*(Aqs roles on it — one unified list, projects first. Filter with `\-\-role` (repeatable) or `\-\-kind`
+List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login\*(Aqs roles on it — one unified list, projects first, then packages, then repositories. Filter with `\-\-role` (repeatable), `\-\-kind`, or `\-\-backend`
 .SH OPTIONS
 .TP
 \fB\-\-role\fR \fI<ROLE>\fR
-Keep only rows where the login holds this role (`maintainer`, `bugowner`, `reviewer`, …); repeatable
+Keep only rows where the login holds this role (`maintainer`, `bugowner`, `reviewer`, …); repeatable. Roles match case\-insensitively
 .TP
 \fB\-\-kind\fR \fI<KIND>\fR
-Keep only this kind (`project` or `package`). With no kind both kinds list, projects first
+Keep only this kind (`project`, `package`, or `repository`). With no kind all kinds list, projects first, then packages, then repositories
 .br
 
 .br
@@ -23,12 +23,27 @@ Keep only this kind (`project` or `package`). With no kind both kinds list, proj
 project
 .IP \(bu 2
 package
+.IP \(bu 2
+repository
+.RE
+.TP
+\fB\-\-backend\fR \fI<BACKEND>\fR
+Only list this backend (`obs` or `gitea`). With no backend both arms run, OBS first then Gitea; an arm without credentials is skipped
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+obs
+.IP \(bu 2
+gitea
 .RE
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .TP
 <\fILOGIN\fR>
-The OBS login to list memberships for
+The login to list memberships for
 .SH VERSION
 v0.3.3

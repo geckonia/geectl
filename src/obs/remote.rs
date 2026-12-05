@@ -2240,6 +2240,19 @@ fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
     Ok(term)
 }
 
+/// The match for a person-or-groups search: the direct-person term
+/// plus one `group/@groupid` term per group. With no groups it is
+/// exactly the direct-person term.
+fn person_or_groups_match(userid: &str, groups: &[String]) -> Result<String, GeectlError> {
+    let userid = validate_search_term(userid)?;
+    let mut match_expr = format!("person/@userid='{userid}'");
+    for group in groups {
+        let group = validate_search_term(group)?;
+        match_expr.push_str(&format!(" or group/@groupid='{group}'"));
+    }
+    Ok(match_expr)
+}
+
 /// Parse an owner search response (`<collection>` of `<owner
 /// rootproject project package?>` elements with `<person name
 /// role/>` and `<group name role/>` children — `name`, not
@@ -4668,6 +4681,142 @@ impl<'a> ObsClient<'a> {
         })
     }
 
+    /// Search projects naming a person directly or through one of
+    /// the given groups (`GET /search/project?match=person/@userid='...'
+    /// or `group/@groupid='...'`): the union of the direct-person
+    /// matches and the matches of each group — a login who holds a
+    /// role only through a group matches through the group term.
+    /// Requires credentials; an unexpected response is an error,
+    /// never an empty list. The user id and every group are
+    /// validated like search terms — they go into single-quoted
+    /// XPath string literals, where a quote would break out of the
+    /// literal (XPath has no string escape).
+    ///
+    /// The search paginates (`limit=1000` pages): a group like
+    /// `factory-maintainers` matches over a thousand projects, and
+    /// the server refuses an unpaged search past its configured
+    /// result limit — the pages read the whole union instead of
+    /// failing it.
+    pub fn search_projects_by_person_or_groups(
+        &self,
+        userid: &str,
+        groups: &[String],
+    ) -> Result<Vec<ProjectMatch>, GeectlError> {
+        let match_expr = person_or_groups_match(userid, groups)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        self.search_projects_paged(&match_expr, userid)
+    }
+
+    /// Search packages naming a person directly or through one of
+    /// the given groups (`GET /search/package?match=person/@userid='...'
+    /// or `group/@groupid='...'`): the union of the direct-person
+    /// matches and the matches of each group. Requires credentials;
+    /// an unexpected response is an error, never an empty list. The
+    /// user id and every group are validated like search terms.
+    ///
+    /// The search paginates (`limit=1000` pages) like the project
+    /// form: a group matching over a thousand packages reads in
+    /// pages instead of failing on the server's result limit.
+    pub fn search_packages_by_person_or_groups(
+        &self,
+        userid: &str,
+        groups: &[String],
+    ) -> Result<Vec<PackageMatch>, GeectlError> {
+        let match_expr = person_or_groups_match(userid, groups)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        self.search_packages_paged(&match_expr, userid)
+    }
+
+    /// Read every page of a project search (`limit=1000` pages): a
+    /// page that comes back full may hide a next page, so the read
+    /// continues until a short page — a total that lands exactly
+    /// on a page boundary costs one empty trailing read.
+    fn search_projects_paged(
+        &self,
+        match_expr: &str,
+        userid: &str,
+    ) -> Result<Vec<ProjectMatch>, GeectlError> {
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let offset_arg = offset.to_string();
+            let url = build_url(
+                &self.base,
+                &["search", "project"],
+                &[
+                    ("match", match_expr),
+                    ("limit", "1000"),
+                    ("offset", &offset_arg),
+                ],
+            );
+            let body = self.http.get_with(&url, &self.credentials)?;
+            let page = parse_project_search(&body).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!("unexpected OBS project search response for person {userid:?}"),
+                )
+            })?;
+            let full = page.len() == 1000;
+            offset += page.len();
+            all.extend(page);
+            if !full {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Read every page of a package search (`limit=1000` pages),
+    /// like the project form: a full page may hide a next page.
+    fn search_packages_paged(
+        &self,
+        match_expr: &str,
+        userid: &str,
+    ) -> Result<Vec<PackageMatch>, GeectlError> {
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let offset_arg = offset.to_string();
+            let url = build_url(
+                &self.base,
+                &["search", "package"],
+                &[
+                    ("match", match_expr),
+                    ("limit", "1000"),
+                    ("offset", &offset_arg),
+                ],
+            );
+            let body = self.http.get_with(&url, &self.credentials)?;
+            let page = parse_package_search(&body).ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!("unexpected OBS package search response for person {userid:?}"),
+                )
+            })?;
+            let full = page.len() == 1000;
+            offset += page.len();
+            all.extend(page);
+            if !full {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
     /// Search packages developed in project `project` (`GET
     /// /search/package?match=devel/@project='...'`): every package
     /// whose meta names `project` as its devel project. With `term`,
@@ -5282,6 +5431,24 @@ impl<'a> ObsClient<'a> {
                 format!("unexpected OBS group response for group {group:?}"),
             )
         })
+    }
+
+    /// List every OBS group (`GET /group`): the directory of group
+    /// names. Requires credentials; a malformed directory fails
+    /// closed. The memberships list reads it to find the groups a
+    /// login belongs to — the person search matches direct
+    /// `<person>` entries only, so group-mediated memberships need
+    /// the group names first.
+    pub fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("listing OBS groups requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(&self.base, &["group"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        crate::obs::build::parse_directory_entry_names(&body)
     }
 
     /// The link target of package `package` in project `project`
@@ -15848,6 +16015,101 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn group_list_reads_the_directory_of_group_names() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/group",
+            "<directory count=\"2\">\
+            <entry name=\"factory-maintainers\"/>\
+            <entry name=\"python-maintainers\"/>\
+            </directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.group_list().unwrap(),
+            vec![
+                "factory-maintainers".to_string(),
+                "python-maintainers".to_string()
+            ]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![("https://api.opensuse.org/group".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn search_projects_by_person_or_groups_sends_the_or_match() {
+        let match_expr = "person/@userid='alice' or group/@groupid='factory-maintainers'";
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "project"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let http = FakeHttp::new().with_get(&url, PROJECT_SEARCH_FIXTURE);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_projects_by_person_or_groups("alice", &["factory-maintainers".to_string()])
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "devel:languages:python");
+        assert_eq!(http.get_calls(), vec![(url, true)]);
+    }
+
+    #[test]
+    fn search_packages_by_person_or_groups_with_no_groups_matches_the_person_only() {
+        let match_expr = "person/@userid='alice'";
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let http = FakeHttp::new().with_get(&url, PACKAGE_SEARCH_FIXTURE);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_person_or_groups("alice", &[])
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].name, "foo");
+        assert_eq!(http.get_calls(), vec![(url, true)]);
+    }
+
+    #[test]
+    fn search_projects_by_person_or_groups_paginates_a_full_first_page() {
+        let match_expr = "person/@userid='alice'";
+        let first_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "project"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let second_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "project"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "1000")],
+        );
+        let mut first_page = String::from("<collection matches=\"1001\">");
+        for i in 0..1000 {
+            first_page.push_str(&format!(
+                "<project name=\"p{i}\"><title>t{i}</title></project>"
+            ));
+        }
+        first_page.push_str("</collection>");
+        let second_page = "<collection matches=\"1001\">\
+            <project name=\"p1000\"><title>t1000</title></project>\
+            </collection>";
+        let http = FakeHttp::new()
+            .with_get(&first_url, &first_page)
+            .with_get(&second_url, second_page);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_projects_by_person_or_groups("alice", &[])
+            .unwrap();
+        assert_eq!(matches.len(), 1001);
+        assert_eq!(matches[0].name, "p0");
+        assert_eq!(matches[1000].name, "p1000");
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     #[test]
