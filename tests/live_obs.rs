@@ -687,7 +687,7 @@ fn live_devel_project_returns_pair() {
             &package,
             Some(&devel),
             Some(&package),
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the devel on the live instance");
     let public = live_client(&base);
@@ -701,7 +701,7 @@ fn live_devel_project_returns_pair() {
     // setter omits the package attribute, so the read-back pair must
     // carry the queried package name.
     authed
-        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false))
+        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("set the devel without a package on the live instance");
     assert_eq!(
         public
@@ -727,7 +727,7 @@ fn live_devel_project_returns_pair() {
             &package,
             Some(&devel),
             Some(&devel_package),
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the cross-package devel on the live instance");
     assert_eq!(
@@ -3213,7 +3213,7 @@ fn live_set_devel_project_sets_devel() {
         )
         .expect("create devel package on the live instance");
     client
-        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false))
+        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("set the devel project on the live instance");
     let meta = read_meta(&base, &factory, &package);
     // The server records the devel with the package attribute too
@@ -3264,7 +3264,7 @@ fn live_set_devel_project_cross_package() {
             &package,
             Some(&devel),
             Some(&devel_package),
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the cross-package devel on the live instance");
     let meta = read_meta(&base, &factory, &package);
@@ -3306,10 +3306,10 @@ fn live_set_devel_project_unset() {
         )
         .expect("create devel package on the live instance");
     client
-        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false))
+        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("set the devel project on the live instance");
     client
-        .set_devel_project(&factory, &package, None, None, &DryRun::new(false))
+        .set_devel_project(&factory, &package, None, None, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("unset the devel project on the live instance");
     let meta = read_meta(&base, &factory, &package);
     assert!(
@@ -3587,7 +3587,7 @@ fn live_repair_link_repairs_broken_link() {
         "the link must be broken before the repair; directory: {directory}"
     );
     client
-        .repair_link(&target_project, &package, &DryRun::new(false))
+        .repair_link(&target_project, &package, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("repair a broken link on the live instance");
     // The repaired link expands again, carries no apply entry, and
     // is pinned at a baserev.
@@ -3655,7 +3655,7 @@ fn live_set_link_rev_latest() {
             &target_project,
             &package,
             &LinkRevision::Latest,
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the link revision on the live instance");
     assert_eq!(
@@ -3688,7 +3688,7 @@ fn live_set_link_rev_pinned() {
             &target_project,
             &package,
             &LinkRevision::Pinned(pinned.clone()),
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("pin the link revision on the live instance");
     assert_eq!(rev.as_deref(), Some(pinned.as_str()));
@@ -3719,7 +3719,7 @@ fn live_set_link_rev_unset() {
             &target_project,
             &package,
             &LinkRevision::Latest,
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the link revision on the live instance");
     let rev = client
@@ -3727,7 +3727,7 @@ fn live_set_link_rev_unset() {
             &target_project,
             &package,
             &LinkRevision::Unset,
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("unset the link revision on the live instance");
     assert_eq!(rev, None);
@@ -3750,7 +3750,7 @@ fn live_set_link_rev_expanded() {
             &target_project,
             &package,
             &LinkRevision::Expanded,
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the expanded link revision on the live instance")
         .expect("expanding sets a revision");
@@ -3801,7 +3801,7 @@ fn live_set_link_rev_project_unset() {
             &target_project,
             &package,
             &LinkRevision::Latest,
-            &DryRun::new(false),
+            &DryRun::new(false), DevelGuardBypass::Enforce,
         )
         .expect("set the link revision on the live instance");
     let set = client
@@ -3824,7 +3824,7 @@ fn live_link_to_branch() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_link(&client);
     client
-        .link_to_branch(&target_project, &package, &DryRun::new(false))
+        .link_to_branch(&target_project, &package, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("convert the link to a branch on the live instance");
     let link = read_link(&base, &target_project, &package);
     // The link still points at its target, now as a branch: the
@@ -5094,7 +5094,7 @@ fn live_branch_new_package_copies_devel_sources() {
         )
         .expect("upload a marker file to the devel package");
     client
-        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false))
+        .set_devel_project(&factory, &package, Some(&devel), None, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("set the devel project on the live instance");
     let options = BranchOptions {
         new_package: true,
@@ -8551,7 +8551,7 @@ fn live_delete_link_removes_the_link() {
         "the linked package must carry a _link before the delete; directory: {before}"
     );
     client
-        .delete_link(&target_project, &package, &DryRun::new(false))
+        .delete_link(&target_project, &package, &DryRun::new(false), DevelGuardBypass::Enforce)
         .expect("delete the _link on the live instance");
     let after = read_directory(&base, &target_project, &package);
     assert!(

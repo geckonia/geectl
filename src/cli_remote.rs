@@ -918,6 +918,12 @@ pub enum RemoteCommand {
         project: String,
         /// The package whose `_link` is deleted.
         package: String,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): delete the link of a
+        /// package in the package's devel project directly.
+        /// Without it, an opted-in guard refuses the delete.
+        #[arg(long)]
+        force: bool,
     },
     /// Delete a file from a package. A mutation: dry-run is the
     /// default (only the plan is printed); `--live` performs the
@@ -1002,6 +1008,12 @@ pub enum RemoteCommand {
         /// Disable publishing of the aggregate package.
         #[arg(long)]
         disable_publish: bool,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): aggregate into the
+        /// package's devel project directly. Without it, an
+        /// opted-in guard refuses the aggregation.
+        #[arg(long)]
+        force: bool,
     },
     /// Release a package's sources and binaries. A mutation:
     /// dry-run is the default (only the plan is printed); `--live`
@@ -2391,9 +2403,14 @@ pub fn run_remote(
                 plan,
             ))
         }
-        RemoteCommand::DeleteLink { project, package } => {
+        RemoteCommand::DeleteLink {
+            project,
+            package,
+            force,
+        } => {
+            let bypass = DevelGuardBypass::from_flag(force);
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.delete_link(&project, &package, &dry_run)?;
+            client.delete_link(&project, &package, &dry_run, bypass)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -2491,12 +2508,14 @@ pub fn run_remote(
             repository_map,
             no_sources,
             disable_publish,
+            force,
         } => {
             let mappings = parse_repository_map(&repository_map)?;
             let options = AggregateOptions {
                 repository_map: mappings,
                 no_sources,
                 disable_publish,
+                force: DevelGuardBypass::from_flag(force),
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             client.aggregate_package(
@@ -9095,8 +9114,11 @@ mod tests {
         let parsed = parse(&["geectl", "remote", "delete-link", "P", "K"]);
         assert!(matches!(
             parsed,
-            RemoteCommand::DeleteLink { project, package }
-                if project == "P" && package == "K"
+            RemoteCommand::DeleteLink {
+                project,
+                package,
+                force
+            } if project == "P" && package == "K" && !force
         ));
     }
 
@@ -11653,6 +11675,7 @@ mod tests {
             ],
             no_sources: true,
             disable_publish: true,
+            force: DevelGuardBypass::Enforce,
         };
         let (payload, text) =
             aggregate_package_result("SP", "SK", "TP", "TK", &options, false, None);
