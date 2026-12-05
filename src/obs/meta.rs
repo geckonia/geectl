@@ -825,9 +825,8 @@ impl<'a> ObsClient<'a> {
             ));
         }
         validate_roles(&meta.persons, &meta.groups)?;
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a write the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
         if !dry_run.allow(&format!("set package meta of {project}/{package}")) {
             return Ok(());
@@ -1122,9 +1121,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a write the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(
             self,
             project,

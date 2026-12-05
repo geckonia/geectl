@@ -1,6 +1,8 @@
 use super::common::map_maintenance_permission_denied;
 use super::element_text;
-use super::maintenance::{refuse_devel_project_target, refuse_maintained_product_target};
+use super::maintenance::{
+    devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
+};
 use super::parse_directory;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
@@ -440,11 +442,13 @@ impl<'a> ObsClient<'a> {
     /// Success is the server's `<status code="ok"/>` carrying the
     /// branch target as `<data>` elements; any other body is a server
     /// error, never success.
-    /// `options.force` bypasses the opt-in devel-project write
-    /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an
-    /// opted-in guard refuses branching into the package's devel
-    /// project — with an explicit target only; the server default
-    /// is a home branch project, never a devel project.
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses branching into the package's devel project
+    /// — with an explicit target only; the server default is a
+    /// home branch project, never a devel project.
+    /// `options.force` only overwrites an existing target package
+    /// on the server; it never bypasses the guard.
     ///
     pub fn branch_package(
         &self,
@@ -452,6 +456,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         options: &BranchOptions,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<Option<BranchResult>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -514,7 +519,7 @@ impl<'a> ObsClient<'a> {
                 target,
                 options.target_package.as_deref().unwrap_or(package),
                 "branch-package",
-                DevelGuardBypass::from_flag(options.force),
+                bypass,
             )?;
         }
         // The dry-run guard: in dry-run the branch is recorded in the
@@ -1377,9 +1382,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a change the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a change the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
         // The dry-run guard: in dry-run the change is recorded in the
         // plan and nothing is changed — not even the credentials check
@@ -1484,11 +1488,17 @@ impl<'a> ObsClient<'a> {
     /// other body is a server error, never success. A missing source
     /// package reads as `NotFound` from the source meta GET, before
     /// anything is written.
-    /// `options.force` bypasses the opt-in devel-project write
-    /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an
-    /// opted-in guard refuses linking into the package's devel
-    /// project.
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses linking into the package's devel project.
+    /// `options.force` only replaces an existing link in the
+    /// target package; it never bypasses the guard.
     ///
+    // Eight arguments with the separate bypass: the source and
+    // target coordinates plus the options are the call's shape,
+    // and the bypass must stay a separate value (it is not the
+    // link replacement), so the count is allowed, as elsewhere.
+    #[allow(clippy::too_many_arguments)]
     pub fn link_package(
         &self,
         source_project: &str,
@@ -1497,6 +1507,7 @@ impl<'a> ObsClient<'a> {
         target_package: &str,
         options: &LinkOptions,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [
             ("project", source_project),
@@ -1511,16 +1522,9 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a link the live path would refuse.
-        refuse_devel_project_target(
-            self,
-            target_project,
-            target_package,
-            "link-package",
-            DevelGuardBypass::from_flag(options.force),
-        )?;
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a link the live path would refuse.
+        refuse_devel_project_target(self, target_project, target_package, "link-package", bypass)?;
         // The dry-run guard: in dry-run the link is recorded in the
         // plan and nothing is linked — not even the credentials check
         // runs.
@@ -1817,9 +1821,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a repair the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a repair the live path would refuse.
         refuse_devel_project_target(self, project, package, "repair-link", bypass)?;
         // The dry-run guard: in dry-run the repair is recorded in
         // the plan and nothing is repaired — not even the
@@ -2010,9 +2013,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a change the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a change the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-link-rev", bypass)?;
         let plan = match revision {
             LinkRevision::Unset => format!("unset link revision of {project}/{package}"),
@@ -2068,11 +2070,21 @@ impl<'a> ObsClient<'a> {
     /// unset). In dry-run the returned list is empty: nothing is
     /// set. Success is the backend's `<revision>` document
     /// on each `_link` PUT.
+    ///
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses setting a package in the package's devel
+    /// project — checked per linked package before the dry-run
+    /// plan when the guard is on, so a dry-run refuses what live
+    /// would refuse, naming every blocking package. Packages
+    /// without a link are skipped, as the set below skips them.
+    /// The project listing is read once and reused for the set.
     pub fn set_link_rev_project(
         &self,
         project: &str,
         revision: &LinkRevision,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<Vec<(String, Option<String>)>, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
@@ -2088,6 +2100,68 @@ impl<'a> ObsClient<'a> {
                 ErrorKind::InvalidInput,
                 "setting a pinned link revision needs a package: use set_link_rev for one package at a time",
             ));
+        }
+        // The opt-in devel-project guard, per linked package:
+        // when it can refuse (on, not bypassed) and credentials
+        // exist, the project listing is read and every package
+        // WITH a link is guarded before the dry-run plan, so a
+        // dry-run refuses what live would refuse. A package
+        // without a link is skipped, as the set below skips it —
+        // guarding it would refuse a bulk op no write to it could
+        // justify. Every blocking package is named, not just the
+        // first. The link bodies are read once here and reused
+        // below. Without credentials the listing cannot be read:
+        // the auth check below still fails the live call loudly,
+        // and a dry-run records the plan as before.
+        let mut prelinked: Option<Vec<(String, String)>> = None;
+        if !bypass.bypasses() && devel_write_guard_enabled()? && self.has_auth() {
+            let url = build_url(&self.base, &["source", project], &[]);
+            let directory = self.http.get_with(&url, &self.credentials)?;
+            let packages = parse_package_names(&directory)?;
+            let mut blockers: Vec<String> = Vec::new();
+            let mut linked: Vec<(String, String)> = Vec::new();
+            for package in packages {
+                let link_url = build_url(
+                    &self.base,
+                    &["source", project, package.as_str(), "_link"],
+                    &[],
+                );
+                let link_body = match self.http.get_with(&link_url, &self.credentials) {
+                    Ok(body) => body,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                };
+                match refuse_devel_project_target(
+                    self,
+                    project,
+                    &package,
+                    "set-link-rev-project",
+                    bypass,
+                ) {
+                    Ok(()) => linked.push((package, link_body)),
+                    Err(err) if err.kind() == ErrorKind::DevelProjectWrite => {
+                        blockers.push(package);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if !blockers.is_empty() {
+                blockers.sort();
+                blockers.dedup();
+                let (noun, pronoun) = if blockers.len() == 1 {
+                    ("package", "the package")
+                } else {
+                    ("packages", "the packages")
+                };
+                return Err(GeectlError::new(
+                    ErrorKind::DevelProjectWrite,
+                    format!(
+                        "refusing to set-link-rev-project into devel project {project} for {noun} {}: branch {pronoun} into your home project first, or pass --force",
+                        blockers.join(", ")
+                    ),
+                ));
+            }
+            prelinked = Some(linked);
         }
         let plan = match revision {
             LinkRevision::Unset => {
@@ -2112,23 +2186,33 @@ impl<'a> ObsClient<'a> {
                 "cannot set a link revision without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
-        let url = build_url(&self.base, &["source", project], &[]);
-        let directory = self.http.get_with(&url, &self.credentials)?;
-        let packages = parse_package_names(&directory)?;
         let mut set = Vec::new();
-        for package in packages {
-            let link_url = build_url(
-                &self.base,
-                &["source", project, package.as_str(), "_link"],
-                &[],
-            );
-            let link_body = match self.http.get_with(&link_url, &self.credentials) {
-                Ok(body) => body,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            let rev = self.set_link_rev_with_link(project, &package, revision, &link_body)?;
-            set.push((package, rev));
+        if let Some(linked) = prelinked {
+            // The guarded path read the link bodies once before
+            // the plan; the set reuses them, so no link is read
+            // twice.
+            for (package, link_body) in linked {
+                let rev = self.set_link_rev_with_link(project, &package, revision, &link_body)?;
+                set.push((package, rev));
+            }
+        } else {
+            let url = build_url(&self.base, &["source", project], &[]);
+            let directory = self.http.get_with(&url, &self.credentials)?;
+            let packages = parse_package_names(&directory)?;
+            for package in packages {
+                let link_url = build_url(
+                    &self.base,
+                    &["source", project, package.as_str(), "_link"],
+                    &[],
+                );
+                let link_body = match self.http.get_with(&link_url, &self.credentials) {
+                    Ok(body) => body,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                };
+                let rev = self.set_link_rev_with_link(project, &package, revision, &link_body)?;
+                set.push((package, rev));
+            }
         }
         Ok(set)
     }
@@ -2319,9 +2403,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a conversion the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a conversion the live path would refuse.
         refuse_devel_project_target(self, project, package, "link-to-branch", bypass)?;
         // The dry-run guard: in dry-run the conversion is recorded
         // in the plan and nothing is converted — not even the
@@ -2514,6 +2597,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(
@@ -2590,6 +2674,7 @@ mod tests {
                     ..BranchOptions::default()
                 },
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap()
             .expect("a live branch returns a result")
@@ -2656,6 +2741,7 @@ mod tests {
                     ..BranchOptions::default()
                 },
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         // The branch landed (one POST) and the inject was attempted
@@ -2704,7 +2790,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert!(result.is_some());
         // The source meta and the source itself were read first,
@@ -2740,7 +2832,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert!(result.is_some());
         assert_eq!(http.get_calls().len(), 3);
@@ -2770,7 +2868,13 @@ mod tests {
             ..BranchOptions::default()
         };
         assert!(client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
     }
 
@@ -2809,7 +2913,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert_eq!(result.unwrap().target_package, "renamed".to_string());
     }
@@ -2835,7 +2945,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let err = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         assert!(
@@ -2866,6 +2982,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
@@ -2887,7 +3004,8 @@ mod tests {
                 "test:factory",
                 "test-pkgA",
                 &BranchOptions::default(),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(http.post_calls().is_empty());
@@ -2906,7 +3024,8 @@ mod tests {
                 "test/factory",
                 "test-pkgA",
                 &BranchOptions::default(),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_err());
         let options = BranchOptions {
@@ -2914,7 +3033,13 @@ mod tests {
             ..BranchOptions::default()
         };
         assert!(client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
@@ -2931,6 +3056,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &dry_run,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(result, None);
@@ -2957,7 +3083,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &dry_run)
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert_eq!(result, None);
         assert_eq!(
@@ -2983,7 +3115,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &dry_run)
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert_eq!(result, None);
         assert_eq!(
@@ -3012,6 +3150,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &dry_run,
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert_eq!(result, None);
@@ -3044,6 +3183,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3076,6 +3216,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -3119,6 +3260,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -3157,6 +3299,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3200,6 +3343,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -3251,6 +3395,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -3303,7 +3448,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert!(result.is_some());
         assert_eq!(http.get_calls().len(), 2);
@@ -3338,6 +3489,7 @@ mod tests {
                 "test-pkgA",
                 &BranchOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap();
         assert!(result.is_some());
@@ -3715,6 +3867,180 @@ mod tests {
         assert!(dry.plan().is_empty());
     }
 
+    /// Helper run only as a subprocess by `branch_package_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn branch_package_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions {
+                    target_project: Some("devel:tools".to_string()),
+                    ..BranchOptions::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("branch-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+    #[test]
+    fn branch_package_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::branch_package_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `branch_package_force_without_bypass_still_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn branch_package_force_without_bypass_still_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // `force` is the server overwrite now: with `bypass` held
+        // at `Enforce` it must not open the guard.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions {
+                    target_project: Some("devel:tools".to_string()),
+                    force: true,
+                    ..BranchOptions::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("branch-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+    #[test]
+    fn branch_package_force_without_bypass_still_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::branch_package_force_without_bypass_still_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `branch_package_bypass_without_overwrite_passes_guard`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn branch_package_bypass_without_overwrite_passes_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The target is the package's devel project, but the
+        // bypass is threaded separately from the server
+        // overwrite: `force` stays off, the guard passes, and
+        // the branch lands without `force=1` on the wire.
+        let body = "<status code=\"ok\"><summary>Ok</summary>
+            <data name=\"target_project\">devel:tools</data>
+            <data name=\"target_package\">test-pkgA</data>
+            <data name=\"project\">test:factory</data>
+            <data name=\"package\">test-pkgA</data></status>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test package</title></package>",
+            )
+            .with_get_error("https://api.opensuse.org/source/test:factory/test-pkgA/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_post(
+                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch&target_project=devel%3Atools",
+                body,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions {
+                    target_project: Some("devel:tools".to_string()),
+                    ..BranchOptions::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Bypass,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.target_project, "devel:tools");
+        // Source meta and obsinfo: the bypass skips the guard
+        // lookup, and the branch POST is the only write.
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+    #[test]
+    fn branch_package_bypass_without_overwrite_passes_guard() {
+        run_test_in_subprocess(
+            "obs::branch::tests::branch_package_bypass_without_overwrite_passes_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
     #[test]
     fn branch_package_refuses_an_explicit_maintained_product_target_without_http() {
         // The refusal runs before any request: no canned responses
@@ -3727,7 +4053,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let err = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         assert!(http.post_calls().is_empty());
@@ -3761,7 +4093,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let result = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap();
         assert_eq!(
             result,
@@ -3789,7 +4127,13 @@ mod tests {
             ..BranchOptions::default()
         };
         let err = client
-            .branch_package("test:factory", "test-pkgA", &options, &DryRun::new(false))
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         assert!(http.post_calls().is_empty());
@@ -3808,7 +4152,13 @@ mod tests {
         };
         let dry = DryRun::new(true);
         let err = client
-            .branch_package("test:factory", "test-pkgA", &options, &dry)
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         assert!(http.post_calls().is_empty());
@@ -4746,6 +5096,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // The meta PUT comes first (built from the source meta, with
@@ -4763,6 +5114,193 @@ mod tests {
         );
         assert!(puts[0].2 && puts[1].2);
         assert_eq!(http.get_calls().len(), 2);
+    }
+
+    /// Helper run only as a subprocess by `link_package_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn link_package_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "devel:tools",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("link-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn link_package_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::link_package_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `link_package_force_without_bypass_still_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn link_package_force_without_bypass_still_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // `force` is the link replacement now: with `bypass` held
+        // at `Enforce` it must not open the guard.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "devel:tools",
+                "test-pkgA",
+                &LinkOptions {
+                    force: true,
+                    ..LinkOptions::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("link-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn link_package_force_without_bypass_still_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::link_package_force_without_bypass_still_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `link_package_bypass_without_replace_passes_guard`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn link_package_bypass_without_replace_passes_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The target is the package's devel project, but the
+        // bypass is threaded separately from the link
+        // replacement: `force` stays off, the guard passes, and
+        // the link is created without replacing anything.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                source_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA/_link",
+                "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "devel:tools",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Bypass,
+            )
+            .is_ok());
+        // The meta PUT comes first (built from the source meta, with
+        // the devel, person, and lock entries stripped),
+        // then the _link PUT.
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].1,
+            "<package name=\"test-pkgA\" project=\"devel:tools\"><title>Test</title><description>A test package</description></package>"
+        );
+        assert_eq!(
+            puts[1].1,
+            "<link project=\"test:factory\" package=\"test-pkgA\"/>"
+        );
+        assert!(puts[0].2 && puts[1].2);
+        // Source meta and target meta: the bypass skips the
+        // guard lookup, and the two PUTs are the only writes.
+        assert_eq!(http.get_calls().len(), 2);
+    }
+    #[test]
+    fn link_package_bypass_without_replace_passes_guard() {
+        run_test_in_subprocess(
+            "obs::branch::tests::link_package_bypass_without_replace_passes_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
     }
 
     #[test]
@@ -4798,7 +5336,7 @@ mod tests {
                     "test-pkgA",
                     &LinkOptions::default(),
                     &DryRun::new(false),
-                )
+                 DevelGuardBypass::Enforce,)
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "case {label}");
             assert!(
@@ -4835,6 +5373,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &dry_run,
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -4886,6 +5425,7 @@ mod tests {
                 "test-pkgA",
                 &options,
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         let puts = http.put_calls();
@@ -4931,6 +5471,7 @@ mod tests {
                 "test-pkgA",
                 &options,
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert!(http.put_calls()[0]
@@ -4964,6 +5505,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -5006,6 +5548,7 @@ mod tests {
                 "test-pkgA",
                 &options,
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // No meta PUT (nothing changed there); the _link PUT happened.
@@ -5045,6 +5588,7 @@ mod tests {
                 "test-pkgB",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.put_calls()[1].1, "<link package=\"test-pkgA\"/>");
@@ -5083,6 +5627,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Only the two meta GETs: no _link existence check for a
@@ -5124,6 +5669,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Only the _link PUT: the meta needed no change.
@@ -5168,6 +5714,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Only the _link PUT: the meta needed no change.
@@ -5193,6 +5740,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -5214,6 +5762,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -5232,6 +5781,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -5250,6 +5800,7 @@ mod tests {
                 "test-pkgA",
                 &LinkOptions::default(),
                 &dry_run,
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -5282,6 +5833,7 @@ mod tests {
                 "test-pkgA",
                 &options,
                 &dry_run,
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -5331,6 +5883,7 @@ mod tests {
                 "test-pkgA",
                 &options,
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -5363,7 +5916,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         // The patches are stripped; the existing baserev stands.
         let puts = http.put_calls();
@@ -5403,7 +5961,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         // The repaired link is pinned at the target revision the
         // last working expansion resolved to.
@@ -5455,7 +6018,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         // No last-working revision is recorded (the breakage came
         // from the link itself), so the pin comes from the link's
@@ -5500,13 +6068,68 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         // The base was broken too, so the pin comes from the last
         // working expansion, replacing the old baserev.
         assert_eq!(
             http.put_calls()[0].1,
             "<link project=\"test:factory\" package=\"test-pkgA\" baserev=\"55555555555555555555555555555555\"></link>"
+        );
+    }
+
+    /// Helper run only as a subprocess by `repair_link_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn repair_link_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .repair_link(
+                "devel:tools",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("repair-link"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn repair_link_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::repair_link_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
         );
     }
 
@@ -5519,7 +6142,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5534,7 +6162,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5560,7 +6193,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5581,7 +6219,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5607,7 +6250,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(http.put_calls().is_empty());
@@ -5637,7 +6285,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(
             http.put_calls()[0].1,
@@ -5651,7 +6304,12 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &dry_run, DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &dry_run,
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(
             dry_run.plan(),
@@ -5669,7 +6327,12 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
@@ -5680,7 +6343,12 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test/factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test/factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -5693,7 +6361,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(http.put_calls().is_empty());
@@ -5723,7 +6396,12 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .repair_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -5775,7 +6453,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Latest,
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("42".to_string())
@@ -5817,7 +6496,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Latest,
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some(md5.to_string())
@@ -5862,7 +6542,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Latest,
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some(rev.clone())
@@ -5894,7 +6575,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -5924,7 +6606,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Pinned("42".to_string()),
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("42".to_string())
@@ -5958,7 +6641,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Expanded,
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())
@@ -5992,7 +6676,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -6024,7 +6709,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Expanded,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -6048,7 +6734,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Expanded,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -6074,7 +6761,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Unset,
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             None
@@ -6103,7 +6791,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Unset,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -6130,7 +6819,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Unset,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Unsetting a missing revision still PUTs the unchanged link.
@@ -6165,7 +6855,8 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::PinnedExpanded("2".to_string()),
-                    &DryRun::new(false), DevelGuardBypass::Enforce,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())
@@ -6199,7 +6890,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // The numeric revision has no versions within it: the vrev
@@ -6228,7 +6920,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Pinned("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Pinning resolves nothing, so there is no vrev to set — and
@@ -6255,7 +6948,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -6274,11 +6968,63 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(http.put_calls().is_empty());
+    }
+
+    /// Helper run only as a subprocess by `set_link_rev_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_link_rev_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .set_link_rev(
+                "devel:tools",
+                "test-pkgA",
+                &LinkRevision::Latest,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("set-link-rev"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_link_rev_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::set_link_rev_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
     }
 
     #[test]
@@ -6288,7 +7034,13 @@ mod tests {
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
-                .set_link_rev("osctest", "simple", &LinkRevision::Latest, &dry_run, DevelGuardBypass::Enforce,)
+                .set_link_rev(
+                    "osctest",
+                    "simple",
+                    &LinkRevision::Latest,
+                    &dry_run,
+                    DevelGuardBypass::Enforce,
+                )
                 .unwrap(),
             None
         );
@@ -6312,7 +7064,8 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6328,7 +7081,8 @@ mod tests {
                 "osctest",
                 "simple/pkg",
                 &LinkRevision::Latest,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6371,7 +7125,12 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
-                .set_link_rev_project("test:factory", &LinkRevision::Latest, &DryRun::new(false),)
+                .set_link_rev_project(
+                    "test:factory",
+                    &LinkRevision::Latest,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
                 .unwrap(),
             vec![
                 ("pkgA".to_string(), Some("42".to_string())),
@@ -6391,6 +7150,7 @@ mod tests {
                 "test:factory",
                 &LinkRevision::Pinned("42".to_string()),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -6404,7 +7164,12 @@ mod tests {
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
-                .set_link_rev_project("test:factory", &LinkRevision::Latest, &dry_run)
+                .set_link_rev_project(
+                    "test:factory",
+                    &LinkRevision::Latest,
+                    &dry_run,
+                    DevelGuardBypass::Enforce
+                )
                 .unwrap(),
             Vec::<(String, Option<String>)>::new()
         );
@@ -6416,6 +7181,412 @@ mod tests {
         assert!(http.put_calls().is_empty());
     }
 
+    /// Helper run only as a subprocess by
+    /// `set_link_rev_project_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_link_rev_project_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The bulk guard needs the project listing before the plan,
+        // so this helper carries credentials like the other
+        // dry-run tests (the sibling single-package helpers read
+        // only the public Factory meta and need none). pkgA and
+        // pkgC are linked and blocking; pkgB has no link, so the
+        // guard never looks it up — a link-less package must not
+        // refuse the bulk op.
+        let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/><entry name=\"pkgB\"/><entry name=\"pkgC\"/></directory>";
+        let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/test:factory", project)
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link",
+                link,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta",
+                "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgA\"/></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/pkgB/_link",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgC/_link",
+                link,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta",
+                "<package name=\"pkgC\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgC\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .set_link_rev_project(
+                "test:factory",
+                &LinkRevision::Latest,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        let message = err.to_string();
+        assert!(message.contains("set-link-rev-project"));
+        assert!(message.contains("pkgA"));
+        assert!(message.contains("pkgC"));
+        assert!(!message.contains("pkgB"));
+        // The listing, the two link reads and the two guard
+        // lookups are the only requests, in project order: pkgB
+        // has no link, so no Factory lookup runs for it, and the
+        // refusal runs before the plan, so nothing is written.
+        let gets = http.get_calls();
+        assert_eq!(gets.len(), 6);
+        assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(
+            gets[1].0,
+            "https://api.opensuse.org/source/test:factory/pkgA/_link"
+        );
+        assert_eq!(
+            gets[2].0,
+            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta"
+        );
+        assert_eq!(
+            gets[3].0,
+            "https://api.opensuse.org/source/test:factory/pkgB/_link"
+        );
+        assert_eq!(
+            gets[4].0,
+            "https://api.opensuse.org/source/test:factory/pkgC/_link"
+        );
+        assert_eq!(
+            gets[5].0,
+            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta"
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_link_rev_project_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::set_link_rev_project_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `set_link_rev_project_guard_refuses_in_dry_run`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_link_rev_project_guard_refuses_in_dry_run_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The dry-run plan must refuse what live would refuse:
+        // the guard runs before the plan is recorded. pkgA and
+        // pkgC are linked and blocking; pkgB has no link, so the
+        // guard never looks it up.
+        let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/><entry name=\"pkgB\"/><entry name=\"pkgC\"/></directory>";
+        let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/test:factory", project)
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link",
+                link,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta",
+                "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgA\"/></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/pkgB/_link",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgC/_link",
+                link,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta",
+                "<package name=\"pkgC\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgC\"/></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = client
+            .set_link_rev_project(
+                "test:factory",
+                &LinkRevision::Latest,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        let message = err.to_string();
+        assert!(message.contains("set-link-rev-project"));
+        assert!(message.contains("pkgA"));
+        assert!(message.contains("pkgC"));
+        assert!(!message.contains("pkgB"));
+        assert!(dry_run.plan().is_empty());
+        let gets = http.get_calls();
+        assert_eq!(gets.len(), 6);
+        assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(
+            gets[1].0,
+            "https://api.opensuse.org/source/test:factory/pkgA/_link"
+        );
+        assert_eq!(
+            gets[2].0,
+            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta"
+        );
+        assert_eq!(
+            gets[3].0,
+            "https://api.opensuse.org/source/test:factory/pkgB/_link"
+        );
+        assert_eq!(
+            gets[4].0,
+            "https://api.opensuse.org/source/test:factory/pkgC/_link"
+        );
+        assert_eq!(
+            gets[5].0,
+            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta"
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_link_rev_project_guard_refuses_in_dry_run() {
+        run_test_in_subprocess(
+            "obs::branch::tests::set_link_rev_project_guard_refuses_in_dry_run_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `set_link_rev_project_guard_skips_link_less_packages`: the
+    /// guard reads its opt-in from the process environment, which
+    /// cannot be set in-process without changing what other tests
+    /// in the shared process read. Run directly it does nothing.
+    #[test]
+    fn set_link_rev_project_guard_skips_link_less_packages_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // pkgB has no link: the guard never looks it up, so the
+        // bulk op sets pkgA even though pkgB's Factory record
+        // would name the project as its devel. pkgA's Factory
+        // record names another devel project, so the guard passes
+        // it too.
+        let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/><entry name=\"pkgB\"/></directory>";
+        let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
+        let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/test:factory", project)
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link",
+                link,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta",
+                "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"pkgA\"/></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/pkgB/_link",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest",
+                directory,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link?comment=Set%20link%20revision%20to%2042",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .set_link_rev_project(
+                    "test:factory",
+                    &LinkRevision::Latest,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap(),
+            vec![("pkgA".to_string(), Some("42".to_string())),]
+        );
+        assert_eq!(http.put_calls().len(), 1);
+        // The exact read sequence: the listing, pkgA's link and
+        // its Factory lookup, pkgB's link — and then the target
+        // directory for the set. No Factory lookup runs for pkgB
+        // (it has no link, so the guard never looks it up) and
+        // no link is read twice: a second pkgA `_link` read
+        // would show up here.
+        let gets = http.get_calls();
+        assert_eq!(gets.len(), 5);
+        assert_eq!(gets[0].0, "https://api.opensuse.org/source/test:factory");
+        assert_eq!(
+            gets[1].0,
+            "https://api.opensuse.org/source/test:factory/pkgA/_link"
+        );
+        assert_eq!(
+            gets[2].0,
+            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta"
+        );
+        assert_eq!(
+            gets[3].0,
+            "https://api.opensuse.org/source/test:factory/pkgB/_link"
+        );
+        assert_eq!(
+            gets[4].0,
+            "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest"
+        );
+    }
+    #[test]
+    fn set_link_rev_project_guard_skips_link_less_packages() {
+        run_test_in_subprocess(
+            "obs::branch::tests::set_link_rev_project_guard_skips_link_less_packages_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `set_link_rev_project_bypass_sets_without_guard_lookup`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_link_rev_project_bypass_sets_without_guard_lookup_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // With the bypass set, the bulk path skips the guard
+        // entirely: no Factory lookup runs, and the set proceeds
+        // exactly like the guard-off case.
+        let project = "<directory name=\"test:factory\"><entry name=\"pkgA\"/><entry name=\"pkgB\"/><entry name=\"pkgC\"/></directory>";
+        let link = "<link package=\"srcpkg\" project=\"srcprj\" />";
+        let directory = "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory",
+                project,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link",
+                link,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/test:factory/pkgB/_link",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/pkgC/_link",
+                link,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/srcprj/srcpkg?rev=latest",
+                directory,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/pkgA/_link?comment=Set%20link%20revision%20to%2042",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/pkgC/_link?comment=Set%20link%20revision%20to%2042",
+                "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .set_link_rev_project(
+                    "test:factory",
+                    &LinkRevision::Latest,
+                    &DryRun::new(false),
+                    DevelGuardBypass::Bypass,
+                )
+                .unwrap(),
+            vec![
+                ("pkgA".to_string(), Some("42".to_string())),
+                ("pkgC".to_string(), Some("42".to_string())),
+            ]
+        );
+        // pkgB has no link and is skipped; pkgA and pkgC are set.
+        assert_eq!(http.put_calls().len(), 2);
+        // No Factory lookup: the bypass skips the guard entirely.
+        assert!(!http
+            .get_calls()
+            .iter()
+            .any(|(url, _)| url.contains("openSUSE:Factory")));
+    }
+    #[test]
+    fn set_link_rev_project_bypass_sets_without_guard_lookup() {
+        run_test_in_subprocess(
+            "obs::branch::tests::set_link_rev_project_bypass_sets_without_guard_lookup_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `link_to_branch_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn link_to_branch_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .link_to_branch(
+                "devel:tools",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("link-to-branch"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+    #[test]
+    fn link_to_branch_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::link_to_branch_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
     #[test]
     fn link_to_branch_posts_the_command_and_succeeds() {
         let http = FakeHttp::new().with_post(
@@ -6424,7 +7595,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .link_to_branch("osctest", "simple", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .link_to_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
@@ -6442,7 +7618,12 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .link_to_branch("osctest", "simple", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .link_to_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -6452,7 +7633,9 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client.link_to_branch("osctest", "simple", &dry_run, DevelGuardBypass::Enforce).is_ok());
+        assert!(client
+            .link_to_branch("osctest", "simple", &dry_run, DevelGuardBypass::Enforce)
+            .is_ok());
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: convert link osctest/simple to a branch".to_string()]
@@ -6468,7 +7651,12 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .link_to_branch("osctest", "simple", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .link_to_branch(
+                "osctest",
+                "simple",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -6478,7 +7666,12 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .link_to_branch("osctest", "simple/pkg", &DryRun::new(false), DevelGuardBypass::Enforce)
+            .link_to_branch(
+                "osctest",
+                "simple/pkg",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -6767,7 +7960,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         let puts = http.put_calls();
@@ -6798,13 +7992,66 @@ mod tests {
                 "test-pkgB",
                 Some("test:devel"),
                 Some("test-pkgA"),
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
         assert!(http.put_calls()[0]
             .1
             .contains("<devel project=\"test:devel\" package=\"test-pkgA\"/>"));
+    }
+
+    /// Helper run only as a subprocess by `set_devel_project_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn set_devel_project_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .set_devel_project(
+                "devel:tools",
+                "test-pkgA",
+                Some("devel:languages:python"),
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("set-devel-project"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_devel_project_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::branch::tests::set_devel_project_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
     }
 
     #[test]
@@ -6821,7 +8068,14 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .set_devel_project("test:factory", "test-pkgA", None, None, &DryRun::new(false), DevelGuardBypass::Enforce)
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                None,
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
         assert!(!http.put_calls()[0].1.contains("<devel"));
@@ -6842,7 +8096,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.get_calls().len(), 1);
@@ -6867,7 +8122,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.get_calls().len(), 1);
@@ -6887,7 +8143,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -6907,7 +8164,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6924,7 +8182,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(client
@@ -6933,7 +8192,8 @@ mod tests {
                 "test-pkgA",
                 Some("test/devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6950,7 +8210,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &dry_run, DevelGuardBypass::Enforce,
+                &dry_run,
+                DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -6983,7 +8244,8 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false), DevelGuardBypass::Enforce,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);

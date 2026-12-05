@@ -2673,7 +2673,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__branch__subcmd__set__subcmd__link__subcmd__rev__subcmd__project)
-            opts="-h --project --revision --format --debug --debug-body --live --instance --help"
+            opts="-h --project --revision --force --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

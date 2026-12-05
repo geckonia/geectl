@@ -2812,13 +2812,15 @@ impl<'a> ObsClient<'a> {
     /// out is to move the devel link first with change_devel
     /// (source = the new devel project, target = the package).
     ///
-    /// `force` DOES bypass the opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): with the guard on, deleting
-    /// a package from its own devel project is refused unless
-    /// `force` is set. That guard is about the target project; the
-    /// dependents guard above is about other packages recording
-    /// this one as their devel package, and `force` does not bypass
-    /// that one.
+    /// `force` does NOT bypass the opt-in devel-project write
+    /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): deleting a package
+    /// from its own devel project is refused unless the caller
+    /// passes the separate bypass — the CLI derives it from
+    /// `--force`, so a guarded delete that must also force the
+    /// server passes both. That guard is about the target project;
+    /// the dependents guard above is about other packages
+    /// recording this one as their devel package, and `force`
+    /// does not bypass that one either.
     ///
     /// `message` is forwarded as `comment` to the API, recorded on
     /// the delete like osc's `-m` — the same parameter
@@ -2837,6 +2839,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         options: &DeletePackageOptions,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -2852,20 +2855,13 @@ impl<'a> ObsClient<'a> {
         if let Some(message) = &options.message {
             validate_delete_message(message)?;
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a delete the live path would refuse
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a delete the live path would refuse
         // — the same position as `undelete_package`. It does not
         // replace the devel-package guard below: that one refuses
         // deleting a package other packages record as their devel
         // package, with or without `force`.
-        refuse_devel_project_target(
-            self,
-            project,
-            package,
-            "delete-package",
-            DevelGuardBypass::from_flag(options.force),
-        )?;
+        refuse_devel_project_target(self, project, package, "delete-package", bypass)?;
         // The dry-run guard: in dry-run the delete is recorded in the
         // plan and nothing is deleted — not even the pre-check search
         // runs, since a dry-run delete has nothing it must read.
@@ -5955,9 +5951,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a delete the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a delete the live path would refuse.
         refuse_devel_project_target(self, project, package, "delete-link", bypass)?;
         if !dry_run.allow(&format!("delete link of {project}/{package}")) {
             return Ok(());
@@ -6110,9 +6105,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses a restore the live path would refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a restore the live path would refuse.
         refuse_devel_project_target(self, project, package, "undelete-package", bypass)?;
         // The dry-run guard: in dry-run the restore is recorded in
         // the plan and nothing is restored — not even the credentials
@@ -6259,10 +6253,8 @@ impl<'a> ObsClient<'a> {
                 "cannot aggregate a package into itself",
             ));
         }
-        // The opt-in devel-project guard: off by default,
-        // `--force` bypasses it. It runs before the dry-run plan,
-        // so the plan refuses an aggregation the live path would
-        // refuse.
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses an aggregation the live path would refuse.
         refuse_devel_project_target(
             self,
             target_project,
@@ -7138,7 +7130,9 @@ mod tests {
     use super::*;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
-    use crate::obs::test_support::{basic_credentials, search_without_states, FakeHttp};
+    use crate::obs::test_support::{
+        basic_credentials, run_test_in_subprocess, search_without_states, FakeHttp,
+    };
     use crate::obs::TokenOperation;
 
     #[test]
@@ -9288,6 +9282,63 @@ mod tests {
         assert_eq!(
             puts[1].1,
             "<aggregatelist><aggregate project=\"srcprj\"><package>srcpkg</package></aggregate></aggregatelist>"
+        );
+    }
+
+    /// Helper run only as a subprocess by `aggregate_package_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn aggregate_package_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .aggregate_package(
+                "test:factory",
+                "test-pkgA",
+                "devel:tools",
+                "test-pkgA",
+                &AggregateOptions {
+                    repository_map: Vec::new(),
+                    no_sources: false,
+                    disable_publish: false,
+                    force: DevelGuardBypass::Enforce,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("aggregate-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn aggregate_package_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::remote::tests::aggregate_package_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
         );
     }
 
@@ -12713,7 +12764,8 @@ mod tests {
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions::default(),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         // The pre-check search ran first, then the devel search,
@@ -12752,12 +12804,64 @@ mod tests {
         assert!(deleted[0].1);
     }
 
+    /// Helper run only as a subprocess by `delete_link_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn delete_link_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .delete_link(
+                "devel:tools",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("delete-link"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.delete_calls().is_empty());
+    }
+    #[test]
+    fn delete_link_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::remote::tests::delete_link_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
     #[test]
     fn delete_link_dry_run_records_the_delete_and_sends_nothing() {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        assert!(obs.delete_link("test:factory", "test-pkgA", &dry, DevelGuardBypass::Enforce).is_ok());
+        assert!(obs
+            .delete_link("test:factory", "test-pkgA", &dry, DevelGuardBypass::Enforce)
+            .is_ok());
         assert!(http.delete_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -12819,12 +12923,165 @@ mod tests {
                 "foo",
                 &DeletePackageOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The error names the blocking request.
         assert!(err.context.contains("1398492"));
         assert!(http.delete_calls().is_empty());
+    }
+
+    /// Helper run only as a subprocess by `delete_package_guard_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn delete_package_guard_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The package's Factory mapping names the target project
+        // as its devel, so the guard refuses the write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .delete_package(
+                "devel:tools",
+                "test-pkgA",
+                &DeletePackageOptions {
+                    force: false,
+                    message: None,
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("delete-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.delete_calls().is_empty());
+    }
+    #[test]
+    fn delete_package_guard_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::remote::tests::delete_package_guard_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    /// Helper run only as a subprocess by `delete_package_force_without_bypass_refuses_devel_project_target`: the guard
+    /// reads its opt-in from the process environment, which cannot
+    /// be set in-process without changing what other tests in the
+    /// shared process read. Run directly it does nothing.
+    #[test]
+    fn delete_package_force_without_bypass_refuses_devel_project_target_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // `force` skips the open-requests precheck and is forwarded
+        // as `force=1`, but it is not the guard bypass: with the
+        // guard on and the bypass enforced, the delete is refused
+        // before any of that runs.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .delete_package(
+                "devel:tools",
+                "test-pkgA",
+                &DeletePackageOptions {
+                    force: true,
+                    message: None,
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
+        assert!(err.to_string().contains("delete-package"));
+        // The guard's target lookup is the only request: the
+        // refusal runs before the dry-run plan, so nothing is
+        // read or written past it.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+        assert!(http.delete_calls().is_empty());
+    }
+    #[test]
+    fn delete_package_force_without_bypass_refuses_devel_project_target() {
+        run_test_in_subprocess(
+            "obs::remote::tests::delete_package_force_without_bypass_refuses_devel_project_target_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
+        );
+    }
+
+    #[test]
+    fn delete_package_bypass_without_force_deletes_without_force() {
+        // The bypass is separate from `force`: with the bypass set
+        // and `force` off, the guard is skipped, the open-requests
+        // precheck still runs, and the DELETE carries no `force=1`.
+        let dependents_url = "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Atools%27%20and%20devel%2F%40package%3D%27test-pkgA%27";
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .package_requests_search_url("devel:tools", "test-pkgA")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(dependents_url, "<collection matches=\"0\"></collection>")
+            .with_delete(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(obs
+            .delete_package(
+                "devel:tools",
+                "test-pkgA",
+                &DeletePackageOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Bypass,
+            )
+            .is_ok());
+        // The open-requests search and the dependents search are
+        // the only reads: the bypassed guard never looks the
+        // target up, and the DELETE carries no `force=1`.
+        assert_eq!(
+            http.get_calls(),
+            vec![(search_url, true), (dependents_url.to_string(), true),]
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(
+            http.delete_calls()[0].0,
+            "https://api.opensuse.org/source/devel:tools/test-pkgA"
+        );
     }
 
     #[test]
@@ -12851,6 +13108,7 @@ mod tests {
                 "foo",
                 &DeletePackageOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -12876,6 +13134,7 @@ mod tests {
                     ..Default::default()
                 },
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -12904,7 +13163,8 @@ mod tests {
                     force: true,
                     ..Default::default()
                 },
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         // The only GET is the devel search.
@@ -12933,7 +13193,13 @@ mod tests {
             message: Some("cleanup".to_string()),
         };
         assert!(obs
-            .delete_package("home:scarabeus_iv", "foo", &options, &DryRun::new(false))
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(
             http.delete_calls()[0].0,
@@ -12958,7 +13224,13 @@ mod tests {
             message: Some("a&b=c+d e".to_string()),
         };
         assert!(obs
-            .delete_package("home:scarabeus_iv", "foo", &options, &DryRun::new(false))
+            .delete_package(
+                "home:scarabeus_iv",
+                "foo",
+                &options,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
             .is_ok());
         assert_eq!(
             http.delete_calls()[0].0,
@@ -12979,6 +13251,7 @@ mod tests {
                     message: Some(String::new()),
                 },
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -12999,6 +13272,7 @@ mod tests {
                     message: Some("   ".to_string()),
                 },
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -13019,6 +13293,7 @@ mod tests {
                     message: Some("x".repeat(2049)),
                 },
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -13041,7 +13316,8 @@ mod tests {
                     force: false,
                     message: Some("x".repeat(2048)),
                 },
-                &dry
+                &dry,
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert_eq!(
@@ -13069,6 +13345,7 @@ mod tests {
                         message: Some(message.to_string()),
                     },
                     &DryRun::new(false),
+                    DevelGuardBypass::Enforce,
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -13093,7 +13370,8 @@ mod tests {
                     force: false,
                     message: Some("x".repeat(100)),
                 },
-                &dry
+                &dry,
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert_eq!(
@@ -13112,7 +13390,8 @@ mod tests {
                     force: false,
                     message: Some("x".repeat(80)),
                 },
-                &dry
+                &dry,
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert_eq!(
@@ -13133,7 +13412,8 @@ mod tests {
                     force: false,
                     message: Some("x".repeat(81)),
                 },
-                &dry
+                &dry,
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert_eq!(
@@ -13154,7 +13434,8 @@ mod tests {
                 "home:scarabeus_iv",
                 "foo",
                 &DeletePackageOptions::default(),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -13170,7 +13451,8 @@ mod tests {
                 "home:scarabeus_iv",
                 "foo/bar",
                 &DeletePackageOptions::default(),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(client
@@ -13178,7 +13460,8 @@ mod tests {
                 "",
                 "foo",
                 &DeletePackageOptions::default(),
-                &DryRun::new(false)
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -13206,6 +13489,7 @@ mod tests {
                 "foo",
                 &DeletePackageOptions::default(),
                 &DryRun::new(false),
+                DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -13230,7 +13514,8 @@ mod tests {
                     force: true,
                     message: Some("cleanup".to_string()),
                 },
-                &dry
+                &dry,
+                DevelGuardBypass::Enforce
             )
             .is_ok());
         assert!(http.get_calls().is_empty());

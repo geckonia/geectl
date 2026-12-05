@@ -17,6 +17,7 @@ use super::ActionShape;
 use super::ActionTarget;
 use super::DeletePackageOptions;
 use super::DeleteProjectOptions;
+use super::DevelGuardBypass;
 use super::DirectoryListing;
 use super::DryRun;
 use super::MaintenanceIncidentPayload;
@@ -4098,6 +4099,7 @@ impl<'a> ObsClient<'a> {
             package,
             &DeletePackageOptions::default(),
             dry_run,
+            DevelGuardBypass::Enforce,
         ) {
             Ok(()) => CleanupStep::Deleted,
             Err(err) if err.kind() == ErrorKind::NotFound => CleanupStep::AlreadyGone,

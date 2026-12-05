@@ -390,6 +390,12 @@ pub struct SetLinkRevProjectArgs {
     /// at a time.
     #[arg(long)]
     revision: String,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): set the link revision of
+    /// every linked package in the project directly. Without it,
+    /// an opted-in guard refuses the change.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Arguments for `branch link-to-branch`.
@@ -799,7 +805,13 @@ fn branch_package(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    match client.branch_package(&args.project, &args.package, &options, &dry_run)? {
+    match client.branch_package(
+        &args.project,
+        &args.package,
+        &options,
+        &dry_run,
+        DevelGuardBypass::from_flag(args.force),
+    )? {
         // Dry-run: the guard returned None and recorded the plan.
         // The target is the requested one when the flags named it,
         // else null: the server resolves it only when live.
@@ -1093,6 +1105,7 @@ fn link_package(
         target_package,
         &options,
         &dry_run,
+        DevelGuardBypass::from_flag(args.force),
     )?;
     let payload = json!({
         "source_project": args.source_project,
@@ -1200,7 +1213,12 @@ fn set_link_rev_project(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    let set = client.set_link_rev_project(&args.project, &revision, &dry_run)?;
+    let set = client.set_link_rev_project(
+        &args.project,
+        &revision,
+        &dry_run,
+        DevelGuardBypass::from_flag(args.force),
+    )?;
     if live {
         let payload = json!({
             "project": args.project,
@@ -1810,6 +1828,97 @@ mod tests {
     }
 
     #[test]
+    fn set_devel_project_parses_force() {
+        let BranchCommand::SetDevelProject(args) = parse(&[
+            "geectl",
+            "branch",
+            "set-devel-project",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--devel-project",
+            "d",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        let BranchCommand::SetDevelProject(args) = parse(&[
+            "geectl",
+            "branch",
+            "set-devel-project",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--devel-project",
+            "d",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+    }
+
+    #[test]
+    fn repair_link_parses_force() {
+        let BranchCommand::RepairLink(args) = parse(&[
+            "geectl",
+            "branch",
+            "repair-link",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        let BranchCommand::RepairLink(args) = parse(&[
+            "geectl",
+            "branch",
+            "repair-link",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+    }
+
+    #[test]
+    fn link_to_branch_parses_force() {
+        let BranchCommand::LinkToBranch(args) = parse(&[
+            "geectl",
+            "branch",
+            "link-to-branch",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        let BranchCommand::LinkToBranch(args) = parse(&[
+            "geectl",
+            "branch",
+            "link-to-branch",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+    }
+
+    #[test]
     fn set_link_rev_parses() {
         let BranchCommand::SetLinkRev(args) = parse(&[
             "geectl",
@@ -1825,6 +1934,22 @@ mod tests {
             panic!("wrong variant");
         };
         assert_eq!(args.revision, "pinned:3");
+        assert!(!args.force);
+        let BranchCommand::SetLinkRev(args) = parse(&[
+            "geectl",
+            "branch",
+            "set-link-rev",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--revision",
+            "pinned:3",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
         parse_fails(&[
             "geectl",
             "branch",
