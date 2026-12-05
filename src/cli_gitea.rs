@@ -1736,14 +1736,10 @@ fn pool_create_generate_error(
     // again or downgrade it to "may have been created". The probe
     // below cannot prove more than the read-back already did, and
     // wrapping would double the remedy in the Ok arm and hedge the
-    // proven creation in the Err arm. Message composition only: if
-    // the phrase ever changes, the fallback is the previous
-    // doubled/hedged wording, never an unnamed leftover — both
-    // arms below still name the repo.
-    if err
-        .context
-        .contains("could not be read back after creation")
-    {
+    // proven creation in the Err arm. The read-back carries that
+    // as a typed flag from the generate call, not a matched
+    // substring, so a wording change cannot silently lose it.
+    if err.creation_proven() {
         return err;
     }
     match gitea.repo_get(org, package) {
@@ -1858,7 +1854,7 @@ fn pool_create_wire_error(
         Ok(_) => GeectlError::new(
             err.kind(),
             format!(
-                "creation failed after creating Gitea repository {} and OBS package {project}/{package}: {err}; delete the repository and the package and re-run",
+                "creation failed after creating Gitea repository {}: OBS package {project}/{package} exists: {err}; delete the repository and the package and re-run",
                 created.full_name
             ),
         ),
@@ -2027,12 +2023,22 @@ fn pool_create_wire_and_verify(
         scmsync: Some(scmsync_url.clone()),
         force: false,
     };
-    // The create may have applied server-side while its response
-    // was lost, so a failure here is ambiguous: flag it, and the
-    // caller names the package that may exist when its probe
-    // cannot settle it either.
+    // The create signals whether the PUT may have applied: only
+    // a lost PUT response is ambiguous, and the caller names the
+    // package that may exist when its probe cannot settle it
+    // either. A failure before the create request (invalid names,
+    // invalid scmsync, missing credentials, a git-managed project,
+    // an already-existing package, a failed project-meta read)
+    // carries no such signal, so the caller no longer names a
+    // package this run never created.
     obs.create_package_with_options(project, package, title, description, &options, dry_run)
-        .map_err(PoolCreateWireFailure::maybe_created)?;
+        .map_err(|err| {
+            if err.may_have_applied() {
+                PoolCreateWireFailure::maybe_created(err)
+            } else {
+                PoolCreateWireFailure::new(err)
+            }
+        })?;
     // Verify the package's meta carries the scmsync URL that was
     // written: a package whose meta names another repo is a
     // server error, not a git-backed package. The package exists
@@ -2887,12 +2893,13 @@ mod tests {
     }
 
     #[test]
-    fn pool_create_verify_read_failure_names_the_package_even_when_the_probe_fails() {
-        // The verification read and the caller's probe both hit the
-        // same failing read, so the probe cannot confirm the package
-        // — but the create already made it, and the failure carries
-        // that as a typed flag from the wrap site, not a matched
-        // substring, so the package is named anyway.
+    fn pool_create_verify_read_failure_names_the_package_without_a_probe_read() {
+        // The verification read fails after the create made the
+        // package, and the failure carries that as a typed flag
+        // from the wrap site — so the package is named with no
+        // probe read spent on it. The probe never runs here: the
+        // early return on the flag skips it, so the test pins that
+        // no probe read happens, not probe-failure coverage.
         let http = FakeHttp::new()
             .with_get_error(
                 "https://example.com/api/v1/repos/pool/new-package",
@@ -2934,14 +2941,27 @@ mod tests {
             message.contains("delete the repository and the package and re-run"),
             "message: {message}"
         );
+
+        // No probe read is spent on the package: the existence
+        // check and the verification read are the only two reads
+        // of the package meta.
+        let package_meta_url = "https://api.opensuse.org/source/home:alice/new-package/_meta";
+        let package_reads = http
+            .get_calls()
+            .iter()
+            .filter(|(url, _)| url.as_str() == package_meta_url)
+            .count();
+        assert_eq!(package_reads, 2, "the probe never runs");
     }
 
     #[test]
-    fn pool_create_verify_mismatch_names_the_package_even_when_the_probe_fails() {
+    fn pool_create_verify_mismatch_names_the_package_without_a_probe_read() {
         // The verification read returns a meta naming another
-        // repo, and the caller's probe then fails too — but the
-        // read already proved the package exists, so the package
-        // is named anyway, with no probe read spent on it.
+        // repo, and the failure already carries the package as a
+        // typed flag from the wrap site — so the package is named
+        // anyway, and the caller's probe is never reached. The
+        // probe-failure path is covered by the ambiguous-failure
+        // test below; this test pins that no probe read happens.
         let mismatched = pool_package_meta("https://example.com/pool/other-package.git#main");
         let http = FakeHttp::new()
             .with_get_error(
@@ -2984,6 +3004,17 @@ mod tests {
             message.contains("delete the repository and the package and re-run"),
             "message: {message}"
         );
+
+        // No probe read is spent on the package: the existence
+        // check and the verification read are the only two reads
+        // of the package meta.
+        let package_meta_url = "https://api.opensuse.org/source/home:alice/new-package/_meta";
+        let package_reads = http
+            .get_calls()
+            .iter()
+            .filter(|(url, _)| url.as_str() == package_meta_url)
+            .count();
+        assert_eq!(package_reads, 2, "the probe never runs");
     }
 
     #[test]
@@ -3037,6 +3068,49 @@ mod tests {
         );
         assert!(
             !message.contains("delete the repository and the package and re-run"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn pool_create_git_managed_project_failure_names_only_the_repo() {
+        // The project is managed in git, so the package create is
+        // refused before any mutation — and the probe finds no
+        // package. The error must name only the repo: this run
+        // created no package, so none may be named as one that may
+        // exist.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                "<project name=\"home:alice\"><title>home</title><description>home</description><scmsync><url>https://example.com/pool/other.git</url></scmsync></project>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                ErrorKind::NotFound,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("delete the repository and re-run"),
+            "message: {message}"
+        );
+        assert!(!message.contains("OBS package"), "message: {message}");
+        assert!(
+            !message.contains("may have been created"),
             "message: {message}"
         );
     }
