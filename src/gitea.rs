@@ -1232,6 +1232,15 @@ struct GenerateRepoRequest {
     description: Option<String>,
 }
 
+/// The body of the branch-create POST
+/// (`/api/v1/repos/{owner}/{repo}/branches`): the new branch
+/// name always; the source branch or commit SHA it is cut from.
+#[derive(Debug, Serialize)]
+struct CreateBranchRequest {
+    new_branch_name: String,
+    old_branch_name: String,
+}
+
 /// Options for the Gitea-side repo-settings write (`repo_edit`):
 /// the fields the unified meta write sets — the description and
 /// the website. Only the fields that are set change on the
@@ -1710,6 +1719,52 @@ pub(crate) fn refuse_delete_of_pool_repo_with_release_branches(
             live.join(", ")
         ),
     ))
+}
+
+/// The permission-denied error for a write the token owner
+/// may not do: the context names what was refused and the
+/// facts an agent needs to file the ask (package, org,
+/// template, branch, source), and the remediation names how
+/// a regular user asks for it. A bare 403 never says either.
+/// The 403 is a permission refusal, not a bad token: the
+/// pre-check reads already succeeded with the same token, so
+/// a bad token would have failed there first — the kind's
+/// generic remediation ("check the credentials") would point
+/// the wrong way, so this instance carries its own. Only a
+/// 403 takes this remediation: a token expiring or being
+/// revoked between the read and the POST answers 401, and
+/// that keeps the generic remediation — the status rides on
+/// the error as a typed datum, so the call sites gate this
+/// helper on it. The request goes to the openSUSE
+/// admin team (an issue requesting the pool repository or
+/// branch) or the Release Team — the process in "Adding a
+/// new package to Leap from Factory" in openSUSE:Packaging
+/// for Leap. Any other owner names its owner instead: there
+/// is no documented request process for those. AuthFailed in
+/// both renderings: code `auth_failed`, exit 4, JSON
+/// `{"error": {"code", "message", "remediation",
+/// "context"}}`, text `error: <context>` plus one
+/// `remediation: <...>` line.
+/// The pool org: the `pool` organization the pool leaves
+/// create in. One spelling, so the permission ask and the
+/// pool-create default cannot drift apart.
+pub(crate) const POOL_ORG: &str = "pool";
+
+pub(crate) fn write_permission_denied(
+    context: &str,
+    org: &str,
+    what: &str,
+    request: &str,
+    status: u16,
+) -> GeectlError {
+    let remediation = if org.eq_ignore_ascii_case(POOL_ORG) {
+        format!("ask for the {what} to be created: open an issue with the openSUSE admin team requesting the pool {request}, or ask the Release Team (see 'Adding a new package to Leap from Factory' in openSUSE:Packaging for Leap)")
+    } else {
+        format!("ask the owner of {org} to create the {what} or grant the permission")
+    };
+    GeectlError::new(ErrorKind::AuthFailed, context)
+        .with_remediation(remediation)
+        .with_status(status)
 }
 
 impl<'a> GiteaClient<'a> {
@@ -3452,6 +3507,161 @@ impl<'a> GiteaClient<'a> {
         branch: &str,
     ) -> Result<String, GeectlError> {
         Ok(self.branch_get(owner, repo, branch)?.commit.id)
+    }
+
+    /// Create a branch on a repository (`POST
+    /// /api/v1/repos/{owner}/{repo}/branches`): the
+    /// release-branch cut — a new branch from a source branch or
+    /// commit, the repo's default branch when `--from` is
+    /// omitted. The source is verified to exist first: a missing
+    /// source branch is `NotFound` naming it, and a commit SHA
+    /// that does not resolve fails the create itself, closed —
+    /// nothing is created either way. A branch of the target name
+    /// already existing is a refusal naming it — at the
+    /// pre-check, and at the create too: a 409 from the create
+    /// means a branch of this name landed between the check and
+    /// the create, and maps to the same refusal. The response is
+    /// verified like `branch_get`, and the created head must
+    /// match the source head: a server that answers for another
+    /// branch, or cuts the branch from another ref, did not do
+    /// what was asked for. The create pins the resolved
+    /// source head: `old_branch_name` carries the head SHA, so a
+    /// source branch that moves between the read and the POST
+    /// cannot cut the branch at the wrong commit. In dry-run
+    /// the create is recorded in the plan and nothing is created
+    /// — no server read runs, like `repo_create_from_template`.
+    pub fn branch_create(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        from: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaBranch>, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        validate_git_branch_name(branch)?;
+        if let Some(from) = from {
+            if !looks_like_full_commit_sha(from) {
+                validate_git_branch_name(from)?;
+            }
+        }
+        if !dry_run.allow(&format!(
+            "create branch {branch} on {owner}/{repo} from {}",
+            from.unwrap_or("<default branch>")
+        )) {
+            return Ok(None);
+        }
+        // The source must exist before the create: a missing
+        // source branch is NotFound naming it, never a 404 from
+        // the POST. A commit SHA skips the branch read — it is not
+        // a branch name — and the create itself fails closed when
+        // it does not resolve. The source head is resolved with
+        // it: the create response must cut the branch at exactly
+        // this commit, so a server answering with another head
+        // is caught below.
+        let (source, source_head) = match from {
+            Some(from) if looks_like_full_commit_sha(from) => (from.to_string(), from.to_string()),
+            Some(from) => {
+                let head = self.branch_get(owner, repo, from)?.commit.id;
+                (from.to_string(), head)
+            }
+            None => {
+                let default_branch = self.repo_get(owner, repo)?.default_branch;
+                if default_branch.is_empty() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "Gitea repository {owner}/{repo} has no default branch; pass --from <branch> (or a commit SHA) to name the source"
+                        ),
+                    ));
+                }
+                let head = self.branch_get(owner, repo, &default_branch)?.commit.id;
+                (default_branch, head)
+            }
+        };
+        // The target pre-check: a branch of this name already
+        // existing is a refusal naming it, not a 409 from the
+        // create. Only a NotFound proceeds — any other read
+        // failure fails closed.
+        match self.branch_get(owner, repo, branch) {
+            Ok(_) => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "Gitea branch {branch} already exists on {owner}/{repo}; delete it, or pick another branch name"
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        // The create pins the resolved source head: the
+        // `old_branch_name` carries the head SHA, so a source
+        // branch that moves between the read and the POST cannot
+        // cut the branch at the wrong commit.
+        let request = CreateBranchRequest {
+            new_branch_name: branch.to_string(),
+            old_branch_name: source_head.clone(),
+        };
+        let body = serde_json::to_string(&request).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot serialize the Gitea branch-create request: {err}"),
+            )
+        })?;
+        let url = build_url(
+            &self.base,
+            &["api", "v1", "repos", owner, repo, "branches"],
+            &[],
+        );
+        let response = self
+            .http
+            .post_json_with(&url, &body, &self.credentials)
+            .map_err(|err| {
+                // Only a 403 takes the creation ask: a 401 (a
+                // token expiring or revoked between the pre-check
+                // read and the POST) keeps the kind's generic
+                // credentials remediation. The status rides on
+                // the error, so this matches on it, never on the
+                // context string.
+                if err.kind() == ErrorKind::AuthFailed && err.status() == Some(403) {
+                    write_permission_denied(
+                        &format!(
+                            "cannot create branch {branch} on {owner}/{repo} from {source}: the token owner lacks permission to create branches in the {owner} account"
+                        ),
+                        owner,
+                        "branch",
+                        "branch",
+                        403,
+                    )
+                } else if err.kind() == ErrorKind::AlreadyExists {
+                    // A 409 from the create: a branch of this name
+                    // landed between the pre-check and the POST. The
+                    // refusal names the branch the same way the
+                    // pre-check does — never the bare transport
+                    // error, which names only the endpoint.
+                    GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "Gitea branch {branch} already exists on {owner}/{repo}; delete it, or pick another branch name"
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        let created = parse_branch(&response, owner, repo, branch)?;
+        if !created.commit.id.eq_ignore_ascii_case(&source_head) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea branch response for {owner}/{repo}@{branch}: the server cut it at {} instead of {source_head}",
+                    created.commit.id
+                ),
+            ));
+        }
+        Ok(Some(created))
     }
 
     /// Read the maintainers recorded in a git project's
@@ -10750,6 +10960,466 @@ mod tests {
             .unwrap();
         assert_eq!(branch.name, "feature/x");
         assert_eq!(branch.commit.id, sha);
+    }
+
+    #[test]
+    fn branch_create_from_a_branch_posts_the_source() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
+            );
+        let created = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a live create returns the created branch");
+        assert_eq!(created.name, "slfo-1.2");
+        assert_eq!(created.commit.id, sha);
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches".to_string(),
+                format!(r#"{{"new_branch_name":"slfo-1.2","old_branch_name":"{sha}"}}"#),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn branch_create_defaults_to_the_default_branch() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd",
+                &repo_json_branch("pool", "systemd", None, "main", false),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
+            );
+        let created = client(&http)
+            .branch_create("pool", "systemd", "slfo-1.2", None, &DryRun::new(false))
+            .unwrap()
+            .expect("a live create returns the created branch");
+        assert_eq!(created.name, "slfo-1.2");
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches".to_string(),
+                format!(r#"{{"new_branch_name":"slfo-1.2","old_branch_name":"{sha}"}}"#),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn branch_create_without_a_default_branch_names_the_repo_and_needs_from() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd",
+            &repo_json_branch("pool", "systemd", None, "", false),
+        );
+        let err = client(&http)
+            .branch_create("pool", "systemd", "slfo-1.2", None, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // Not "invalid git branch name": the repo has no default
+        // branch, so the error names the repo and the --from that
+        // would name the source instead.
+        assert!(err.context.contains("pool/systemd"), "got {}", err.context);
+        assert!(err.context.contains("--from"), "got {}", err.context);
+        // No branch read and no create: the failure is the missing
+        // default branch, found at the repo read.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd".to_string(),
+                true
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_create_from_a_sha_skips_the_branch_read() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
+            );
+        let created = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some(sha),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a live create returns the created branch");
+        assert_eq!(created.name, "slfo-1.2");
+        assert_eq!(created.commit.id, sha);
+        // No source-branch read: a SHA is not a branch name, so
+        // the only GET is the target pre-check.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2".to_string(),
+                true
+            )]
+        );
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches".to_string(),
+                format!(r#"{{"new_branch_name":"slfo-1.2","old_branch_name":"{sha}"}}"#),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn branch_create_refuses_an_existing_branch_without_posting() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
+            );
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal must name the existing branch; got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_create_racing_create_reports_the_named_refusal() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                ErrorKind::AlreadyExists,
+            );
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        // A branch landing between the pre-check and the POST
+        // reports the same named refusal as the pre-check — never
+        // the bare transport error, which names only the endpoint.
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("slfo-1.2"),
+            "the refusal must name the raced branch; got {err}"
+        );
+        assert!(err.to_string().contains("already exists"), "got {err}");
+    }
+
+    #[test]
+    fn branch_create_wrong_head_response_is_a_server_error() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                &branch_json("slfo-1.2", other, "OBS bridge sync", false),
+            );
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        // The server answered for the right branch but cut it
+        // from another ref: the created head must match the
+        // source head, or the cut did not do what was asked for.
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains(other), "got {}", err.context);
+        assert!(err.context.contains(sha), "got {}", err.context);
+    }
+
+    #[test]
+    fn branch_create_uppercase_sha_source_matches_case_insensitively() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let upper = sha.to_uppercase();
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
+            );
+        let created = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some(upper.as_str()),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .expect("a live create returns the created branch");
+        // A user-supplied uppercase SHA is a SHA — the server
+        // answers with the lowercase head, and the match must not
+        // fail on case.
+        assert_eq!(created.name, "slfo-1.2");
+        assert_eq!(created.commit.id, sha);
+    }
+
+    #[test]
+    fn branch_create_refuses_a_missing_source_without_posting() {
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/no-such-branch",
+            ErrorKind::NotFound,
+        );
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("no-such-branch"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        // The target pre-check never runs: the source read fails first.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/no-such-branch"
+                    .to_string(),
+                true
+            )]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_create_dry_run_plans_without_a_read() {
+        let http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let created = client(&http)
+            .branch_create("pool", "systemd", "slfo-1.2", Some("main"), &dry_run)
+            .unwrap();
+        assert!(created.is_none());
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: create branch slfo-1.2 on pool/systemd from main"]
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_create_rejects_an_invalid_branch_name_without_a_read() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .branch_create("pool", "systemd", "bad..name", None, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_create_permission_denied_carries_the_ask_facts() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                ErrorKind::AuthFailed,
+                403,
+            );
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.exit_code(), 4);
+        // The rebuilt 403 keeps its typed status: a downstream
+        // status check sees the 403, not `None`.
+        assert_eq!(err.status(), Some(403));
+        // The context carries the facts the ask needs: the branch,
+        // the repo, the source, and the missing permission.
+        assert!(err.context.contains("slfo-1.2"), "got {}", err.context);
+        assert!(err.context.contains("pool/systemd"), "got {}", err.context);
+        assert!(err.context.contains("from main"), "got {}", err.context);
+        assert!(
+            err.context.contains("lacks permission"),
+            "got {}",
+            err.context
+        );
+        // The remediation carries the request venue, not the
+        // kind's generic "check the credentials".
+        let remediation = err.remediation();
+        assert!(remediation.contains("admin team"), "got {remediation}");
+        assert!(remediation.contains("Release Team"), "got {remediation}");
+        assert!(!remediation.contains("credentials"), "got {remediation}");
+        // The JSON rendering carries the same three fields an
+        // agent reads: code, context, remediation.
+        let rendered = err.to_json();
+        assert_eq!(rendered["error"]["code"], "auth_failed");
+        assert!(rendered["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("pool/systemd"));
+        assert!(rendered["error"]["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("admin team"));
+    }
+
+    #[test]
+    fn branch_create_permission_denied_401_keeps_the_credentials_remediation() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
+                ErrorKind::AuthFailed,
+                401,
+            );
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        // A 401 is a bad token, not a missing permission — a
+        // token expiring between the pre-check read and the POST
+        // keeps the kind's generic remediation, never the
+        // admin-team ask.
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.exit_code(), 4);
+        let remediation = err.remediation();
+        assert!(remediation.contains("credentials"), "got {remediation}");
+        assert!(!remediation.contains("admin team"), "got {remediation}");
+    }
+
+    #[test]
+    fn branch_create_permission_denied_on_another_org_names_its_owner() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/other-org/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/other-org/systemd/branches/slfo-1.2",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status(
+                "https://src.opensuse.org/api/v1/repos/other-org/systemd/branches",
+                ErrorKind::AuthFailed,
+                403,
+            );
+        let err = client(&http)
+            .branch_create(
+                "other-org",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let remediation = err.remediation();
+        assert!(
+            remediation.contains("ask the owner of other-org"),
+            "got {remediation}"
+        );
+        assert!(!remediation.contains("admin team"), "got {remediation}");
     }
 
     #[test]

@@ -48,10 +48,11 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, require_credentials_for_url, validate_gitea_name,
-    CleanupForkEntry, CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch,
-    GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree,
-    GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership, PoolResolution,
-    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass,
+    write_permission_denied, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
+    ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
+    GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership,
+    PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass,
+    POOL_ORG,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
@@ -159,6 +160,25 @@ pub enum GiteaCommand {
         repo: String,
         /// The branch name.
         branch: String,
+    },
+    /// Create a branch on a repository, from a source branch or
+    /// commit — the release-branch cut (`factory`, `slfo-*`) on a
+    /// pool repo. A mutation: dry-run is the default (only the
+    /// plan is printed); `--live` performs the creation. `--from`
+    /// names the source branch or commit SHA; the repo's default
+    /// branch when omitted. A missing source branch is an error
+    /// naming it, and a branch of the target name already existing
+    /// is a refusal naming it.
+    BranchCreate {
+        /// The repository owner.
+        owner: String,
+        /// The repository name.
+        repo: String,
+        /// The branch name to create.
+        branch: String,
+        /// The source branch or full commit SHA; the default branch when omitted.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Resolve a package + a Leap release to the pool repo and
     /// branch it lives on: the repo is always `pool/<package>`,
@@ -294,6 +314,7 @@ impl GiteaCommand {
             | GiteaCommand::RepoFork(_)
             | GiteaCommand::CleanupForks { .. }
             | GiteaCommand::PoolCreate(_)
+            | GiteaCommand::BranchCreate { .. }
             | GiteaCommand::BuildComment(_) => true,
             GiteaCommand::RepoGet { .. }
             | GiteaCommand::RepoList(_)
@@ -699,6 +720,41 @@ pub fn run_gitea(
             });
             // Content command: the text IS the SHA.
             Ok((payload, head))
+        }
+        GiteaCommand::BranchCreate {
+            owner,
+            repo,
+            branch,
+            from,
+        } => {
+            let created =
+                client.branch_create(&owner, &repo, &branch, from.as_deref(), &dry_run)?;
+            let payload = json!({
+                "owner": owner,
+                "repo": repo,
+                "branch": branch,
+                "from": from,
+                "created": created.as_ref().map(gitea_branch_json),
+            });
+            let result_line = match &created {
+                Some(created) => format!(
+                    "created branch {owner}/{repo}@{} at {}",
+                    created.name, created.commit.id
+                ),
+                None => format!("dry-run: would create branch {branch} on {owner}/{repo}"),
+            };
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            Ok(mutation_result(
+                payload,
+                format!("owner: {owner} repo: {repo}"),
+                result_line,
+                dry_run.enabled(),
+                plan,
+            ))
         }
         GiteaCommand::PoolResolve { package, release } => {
             let resolved = client.pool_resolve(&package, &release)?;
@@ -1585,7 +1641,7 @@ fn render_pool_resolution(resolved: &PoolResolution) -> String {
 /// The pool org and template the pool-create leaf uses when the
 /// caller names neither: the package's repo lands in `pool`, from
 /// the `pool/new_package` template.
-const DEFAULT_POOL_ORG: &str = "pool";
+const DEFAULT_POOL_ORG: &str = POOL_ORG;
 const DEFAULT_POOL_TEMPLATE: &str = "pool/new_package";
 
 /// Create a package from the pool template: generate the pool
@@ -1687,6 +1743,40 @@ fn pool_create(
                 format!("Gitea repository {org}/{} was not created", args.package),
             )
         })?,
+        // A 403 from the generate is a permission refusal, not a
+        // bad token: the repo pre-check above already succeeded
+        // with the same token. Fail closed with how a regular
+        // user asks for the pool package to be created, instead
+        // of the bare 403 — the generate error path below cannot
+        // say that, and the probe there would only re-report the
+        // refusal. Only a 403 takes the ask: a 401 keeps the
+        // kind's generic remediation — the status rides on the
+        // error, so the guard matches on it. A read-back failure
+        // is excluded on its typed flag: it already proves the repo was created, so
+        // it falls through to pool_create_generate_error, which
+        // returns it as-is naming the leftover — the guidance
+        // here would hide the created repo.
+        Err(err)
+            if err.kind() == ErrorKind::AuthFailed
+                && err.status() == Some(403)
+                && !err.creation_proven() =>
+        {
+            let what = if org.eq_ignore_ascii_case(DEFAULT_POOL_ORG) {
+                "pool package"
+            } else {
+                "repository"
+            };
+            return Err(write_permission_denied(
+                &format!(
+                    "cannot create repository {org}/{} from template {template_owner}/{template_repo}: the token owner lacks permission to create repositories in the {org} organization",
+                    args.package
+                ),
+                org,
+                what,
+                "repository",
+                403,
+            ));
+        }
         Err(err) => return Err(pool_create_generate_error(gitea, org, &args.package, err)),
     };
     // Everything after the repo creation is one fallible unit: a
@@ -2802,6 +2892,148 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_permission_denied_carries_the_ask_facts() {
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                ErrorKind::AuthFailed,
+                403,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.exit_code(), 4);
+        // The rebuilt 403 keeps its typed status: a downstream
+        // status check sees the 403, not `None`.
+        assert_eq!(err.status(), Some(403));
+        // The context carries the facts the ask needs: the
+        // package, the template, and the missing permission.
+        assert!(
+            err.context.contains("pool/new-package"),
+            "got {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("pool/new_package"),
+            "got {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("lacks permission"),
+            "got {}",
+            err.context
+        );
+        // The remediation carries the request venue, not the
+        // kind's generic "check the credentials".
+        let remediation = err.remediation();
+        assert!(remediation.contains("admin team"), "got {remediation}");
+        assert!(remediation.contains("Release Team"), "got {remediation}");
+        assert!(!remediation.contains("credentials"), "got {remediation}");
+        let rendered = err.to_json();
+        assert_eq!(rendered["error"]["code"], "auth_failed");
+        assert!(rendered["error"]["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("admin team"));
+        // No OBS package was created: the refusal happened at the
+        // Gitea generate, before any OBS write.
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_permission_denied_401_keeps_the_credentials_remediation() {
+        // A 401 is a bad token, not a missing permission: the
+        // generate failing on credentials keeps the kind's generic
+        // remediation, never the admin-team ask.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                ErrorKind::AuthFailed,
+                401,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(err.exit_code(), 4);
+        let remediation = err.remediation();
+        assert!(remediation.contains("credentials"), "got {remediation}");
+        assert!(!remediation.contains("admin team"), "got {remediation}");
+    }
+
+    #[test]
+    fn pool_create_permission_denied_pool_org_case_insensitive() {
+        // `--org Pool` is the pool org: the remediation still asks
+        // for the pool package, never a bare repository.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/Pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post_error_status(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                ErrorKind::AuthFailed,
+                403,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let args = PoolCreateArgs {
+            org: Some("Pool".to_string()),
+            ..pool_args()
+        };
+        let err = pool_create(&gitea, &obs, &args, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let remediation = err.remediation();
+        assert!(
+            remediation.contains("requesting the pool repository"),
+            "got {remediation}"
+        );
+        assert!(remediation.contains("pool package"), "got {remediation}");
+    }
+
+    #[test]
+    fn pool_create_read_back_auth_failed_names_the_created_repo() {
+        // The generate 201s without a default branch, so the
+        // read-back runs — and the read fails with AuthFailed:
+        // the repo was created, so the error must name it, not
+        // the creation ask.
+        let generated_without_branch = r#"{"id": 7, "owner": {"login": "pool"}, "name": "new-package", "full_name": "pool/new-package", "description": "A new package", "empty": false, "private": false, "fork": false, "parent": null, "html_url": "https://example.com/pool/new-package", "ssh_url": "gitea@example.com:pool/new-package.git", "clone_url": "https://example.com/pool/new-package.git", "default_branch": "", "created_at": "2026-11-21T00:00:00Z"}"#;
+        let http = FakeHttp::new()
+            .with_get_error_sequence(
+                "https://example.com/api/v1/repos/pool/new-package",
+                &[ErrorKind::NotFound, ErrorKind::AuthFailed],
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                generated_without_branch,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        // The exclusion matches on this typed flag, never on the
+        // context string.
+        assert!(err.creation_proven());
+        assert!(
+            err.context
+                .contains("could not be read back after creation"),
+            "got {}",
+            err.context
+        );
+        // The read-back error, not the creation ask: its
+        // remediation is the kind's generic "check the
+        // credentials", never the admin-team venue.
+        let remediation = err.remediation();
+        assert!(remediation.contains("credentials"), "got {remediation}");
+        assert!(!remediation.contains("admin team"), "got {remediation}");
     }
 
     #[test]
@@ -5036,6 +5268,30 @@ mod tests {
                 "factory"
             ]),
             GiteaCommand::BranchHead { .. }
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "gitea",
+                "branch-create",
+                "pool",
+                "systemd",
+                "slfo-1.2"
+            ]),
+            GiteaCommand::BranchCreate { .. }
+        ));
+        assert!(matches!(
+            parse(&[
+                "geectl",
+                "gitea",
+                "branch-create",
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                "--from",
+                "main"
+            ]),
+            GiteaCommand::BranchCreate { .. }
         ));
         let parsed = parse(&[
             "geectl", "gitea", "raw-file", "pool", "systemd", ".obs", "--ref", "factory",
