@@ -465,6 +465,17 @@ pub struct MergeArgs {
     /// link parent. (Gitea only; refused on an OBS ref.)
     #[arg(long)]
     no_forward: bool,
+    /// The base URL the OBS backend fetches the scmsync repo
+    /// from; the clone URL's base when unset. Set it when the
+    /// backend reaches Gitea by another name than the clone
+    /// URL carries: a test instance wires the Gitea container
+    /// by name (`http://geectl-gitea-live:3000`) while the
+    /// clone URL names loopback, which the backend container
+    /// cannot fetch. The forward's package lookup searches the
+    /// base form too, and accepts a package tracked by it.
+    /// Gitea only; refused on an OBS ref.
+    #[arg(long)]
+    scmsync_base: Option<String>,
 }
 
 /// Arguments shared by `pull-request decline` and `pull-request
@@ -785,6 +796,12 @@ pub fn run_pull_request(
                             "--no-forward does not apply to an OBS submit request: the merge always forwards after accepting",
                         ));
                     }
+                    if args.scmsync_base.is_some() {
+                        return Err(GeectlError::new(
+                            ErrorKind::UnsupportedFlagForBackend,
+                            "--scmsync-base does not apply to an OBS submit request: it belongs to a Gitea pull request",
+                        ));
+                    }
                 }
                 PullRequestRef::Gitea { .. } => {
                     if args.force {
@@ -819,6 +836,7 @@ pub fn run_pull_request(
                     message,
                     method,
                     args.no_forward,
+                    args.scmsync_base.as_deref(),
                     forward_message,
                     &args.allow_missing_factory_dep,
                     live,
@@ -1590,6 +1608,7 @@ fn merge_obs(
                 forward: true,
                 forward_message,
                 allow_missing_factory_deps: allow_missing_factory_dep,
+                scmsync_base: None,
             },
             &dry_run,
         )?;
@@ -1665,6 +1684,7 @@ fn merge_gitea(
     message: Option<&str>,
     method: Option<GiteaMergeMethod>,
     no_forward: bool,
+    scmsync_base: Option<&str>,
     forward_message: Option<&str>,
     allow_missing_factory_dep: &[String],
     live: bool,
@@ -1690,6 +1710,7 @@ fn merge_gitea(
                 forward: !no_forward,
                 forward_message,
                 allow_missing_factory_deps: allow_missing_factory_dep,
+                scmsync_base,
             },
             &dry_run,
         )?;
@@ -5973,6 +5994,29 @@ mod tests {
                 allow_missing_factory_dep,
                 ..
             }) if allow_missing_factory_dep == vec!["baz".to_string()]
+        ));
+    }
+
+    #[test]
+    fn merge_scmsync_base_parses() {
+        use clap::FromArgMatches;
+        let command = PullRequestCommand::augment_subcommands(clap::Command::new("pull-request"));
+        let matches = command
+            .clone()
+            .try_get_matches_from([
+                "pull-request",
+                "merge",
+                "gitea:pool/systemd#12",
+                "--scmsync-base",
+                "http://geectl-gitea-live:3000",
+            ])
+            .unwrap();
+        assert!(matches!(
+            PullRequestCommand::from_arg_matches(&matches).unwrap(),
+            PullRequestCommand::Merge(MergeArgs {
+                scmsync_base,
+                ..
+            }) if scmsync_base == Some("http://geectl-gitea-live:3000".to_string())
         ));
     }
 }

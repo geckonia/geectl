@@ -10079,7 +10079,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__merge)
-            opts="-m -h --comment --forward-message --allow-missing-factory-dep --method --force --no-forward --format --debug --debug-body --live --instance --help"
+            opts="-m -h --comment --forward-message --allow-missing-factory-dep --method --force --no-forward --scmsync-base --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10103,6 +10103,10 @@ _geectl() {
                     ;;
                 --method)
                     COMPREPLY=($(compgen -W "merge rebase rebase-merge squash fast-forward-only" -- "${cur}"))
+                    return 0
+                    ;;
+                --scmsync-base)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --format)

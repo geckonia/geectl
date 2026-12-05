@@ -11,9 +11,9 @@ use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     looks_like_commit_sha, parse_gitea_repo, parse_scmsync_url, validate_gitea_base,
-    validate_gitea_name, GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest,
-    GiteaPullRequestRef, GiteaPullRequestState, GiteaRepository, GiteaReview, GiteaReviewEvent,
-    PrCreateOptions, ScmsyncUrl,
+    validate_gitea_name, validate_scmsync_base, GiteaClient, GiteaComment, GiteaIssue,
+    GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState,
+    GiteaRepository, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
 };
 use crate::obs::request::{
     validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
@@ -2212,6 +2212,12 @@ impl<'a> PullRequestClient<'a> {
                         "--no-forward does not apply to an OBS submit request: the merge always forwards after accepting",
                     ));
                 }
+                if options.scmsync_base.is_some() {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        "--scmsync-base does not apply to an OBS submit request: it belongs to a Gitea pull request",
+                    ));
+                }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let outcome =
                     self.merge(reference, options.comment, None, options.force, dry_run)?;
@@ -2269,6 +2275,14 @@ impl<'a> PullRequestClient<'a> {
                         "--force does not apply to a Gitea pull request: the merge API takes no force flag",
                     ));
                 }
+                // A non-bare base is refused before any forward
+                // read: the preflight resolves the package, and a
+                // base with a path or userinfo would be
+                // string-concatenated into the search term.
+                let scmsync_base = options
+                    .scmsync_base
+                    .map(validate_scmsync_base)
+                    .transpose()?;
                 // OBS credentials first: without them there is
                 // nothing to verify the forward against, and the
                 // Gitea reads must not run either — a
@@ -2286,6 +2300,7 @@ impl<'a> PullRequestClient<'a> {
                                 *number,
                                 options.forward_message,
                                 options.allow_missing_factory_deps,
+                                scmsync_base.as_deref(),
                             )?;
                         }
                         _ => {
@@ -2304,7 +2319,8 @@ impl<'a> PullRequestClient<'a> {
                 let outcome =
                     self.merge(reference, options.comment, options.method, false, dry_run)?;
                 let cleanup_dry_run = DryRun::new(dry_run.enabled()).with_debug(self.debug.clone());
-                let cleanup = self.merge_gitea_cleanup(reference, &cleanup_dry_run);
+                let cleanup =
+                    self.merge_gitea_cleanup(reference, &cleanup_dry_run, scmsync_base.as_deref());
                 let cleanup_plan = cleanup_dry_run.plan();
                 let forward = if !options.forward {
                     MergeForwardOutcome::NotRequested
@@ -2317,6 +2333,7 @@ impl<'a> PullRequestClient<'a> {
                         *number,
                         options.forward_message,
                         options.allow_missing_factory_deps,
+                        scmsync_base.as_deref(),
                     )
                     .map(MergeForwardOutcome::Gitea)
                     .map_err(|err| {
@@ -2351,6 +2368,7 @@ impl<'a> PullRequestClient<'a> {
         number: u64,
         forward_message: Option<&str>,
         allowed_missing_factory_deps: &[String],
+        scmsync_base: Option<&str>,
     ) -> Result<(), GeectlError> {
         let obs = self.obs.ok_or_else(missing_obs_arm)?;
         let inputs = self.gitea_forward_inputs(owner, repo, number, forward_message)?;
@@ -2362,6 +2380,7 @@ impl<'a> PullRequestClient<'a> {
             &inputs.base_repo,
             &inputs.base_branch,
             &inputs.default_branch,
+            scmsync_base,
         )?;
         if let Some((project, package)) = package {
             obs.forward_package(
@@ -2390,6 +2409,7 @@ impl<'a> PullRequestClient<'a> {
         number: u64,
         forward_message: Option<&str>,
         allowed_missing_factory_deps: &[String],
+        scmsync_base: Option<&str>,
     ) -> Result<ForwardActionResult, GeectlError> {
         let obs = self.obs.ok_or_else(missing_obs_arm)?;
         let inputs = self.gitea_forward_inputs(owner, repo, number, forward_message)?;
@@ -2401,6 +2421,7 @@ impl<'a> PullRequestClient<'a> {
             &inputs.base_repo,
             &inputs.base_branch,
             &inputs.default_branch,
+            scmsync_base,
         )?;
         match package {
             Some((project, package)) => obs.forward_package(
@@ -2440,6 +2461,7 @@ impl<'a> PullRequestClient<'a> {
         &self,
         reference: &PullRequestRef,
         dry_run: &DryRun,
+        scmsync_base: Option<&str>,
     ) -> MergeCleanupOutcome {
         let not_run = |err: GeectlError| MergeCleanupOutcome::NotRun {
             error: err.to_string(),
@@ -2491,6 +2513,7 @@ impl<'a> PullRequestClient<'a> {
             &head.repo,
             &head.branch,
             &head.default_branch,
+            scmsync_base,
         ) {
             Ok(Some((project, package))) => {
                 Some(obs.cleanup_branch_source(&project, &package, dry_run))
@@ -3234,6 +3257,12 @@ pub struct MergeOptions<'a> {
     /// files the same new-dep check as `request file`, so a false
     /// refusal there needs the same override.
     pub allow_missing_factory_deps: &'a [String],
+    /// The base URL the OBS backend fetches the scmsync repo from,
+    /// for the forward's package lookup (`--scmsync-base` on the
+    /// CLI): the package the merge forwards may track the repo
+    /// through that base instead of the clone URL's base. Gitea
+    /// only; refused on an OBS ref.
+    pub scmsync_base: Option<&'a str>,
 }
 
 /// The outcome of a pull-request act (merge, decline, withdraw,
@@ -3358,7 +3387,13 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// alone, so its hits verify by owner/repo only — the same
 /// owner/repo on another Gitea host would match and forward to
 /// the wrong project, so the host must match the repo URL's host
-/// too, case-insensitively: DNS names do not differ by case. A hit
+/// too, case-insensitively: DNS names do not differ by case.
+/// `scmsync_base` names a second accepted host: the base the OBS
+/// backend fetches the repo from, when the backend reaches Gitea
+/// by another name than the clone URL carries — a test instance
+/// wires the Gitea container by name while the clone URL names
+/// loopback, so a package tracked by the container URL is the
+/// same repo on the same instance, not another host. A hit
 /// with no branch named tracks the repo's default
 /// branch; a hit whose fragment pins a commit still tracks the
 /// branch its `trackingbranch` names, or the default branch when
@@ -3379,13 +3414,40 @@ fn resolve_forward_package(
     repo: &str,
     branch: &str,
     default_branch: &str,
+    scmsync_base: Option<&str>,
 ) -> Result<Option<(String, String)>, GeectlError> {
     // The expected host is parsed before any search: a repo URL
     // that does not parse as owner/repo fails fast, with no
     // wasted reads — and the authority check below then applies
     // to every candidate both arms find.
     let expected_authority = parse_scmsync_url(repo_url)?.authority;
+    // The alternate form of the repo URL the OBS backend fetches
+    // from: the base plus owner/repo. A non-bare base is refused
+    // before any search: it would be string-concatenated into
+    // the search term.
+    let scmsync_base = scmsync_base.map(validate_scmsync_base).transpose()?;
+    let alt_repo_url = scmsync_base
+        .as_deref()
+        .map(|base| format!("{base}/{owner}/{repo}"));
+    let alt_authority = alt_repo_url
+        .as_deref()
+        .map(|url| parse_scmsync_url(url).map(|parsed| parsed.authority))
+        .transpose()?;
     let mut candidates = obs.search_packages_by_scmsync(repo_url)?;
+    // The alternate prefix search finds a package tracked by
+    // the backend-fetchable form, which the loopback prefix
+    // cannot see; a hit either search already found is verified
+    // once, not twice.
+    if let Some(alt) = &alt_repo_url {
+        for found in obs.search_packages_by_scmsync(alt)? {
+            if !candidates
+                .iter()
+                .any(|hit| hit.project == found.project && hit.name == found.name)
+            {
+                candidates.push(found);
+            }
+        }
+    }
     // The name arm discovers Factory packages, whose meta carries
     // no `<scmsync>` for the prefix search to see; a hit the
     // prefix search already found is verified once, not twice.
@@ -3403,7 +3465,8 @@ fn resolve_forward_package(
     // Gitea host (or a test instance) would match and forward to
     // the wrong project, so the host must match the PR's repo
     // host too, case-insensitively: DNS names do not differ by
-    // case.
+    // case — or the scmsync base's host, which names the same
+    // instance by the name the backend fetches it under.
     let mut matched: Vec<(String, String)> = Vec::new();
     for candidate in &candidates {
         let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
@@ -3418,7 +3481,11 @@ fn resolve_forward_package(
         if parsed.owner != owner || parsed.repo != repo {
             continue;
         }
-        if !parsed.authority.eq_ignore_ascii_case(&expected_authority) {
+        let authority_matches = parsed.authority.eq_ignore_ascii_case(&expected_authority)
+            || alt_authority
+                .as_deref()
+                .is_some_and(|alt| parsed.authority.eq_ignore_ascii_case(alt));
+        if !authority_matches {
             continue;
         }
         if !scmsync_branch_matches(&parsed, branch, default_branch) {
@@ -9242,6 +9309,7 @@ please fix this</comment></comments>"#,
                 "libstrophe",
                 "factory",
                 "factory",
+                None,
             )
             .unwrap(),
             Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
@@ -9297,6 +9365,7 @@ please fix this</comment></comments>"#,
                 "libstrophe",
                 "main",
                 "main",
+                None,
             )
             .unwrap(),
             None
@@ -9333,6 +9402,7 @@ please fix this</comment></comments>"#,
                 "libstrophe",
                 "main",
                 "main",
+                None,
             )
             .unwrap(),
             Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
@@ -9381,6 +9451,7 @@ please fix this</comment></comments>"#,
                 "libstrophe",
                 "main",
                 "main",
+                None,
             )
             .unwrap(),
             Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
@@ -9417,6 +9488,7 @@ please fix this</comment></comments>"#,
                 "libstrophe",
                 "main",
                 "main",
+                None,
             )
             .unwrap(),
             None
@@ -9450,6 +9522,7 @@ please fix this</comment></comments>"#,
                 "systemd",
                 "factory",
                 "factory",
+                None,
             )
             .unwrap(),
             Some(("devel:systemd".to_string(), "systemd".to_string()))
@@ -9464,6 +9537,167 @@ please fix this</comment></comments>"#,
             "meta reads: {:?}",
             http.get_calls()
         );
+    }
+
+    #[test]
+    fn resolve_forward_package_finds_a_package_tracked_by_the_scmsync_base() {
+        // The regression (geckonia/geectl#966, merge-forward path):
+        // the package was created with --scmsync-base, so its meta
+        // carries the container URL while the pull request's clone
+        // URL names loopback — the loopback prefix search cannot
+        // see it. The alternate prefix search, by the base form,
+        // finds it, and the base host verifies it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fpool%2Fsystemd%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000%2Fpool%2Fsystemd%27%29",
+                "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27systemd%27",
+                "<collection matches=\"1\"><package name=\"systemd\" project=\"devel:systemd\"><title>systemd</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:systemd/systemd/_meta",
+                "<package name=\"systemd\" project=\"devel:systemd\"><scmsync>http://geectl-gitea-live:3000/pool/systemd#factory</scmsync></package>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "http://127.0.0.1:3001/pool/systemd",
+                "pool",
+                "systemd",
+                "factory",
+                "factory",
+                Some("http://geectl-gitea-live:3000"),
+            )
+            .unwrap(),
+            Some(("devel:systemd".to_string(), "systemd".to_string()))
+        );
+        // The alternate prefix search ran: the loopback prefix
+        // alone would have resolved nothing.
+        assert!(
+            http.get_calls().iter().any(|(url, _)| url.contains(
+                "match=starts-with%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000"
+            )),
+            "alternate prefix search ran: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_accepts_the_scmsync_base_host_from_the_name_arm() {
+        // The Factory shape: the meta carries no `<scmsync>`, so
+        // both prefix searches answer empty — the name arm finds
+        // the package, and the obsinfo fallback verifies it
+        // against the base host, which names the same instance by
+        // the name the backend fetches it under.
+        const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2Fgeectl-gitea-live%3A3000%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {SHA}\nurl: http://geectl-gitea-live:3000/xmpp/libstrophe\nrevision: main\n"
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "http://127.0.0.1:3001/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+                Some("http://geectl-gitea-live:3000"),
+            )
+            .unwrap(),
+            Some(("openSUSE:Factory".to_string(), "libstrophe".to_string()))
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_without_the_base_still_refuses_the_container_host() {
+        // The same Factory shape, with no base: the container host
+        // is another host, not the repo URL's host, so the name
+        // arm's hit is skipped and the forward resolves to
+        // nothing — the base is what licenses the second host.
+        const SHA: &str = "345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27http%3A%2F%2F127.0.0.1%3A3001%2Fxmpp%2Flibstrophe%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27libstrophe%27",
+                "<collection matches=\"1\"><package name=\"libstrophe\" project=\"openSUSE:Factory\"><title>libstrophe</title></package></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_meta",
+                "<package name=\"libstrophe\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                &format!(
+                    "mtime: 1774534342\ncommit: {SHA}\nurl: http://geectl-gitea-live:3000/xmpp/libstrophe\nrevision: main\n"
+                ),
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            resolve_forward_package(
+                &client,
+                "http://127.0.0.1:3001/xmpp/libstrophe",
+                "xmpp",
+                "libstrophe",
+                "main",
+                "main",
+                None,
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_forward_package_refuses_a_non_bare_scmsync_base_before_any_read() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = resolve_forward_package(
+            &client,
+            "http://127.0.0.1:3001/pool/systemd",
+            "pool",
+            "systemd",
+            "factory",
+            "factory",
+            Some("http://geectl-gitea-live:3000/extra"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("scmsync base URL"),
+            "a non-bare base must be refused naming it; error: {err}"
+        );
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -9510,6 +9744,7 @@ please fix this</comment></comments>"#,
             forward: true,
             forward_message: None,
             allow_missing_factory_deps: &[],
+            scmsync_base: None,
         }
     }
 
@@ -9686,6 +9921,23 @@ please fix this</comment></comments>"#,
             .expect_err("a --no-forward on an OBS ref must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--no-forward"));
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn merge_with_forward_obs_scmsync_base_is_refused_before_any_call() {
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let options = MergeOptions {
+            scmsync_base: Some("http://geectl-gitea-live:3000"),
+            ..merge_options()
+        };
+        let err = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &options, &DryRun::new(false))
+            .expect_err("a --scmsync-base on an OBS ref must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--scmsync-base"));
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
     }
