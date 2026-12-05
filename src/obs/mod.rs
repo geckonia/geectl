@@ -159,6 +159,7 @@ pub use self::build::JobHistoryEntry;
 pub use self::build::JobStatus;
 pub use self::build::PackageBuildStatus;
 pub use self::build::PackageDeps;
+pub use self::build::PreExistingCell;
 pub use self::build::PreinstallImage;
 pub use self::build::ProvidedBy;
 pub use self::build::ResultsQuery;

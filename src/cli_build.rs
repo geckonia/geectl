@@ -2336,8 +2336,14 @@ pub(crate) fn verdict_payload(project: &str, package: &str, outcome: &VerdictOut
         "pre_existing": outcome
             .pre_existing
             .iter()
-            .map(|(code, label, detail)| {
-                json!({"code": code, "label": label, "detail": detail})
+            .map(|entry| {
+                json!({
+                    "code": entry.code,
+                    "label": entry.label,
+                    "detail": entry.detail,
+                    "origin_code": entry.origin_code,
+                    "origin_detail": entry.origin_detail,
+                })
             })
             .collect::<Vec<_>>(),
         "not_judged": outcome
@@ -3348,7 +3354,9 @@ fn render_repositories_text(repositories: &[Repository]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::{BuildDep, BuildResult, InstanceBuildResults, PackageBuildStatus};
+    use crate::obs::{
+        BuildDep, BuildResult, InstanceBuildResults, PackageBuildStatus, PreExistingCell,
+    };
     use clap::FromArgMatches;
 
     /// The clap `Command` for the `build` group, built from the
@@ -5882,7 +5890,22 @@ mod tests {
                 "openSUSE_Leap_16.0/x86_64".to_string(),
                 String::new(),
             )],
-            vec![],
+            vec![
+                PreExistingCell {
+                    code: "unresolvable".to_string(),
+                    label: "openSUSE_Factory/aarch64".to_string(),
+                    detail: "nothing provides libfoo".to_string(),
+                    origin_code: Some("unresolvable".to_string()),
+                    origin_detail: Some("nothing provides libfoo".to_string()),
+                },
+                PreExistingCell {
+                    code: "broken".to_string(),
+                    label: "openSUSE_Factory/ppc64le".to_string(),
+                    detail: String::new(),
+                    origin_code: None,
+                    origin_detail: None,
+                },
+            ],
             vec![],
         );
         let payload = verdict_payload("home:foo", "testpkg", &outcome);
@@ -5893,6 +5916,15 @@ mod tests {
         assert_eq!(payload["green"][0], "openSUSE_Factory/x86_64");
         assert_eq!(payload["pending"][0]["state"], "building",);
         assert!(payload["red"].as_array().unwrap().is_empty());
+        assert_eq!(payload["pre_existing"][0]["code"], "unresolvable");
+        assert_eq!(payload["pre_existing"][0]["origin_code"], "unresolvable");
+        assert_eq!(
+            payload["pre_existing"][0]["origin_detail"],
+            "nothing provides libfoo"
+        );
+        assert_eq!(payload["pre_existing"][1]["code"], "broken");
+        assert!(payload["pre_existing"][1]["origin_code"].is_null());
+        assert!(payload["pre_existing"][1]["origin_detail"].is_null());
     }
 
     #[test]
