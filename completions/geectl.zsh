@@ -7108,7 +7108,7 @@ _geectl__subcmd__help__subcmd__meta__subcmd__set_commands() {
 _geectl__subcmd__help__subcmd__person_commands() {
     local commands; commands=(
 'search:Search for a person\: the OBS projects naming the login, and the Gitea users matching the keyword — one list of results, each naming its source. With no \`--backend\` both arms run, OBS first then Gitea' \
-'memberships:List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login'\''s roles on it — one unified list, projects first, then packages, then repositories. Filter with \`--role\` (repeatable), \`--kind\`, or \`--backend\`' \
+'memberships:List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login'\''s roles on it — one unified list, projects first, then packages, then repositories. Filter with \`--role\` (repeatable), \`--kind\`, or \`--backend\`. For a login other than the caller'\''s own, Gitea shows only public repositories and public org memberships' \
     )
     _describe -t commands 'geectl help person commands' commands "$@"
 }
@@ -8070,7 +8070,7 @@ _geectl__subcmd__meta__subcmd__set_commands() {
 _geectl__subcmd__person_commands() {
     local commands; commands=(
 'search:Search for a person\: the OBS projects naming the login, and the Gitea users matching the keyword — one list of results, each naming its source. With no \`--backend\` both arms run, OBS first then Gitea' \
-'memberships:List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login'\''s roles on it — one unified list, projects first, then packages, then repositories. Filter with \`--role\` (repeatable), \`--kind\`, or \`--backend\`' \
+'memberships:List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login'\''s roles on it — one unified list, projects first, then packages, then repositories. Filter with \`--role\` (repeatable), \`--kind\`, or \`--backend\`. For a login other than the caller'\''s own, Gitea shows only public repositories and public org memberships' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl person commands' commands "$@"
@@ -8079,7 +8079,7 @@ _geectl__subcmd__person_commands() {
 _geectl__subcmd__person__subcmd__help_commands() {
     local commands; commands=(
 'search:Search for a person\: the OBS projects naming the login, and the Gitea users matching the keyword — one list of results, each naming its source. With no \`--backend\` both arms run, OBS first then Gitea' \
-'memberships:List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login'\''s roles on it — one unified list, projects first, then packages, then repositories. Filter with \`--role\` (repeatable), \`--kind\`, or \`--backend\`' \
+'memberships:List the projects and packages on OBS and the repositories on Gitea naming a login, each with the login'\''s roles on it — one unified list, projects first, then packages, then repositories. Filter with \`--role\` (repeatable), \`--kind\`, or \`--backend\`. For a login other than the caller'\''s own, Gitea shows only public repositories and public org memberships' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl person help commands' commands "$@"

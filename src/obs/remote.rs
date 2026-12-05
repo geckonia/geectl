@@ -16041,6 +16041,42 @@ mod tests {
     }
 
     #[test]
+    fn search_packages_by_person_or_groups_paginates_a_full_first_page() {
+        let match_expr = "person/@userid='alice'";
+        let first_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "0")],
+        );
+        let second_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", match_expr), ("limit", "1000"), ("offset", "1000")],
+        );
+        let mut first_page = String::from("<collection matches=\"1001\">");
+        for i in 0..1000 {
+            first_page.push_str(&format!(
+                "<package name=\"p{i}\" project=\"home:alice\"><title>t{i}</title></package>"
+            ));
+        }
+        first_page.push_str("</collection>");
+        let second_page = "<collection matches=\"1001\">\
+            <package name=\"p1000\" project=\"home:alice\"><title>t1000</title></package>\
+            </collection>";
+        let http = FakeHttp::new()
+            .with_get(&first_url, &first_page)
+            .with_get(&second_url, second_page);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_person_or_groups("alice", &[])
+            .unwrap();
+        assert_eq!(matches.len(), 1001);
+        assert_eq!(matches[0].name, "p0");
+        assert_eq!(matches[1000].name, "p1000");
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
     fn search_projects_by_person_or_groups_sends_the_or_match() {
         let match_expr = "person/@userid='alice' or group/@groupid='factory-maintainers'";
         let url = build_url(

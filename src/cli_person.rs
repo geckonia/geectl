@@ -69,7 +69,9 @@ pub enum PersonCommand {
     /// on Gitea naming a login, each with the login's roles on
     /// it — one unified list, projects first, then packages, then
     /// repositories. Filter with `--role` (repeatable), `--kind`,
-    /// or `--backend`.
+    /// or `--backend`. For a login other than the caller's own,
+    /// Gitea shows only public repositories and public org
+    /// memberships.
     Memberships(MembershipsArgs),
 }
 
@@ -173,6 +175,7 @@ pub fn run_person(
                 login: args.login.clone(),
                 roles: args.role.clone(),
                 kind,
+                backend,
             };
             query.validate()?;
             match backend {
@@ -249,7 +252,8 @@ fn search_with(
 }
 
 /// List a login's memberships through the uniform client: the
-/// JSON payload carries the login, the filters, and one `results`
+/// JSON payload carries the login, the filters (kind and backend,
+/// each `null` when unset), and one `results`
 /// list — the OBS projects then the OBS packages naming it, then
 /// the Gitea repositories, each entry naming its source and kind
 /// with the login's roles — plus the arms skipped for missing
@@ -263,10 +267,19 @@ fn memberships_with(
     searched: &[MembershipKind],
 ) -> Result<(Value, String), GeectlError> {
     let list = client.list(query)?;
+    // A skipped arm is reported only when the query's kind could
+    // have run it: a `--kind project` list never runs the Gitea
+    // arm, so a missing Gitea token is not a skip for that list.
+    let skipped: Vec<PersonBackend> = skipped
+        .iter()
+        .copied()
+        .filter(|backend| backend_serves_kind(*backend, query.kind))
+        .collect();
     let payload = json!({
         "login": query.login,
         "roles": query.roles,
         "kind": query.kind.map(|kind| kind.as_str()),
+        "backend": query.backend.map(|backend| backend.as_str()),
         "results": list.rows.iter().map(membership_json).collect::<Vec<_>>(),
         "skipped": skipped
             .iter()
@@ -280,7 +293,22 @@ fn memberships_with(
     for item in &list.skipped_items {
         eprintln!("skipped: {}: {}", item.reference, item.error);
     }
-    Ok((payload, render_memberships_text(query, &list, searched)?))
+    Ok((
+        payload,
+        render_memberships_text(query, &list, searched, &skipped)?,
+    ))
+}
+
+/// Whether a backend arm can serve a memberships list of this
+/// kind: the OBS arm serves projects and packages, the Gitea arm
+/// repositories. A skipped arm is reported only for a kind it
+/// could have served.
+fn backend_serves_kind(backend: PersonBackend, kind: Option<MembershipKind>) -> bool {
+    match (backend, kind) {
+        (PersonBackend::Obs, Some(MembershipKind::Repository)) => false,
+        (PersonBackend::Gitea, Some(kind)) if kind != MembershipKind::Repository => false,
+        _ => true,
+    }
 }
 
 /// The kinds a memberships list searched, for the empty-case
@@ -324,42 +352,54 @@ fn membership_json(row: &Membership) -> Value {
 /// render as `-`, like a missing title. A list that matched
 /// nothing names the empty case once — and when rows matched but
 /// the role filter removed them all, the text says so instead of
-/// claiming nothing names the login.
+/// claiming nothing names the login. The header names the backend
+/// when one is set, and an arm skipped for missing credentials is
+/// named in a trailing note.
 fn render_memberships_text(
     query: &MembershipsByPerson,
     list: &MembershipsList,
     searched: &[MembershipKind],
+    skipped: &[PersonBackend],
 ) -> Result<String, GeectlError> {
     let mut header = format!("login: {}", query.login);
+    if let Some(backend) = query.backend {
+        header.push_str(&format!(" backend: {}", backend.as_str()));
+    }
     if !query.roles.is_empty() {
         header.push_str(&format!(" role: {}", query.roles.join(",")));
     }
     if let Some(kind) = query.kind {
         header.push_str(&format!(" kind: {}", kind.as_str()));
     }
-    if list.rows.is_empty() {
-        return Ok(format!(
-            "{header}\n{}",
-            empty_case_text(query, list, searched)
+    let mut text = if list.rows.is_empty() {
+        format!("{header}\n{}", empty_case_text(query, list, searched))
+    } else {
+        let mut table_rows: Vec<Vec<String>> = Vec::new();
+        for row in &list.rows {
+            table_rows.push(vec![
+                row.kind.source().to_string(),
+                row.kind.as_str().to_string(),
+                membership_name(row),
+                if row.roles.is_empty() {
+                    "-".to_string()
+                } else {
+                    row.roles.join(", ")
+                },
+            ]);
+        }
+        with_header(
+            &header,
+            render_table(&["SOURCE", "KIND", "NAME", "ROLES"], &table_rows)?,
+        )
+    };
+    for backend in skipped {
+        text.push_str(&format!(
+            "\nnote: skipped the {} arm: {}",
+            backend.as_str(),
+            skipped_arm_reason(*backend)
         ));
     }
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    for row in &list.rows {
-        table_rows.push(vec![
-            row.kind.source().to_string(),
-            row.kind.as_str().to_string(),
-            membership_name(row),
-            if row.roles.is_empty() {
-                "-".to_string()
-            } else {
-                row.roles.join(", ")
-            },
-        ]);
-    }
-    Ok(with_header(
-        &header,
-        render_table(&["SOURCE", "KIND", "NAME", "ROLES"], &table_rows)?,
-    ))
+    Ok(text)
 }
 
 /// The empty-case sentence: when rows matched but the role
@@ -378,8 +418,13 @@ fn empty_case_text(
             "memberships"
         };
         let verb = if list.matched == 1 { "names" } else { "name" };
+        let role_noun = if query.roles.len() == 1 {
+            "role"
+        } else {
+            "roles"
+        };
         return format!(
-            "{} {noun} {verb} '{}' but none with role '{}'",
+            "{} {noun} {verb} '{}' but none with {role_noun} '{}'",
             list.matched,
             query.login,
             query.roles.join(", ")
@@ -674,6 +719,7 @@ fn join_row(cells: &[&str], widths: &[usize]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::ProjectMatch;
     use clap::Parser;
 
@@ -841,6 +887,7 @@ mod tests {
             login: "alice".to_string(),
             roles: vec!["maintainer".to_string()],
             kind: None,
+            backend: None,
         };
         let rows = vec![
             membership(
@@ -862,7 +909,7 @@ mod tests {
             matched: rows.len(),
         };
         let searched = vec![MembershipKind::Project, MembershipKind::Package];
-        let text = render_memberships_text(&query, &list, &searched)
+        let text = render_memberships_text(&query, &list, &searched, &[])
             .expect("the locally built rows match the headers");
         let mut lines = text.lines();
         assert_eq!(
@@ -891,7 +938,7 @@ mod tests {
             matched: 0,
         };
         assert_eq!(
-            render_memberships_text(&query, &empty, &searched)
+            render_memberships_text(&query, &empty, &searched, &[])
                 .expect("the empty case needs no table"),
             "login: alice role: maintainer\nno projects or packages name 'alice'"
         );
@@ -903,6 +950,7 @@ mod tests {
             login: "alice".to_string(),
             roles: Vec::new(),
             kind: Some(MembershipKind::Package),
+            backend: None,
         };
         let empty = MembershipsList {
             rows: Vec::new(),
@@ -910,7 +958,7 @@ mod tests {
             matched: 0,
         };
         assert_eq!(
-            render_memberships_text(&query, &empty, &[MembershipKind::Package])
+            render_memberships_text(&query, &empty, &[MembershipKind::Package], &[])
                 .expect("the empty case needs no table"),
             "login: alice kind: package\nno packages name 'alice'"
         );
@@ -918,9 +966,10 @@ mod tests {
             login: "alice".to_string(),
             roles: Vec::new(),
             kind: Some(MembershipKind::Repository),
+            backend: None,
         };
         assert_eq!(
-            render_memberships_text(&query, &empty, &[MembershipKind::Repository])
+            render_memberships_text(&query, &empty, &[MembershipKind::Repository], &[])
                 .expect("the empty case needs no table"),
             "login: alice kind: repository\nno repositories name 'alice'"
         );
@@ -932,6 +981,7 @@ mod tests {
             login: "alice".to_string(),
             roles: vec!["maintainer".to_string()],
             kind: None,
+            backend: None,
         };
         let filtered = MembershipsList {
             rows: Vec::new(),
@@ -940,9 +990,30 @@ mod tests {
         };
         let searched = vec![MembershipKind::Project, MembershipKind::Package];
         assert_eq!(
-            render_memberships_text(&query, &filtered, &searched)
+            render_memberships_text(&query, &filtered, &searched, &[])
                 .expect("the empty case needs no table"),
             "login: alice role: maintainer\n2 memberships name 'alice' but none with role 'maintainer'"
+        );
+    }
+
+    #[test]
+    fn memberships_text_uses_the_plural_role_noun_for_a_multi_role_filter() {
+        let query = MembershipsByPerson {
+            login: "alice".to_string(),
+            roles: vec!["maintainer".to_string(), "bugowner".to_string()],
+            kind: None,
+            backend: None,
+        };
+        let filtered = MembershipsList {
+            rows: Vec::new(),
+            skipped_items: Vec::new(),
+            matched: 2,
+        };
+        let searched = vec![MembershipKind::Project, MembershipKind::Package];
+        assert_eq!(
+            render_memberships_text(&query, &filtered, &searched, &[])
+                .expect("the empty case needs no table"),
+            "login: alice role: maintainer,bugowner\n2 memberships name 'alice' but none with roles 'maintainer, bugowner'"
         );
     }
 
@@ -952,6 +1023,7 @@ mod tests {
             login: "alice".to_string(),
             roles: Vec::new(),
             kind: None,
+            backend: None,
         };
         let rows = vec![membership(
             MembershipKind::Repository,
@@ -969,7 +1041,7 @@ mod tests {
             MembershipKind::Package,
             MembershipKind::Repository,
         ];
-        let text = render_memberships_text(&query, &list, &searched)
+        let text = render_memberships_text(&query, &list, &searched, &[])
             .expect("the locally built rows match the headers");
         let row = text.lines().nth(2).expect("a row line");
         assert_eq!(
@@ -985,6 +1057,7 @@ mod tests {
             login: "alice".to_string(),
             roles: Vec::new(),
             kind: None,
+            backend: None,
         };
         let rows = vec![membership(MembershipKind::Project, "hardware", None, &[])];
         let list = MembershipsList {
@@ -993,7 +1066,7 @@ mod tests {
             matched: rows.len(),
         };
         let searched = vec![MembershipKind::Project, MembershipKind::Package];
-        let text = render_memberships_text(&query, &list, &searched)
+        let text = render_memberships_text(&query, &list, &searched, &[])
             .expect("the locally built rows match the headers");
         let row = text.lines().nth(2).expect("a row line");
         assert_eq!(
@@ -1156,5 +1229,124 @@ mod tests {
         };
         let text = render_results(&query, &result).unwrap();
         assert!(text.contains("…"), "text: {text}");
+    }
+
+    #[test]
+    fn memberships_text_names_the_backend_in_the_header() {
+        let query = MembershipsByPerson {
+            login: "alice".to_string(),
+            roles: Vec::new(),
+            kind: None,
+            backend: Some(PersonBackend::Gitea),
+        };
+        let empty = MembershipsList {
+            rows: Vec::new(),
+            skipped_items: Vec::new(),
+            matched: 0,
+        };
+        assert_eq!(
+            render_memberships_text(&query, &empty, &[MembershipKind::Repository], &[])
+                .expect("the empty case needs no table"),
+            "login: alice backend: gitea\nno repositories name 'alice'"
+        );
+    }
+
+    #[test]
+    fn memberships_text_names_a_skipped_arm() {
+        let query = MembershipsByPerson {
+            login: "alice".to_string(),
+            roles: Vec::new(),
+            kind: None,
+            backend: None,
+        };
+        let rows = vec![membership(
+            MembershipKind::Project,
+            "hardware",
+            None,
+            &["maintainer"],
+        )];
+        let list = MembershipsList {
+            rows: rows.clone(),
+            skipped_items: Vec::new(),
+            matched: rows.len(),
+        };
+        let searched = vec![MembershipKind::Project, MembershipKind::Package];
+        let text = render_memberships_text(&query, &list, &searched, &[PersonBackend::Gitea])
+            .expect("the locally built rows match the headers");
+        assert!(
+            text.ends_with("\nnote: skipped the gitea arm: no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"),
+            "a skipped arm is named in a trailing note:\n{text}"
+        );
+        let empty = MembershipsList {
+            rows: Vec::new(),
+            skipped_items: Vec::new(),
+            matched: 0,
+        };
+        assert_eq!(
+            render_memberships_text(&query, &empty, &searched, &[PersonBackend::Gitea])
+                .expect("the empty case needs no table"),
+            "login: alice\nno projects or packages name 'alice'\nnote: skipped the gitea arm: no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+        );
+    }
+
+    #[test]
+    fn memberships_payload_carries_the_backend_and_kind_scoped_skipped() {
+        // An OBS-only list with no matches: the group directory is
+        // empty, so the searches match the login alone and find
+        // nothing.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/group",
+                "<directory count=\"0\"></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27alice%27&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27alice%27&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let client = MembershipClient::new(Some(&obs), None);
+        // `--kind project` with a Gitea skip: the Gitea arm could
+        // not have served this kind, so the payload reports no
+        // skipped arm and the text names none.
+        let mut query = MembershipsByPerson {
+            login: "alice".to_string(),
+            roles: Vec::new(),
+            kind: Some(MembershipKind::Project),
+            backend: None,
+        };
+        let (payload, text) = memberships_with(
+            &client,
+            &query,
+            &[PersonBackend::Gitea],
+            &[MembershipKind::Project],
+        )
+        .expect("the empty list builds");
+        assert_eq!(payload["backend"], Value::Null);
+        assert_eq!(payload["skipped"], json!([]));
+        assert!(
+            !text.contains("skipped the gitea arm"),
+            "a kind the Gitea arm could not serve names no skip:\n{text}"
+        );
+        // A scoped backend is carried in the payload, and an
+        // unscoped list reports the skip it actually incurred.
+        query.kind = None;
+        query.backend = Some(PersonBackend::Obs);
+        let (payload, text) = memberships_with(
+            &client,
+            &query,
+            &[PersonBackend::Gitea],
+            &[MembershipKind::Project, MembershipKind::Package],
+        )
+        .expect("the empty list builds");
+        assert_eq!(payload["backend"], "obs");
+        assert_eq!(payload["skipped"][0]["backend"], "gitea");
+        assert!(
+            text.contains("note: skipped the gitea arm:"),
+            "an unscoped skip is named in the text:\n{text}"
+        );
     }
 }
