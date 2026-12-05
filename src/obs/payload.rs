@@ -5158,6 +5158,14 @@ impl<'a> SrFiling<'a> {
     /// exact source revision it was filed against. The payload
     /// carries no sourceupdate and no target: the server resolves
     /// the release target from the source project's release targets.
+    /// A source project with no release target refuses at filing
+    /// (the server's `missing_action` 400): add a manual release
+    /// target to the source project, then file again. The dedup is
+    /// check-then-create: two concurrent filings of the same source
+    /// can both pass the check and file duplicates — the server files
+    /// duplicates happily, so there is no backstop. The window is
+    /// narrow (one search plus one create); concurrent duplicate
+    /// filings are an accepted limitation.
     pub fn file_release(&self, payload: &ReleasePayload) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
@@ -16015,6 +16023,41 @@ mod tests {
             "refusal names the remedy: {err}"
         );
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_release_live_surfaces_missing_action_refusal() {
+        // A source project with no release target: the server 400s
+        // the create with `missing_action`, and the filing surfaces
+        // the refusal with the server's summary — it is not
+        // swallowed or rewritten into a generic create failure. The
+        // remedy (add a manual release target) lives in the docs and
+        // the `file_release` doc comment, not in the error: the
+        // server's summary is the diagnosis.
+        let search_url = action_match_url(
+            "release",
+            &["source/@project='home:alice'", "source/@package='foo'"],
+        );
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post_error_text(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                ErrorKind::InvalidInput,
+                "The request contains no actions",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
+            .expect("test release payload");
+        let err = filing.file_release(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("The request contains no actions"),
+            "refusal carries the server's summary: {err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]

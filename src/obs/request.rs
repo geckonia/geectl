@@ -3399,8 +3399,8 @@ impl<'a> ObsClient<'a> {
         )
     }
 
-    /// The ids of the open requests (`new` or `review` state) whose
-    /// single `release` action names `source_project` — and
+    /// The ids of the open requests (`new` or `review` state) with
+    /// a `release` action naming `source_project` — and
     /// `source_package` when given — from any creator. The
     /// source-scoped counterpart of [`open_action_request_ids`]: a
     /// release names no target at filing time (the server resolves
@@ -3449,7 +3449,16 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_request_ids_for_action(&body, "release", ActionShape::Any, None).ok_or_else(|| {
+        parse_request_ids_for_action(
+            &body,
+            "release",
+            ActionShape::ReleaseSource {
+                source_project,
+                source_package,
+            },
+            None,
+        )
+        .ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 "unexpected OBS search response for release requests",
