@@ -6281,7 +6281,7 @@ const CONVERT_SYNC_POLL: Duration = Duration::from_secs(10);
 /// operator knows what to delete.
 /// Build the scmsync URL a conversion wires: the clone URL plus
 /// `#branch` by default, or the backend-fetchable base plus
-/// `owner/repo.git#branch` when `--scmsync-base` names one. The
+/// `owner/repo#branch` when `--scmsync-base` names one. The
 /// push still goes to the clone URL; only the wire differs, so a
 /// backend that reaches Gitea by another name than the clone URL
 /// carries (a test instance: the backend container fetches the
@@ -6296,7 +6296,7 @@ fn convert_scmsync_url(
         Some(base) => {
             let base = validate_scmsync_base(base)?;
             let parsed = parse_scmsync_url(clone_url)?;
-            let url = format!("{base}/{}/{}.git#{branch}", parsed.owner, parsed.repo);
+            let url = format!("{base}/{}/{}#{branch}", parsed.owner, parsed.repo);
             parse_scmsync_url(&url)?;
             Ok(url)
         }
@@ -14404,7 +14404,7 @@ mod tests {
                 "main"
             )
             .unwrap(),
-            "http://geectl-gitea-live:3000/alice/foo.git#main"
+            "http://geectl-gitea-live:3000/alice/foo#main"
         );
     }
 
