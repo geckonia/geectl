@@ -2121,18 +2121,32 @@ mod tests {
 
     #[test]
     fn set_link_rev_project_parses() {
-        assert!(matches!(
-            parse(&[
-                "geectl",
-                "branch",
-                "set-link-rev-project",
-                "--project",
-                "p",
-                "--revision",
-                "latest"
-            ]),
-            BranchCommand::SetLinkRevProject(_)
-        ));
+        let BranchCommand::SetLinkRevProject(args) = parse(&[
+            "geectl",
+            "branch",
+            "set-link-rev-project",
+            "--project",
+            "p",
+            "--revision",
+            "latest",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert_eq!(args.revision, "latest");
+        assert!(!args.force);
+        let BranchCommand::SetLinkRevProject(args) = parse(&[
+            "geectl",
+            "branch",
+            "set-link-rev-project",
+            "--project",
+            "p",
+            "--revision",
+            "latest",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
     }
 
     #[test]
