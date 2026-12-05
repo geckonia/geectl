@@ -63,9 +63,10 @@
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaAccessMode, GiteaClient, GiteaRepository, GiteaTeam};
-use crate::obs::{ObsClient, PackageMatch, ProjectMatch};
+use crate::obs::{validate_search_term, ObsClient, PackageMatch, ProjectMatch};
 use crate::person::PersonBackend;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::str::FromStr;
 
 /// Which kind of item a membership row names.
@@ -287,7 +288,10 @@ impl<'a> MembershipClient<'a> {
                 _ => missing_obs_arm(),
             });
         }
-        rows.sort_by_key(|a| (a.kind_rank(), a.sort_name()));
+        // The key is cached per row: `sort_name` clones twice
+        // per key, and `sort_by_key` recomputes it on every
+        // comparison.
+        rows.sort_by_cached_key(|a| (a.kind_rank(), a.sort_name()));
         let matched = rows.len();
         if !query.roles.is_empty() {
             let wanted: Vec<String> = query.roles.iter().map(|role| role.to_lowercase()).collect();
@@ -314,6 +318,11 @@ impl<'a> MembershipClient<'a> {
         rows: &mut Vec<Membership>,
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
+        // The login is validated as a search term before any
+        // group discovery: a login the searches cannot match
+        // fails here, instead of burning the group-directory
+        // reads and letting their failure mask the invalid input.
+        validate_search_term(&query.login)?;
         let member_groups = groups_for_user(obs, &query.login)?;
         if query.kind.is_none() || query.kind == Some(MembershipKind::Project) {
             for match_ in obs.search_projects_by_person_or_groups(&query.login, &member_groups)? {
@@ -409,10 +418,21 @@ impl<'a> MembershipClient<'a> {
         rows: &mut Vec<Membership>,
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
+        // A lookup from lowercased repository name to its row,
+        // built once: the merge below used to scan the rows and
+        // lowercase each name on every repository, which was
+        // O(n^2) on the combined list. Rows already present seed
+        // it, so a repository listed before this arm still merges.
+        let mut seen: HashMap<String, usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind == MembershipKind::Repository)
+            .map(|(index, row)| (row.name.to_lowercase(), index))
+            .collect();
         match gitea.repo_list(Some(&query.login), None) {
             Ok(repos) => {
                 for repo in repos {
-                    self.push_repo_row(&repo, vec!["owner".to_string()], rows);
+                    self.push_repo_row(&repo, vec!["owner".to_string()], rows, &mut seen);
                 }
             }
             // No such user: the arm lists nothing, like an OBS
@@ -438,7 +458,7 @@ impl<'a> MembershipClient<'a> {
             Err(err) => return Err(err),
         };
         for org in orgs {
-            self.list_gitea_org(gitea, query, &org.login, rows, skipped)?;
+            self.list_gitea_org(gitea, query, &org.login, rows, &mut seen, skipped)?;
         }
         Ok(())
     }
@@ -457,6 +477,7 @@ impl<'a> MembershipClient<'a> {
         query: &MembershipsByPerson,
         org: &str,
         rows: &mut Vec<Membership>,
+        seen: &mut HashMap<String, usize>,
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
         let teams = match gitea.team_list(org) {
@@ -493,7 +514,7 @@ impl<'a> MembershipClient<'a> {
             match gitea.team_list_repos(team.id) {
                 Ok(repos) => {
                     for repo in repos {
-                        self.push_repo_row(&repo, vec![role.clone()], rows);
+                        self.push_repo_row(&repo, vec![role.clone()], rows, seen);
                     }
                 }
                 Err(err)
@@ -514,24 +535,27 @@ impl<'a> MembershipClient<'a> {
     /// Add a repository row, merging into the row for the same
     /// repository when one already exists — a repository can be
     /// both owned and in a team, and its roles merge instead of
-    /// listing the repository twice.
+    /// listing the repository twice. `seen` maps a lowercased
+    /// repository name to its row, so the merge is a lookup, not
+    /// a scan: the caller owns the map across the owned and team
+    /// lists, and it is seeded from rows already present.
     fn push_repo_row(
         &self,
         repo: &GiteaRepository,
         roles: Vec<String>,
         rows: &mut Vec<Membership>,
+        seen: &mut HashMap<String, usize>,
     ) {
         let key = repo.full_name.to_lowercase();
-        if let Some(existing) = rows
-            .iter_mut()
-            .find(|row| row.kind == MembershipKind::Repository && row.name.to_lowercase() == key)
-        {
+        if let Some(&index) = seen.get(&key) {
+            let existing = &mut rows[index];
             for role in roles {
                 if !existing.roles.contains(&role) {
                     existing.roles.push(role);
                 }
             }
         } else {
+            seen.insert(key, rows.len());
             rows.push(Membership {
                 kind: MembershipKind::Repository,
                 name: repo.full_name.clone(),
@@ -786,6 +810,22 @@ mod tests {
             kind: None,
             backend: None,
         }
+    }
+
+    #[test]
+    fn list_rejects_an_invalid_login_before_any_group_discovery() {
+        // A login the searches cannot match fails as invalid
+        // input before the group-directory reads: no I/O is spent
+        // on a list that cannot run, and a group failure cannot
+        // mask the invalid input.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let client = MembershipClient::new(Some(&obs), None);
+        let err = client
+            .list(&query("x' or '1'='1"))
+            .expect_err("a quoted login fails before any read");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
