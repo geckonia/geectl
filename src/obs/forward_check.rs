@@ -54,7 +54,10 @@
 //! files. Listings never expand a link, so a listing that carries
 //! `_link` is resolved by hand, up to five links deep; a link with
 //! its own `_service` is the exception, its service results in
-//! neither listing.
+//! neither listing. A link that names no project or package reads
+//! the missing attribute as the linking package's own, hop by hop;
+//! a `<branch/>` link merges three ways against its `baserev` —
+//! an unreadable base listing is UNKNOWN, never a guess.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -701,11 +704,19 @@ pub(crate) fn valid_ymd_date(value: &str) -> bool {
     time::Date::from_calendar_date(year, month, day as u8).is_ok()
 }
 
-/// The `<link project=".." package=".." rev=".."/>` element of a
-/// `_link` file: (project, package, rev). `None` when the file
-/// holds no `<link>` element or names no project or package — an
-/// unreadable link, never a partial target.
-fn parse_link_tag(text: &str) -> Option<(String, String, Option<String>)> {
+/// The `<link project=".." package=".." rev=".." baserev=".."/>`
+/// element of a `_link` file: (project, package, rev, baserev).
+/// A missing or empty project or package reads as the linking
+/// package's own — OBS's rule, hop by hop — never a partial
+/// target. `None` when the file holds no `<link>` element, or
+/// the element names neither a project nor a package: a bare
+/// `<link/>` is unreadable, never a self-link that burns the
+/// chain depth.
+fn parse_link_tag(
+    text: &str,
+    default_project: &str,
+    default_package: &str,
+) -> Option<(String, String, Option<String>, Option<String>)> {
     let mut rest = text;
     // `<linkage …>` is not a link tag: the script's `<link\b`
     // requires a word boundary here, the same check
@@ -720,13 +731,16 @@ fn parse_link_tag(text: &str) -> Option<(String, String, Option<String>)> {
             _ => {
                 let end = after.find('>')?;
                 let tag = &after[..end];
-                let project = link_attr(tag, "project")?;
-                let package = link_attr(tag, "package")?;
-                if project.is_empty() || package.is_empty() {
+                let project_attr = link_attr(tag, "project").filter(|project| !project.is_empty());
+                let package_attr = link_attr(tag, "package").filter(|package| !package.is_empty());
+                if project_attr.is_none() && package_attr.is_none() {
                     return None;
                 }
+                let project = project_attr.unwrap_or_else(|| default_project.to_string());
+                let package = package_attr.unwrap_or_else(|| default_package.to_string());
                 let rev = link_attr(tag, "rev").filter(|rev| !rev.is_empty());
-                return Some((project, package, rev));
+                let baserev = link_attr(tag, "baserev").filter(|rev| !rev.is_empty());
+                return Some((project, package, rev, baserev));
             }
         }
     }
@@ -751,6 +765,94 @@ fn link_attr(tag: &str, name: &str) -> Option<String> {
         from = at + 1;
     }
     None
+}
+
+/// The offset of a `<name` element start — the `<` plus the
+/// name at a word boundary — or `None`.
+fn find_element_start(text: &str, name: &str) -> Option<usize> {
+    let needle = format!("<{name}");
+    let mut rest = text;
+    let mut offset = 0;
+    while let Some(at) = rest.find(&needle) {
+        let after = &rest[at + needle.len()..];
+        match after.chars().next() {
+            Some(next) if !next.is_whitespace() && next != '/' && next != '>' => {
+                rest = after;
+                offset += at + needle.len();
+            }
+            _ => return Some(offset + at),
+        }
+    }
+    None
+}
+
+/// Whether a `_link` file carries a `<branch/>` patch element:
+/// what a branch leaves. The scan stays inside the first
+/// `<patches>` element, so a stray `<branch` token outside it
+/// never triggers the merge by mistake. (A comment faking a
+/// whole `<patches>` block would still read as a branch — no
+/// realistic `_link` carries one.) The word boundary keeps
+/// `<branching>` — or any longer element name — from reading
+/// as a branch.
+fn has_branch_patch(text: &str) -> bool {
+    let Some(start) = find_element_start(text, "patches") else {
+        return false;
+    };
+    let rest = &text[start..];
+    let end = rest.find("</patches>").unwrap_or(rest.len());
+    let mut span = &rest[..end];
+    while let Some(at) = span.find("<branch") {
+        let after = &span[at + "<branch".len()..];
+        match after.chars().next() {
+            Some(next) if !next.is_whitespace() && next != '/' && next != '>' => {
+                span = after;
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Merge a branch link three ways against its `baserev`: a file
+/// the branch changed or added against the target at `baserev`
+/// is the branch's; a file the branch removed is absent; every
+/// other file is the target's (at the link's `rev` when pinned).
+/// The old overlay kept a removed file and read a target file
+/// changed since `baserev` as the branch's stale copy.
+fn merge_branch_files(
+    local: &BTreeMap<String, Option<String>>,
+    base: &BTreeMap<String, Option<String>>,
+    target: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, Option<String>> {
+    let mut names: BTreeSet<&String> = BTreeSet::new();
+    names.extend(local.keys());
+    names.extend(base.keys());
+    names.extend(target.keys());
+    let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for name in names {
+        match (local.get(name), base.get(name)) {
+            (Some(local_md5), Some(base_md5)) if local_md5 != base_md5 => {
+                merged.insert(name.clone(), local_md5.clone());
+            }
+            (Some(local_md5), None) => {
+                merged.insert(name.clone(), local_md5.clone());
+            }
+            (Some(_), Some(_)) => {
+                if let Some(target_md5) = target.get(name) {
+                    merged.insert(name.clone(), target_md5.clone());
+                }
+            }
+            (None, None) => {
+                if let Some(target_md5) = target.get(name) {
+                    merged.insert(name.clone(), target_md5.clone());
+                }
+            }
+            // The branch removed the file: absent, whatever the
+            // target holds.
+            (None, Some(_)) => {}
+        }
+    }
+    merged
 }
 
 /// Parse JSON with comments and trailing commas — `workflow.config`
@@ -1277,10 +1379,15 @@ impl<'a> Checker<'a> {
     /// (srcmd5, files) of a package, expanded, at a revision: the
     /// listing's file set with `_link` resolved by hand — the
     /// target's listing at the pin, local files overlaying it —
-    /// up to five links deep. `None` when the package is absent:
-    /// a 404 on the listing, with the meta agreeing it is gone.
-    /// A package the meta still names is hidden, not gone, and
-    /// fails closed instead of reading as absent.
+    /// up to five links deep. A missing link attribute defaults
+    /// to the linking package's own project/package, hop by hop;
+    /// a `<branch/>` link with a `baserev` merges three ways
+    /// against the target at `baserev`, and an unreadable base
+    /// listing fails the expansion instead of guessing. `None`
+    /// when the package is absent: a 404 on the listing, with
+    /// the meta agreeing it is gone. A package the meta still
+    /// names is hidden, not gone, and fails closed instead of
+    /// reading as absent.
     fn expanded_tree(
         &self,
         project: &str,
@@ -1316,11 +1423,16 @@ impl<'a> Checker<'a> {
             .map(|entry| (entry.name.clone(), entry.md5.clone()))
             .collect();
         let mut tag = if files.contains_key("_link") {
-            Some(self.link_tag(project, package)?)
+            Some(self.link_tag(project, package, rev)?)
         } else {
             None
         };
         let mut depth = 0;
+        // The package whose `_link` the loop is reading: the
+        // defaults a missing link attribute falls back to, hop
+        // by hop — the linking package's own project/package.
+        let mut cur_project = project.to_string();
+        let mut cur_package = package.to_string();
         while let Some(tag_text) = tag.take() {
             depth += 1;
             if depth > 5 {
@@ -1329,14 +1441,29 @@ impl<'a> Checker<'a> {
                     format!("link chain deeper than 5 in {project}/{package}"),
                 ));
             }
-            let Some((target_project, target_package, target_rev)) = parse_link_tag(&tag_text)
+            let Some((target_project, target_package, target_rev, target_baserev)) =
+                parse_link_tag(&tag_text, &cur_project, &cur_package)
             else {
                 return Err(GeectlError::new(
                     ErrorKind::ServerError,
-                    format!("unreadable _link in {project}/{package}"),
+                    format!("unreadable _link in {cur_project}/{cur_package}"),
                 ));
             };
-            let rev_spec = target_rev.as_deref().map(RevisionSpec::parse).transpose()?;
+            // An unparsable `rev` is an unreadable link target,
+            // same as an unreadable base: ServerError, so the CLI
+            // reads the package UNKNOWN instead of hard-failing
+            // the batch run.
+            let rev_spec = match target_rev.as_deref() {
+                Some(rev) => Some(RevisionSpec::parse(rev).map_err(|err| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "cannot read the target listing of {target_project}/{target_package} at rev {rev}: {err}"
+                        ),
+                    )
+                })?),
+                None => None,
+            };
             let target = match self.obs.list_files(
                 &target_project,
                 &target_package,
@@ -1347,18 +1474,70 @@ impl<'a> Checker<'a> {
                 Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err),
             };
-            let mut merged: BTreeMap<String, Option<String>> = target
+            let target_files: BTreeMap<String, Option<String>> = target
                 .entries
                 .iter()
                 .filter(|entry| entry.name != "_link")
                 .map(|entry| (entry.name.clone(), entry.md5.clone()))
                 .collect();
-            for (name, md5) in files.iter().filter(|(name, _)| *name != "_link") {
-                merged.insert(name.clone(), md5.clone());
+            let local_files: BTreeMap<String, Option<String>> = files
+                .iter()
+                .filter(|(name, _)| *name != "_link")
+                .map(|(name, md5)| (name.clone(), md5.clone()))
+                .collect();
+            if has_branch_patch(&tag_text) {
+                if let Some(baserev) = target_baserev {
+                    let base_spec = RevisionSpec::parse(&baserev).map_err(|err| {
+                        GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "cannot read the base listing of {target_project}/{target_package} at baserev {baserev}: {err}"
+                            ),
+                        )
+                    })?;
+                    let base = match self.obs.list_files(
+                        &target_project,
+                        &target_package,
+                        Some(&base_spec),
+                        false,
+                    ) {
+                        Ok(listing) => listing,
+                        Err(err) => {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!(
+                                    "cannot read the base listing of {target_project}/{target_package} at baserev {baserev}: {err}"
+                                ),
+                            ));
+                        }
+                    };
+                    let base_files: BTreeMap<String, Option<String>> = base
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.name != "_link")
+                        .map(|entry| (entry.name.clone(), entry.md5.clone()))
+                        .collect();
+                    files = merge_branch_files(&local_files, &base_files, &target_files);
+                } else {
+                    // A `<branch/>` link with no `baserev` has no
+                    // base to merge against: the old overlay.
+                    let mut merged = target_files;
+                    for (name, md5) in &local_files {
+                        merged.insert(name.clone(), md5.clone());
+                    }
+                    files = merged;
+                }
+            } else {
+                let mut merged = target_files;
+                for (name, md5) in &local_files {
+                    merged.insert(name.clone(), md5.clone());
+                }
+                files = merged;
             }
-            files = merged;
+            cur_project = target_project.clone();
+            cur_package = target_package.clone();
             tag = if target.entries.iter().any(|entry| entry.name == "_link") {
-                Some(self.link_tag(&target_project, &target_package)?)
+                Some(self.link_tag(&target_project, &target_package, rev_spec.as_ref())?)
             } else {
                 None
             };
@@ -1372,11 +1551,18 @@ impl<'a> Checker<'a> {
         }))
     }
 
-    /// The `_link` element of a package, as text. A 404 propagates:
-    /// the file is listed, so a missing read is hidden or a race,
-    /// never "no link".
-    fn link_tag(&self, project: &str, package: &str) -> Result<String, GeectlError> {
-        self.obs.cat(project, package, "_link", None)
+    /// The `_link` element of a package, as text, at the revision
+    /// the listing was read at: a pinned link's next hop is the
+    /// target's `_link` at the pin, never the latest. A 404
+    /// propagates: the file is listed, so a missing read is hidden
+    /// or a race, never "no link".
+    fn link_tag(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<String, GeectlError> {
+        self.obs.cat(project, package, "_link", rev.cloned())
     }
 
     /// Does a forward of source revision `rev` hold the devel
@@ -1762,6 +1948,8 @@ mod tests {
     const DEVEL_SRCMD5: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SPEC_MD5: &str = "11111111111111111111111111111111";
     const OTHER_MD5: &str = "22222222222222222222222222222222";
+    const BRANCH_MD5: &str = "33333333333333333333333333333333";
+    const TARGET_MD5: &str = "55555555555555555555555555555555";
 
     fn obs_client(http: &FakeHttp) -> ObsClient<'_> {
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
@@ -1844,6 +2032,10 @@ mod tests {
 
     fn directory_rev_url(project: &str, package: &str, rev: &str) -> String {
         format!("{BASE}/public/source/{project}/{package}?rev={rev}")
+    }
+
+    fn link_rev_url(project: &str, package: &str, rev: &str) -> String {
+        format!("{BASE}/public/source/{project}/{package}/_link?rev={rev}")
     }
 
     fn package_meta_url(project: &str, package: &str) -> String {
@@ -2599,6 +2791,12 @@ mod tests {
                 ),
             )
             .with_get(
+                &link_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
                 &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
                 &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
             )
@@ -2609,6 +2807,355 @@ mod tests {
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
         assert_eq!(result.detail, "1008 by bob review current");
+    }
+
+    #[test]
+    fn forward_check_link_missing_project_defaults_to_linking_project() {
+        // A `_link` that names no project links within the
+        // linking package's own project — the same-project link
+        // multi-spec packages carry — instead of reading as
+        // unreadable and the package as UNKNOWN.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &link_listing,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("<link package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"),
+            )
+            .with_get(
+                &link_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &format!("<link package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
+            )
+            .with_get(
+                &open_forwards_url(),
+                &collection(&[open_forward(1008, "bob", OTHER_MD5)]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1008 by bob review current");
+    }
+
+    #[test]
+    fn forward_check_link_missing_package_defaults_to_linking_package() {
+        // A `_link` that names a project but no package links
+        // the linking package's own package in that project.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &link_listing,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("<link project=\"devel:languages:python:base\" rev=\"{OTHER_MD5}\"/>"),
+            )
+            .with_get(
+                &link_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &format!("<link project=\"devel:languages:python:base\" rev=\"{OTHER_MD5}\"/>"),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python:base", PACKAGE, OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
+            )
+            .with_get(
+                &open_forwards_url(),
+                &collection(&[open_forward(1008, "bob", OTHER_MD5)]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1008 by bob review current");
+    }
+
+    #[test]
+    fn forward_check_link_chain_defaults_attribute_hop_by_hop() {
+        // The intermediate link names no project: it resolves
+        // in the intermediate package's own project, not the
+        // first package's and not nowhere.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &link_listing,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
+                &link_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("_link", SPEC_MD5)]),
+            )
+            .with_get(
+                &link_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                "<link package=\"python-foo-root\"/>",
+            )
+            .with_get(
+                &directory_url("devel:languages:python", "python-foo-root"),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
+            )
+            .with_get(
+                &open_forwards_url(),
+                &collection(&[open_forward(1008, "bob", OTHER_MD5)]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1008 by bob review current");
+    }
+
+    #[test]
+    fn forward_check_link_next_hop_reads_at_the_pin() {
+        // The target's `_link` changed since the pin: the chain
+        // follows the `_link` at the pin, never the latest — and
+        // the devel package's own `_link` is read at the pin too
+        // when the tree is read at a revision. The latest `_link`
+        // points at an unstubbed package, so following it fails
+        // loudly instead of silently reading the wrong tree.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &link_listing,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
+                &link_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("_link", SPEC_MD5)]),
+            )
+            .with_get(
+                &link_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                "<link package=\"python-foo-root\"/>",
+            )
+            .with_get(
+                &format!("{BASE}/public/source/devel:languages:python/python-foo-base/_link"),
+                "<link project=\"devel:languages:python\" package=\"python-foo-WRONG\"/>",
+            )
+            .with_get(
+                &directory_url("devel:languages:python", "python-foo-root"),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", SPEC_MD5)]),
+            )
+            .with_get(
+                &open_forwards_url(),
+                &collection(&[open_forward(1008, "bob", OTHER_MD5)]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1008 by bob review current");
+        // The pinned reads happened: the devel `_link` at the
+        // forward's revision and the target's `_link` at the pin.
+        let calls = http.get_calls();
+        assert!(calls
+            .iter()
+            .any(|(url, _)| url == &link_rev_url(PROJECT, PACKAGE, OTHER_MD5)));
+        assert!(calls
+            .iter()
+            .any(|(url, _)| url
+                == &link_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5)));
+    }
+
+    #[test]
+    fn forward_check_branch_link_merges_three_ways_against_baserev() {
+        // The branch changed the spec, removed removed.spec and
+        // added added.spec against the target at baserev 1; the
+        // target moved stable.spec since. The expanded tree is
+        // the branch's spec, the target's newer stable.spec and
+        // the added file — removed.spec stays gone — so Factory
+        // holding exactly that set reads IN-FACTORY.
+        let branch_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"stable.spec\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"added.spec\" md5=\"{OTHER_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[
+                    ("python-foo.spec", TARGET_MD5),
+                    ("removed.spec", SPEC_MD5),
+                    ("stable.spec", TARGET_MD5),
+                ]),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", "1"),
+                &directory_xml(OTHER_MD5, &[
+                    ("python-foo.spec", SPEC_MD5),
+                    ("removed.spec", SPEC_MD5),
+                    ("stable.spec", SPEC_MD5),
+                ]),
+            )
+            .with_get(
+                &directory_url(FACTORY_PROJECT, PACKAGE),
+                &directory_xml(OTHER_MD5, &[
+                    ("python-foo.spec", BRANCH_MD5),
+                    ("stable.spec", TARGET_MD5),
+                    ("added.spec", OTHER_MD5),
+                ]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::InFactory);
+    }
+
+    #[test]
+    fn forward_check_branch_link_unreadable_base_is_unknown() {
+        // The base listing fails: the expansion fails closed —
+        // the library reports the failure, and the CLI reads
+        // that as UNKNOWN, never a guess at the merged tree.
+        let branch_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", TARGET_MD5)]),
+            )
+            .with_get_error(
+                &directory_rev_url("devel:languages:python", "python-foo-base", "1"),
+                ErrorKind::ServerError,
+            );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("base listing"));
+    }
+
+    #[test]
+    fn forward_check_branch_link_unparsable_baserev_is_unknown() {
+        // A `baserev` no revision parses from is an unreadable
+        // base, same as a failed base read: the library reports
+        // it, and the CLI reads that as UNKNOWN — it never
+        // hard-fails the batch run.
+        let branch_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"abc\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", TARGET_MD5)]),
+            );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("base listing"));
+    }
+
+    #[test]
+    fn forward_check_link_unparsable_rev_is_unknown() {
+        // A `rev` no revision parses from is an unreadable
+        // link target, same as an unreadable base: the library
+        // reports it, and the CLI reads that as UNKNOWN — it
+        // never hard-fails the batch run.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"abc\"/>",
+            );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("target listing"));
+    }
+
+    #[test]
+    fn forward_check_branch_link_without_baserev_keeps_the_overlay() {
+        // No `baserev` means no base to merge against: the old
+        // overlay stands — a file the branch removed stays, and
+        // the branch's copy overlays the target's.
+        let branch_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"stable.spec\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"added.spec\" md5=\"{OTHER_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[
+                    ("python-foo.spec", TARGET_MD5),
+                    ("removed.spec", SPEC_MD5),
+                    ("stable.spec", TARGET_MD5),
+                ]),
+            )
+            .with_get(
+                &directory_url(FACTORY_PROJECT, PACKAGE),
+                &directory_xml(OTHER_MD5, &[
+                    ("python-foo.spec", BRANCH_MD5),
+                    ("removed.spec", SPEC_MD5),
+                    ("stable.spec", SPEC_MD5),
+                    ("added.spec", OTHER_MD5),
+                ]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::InFactory);
     }
 
     #[test]
@@ -2890,28 +3437,121 @@ mod tests {
     }
 
     #[test]
-    fn parse_link_tag_reads_project_package_and_rev() {
+    fn parse_link_tag_reads_project_package_rev_and_baserev() {
         assert_eq!(
-            parse_link_tag("<link project=\"a:b\" package=\"foo\" rev=\"123\"/>"),
+            parse_link_tag(
+                "<link project=\"a:b\" package=\"foo\" rev=\"123\" baserev=\"12\"/>",
+                "own:proj",
+                "own-pkg"
+            ),
             Some((
                 "a:b".to_string(),
                 "foo".to_string(),
-                Some("123".to_string())
+                Some("123".to_string()),
+                Some("12".to_string())
             ))
         );
         assert_eq!(
-            parse_link_tag("<?xml version=\"1.0\"?>\n<link package=\"foo\" project=\"a:b\"/>"),
-            Some(("a:b".to_string(), "foo".to_string(), None))
+            parse_link_tag(
+                "<?xml version=\"1.0\"?>\n<link package=\"foo\" project=\"a:b\"/>",
+                "own:proj",
+                "own-pkg"
+            ),
+            Some(("a:b".to_string(), "foo".to_string(), None, None))
         );
-        assert_eq!(parse_link_tag("<package/>"), None);
-        assert_eq!(parse_link_tag("<link package=\"foo\"/>"), None);
+        assert_eq!(parse_link_tag("<package/>", "own:proj", "own-pkg"), None);
+        // A missing or empty attribute reads as the linking
+        // package's own project/package, never a partial target.
+        assert_eq!(
+            parse_link_tag("<link package=\"foo\"/>", "own:proj", "own-pkg"),
+            Some(("own:proj".to_string(), "foo".to_string(), None, None))
+        );
+        assert_eq!(
+            parse_link_tag("<link project=\"a:b\"/>", "own:proj", "own-pkg"),
+            Some(("a:b".to_string(), "own-pkg".to_string(), None, None))
+        );
+        assert_eq!(
+            parse_link_tag(
+                "<link project=\"\" package=\"foo\"/>",
+                "own:proj",
+                "own-pkg"
+            ),
+            Some(("own:proj".to_string(), "foo".to_string(), None, None))
+        );
+        assert_eq!(parse_link_tag("<link/>", "own:proj", "own-pkg"), None);
+        assert_eq!(
+            parse_link_tag("<link rev=\"123\"/>", "own:proj", "own-pkg"),
+            None
+        );
         // A `<linkage>` element before the real `<link>` still
         // resolves, and a lone `<linkage>` is not a link.
         assert_eq!(
-            parse_link_tag("<linkage foo=\"bar\"/><link project=\"a:b\" package=\"foo\"/>"),
-            Some(("a:b".to_string(), "foo".to_string(), None))
+            parse_link_tag(
+                "<linkage foo=\"bar\"/><link project=\"a:b\" package=\"foo\"/>",
+                "own:proj",
+                "own-pkg"
+            ),
+            Some(("a:b".to_string(), "foo".to_string(), None, None))
         );
-        assert_eq!(parse_link_tag("<linkage foo=\"bar\"/>"), None);
+        assert_eq!(
+            parse_link_tag("<linkage foo=\"bar\"/>", "own:proj", "own-pkg"),
+            None
+        );
+    }
+
+    #[test]
+    fn branch_patch_detection_needs_the_element() {
+        assert!(has_branch_patch(
+            "<link project=\"a:b\" package=\"foo\" baserev=\"1\"><patches><branch/></patches></link>"
+        ));
+        assert!(!has_branch_patch("<link project=\"a:b\" package=\"foo\"/>"));
+        assert!(!has_branch_patch(
+            "<link project=\"a:b\" package=\"foo\"><patches><branching/></patches></link>"
+        ));
+        assert!(!has_branch_patch(
+            "<!-- <branch/> --><link project=\"a:b\" package=\"foo\"><patches><other/></patches></link>"
+        ));
+    }
+
+    #[test]
+    fn merge_branch_files_is_three_way() {
+        let md5 = |n: u32| Some(format!("{n:032}"));
+        let local: BTreeMap<String, Option<String>> = [
+            ("changed.spec".to_string(), md5(2)),
+            ("stable.spec".to_string(), md5(3)),
+            ("added.spec".to_string(), md5(4)),
+            ("gone.spec".to_string(), md5(9)),
+        ]
+        .into_iter()
+        .collect();
+        let base: BTreeMap<String, Option<String>> = [
+            ("changed.spec".to_string(), md5(1)),
+            ("removed.spec".to_string(), md5(5)),
+            ("stable.spec".to_string(), md5(3)),
+            ("gone.spec".to_string(), md5(9)),
+        ]
+        .into_iter()
+        .collect();
+        let target: BTreeMap<String, Option<String>> = [
+            ("changed.spec".to_string(), md5(6)),
+            ("removed.spec".to_string(), md5(5)),
+            ("stable.spec".to_string(), md5(7)),
+            ("target-added.spec".to_string(), md5(8)),
+        ]
+        .into_iter()
+        .collect();
+        let merged = merge_branch_files(&local, &base, &target);
+        // The branch's change and addition win; a file the branch
+        // removed is absent even though the target still holds it;
+        // an untouched file is the target's newer copy; a file the
+        // target added since baserev is the target's.
+        assert_eq!(merged.get("changed.spec"), Some(&md5(2)));
+        assert_eq!(merged.get("added.spec"), Some(&md5(4)));
+        assert_eq!(merged.get("removed.spec"), None);
+        assert_eq!(merged.get("stable.spec"), Some(&md5(7)));
+        assert_eq!(merged.get("target-added.spec"), Some(&md5(8)));
+        // Unchanged by the branch and gone from the target: absent.
+        assert_eq!(merged.get("gone.spec"), None);
     }
 
     #[test]
