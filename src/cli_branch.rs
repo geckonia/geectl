@@ -145,12 +145,15 @@ pub struct BranchPackageArgs {
     /// Branch a package that does not exist yet.
     #[arg(long)]
     new_package: bool,
-    /// Overwrite an existing target package. Also bypasses the
-    /// opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for an explicit
-    /// devel-project target.
+    /// Overwrite an existing target package.
     #[arg(long)]
     force: bool,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): branch a package into
+    /// the package's devel project directly. Without it, an
+    /// opted-in guard refuses the branch.
+    #[arg(long)]
+    bypass_devel_guard: bool,
     /// Branch from this source revision instead of the latest.
     #[arg(long)]
     revision: Option<String>,
@@ -320,12 +323,15 @@ pub struct LinkPackageArgs {
     /// The package to link as.
     #[arg(long)]
     target_package: String,
-    /// Replace an existing link in the target package. Also
-    /// bypasses the opt-in devel-project write guard
-    /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a devel-project
-    /// target.
+    /// Replace an existing link in the target package.
     #[arg(long)]
     force: bool,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): link a package into
+    /// the package's devel project directly. Without it, an
+    /// opted-in guard refuses the link.
+    #[arg(long)]
+    bypass_devel_guard: bool,
     /// Pin the link at this source revision (a number or an md5).
     #[arg(long)]
     revision: Option<String>,
@@ -816,7 +822,7 @@ fn branch_package(
         &args.package,
         &options,
         &dry_run,
-        DevelGuardBypass::from_flag(args.force),
+        DevelGuardBypass::from_flag(args.bypass_devel_guard),
     )? {
         // Dry-run: the guard returned None and recorded the plan.
         // The target is the requested one when the flags named it,
@@ -1111,7 +1117,7 @@ fn link_package(
         target_package,
         &options,
         &dry_run,
-        DevelGuardBypass::from_flag(args.force),
+        DevelGuardBypass::from_flag(args.bypass_devel_guard),
     )?;
     let payload = json!({
         "source_project": args.source_project,
@@ -1449,6 +1455,7 @@ mod tests {
             "--no-devel-project",
             "--new-package",
             "--force",
+            "--bypass-devel-guard",
             "--revision",
             "3",
             "--link-rev",
@@ -1477,6 +1484,7 @@ mod tests {
         assert!(args.no_devel_project);
         assert!(args.new_package);
         assert!(args.force);
+        assert!(args.bypass_devel_guard);
         assert_eq!(args.revision.as_deref(), Some("3"));
         assert_eq!(args.linkrev.as_deref(), Some("2"));
         assert_eq!(args.comment.as_deref(), Some("branch"));
@@ -1487,6 +1495,69 @@ mod tests {
         assert!(args.extend_package_names);
         assert!(args.maintenance);
         assert!(args.with_rpmcrab);
+    }
+
+    #[test]
+    fn branch_package_force_and_bypass_are_separate_flags() {
+        // Overwrite and the guard bypass are separate flags:
+        // --force alone leaves the bypass unset, and
+        // --bypass-devel-guard alone leaves force unset.
+        let BranchCommand::BranchPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "branch-package",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        assert!(!args.bypass_devel_guard);
+        let BranchCommand::BranchPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "branch-package",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+        assert!(!args.bypass_devel_guard);
+        let BranchCommand::BranchPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "branch-package",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--bypass-devel-guard",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        assert!(args.bypass_devel_guard);
+        let BranchCommand::BranchPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "branch-package",
+            "--project",
+            "p",
+            "--package",
+            "foo",
+            "--force",
+            "--bypass-devel-guard",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+        assert!(args.bypass_devel_guard);
     }
 
     #[test]
@@ -1729,6 +1800,7 @@ mod tests {
             "--target-package",
             "foo",
             "--force",
+            "--bypass-devel-guard",
             "--revision",
             "3",
             "--vrev",
@@ -1742,6 +1814,7 @@ mod tests {
             panic!("wrong variant");
         };
         assert!(args.force);
+        assert!(args.bypass_devel_guard);
         assert_eq!(args.cicount.as_deref(), Some("copy"));
         assert!(args.missing_target);
         assert!(args.disable_build);
@@ -1761,6 +1834,85 @@ mod tests {
             "--cicount",
             "sometimes",
         ]);
+    }
+
+    #[test]
+    fn link_package_force_and_bypass_are_separate_flags() {
+        // Link replacement and the guard bypass are separate flags:
+        // --force alone leaves the bypass unset, and
+        // --bypass-devel-guard alone leaves force unset.
+        let BranchCommand::LinkPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "link-package",
+            "--source-project",
+            "s",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "t",
+            "--target-package",
+            "foo",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        assert!(!args.bypass_devel_guard);
+        let BranchCommand::LinkPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "link-package",
+            "--source-project",
+            "s",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "t",
+            "--target-package",
+            "foo",
+            "--force",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+        assert!(!args.bypass_devel_guard);
+        let BranchCommand::LinkPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "link-package",
+            "--source-project",
+            "s",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "t",
+            "--target-package",
+            "foo",
+            "--bypass-devel-guard",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.force);
+        assert!(args.bypass_devel_guard);
+        let BranchCommand::LinkPackage(args) = parse(&[
+            "geectl",
+            "branch",
+            "link-package",
+            "--source-project",
+            "s",
+            "--source-package",
+            "foo",
+            "--target-project",
+            "t",
+            "--target-package",
+            "foo",
+            "--force",
+            "--bypass-devel-guard",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.force);
+        assert!(args.bypass_devel_guard);
     }
 
     #[test]

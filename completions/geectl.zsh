@@ -1844,7 +1844,8 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--no-devel-project[Ignore the devel project when resolving the link source]' \
 '--new-package[Branch a package that does not exist yet]' \
-'--force[Overwrite an existing target package. Also bypasses the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for an explicit devel-project target]' \
+'--force[Overwrite an existing target package]' \
+'--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: branch a package into the package'\''s devel project directly. Without it, an opted-in guard refuses the branch]' \
 '--no-access[Withhold the branch'\''s read access to the source package'\''s project]' \
 '--add-repositories[Add the source project'\''s repositories to the branch project]' \
 '--extend-package-names[Extend the branch package names with the source project name]' \
@@ -1929,7 +1930,8 @@ _arguments "${_arguments_options[@]}" : \
 '--cicount=[The link'\''s cicount attribute\: \`add\`, \`copy\`, or \`local\`]:CICOUNT:(add copy local)' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
-'--force[Replace an existing link in the target package. Also bypasses the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`) for a devel-project target]' \
+'--force[Replace an existing link in the target package]' \
+'--bypass-devel-guard[Bypass the opt-in devel-project write guard (\`GEECTL_GUARD_DEVEL_WRITES=1\`)\: link a package into the package'\''s devel project directly. Without it, an opted-in guard refuses the link]' \
 '--missing-target[Allow the link to point at a package that does not exist yet]' \
 '--disable-build[Disable building the target package]' \
 '--disable-publish[Disable publishing the target package]' \

@@ -95,7 +95,8 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// protect, so it is allowed; a failed lookup is an error, never
 /// a silent allow. `bypass` is the guard-bypass flag
 /// ([`DevelGuardBypass::Bypass`]) — `--force` on most operations,
-/// `--bypass-devel-guard` on delete-package. The refusal runs before the
+/// `--bypass-devel-guard` on delete-package, branch-package and
+/// link-package. The refusal runs before the
 /// dry-run plan, like the maintained-product refusal, so the plan
 /// refuses a write the live path would refuse. `operation` names
 /// the refused leaf (`commit`, `upload-file`, `copy-package`,
@@ -128,11 +129,15 @@ pub(crate) fn refuse_devel_project_target(
     }
     match client.devel_project(FACTORY_PROJECT, package)? {
         Some((devel_project, _)) if devel_project.as_str() == project => {
-            // The bypass flag differs per operation: delete-package
-            // split server force from the guard bypass, so its
+            // The bypass flag differs per operation:
+            // delete-package, branch-package and link-package
+            // split server force from the guard bypass, so their
             // bypass is --bypass-devel-guard; every other operation
             // still bypasses with --force.
-            let bypass_flag = if operation == "delete-package" {
+            let bypass_flag = if matches!(
+                operation,
+                "delete-package" | "branch-package" | "link-package"
+            ) {
                 "--bypass-devel-guard"
             } else {
                 "--force"
@@ -993,7 +998,7 @@ mod tests {
             return;
         }
         // The refusal names the leaf it refused, so the caller
-        // knows which operation to retry with `--force`.
+        // knows which operation was refused.
         for operation in [
             "commit",
             "upload-file",

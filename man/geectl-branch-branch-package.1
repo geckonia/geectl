@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-branch\-branch\-package \- Branch a package: create a linked copy under a branch project. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the branch
 .SH SYNOPSIS
-\fBgeectl branch branch\-package\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-no\-devel\-project\fR] [\fB\-\-new\-package\fR] [\fB\-\-force\fR] [\fB\-\-revision\fR] [\fB\-\-link\-rev\fR] [\fB\-\-comment\fR] [\fB\-\-no\-access\fR] [\fB\-\-add\-repositories\fR] [\fB\-\-add\-repositories\-block\fR] [\fB\-\-add\-repositories\-rebuild\fR] [\fB\-\-extend\-package\-names\fR] [\fB\-\-maintenance\fR] [\fB\-\-with\-rpmcrab\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
+\fBgeectl branch branch\-package\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-no\-devel\-project\fR] [\fB\-\-new\-package\fR] [\fB\-\-force\fR] [\fB\-\-bypass\-devel\-guard\fR] [\fB\-\-revision\fR] [\fB\-\-link\-rev\fR] [\fB\-\-comment\fR] [\fB\-\-no\-access\fR] [\fB\-\-add\-repositories\fR] [\fB\-\-add\-repositories\-block\fR] [\fB\-\-add\-repositories\-rebuild\fR] [\fB\-\-extend\-package\-names\fR] [\fB\-\-maintenance\fR] [\fB\-\-with\-rpmcrab\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
 .SH DESCRIPTION
 Branch a package: create a linked copy under a branch project. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the branch
 .SH OPTIONS
@@ -28,7 +28,10 @@ Ignore the devel project when resolving the link source
 Branch a package that does not exist yet
 .TP
 \fB\-\-force\fR
-Overwrite an existing target package. Also bypasses the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for an explicit devel\-project target
+Overwrite an existing target package
+.TP
+\fB\-\-bypass\-devel\-guard\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): branch a package into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the branch
 .TP
 \fB\-\-revision\fR \fI<REVISION>\fR
 Branch from this source revision instead of the latest
