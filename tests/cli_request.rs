@@ -1989,6 +1989,48 @@ fn request_file_maintenance_incident_dry_run_returns_a_null_id() {
 }
 
 #[test]
+fn request_file_maintenance_release_dry_run_returns_a_null_id() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "file-maintenance-release",
+            "--source-project",
+            "openSUSE:Maintenance:1234",
+            "--source-package",
+            "foo.openSUSE_Leap_15.6_Update",
+            "--target-project",
+            "openSUSE:Leap:15.6:Update",
+            "--description",
+            "Release foo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["id"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    assert_plan_non_empty(&value);
+    assert_eq!(
+        value["source_packages"],
+        json!(["foo.openSUSE_Leap_15.6_Update"])
+    );
+    assert_eq!(value["target_project"], "openSUSE:Leap:15.6:Update");
+    assert_eq!(value["target_packages"], json!(["foo"]));
+    assert_eq!(value["description"], "Release foo");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("[dry-run]"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn request_file_maintenance_incident_refuses_no_source_package() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)

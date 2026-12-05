@@ -581,7 +581,7 @@ pub struct MaintenanceIncidentArgs {
 /// a release without one, so each target defaults to its source
 /// package with the incident suffix stripped. There is no refile:
 /// the server refuses a release while an open one targets the same
-/// package and project, so a duplicate filing is declined first
+/// target package, so a duplicate filing is declined first
 /// (`request decline`) and filed again.
 #[derive(Debug, Args)]
 pub struct MaintenanceReleaseArgs {

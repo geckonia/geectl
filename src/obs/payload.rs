@@ -1140,11 +1140,12 @@ impl MaintenanceIncidentPayload {
 /// incident package names `<package>.<release-project>` (with `:` as
 /// `_`), and the release lands it under the plain name, so each
 /// target package is derived from its source package by stripping
-/// that suffix, unless the caller names it explicitly. The server
-/// refuses a release that names no target package
-/// (`missing_patchinfo`), so there is no package-less form here: a
-/// source package without the suffix, and no explicit target, refuses
-/// at construction with the override named.
+/// that suffix, unless the caller names it explicitly. There is no
+/// package-less form here: a source package without the suffix, and
+/// no explicit target, refuses at construction with the override
+/// named. (`missing_patchinfo` is not about the target naming: the
+/// server refuses a release whose incident carries no patchinfo
+/// package — a release that would release no binaries.)
 ///
 /// No source-update: the release carries no `<options>` — the
 /// incident project is the maintenance record, not a throwaway
@@ -4863,23 +4864,22 @@ impl<'a> SrFiling<'a> {
         )
     }
 
-    /// The search target for one source package's maintenance
-    /// release identity: the target and the source package — the
-    /// server's release identity (`uniq_key`); the source project is
-    /// not part of it, so an equivalent release from another incident
-    /// matches too. The target package is not part of the search: a
-    /// release of the same source package to the same target under
-    /// another name is still the same release to block.
+    /// The search target for one maintenance release identity: the
+    /// target project and the target package — the server's release
+    /// identity (`uniq_key`); the source is not part of it, so a
+    /// release of another source package to the same target matches
+    /// too, and a release of the same source package under another
+    /// target package does not.
     fn maintenance_release_target<'p>(
         payload: &'p MaintenanceReleasePayload,
-        package: &'p str,
+        target_package: &'p str,
     ) -> ActionTarget<'p> {
         ActionTarget {
             action_type: "maintenance_release",
             source_project: None,
-            source_package: Some(package),
+            source_package: None,
             target_project: &payload.target_project,
-            target_package: None,
+            target_package: Some(target_package),
             target_repository: None,
             shape: ActionShape::Any,
         }
@@ -4890,11 +4890,11 @@ impl<'a> SrFiling<'a> {
     /// Returns the new OBS request id in live mode, or None in dry-run
     /// (nothing was filed). The payload is validated before either
     /// path is taken. In live mode an open maintenance release
-    /// already targeting the same source package and target refuses
-    /// the filing (dedup); a release is filed once per incident, and
-    /// there is no refile for it — the server refuses to create a
-    /// release while an open one targets the same package and
-    /// project, so a file-first refile can never succeed. Decline the
+    /// already targeting the same target package refuses the filing
+    /// (dedup); a release is filed once per incident, and there is
+    /// no refile for it — the server refuses to create a release
+    /// while an open one targets the same target package, so a
+    /// file-first refile can never succeed. Decline the
     /// open release first (`request decline`), then file again. The
     /// filing pins `source_rev` (`addrevision=1`), so the release
     /// freezes the exact incident revision it was filed against. The
@@ -4942,14 +4942,16 @@ impl<'a> SrFiling<'a> {
         // The server refuses the create too (400 on an open release
         // for the same target), so the client-side refusal is the
         // clearer error, and the remedy names the next step: decline
-        // the open release, then file again. One check per source
-        // package — a release carries one action per source. The match
-        // mirrors the server's release identity (target, source
-        // package) — the source project is not part of it, so an
-        // equivalent release from another incident blocks too.
-        for package in &payload.source_packages {
-            let target = Self::maintenance_release_target(payload, package);
-            let what = format!("{} for {}", payload.target_project, package);
+        // the open release, then file again. One check per action —
+        // a release carries one action per source. The match mirrors
+        // the server's release identity (`uniq_key`: target project
+        // and package) — the source is not part of it, so a release
+        // of another source package to the same target blocks too,
+        // and the same source package under another target package
+        // does not.
+        for target_package in &payload.target_packages {
+            let target = Self::maintenance_release_target(payload, target_package);
+            let what = format!("{}/{}", payload.target_project, target_package);
             self.check_no_open_action_request(&target, &what, None)
                 .map_err(|err| {
                     GeectlError::new(
@@ -15423,8 +15425,8 @@ mod tests {
         let search_url = action_match_url(
             "maintenance_release",
             &[
-                "source/@package='foo.openSUSE_Leap_15.6_Update'",
                 "target/@project='openSUSE:Leap:15.6:Update'",
+                "target/@package='foo'",
             ],
         );
         let http = FakeHttp::new()
@@ -15460,8 +15462,8 @@ mod tests {
         let search_url = action_match_url(
             "maintenance_release",
             &[
-                "source/@package='foo.openSUSE_Leap_15.6_Update'",
                 "target/@project='openSUSE:Leap:15.6:Update'",
+                "target/@package='foo'",
             ],
         );
         let http = FakeHttp::new().with_get(
@@ -15474,6 +15476,82 @@ mod tests {
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("decline the open request first, then file again"),
+            "refusal names the remedy: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_maintenance_release_live_files_when_open_release_targets_another_package() {
+        // The dedup keys on the server's release identity
+        // (`uniq_key`: target project and package): an open release
+        // of the same source package to the same target project
+        // under another target package is a different release, not
+        // a duplicate to refuse.
+        let search_url = action_match_url(
+            "maintenance_release",
+            &[
+                "target/@project='openSUSE:Leap:15.6:Update'",
+                "target/@package='other'",
+            ],
+        );
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["foo.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &["other"],
+            "Maintenance release for foo",
+        )
+        .expect("test release payload");
+        assert_eq!(
+            filing.file_maintenance_release(&payload).unwrap(),
+            Some("1400001".to_string())
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_maintenance_release_live_refuses_when_another_source_targets_the_same_package() {
+        // The source is not part of the server's release identity:
+        // a release of another source package to the same target
+        // package collides on `uniq_key` and refuses.
+        let search_url = action_match_url(
+            "maintenance_release",
+            &[
+                "target/@project='openSUSE:Leap:15.6:Update'",
+                "target/@package='foo'",
+            ],
+        );
+        let http = FakeHttp::new().with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1399001\" creator=\"alice\"><action type=\"maintenance_release\"><source project=\"openSUSE:Maintenance:1234\" package=\"bar.openSUSE_Leap_15.6_Update\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = MaintenanceReleasePayload::new(
+            "openSUSE:Maintenance:1234",
+            &["bar.openSUSE_Leap_15.6_Update"],
+            "openSUSE:Leap:15.6:Update",
+            &["foo"],
+            "Maintenance release for bar",
+        )
+        .expect("test release payload");
+        let err = filing.file_maintenance_release(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context
