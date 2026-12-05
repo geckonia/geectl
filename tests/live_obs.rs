@@ -5876,6 +5876,52 @@ fn live_maintenance_branch_lists_and_branches_on_server() {
     );
 }
 
+/// Creating a maintenance incident directly opens an incident
+/// project under the maintenance project: the team side of the
+/// incident flow.
+#[test]
+fn live_maintenance_create_incident_opens_incident_on_server() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let target_project = create_kind_project(&client, &base, "maintenance");
+    set_project_attribute(&base, &target_project, "OBS", "MaintenanceProject");
+    let dry = DryRun::new(false);
+    let result = client
+        .create_maintenance_incident(
+            Some(&target_project),
+            Some("live test incident"),
+            false,
+            &dry,
+        )
+        .expect("create a maintenance incident on the live instance")
+        .expect("live create returns a result");
+    assert_eq!(result.project, target_project);
+    assert!(
+        result
+            .incident_project
+            .starts_with(&format!("{target_project}:")),
+        "the incident project {} must live under the maintenance project {target_project}",
+        result.incident_project
+    );
+    // Read the incident project's stored meta back: the server
+    // marks it `kind="maintenance_incident"`.
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let body = http
+        .get_with(
+            &format!("{base}/source/{}/_meta", result.incident_project),
+            &live_credentials(),
+        )
+        .expect("GET the created incident project's meta back from the server");
+    assert!(
+        body.contains("kind=\"maintenance_incident\""),
+        "the created incident project must read back as kind=\"maintenance_incident\"; body: {body}"
+    );
+}
+
 /// Accepting a maintenance incident creates the incident project
 /// under the maintenance project and merges the package into it.
 #[test]

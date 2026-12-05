@@ -3007,6 +3007,20 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
+(create-incident)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The maintenance project to open the incident in. When omitted, the project carrying the \`OBS\:MaintenanceProject\` attribute is resolved from the server (live mode only; dry-run does not search for it)]:PROJECT:_default' \
+'--message=[The message sent as the create request body. Values starting with \`-\` are taken literally]:MESSAGE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--noaccess[Create a hidden incident project]' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (submit)
 _arguments "${_arguments_options[@]}" : \
 '--backend=[Which forge the maintenance update files on\: \`obs\` for a maintenance incident, \`gitea\` for a pull request against a maintained branch]:BACKEND:_default' \
@@ -3048,6 +3062,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (maintenance-branch)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(create-incident)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5168,6 +5186,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(create-incident)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (submit)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7088,9 +7110,15 @@ _geectl__subcmd__help__subcmd__maintenance_commands() {
     local commands; commands=(
 'maintained-instances:List the maintained instances of a package\: the projects carrying the OBS\:Maintained attribute that the package exists in, with where a branch would land. Read-only; requires OBS credentials' \
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
+'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
     )
     _describe -t commands 'geectl help maintenance commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__maintenance__subcmd__create-incident_commands] )) ||
+_geectl__subcmd__help__subcmd__maintenance__subcmd__create-incident_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help maintenance create-incident commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__maintenance__subcmd__maintained-instances_commands] )) ||
 _geectl__subcmd__help__subcmd__maintenance__subcmd__maintained-instances_commands() {
@@ -8000,20 +8028,32 @@ _geectl__subcmd__maintenance_commands() {
     local commands; commands=(
 'maintained-instances:List the maintained instances of a package\: the projects carrying the OBS\:Maintained attribute that the package exists in, with where a branch would land. Read-only; requires OBS credentials' \
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
+'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl maintenance commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__maintenance__subcmd__create-incident_commands] )) ||
+_geectl__subcmd__maintenance__subcmd__create-incident_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl maintenance create-incident commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__maintenance__subcmd__help_commands] )) ||
 _geectl__subcmd__maintenance__subcmd__help_commands() {
     local commands; commands=(
 'maintained-instances:List the maintained instances of a package\: the projects carrying the OBS\:Maintained attribute that the package exists in, with where a branch would land. Read-only; requires OBS credentials' \
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
+'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl maintenance help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__maintenance__subcmd__help__subcmd__create-incident_commands] )) ||
+_geectl__subcmd__maintenance__subcmd__help__subcmd__create-incident_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl maintenance help create-incident commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__maintenance__subcmd__help__subcmd__help_commands] )) ||
 _geectl__subcmd__maintenance__subcmd__help__subcmd__help_commands() {

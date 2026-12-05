@@ -217,6 +217,7 @@ pub use self::payload::MaintainedInstance;
 pub use self::payload::MaintenanceBranchOptions;
 pub use self::payload::MaintenanceBranchResult;
 pub use self::payload::MaintenanceIncidentPayload;
+pub use self::payload::MaintenanceIncidentResult;
 pub use self::payload::MaintenanceReleasePayload;
 pub use self::payload::NoRecordedDevel;
 pub use self::payload::ScmHead;

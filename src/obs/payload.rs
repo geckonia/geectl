@@ -1894,6 +1894,17 @@ pub struct MaintenanceBranchResult {
     pub source_package: Option<String>,
 }
 
+/// The created maintenance incident: the maintenance project it
+/// was opened in and the incident project the server opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceIncidentResult {
+    /// The maintenance project the incident was opened in.
+    pub project: String,
+    /// The incident project the server opened
+    /// (`openSUSE:Maintenance:<id>`).
+    pub incident_project: String,
+}
+
 /// The validated delete-request payload: what gets deleted, and
 /// what the request says.
 ///
