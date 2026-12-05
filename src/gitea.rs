@@ -40,6 +40,7 @@ use crate::auth::{
 use crate::branch_marker::format_branch_marker;
 use crate::branch_marker::parse_branch_marker;
 use crate::branch_marker::BranchMarker;
+use crate::cli_remote::convert_scmsync_url;
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
@@ -290,6 +291,13 @@ pub struct GiteaMaintenanceBranchOptions {
     /// the server's maintenance branch project
     /// (`home:<user>:branches:OBS_Maintained:<package>`).
     pub target_project: Option<String>,
+    /// The base URL the OBS backend fetches the scmsync repo
+    /// from; the fork clone URL's base when unset. Set it when
+    /// the backend reaches Gitea by another name than the clone
+    /// URL carries (a test instance wires the Gitea container by
+    /// name while the clone URL names loopback, which the backend
+    /// container cannot fetch).
+    pub scmsync_base: Option<String>,
 }
 
 /// The result of the `maintenance_branch` composite: the fork, the
@@ -5498,7 +5506,9 @@ impl<'a> GiteaClient<'a> {
     /// username, so the default cannot be named client-side and the
     /// call fails naming `--target-project`); create the package
     /// in that project wired to the fork's scmsync URL
-    /// `{base}/{fork-owner}/{fork-repo}#{branch}`. An existing
+    /// `{base}/{fork-owner}/{fork-repo}#{branch}` — or the
+    /// `--scmsync-base` base when one is set, so the backend
+    /// fetches the fork by the name it reaches. An existing
     /// package in the branch project is refused, never overwritten:
     /// re-running the setup must not destroy the branch's work.
     /// The branch project carries no branch marker: it is a
@@ -5531,6 +5541,13 @@ impl<'a> GiteaClient<'a> {
         // unknown release fails in dry-run too, like the invalid
         // package name above — validation runs before the guard.
         let branch = pool_branch_for_release(release)?;
+        // Refused before anything is created: a base with a path or
+        // userinfo would be string-concatenated into the scmsync URL.
+        let scmsync_base = options
+            .scmsync_base
+            .as_deref()
+            .map(validate_scmsync_base)
+            .transpose()?;
         if let Some(target) = &options.target_project {
             if !valid_obs_name(target) {
                 return Err(GeectlError::new(
@@ -5556,9 +5573,15 @@ impl<'a> GiteaClient<'a> {
             .target_project
             .as_deref()
             .unwrap_or("the default maintenance branch project");
-        if !dry_run.allow(&format!(
+        let proceed = dry_run.allow(&format!(
             "set up git-backed maintenance branch for package {package} ({release}, branch {branch}): Gitea fork pool/{package} + OBS package in {target_project}/{package}"
-        )) {
+        ));
+        if let Some(base) = &scmsync_base {
+            dry_run.note(&format!(
+                "would: the OBS backend fetches the scmsync repo from {base}"
+            ));
+        }
+        if !proceed {
             return Ok(None);
         }
         let resolved = self.pool_resolve(package, release)?;
@@ -5580,12 +5603,68 @@ impl<'a> GiteaClient<'a> {
                 ));
             }
         };
+        // The fork clone URL is server data: pin it to this
+        // client's Gitea host and reject `?`/`#` — the scmsync URL
+        // is built from it verbatim when no base is set, so a URL
+        // on another host (or carrying `?`/`#`) would silently wire
+        // the OBS package to it. The parse also refuses a
+        // non-http(s) scheme, so no `ext::` transport reaches git.
+        if fork.clone_url.contains('?') || fork.clone_url.contains('#') {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea clone URL for the fork repository: {}",
+                    crate::url::sanitize_url_for_error(&fork.clone_url)
+                ),
+            ));
+        }
+        let parsed = parse_scmsync_url(&fork.clone_url)?;
+        // The wire must name the verified fork: a same-host clone
+        // URL naming another owner/repo would wire the OBS package
+        // to the wrong repo while the result names the fork. The
+        // parse strips a trailing `.git`, and the match is
+        // case-insensitive, like `parse_repository`.
+        if !parsed.owner.eq_ignore_ascii_case(&fork.owner.login)
+            || !parsed.repo.eq_ignore_ascii_case(&fork.name)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea clone URL for the fork repository: it names {}/{} but the fork is {}/{}",
+                    parsed.owner, parsed.repo, fork.owner.login, fork.name
+                ),
+            ));
+        }
+        let scheme = if self.base.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        if !parsed
+            .authority
+            .eq_ignore_ascii_case(&normalize_authority(self.authority(), scheme))
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "the Gitea clone URL {} is on another host; this client is configured for {}",
+                    crate::url::sanitize_url_for_error(&fork.clone_url),
+                    self.base
+                ),
+            ));
+        }
         // The OBS package's scmsync is the full URL: the server
-        // stores it verbatim and the sync backend clones it.
-        let fork_scmsync = format!(
-            "{}/{}/{}#{}",
-            self.base, fork.owner.login, fork.name, resolved.branch
-        );
+        // stores it verbatim and the sync backend clones it. The
+        // established scmsync form names the repo without the clone
+        // URL's `.git` suffix; the base, when set, replaces the
+        // clone URL's base with the one the OBS backend fetches
+        // from (see `convert_scmsync_url`).
+        let clone_url = fork
+            .clone_url
+            .strip_suffix(".git")
+            .unwrap_or(&fork.clone_url);
+        let fork_scmsync =
+            convert_scmsync_url(clone_url, scmsync_base.as_deref(), &resolved.branch)?;
         // The maintenance branch project: the explicit target, or
         // the default (`home:<user>:branches:OBS_Maintained:<package>`)
         // when the acting OBS username is known — a Bearer <redacted> carries
@@ -7069,7 +7148,10 @@ pub fn parse_scmsync_url(scmsync: &str) -> Result<ScmsyncUrl, GeectlError> {
     let invalid = |reason: &str| {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("invalid scmsync URL {scmsync:?}: {reason}"),
+            format!(
+                "invalid scmsync URL {}: {reason}",
+                crate::url::sanitize_url_for_error(scmsync)
+            ),
         )
     };
     let (before_fragment, fragment) = match scmsync.split_once('#') {
@@ -13248,6 +13330,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn parse_scmsync_url_never_echoes_userinfo_in_errors() {
+        // A malformed userinfo URL must fail without leaking the
+        // password: the parse errors name the URL.
+        for url in [
+            "http://user:pass@127.0.0.1:3002/",
+            "http://user:pass@127.0.0.1:3002/alice/",
+            "http://user:pass@127.0.0.1:3002/alice/foo/bar",
+        ] {
+            let Err(err) = parse_scmsync_url(url) else {
+                panic!("{url} should be invalid");
+            };
+            let text = err.to_string();
+            assert!(
+                !text.contains("user:pass") && !text.contains("pass@"),
+                "a malformed userinfo URL must never leak its password; url: {url}; error: {text}"
+            );
+        }
+    }
+
     #[test]
     fn scmsync_tracking_branch_reads_the_query() {
         // The query names the branch a SHA fragment tracks, and
@@ -13496,7 +13599,20 @@ mod tests {
     /// repo's branch list (carrying the release's codestream
     /// branch) and the fork of `pool/foo` to `fbui/foo`.
     fn maintenance_branch_gitea_fixture(http: FakeHttp, sha: &str) -> FakeHttp {
-        let fork_body = repo_json_branch("fbui", "foo", Some(("pool", "foo")), "factory", false);
+        maintenance_branch_gitea_fixture_with_clone_url(
+            http,
+            sha,
+            "https://src.opensuse.org/fbui/foo.git",
+        )
+    }
+
+    fn maintenance_branch_gitea_fixture_with_clone_url(
+        http: FakeHttp,
+        sha: &str,
+        clone_url: &str,
+    ) -> FakeHttp {
+        let fork_body = repo_json_branch("fbui", "foo", Some(("pool", "foo")), "factory", false)
+            .replace("https://src.opensuse.org/fbui/foo.git", clone_url);
         fork_fixture(
             http.with_get(
                 "https://src.opensuse.org/api/v1/repos/pool/foo/branches?page=1&limit=50",
@@ -13617,6 +13733,7 @@ mod tests {
         assert!(dry_run.plan().is_empty());
         let options = GiteaMaintenanceBranchOptions {
             target_project: Some("foo/bar".to_string()),
+            scmsync_base: None,
         };
         assert!(client(&gitea_http)
             .maintenance_branch(&obs_client(&obs_http), "foo", "leap-16.0", &options, &live)
@@ -13638,6 +13755,7 @@ mod tests {
         let obs_http = FakeHttp::new();
         let options = GiteaMaintenanceBranchOptions {
             target_project: Some("openSUSE:Leap:15.6:Update".to_string()),
+            scmsync_base: None,
         };
         let err = client(&gitea_http)
             .maintenance_branch(
@@ -13724,6 +13842,279 @@ mod tests {
             lines.lock().unwrap().clone(),
             vec![format!("created maintenance branch project {target}")]
         );
+    }
+
+    #[test]
+    fn maintenance_branch_scmsync_base_wires_the_backend_fetchable_url() {
+        // With --scmsync-base the wired URL uses the base the
+        // backend fetches from instead of the client base URL.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture(FakeHttp::new(), sha);
+        let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: None,
+            scmsync_base: Some("http://geectl-gitea-live:3000".to_string()),
+        };
+        let result = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        let scmsync = "http://geectl-gitea-live:3000/fbui/foo#slfo-1.2";
+        assert_eq!(result.scmsync, scmsync);
+        // The package PUT carries the backend-fetchable scmsync.
+        let puts = obs_http.put_calls();
+        assert_eq!(puts.len(), 2);
+        assert!(puts[1].1.contains(&format!("<scmsync>{scmsync}</scmsync>")));
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_a_fork_clone_url_on_another_host() {
+        // The fork clone URL is server data: with no base set the
+        // scmsync URL is built from it verbatim, so a URL on
+        // another host must be refused before any OBS write — the
+        // fork itself may already exist, but the package is never
+        // created.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture_with_clone_url(
+            FakeHttp::new(),
+            sha,
+            "https://other.example/fbui/foo.git",
+        );
+        let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: None,
+            scmsync_base: None,
+        };
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("on another host"),
+            "an off-host fork clone URL must be refused naming the host; error: {err}"
+        );
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_a_fork_clone_url_carrying_query_or_fragment() {
+        // A `?` query could carry a trackingbranch that overrides
+        // the branch, and a `#` would truncate the scmsync URL
+        // built from the clone URL: both are refused.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        for clone_url in [
+            "https://src.opensuse.org/fbui/foo.git?trackingbranch=main",
+            "https://src.opensuse.org/fbui/foo.git#main",
+        ] {
+            let gitea_http =
+                maintenance_branch_gitea_fixture_with_clone_url(FakeHttp::new(), sha, clone_url);
+            let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+            let options = GiteaMaintenanceBranchOptions {
+                target_project: None,
+                scmsync_base: None,
+            };
+            let err = client(&gitea_http)
+                .maintenance_branch(
+                    &obs_client(&obs_http),
+                    "foo",
+                    "leap-16.0",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError);
+            assert!(
+                err.to_string().contains("unexpected Gitea clone URL"),
+                "a clone URL carrying ?/# must be refused; url: {clone_url}, error: {err}"
+            );
+            assert!(obs_http.get_calls().is_empty());
+            assert!(obs_http.post_calls().is_empty());
+            assert!(obs_http.put_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_a_userinfo_fork_clone_url_without_echoing_it() {
+        // A fork clone URL carrying userinfo must be refused, and
+        // the diagnostic must never echo the password — on the ?/#
+        // path, the off-host path, and the userinfo path alike.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        for clone_url in [
+            "https://user:pass@src.opensuse.org/fbui/foo.git?trackingbranch=main",
+            "https://user:pass@other.example/fbui/foo.git",
+            "https://user:pass@src.opensuse.org/fbui/foo.git",
+        ] {
+            let gitea_http =
+                maintenance_branch_gitea_fixture_with_clone_url(FakeHttp::new(), sha, clone_url);
+            let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+            let options = GiteaMaintenanceBranchOptions {
+                target_project: None,
+                scmsync_base: None,
+            };
+            let err = client(&gitea_http)
+                .maintenance_branch(
+                    &obs_client(&obs_http),
+                    "foo",
+                    "leap-16.0",
+                    &options,
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                !text.contains("user:pass") && !text.contains("pass@"),
+                "a userinfo clone URL must never leak its password; url: {clone_url}; error: {text}"
+            );
+            assert!(obs_http.get_calls().is_empty());
+            assert!(obs_http.post_calls().is_empty());
+            assert!(obs_http.put_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_a_fork_clone_url_naming_another_repo() {
+        // The wire must name the verified fork: a same-host clone
+        // URL naming another owner/repo would wire the OBS package
+        // to the wrong repo while the result names the fork.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture_with_clone_url(
+            FakeHttp::new(),
+            sha,
+            "https://src.opensuse.org/other/bar.git",
+        );
+        let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: None,
+            scmsync_base: None,
+        };
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let text = err.to_string();
+        assert!(
+            text.contains("other/bar") && text.contains("fbui/foo"),
+            "a mismatched clone URL must be refused naming both sides; error: {text}"
+        );
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_accepts_a_fork_clone_url_matching_the_fork_case_insensitively() {
+        // Owner/repo matching is case-insensitive, like
+        // `parse_repository`: only a different repo is refused.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
+        let gitea_http = maintenance_branch_gitea_fixture_with_clone_url(
+            FakeHttp::new(),
+            sha,
+            "https://src.opensuse.org/FBUI/Foo.git",
+        );
+        let obs_http = maintenance_branch_obs_fixture(FakeHttp::new(), target);
+        let result = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &GiteaMaintenanceBranchOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.owner, "fbui");
+        assert_eq!(result.repo, "foo");
+        assert_eq!(result.scmsync, "https://src.opensuse.org/FBUI/Foo#slfo-1.2");
+    }
+
+    #[test]
+    fn maintenance_branch_scmsync_base_refuses_a_non_bare_base_before_any_read() {
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: None,
+            scmsync_base: Some("http://geectl-gitea-live:3000/extra".to_string()),
+        };
+        let err = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("scmsync base URL"),
+            "a non-bare base must be refused naming it; error: {err}"
+        );
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_dry_run_with_scmsync_base_names_the_fetch_base() {
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: None,
+            scmsync_base: Some("http://geectl-gitea-live:3000".to_string()),
+        };
+        let result = client(&gitea_http)
+            .maintenance_branch(
+                &obs_client(&obs_http),
+                "foo",
+                "leap-16.0",
+                &options,
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: set up git-backed maintenance branch for package foo (leap-16.0, branch slfo-1.2): Gitea fork pool/foo + OBS package in the default maintenance branch project/foo"
+                    .to_string(),
+                "[dry-run] would: the OBS backend fetches the scmsync repo from http://geectl-gitea-live:3000"
+                    .to_string(),
+            ]
+        );
+        assert!(gitea_http.get_calls().is_empty());
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        assert!(obs_http.put_calls().is_empty());
     }
 
     #[test]
