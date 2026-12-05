@@ -3397,7 +3397,9 @@ impl<'a> GiteaClient<'a> {
                 // list would end in `available branches: ` with
                 // nothing after it.
                 let message = if branches.is_empty() {
-                    format!("no branch {branch} on pool/{package} for release {release}")
+                    format!(
+                        "no branch {branch} on pool/{package} for release {release}: the branch list came back empty"
+                    )
                 } else {
                     format!(
                         "no branch {branch} on pool/{package} for release {release}: available branches: {}",
@@ -8774,6 +8776,10 @@ mod tests {
         assert!(
             !message.contains("available branches"),
             "an empty branch list names no branches: {message}"
+        );
+        assert!(
+            message.contains("the branch list came back empty"),
+            "message: {message}"
         );
     }
 
