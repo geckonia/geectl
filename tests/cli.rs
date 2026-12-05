@@ -16982,9 +16982,31 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             ],
         ),
     ];
-    for row in rows {
-        for live in [false, true] {
-            for (state, vars) in states {
+    // The cells are independent — each runs its own
+    // subprocess in its own temp dir — so they run
+    // concurrently across a small worker pool instead of one
+    // after another: the live cells each wait out a network
+    // retry cycle against the dead URL, and serially that is
+    // minutes of pure waiting. The assertions are unchanged:
+    // every cell still runs and checks exactly as before.
+    let cells: Vec<(usize, bool, usize)> = (0..rows.len())
+        .flat_map(|r| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |live| (0..states.len()).map(move |s| (r, live, s)))
+        })
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((r, live, s)) = cells.get(i) else {
+                    break;
+                };
+                let (r, live, s) = (*r, *live, *s);
+                let row = &rows[r];
+                let (state, vars) = &states[s];
                 let expected = if !row.resolves_obs {
                     // The OBS state cannot change the outcome: a
                     // dry run plans without a token, a live run
@@ -17022,9 +17044,9 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                 }
                 let out = cmd.args(row.args).output().unwrap();
                 check(&out, expected, row.group, live, state);
-            }
+            });
         }
-    }
+    });
 }
 
 /// The Gitea token follows the same rule as the OBS
