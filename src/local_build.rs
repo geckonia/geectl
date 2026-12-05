@@ -5466,7 +5466,9 @@ impl BuildContainer {
                 self.kill();
                 GeectlError::new(
                     ErrorKind::BuildTimeout,
-                    format!("build container command timed out: {what}; the build container was killed"),
+                    format!(
+                        "build container command timed out: {what}; the build container was killed"
+                    ),
                 )
             } else {
                 GeectlError::new(
@@ -5545,7 +5547,9 @@ impl BuildContainer {
                 self.kill();
                 GeectlError::new(
                     ErrorKind::BuildTimeout,
-                    format!("build container command timed out: {what}; the build container was killed"),
+                    format!(
+                        "build container command timed out: {what}; the build container was killed"
+                    ),
                 )
             } else {
                 GeectlError::new(
