@@ -6490,6 +6490,125 @@ fn live_file_release_filed_and_dedup_on_server() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
+/// Filing a project-level release: the server expands it into one
+/// action per package in the source project, each pinning
+/// source_rev — and the expanded release then blocks a per-package
+/// re-file for any of its packages. This is the direction the
+/// per-package dedup rests on: without the expansion, a
+/// project-level filing would leave no per-package action behind
+/// and the re-file would slip past the check and file a duplicate.
+#[test]
+fn live_file_release_project_level_expands_and_blocks_package_refile() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let package = live_package();
+    let package2 = live_package();
+    let source_project = create_source_branch(&client, &package);
+    client
+        .create_package(
+            &source_project,
+            &package2,
+            "geectl live test package",
+            "Created by the geectl live test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create second source package on the live instance");
+    upload_spec(&client, &source_project, &package);
+    upload_spec(&client, &source_project, &package2);
+    let target_project = create_path_target(&client, &base);
+    set_project_meta(
+        &base,
+        &source_project,
+        &project_meta_with_release_target(
+            &source_project,
+            "standard",
+            "x86_64",
+            &target_project,
+            "standard",
+        ),
+    );
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(&client, &dry);
+    let payload = ReleasePayload::new(&source_project, &[], "Release everything: live test")
+        .expect("live project-level release payload");
+    let id = filing
+        .file_release(&payload)
+        .expect("file a project-level release on the live instance")
+        .expect("live filing returns a request id");
+    let body = request_xml(&base, &id);
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed release {id} must be new; body: {body}"
+    );
+    // One action per package in the source project, each from the
+    // source project, each pinning source_rev, each landing in the
+    // release target's standard repository.
+    let actions: Vec<&str> = body.split("<action ").skip(1).collect();
+    assert_eq!(
+        actions.len(),
+        2,
+        "project-level release {id} must expand into one action per package; body: {body}"
+    );
+    let mut packages = Vec::new();
+    for action in &actions {
+        assert_eq!(
+            xml_attr(action, "type").as_deref(),
+            Some("release"),
+            "expanded action of {id} must be a release; body: {body}"
+        );
+        assert_eq!(
+            xml_attr_after(action, "<source ", "project").as_deref(),
+            Some(source_project.as_str()),
+            "expanded action of {id} must come from the source project; body: {body}"
+        );
+        packages.push(
+            xml_attr_after(action, "<source ", "package")
+                .expect("expanded action carries its source package"),
+        );
+        assert!(
+            xml_attr_after(action, "<source ", "rev").is_some(),
+            "expanded action of {id} must pin source_rev (addrevision=1); body: {body}"
+        );
+        assert_eq!(
+            xml_attr_after(action, "<target ", "project").as_deref(),
+            Some(target_project.as_str()),
+            "expanded action of {id} must target the release target project; body: {body}"
+        );
+        assert_eq!(
+            xml_attr_after(action, "<target ", "repository").as_deref(),
+            Some("standard"),
+            "expanded action of {id} must target the standard repository; body: {body}"
+        );
+    }
+    packages.sort();
+    let mut expected = vec![package.clone(), package2.clone()];
+    expected.sort();
+    assert_eq!(
+        packages, expected,
+        "project-level release {id} must expand into exactly the source project's packages; body: {body}"
+    );
+    // A per-package re-file for one of the expanded packages
+    // refuses: the open project-level release stands behind it.
+    let package_payload = ReleasePayload::new(
+        &source_project,
+        &[&package],
+        "Release one package: live test",
+    )
+    .expect("live per-package release payload");
+    let err = filing
+        .file_release(&package_payload)
+        .expect_err("filing a per-package release after a project-level one must refuse");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    // And the project-level re-file refuses too.
+    let err = filing
+        .file_release(&payload)
+        .expect_err("filing the same project-level release again must refuse");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
 /// The login of the live credentials (the bootstrap admin by
 /// default). The maintenance branch project is derived from it
 /// (`home:<user>:branches:...`), so the branch test builds the

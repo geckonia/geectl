@@ -1800,6 +1800,70 @@ mod tests {
     }
 
     #[test]
+    fn parse_request_ids_for_action_filters_release_source() {
+        let body = "<collection matches=\"5\"><request id=\"1\" creator=\"alice\"><action type=\"release\"><source project=\"home:alice\" package=\"foo\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"release\"><source project=\"home:alice\" package=\"bar\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"bar\" /></action><state name=\"new\" /></request><request id=\"3\" creator=\"alice\"><action type=\"release\"><source project=\"home:other\" package=\"foo\" /><target project=\"openSUSE:Leap:15.6:Update\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"4\" creator=\"alice\"><action type=\"release\" /><state name=\"new\" /></request><request id=\"5\" creator=\"alice\"><action type=\"release\"><source project=\"home:alice\" /></action><state name=\"new\" /></request></collection>";
+        // A per-package check matches only a release action whose
+        // source names that package in the same action: request 3
+        // has a release for another source and a submit from this
+        // one, and neither action is the release being filed — the
+        // request-level search would still match it, so the shape
+        // is what keeps it from spuriously blocking. Request 5
+        // carries no package, so it never blocks a per-package
+        // filing. A release action with no source at all (request 4)
+        // blocks fail-closed: it is malformed, and slipping past
+        // the dedup would file a duplicate.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "release",
+                ActionShape::ReleaseSource {
+                    source_project: "home:alice",
+                    source_package: Some("foo"),
+                },
+                None
+            )
+            .unwrap(),
+            vec!["1".to_string(), "4".to_string()]
+        );
+        // A project-level check matches any release from the
+        // project, whatever the package — including a stored
+        // project-level action.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "release",
+                ActionShape::ReleaseSource {
+                    source_project: "home:alice",
+                    source_package: None,
+                },
+                None
+            )
+            .unwrap(),
+            vec![
+                "1".to_string(),
+                "2".to_string(),
+                "4".to_string(),
+                "5".to_string()
+            ]
+        );
+        // The same mixed request does count for the source its
+        // release action actually names.
+        assert_eq!(
+            parse_request_ids_for_action(
+                body,
+                "release",
+                ActionShape::ReleaseSource {
+                    source_project: "home:other",
+                    source_package: Some("foo"),
+                },
+                None
+            )
+            .unwrap(),
+            vec!["3".to_string(), "4".to_string()]
+        );
+    }
+
+    #[test]
     fn parse_request_ids_for_action_filters_release_project() {
         let body = "<collection matches=\"2\"><request id=\"1\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" releaseproject=\"openSUSE:Leap:15.6:Update\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
         // The server's incident identity includes the release project:

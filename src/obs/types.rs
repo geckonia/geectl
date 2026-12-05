@@ -1435,6 +1435,21 @@ pub(crate) enum ActionShape<'a> {
         target_project: &'a str,
         target_package: &'a str,
     },
+    /// Only release actions whose `<source>` names `source_project` —
+    /// and `source_package` when given — in the same action. The
+    /// search already narrows to requests with a release action and
+    /// a matching source, but its predicates are request-level: a
+    /// mixed-type multi-action request (a release for another source
+    /// plus a submit from this one) matches the search while no
+    /// single release action carries this source. The shape re-checks
+    /// within one action, the way `SubmitHop` does for submits. An
+    /// action with no `<source>` at all blocks fail-closed: a release
+    /// action without a source is malformed, and slipping past the
+    /// dedup would file a duplicate.
+    ReleaseSource {
+        source_project: &'a str,
+        source_package: Option<&'a str>,
+    },
 }
 
 impl<'a> ActionShape<'a> {
@@ -1450,7 +1465,9 @@ impl<'a> ActionShape<'a> {
     /// slipping past the dedup. For `SubmitHop` the direction is the
     /// other way: an action that cannot be verified as the hop never
     /// counts, because counting it would supersede a request that is
-    /// not the same hop.
+    /// not the same hop. For `ReleaseSource` the direction is
+    /// fail-closed like `ReleaseProject`: an action with no `<source>`
+    /// counts, because a release action without a source is malformed.
     pub(crate) fn matches_action(&self, inner: Option<&str>) -> bool {
         match self {
             ActionShape::Any => true,
@@ -1504,6 +1521,26 @@ impl<'a> ActionShape<'a> {
                         && tag_attr(tag, "package").as_deref() == Some(target_package)
                 });
                 source_matches && target_matches
+            }
+            ActionShape::ReleaseSource {
+                source_project,
+                source_package,
+            } => {
+                let source_package = *source_package;
+                let source = inner.and_then(|inner| find_element_tag(inner, "source"));
+                match source {
+                    // No source element at all: fail closed — a
+                    // release action with no source is malformed,
+                    // and counting it as a match blocks the filing
+                    // rather than slipping past the dedup.
+                    None => true,
+                    Some(tag) => {
+                        tag_attr(tag, "project").as_deref() == Some(*source_project)
+                            && source_package.is_none_or(|package| {
+                                tag_attr(tag, "package").as_deref() == Some(package)
+                            })
+                    }
+                }
             }
         }
     }
