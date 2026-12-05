@@ -1811,44 +1811,32 @@ fn accept_at_in_hours(hours: u64) -> Result<String, GeectlError> {
         })?;
     let delta = hours.checked_mul(3600).ok_or_else(too_many)?;
     let secs = now.as_secs().checked_add(delta).ok_or_else(too_many)?;
-    let (year, _, _) = civil_from_days((secs / 86_400) as i64);
-    if year > 9999 {
-        return Err(too_many());
-    }
+    // `time` only represents years -9999..=9999, so an instant past
+    // year 9999 — or a `secs` too large for i64 — fails the
+    // conversion: the same refusal as the old year check.
+    time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).map_err(|_| too_many())?)
+        .map_err(|_| too_many())?;
     Ok(iso8601_utc_from_unix(secs))
 }
 
 /// Format Unix `secs` as ISO-8601 UTC
-/// (`2026-11-22T12:34:56+00:00`). The civil conversion is Howard
-/// Hinnant's days-from-civil algorithm, so leap years (including
-/// the 400-year rule) fall out of the arithmetic instead of a
-/// lookup table.
+/// (`2026-11-22T12:34:56+00:00`). The civil conversion is the `time`
+/// crate's calendar, so leap years (including the 400-year rule)
+/// fall out of it instead of a lookup table. Out-of-range instants
+/// saturate to the epoch: callers pass validated timestamps (see
+/// `accept_at_in_hours`), and the signature is infallible.
 fn iso8601_utc_from_unix(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
+    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(secs as i128 * 1_000_000_000)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+00:00",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
     )
-}
-
-/// The (year, month, day) of `days` counted from the Unix epoch.
-/// Hinnant's civil-from-days: the era split keeps every division
-/// exact, so 2000-02-29 exists and 2100-02-29 does not.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day)
 }
 
 /// The `type` attributes of the `<action>` elements in `xml`, in
@@ -6705,6 +6693,12 @@ mod tests {
         assert_eq!(
             iso8601_utc_from_unix(2_147_483_647),
             "2038-01-19T03:14:07+00:00"
+        );
+        // Out-of-range instants saturate to the epoch (see
+        // iso8601_utc_from_unix).
+        assert_eq!(
+            iso8601_utc_from_unix(253402300800),
+            "1970-01-01T00:00:00+00:00"
         );
     }
 

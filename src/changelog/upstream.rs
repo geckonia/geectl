@@ -273,67 +273,33 @@ pub(crate) fn normalize_date(value: &str) -> Option<String> {
     let hour: i64 = time_parts[0].parse().ok()?;
     let minute: i64 = time_parts[1].parse().ok()?;
     let second: i64 = time_parts[2].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => unreachable!(),
-    };
-    if day > max_day {
-        return None;
-    }
-    let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
-        - offset_secs;
-    let days = epoch.div_euclid(86400);
-    let secs = epoch.rem_euclid(86400);
-    let (year, month, day) = civil_from_days(days);
+    // The calendar check is the `time` crate's: the month must name
+    // one, the day must exist in it (Feb 29 only in a leap year),
+    // and the time must be a real one. The shape rules above — the
+    // `T` separator, two-digit fields, the `Z`-or-offset suffix
+    // including seconds in the offset — are this function's own
+    // policy and stay hand-rolled: `time`'s RFC 3339 parser is
+    // looser in places (lowercase `t`/`z`, a space separator) and
+    // stricter in one (it rejects offset seconds, which the script's
+    // `parse_date` accepts).
+    let date = time::Date::from_calendar_date(
+        year as i32,
+        time::Month::try_from(month as u8).ok()?,
+        day as u8,
+    )
+    .ok()?;
+    let time_of_day = time::Time::from_hms(hour as u8, minute as u8, second as u8).ok()?;
+    let epoch = time::OffsetDateTime::new_utc(date, time_of_day).unix_timestamp() - offset_secs;
+    let utc = time::OffsetDateTime::from_unix_timestamp(epoch).ok()?;
     Some(format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}+00:00",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+        utc.year(),
+        utc.month() as u8,
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second()
     ))
-}
-
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's
-/// algorithm); the inverse is [`civil_from_days`].
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year.rem_euclid(400);
-    let mp = (month + 9).rem_euclid(12);
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// The civil date for days since 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn release(version: &str, tag: &str, date: Option<String>, flagged: bool, object: bool) -> Release {
@@ -1219,6 +1185,9 @@ mod tests {
             normalize_date("2026-01-02T03:04:05+02:00:30"),
             Some("2026-01-02T01:03:35+00:00".to_string())
         );
+        // `time`'s range ends at 9999-12-31T23:59:59Z, so an input whose
+        // UTC conversion crosses into year 10000 reads as undated.
+        assert_eq!(normalize_date("9999-12-31T23:59:59-05:00"), None);
     }
 
     #[test]

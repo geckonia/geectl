@@ -11,8 +11,7 @@
 //! draft into the `.changes` file, and refuses an incomplete draft.
 
 use crate::changelog::changes::{
-    civil_from_days, normalize_changes_content_checked, parse_changes, separator_line,
-    weekday_name, Header,
+    normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr, Header,
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::spec::parse_spec;
@@ -43,18 +42,18 @@ pub fn now_header(author: &str) -> Header {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let secs = now.as_secs() as i64;
-    let days = secs.div_euclid(86400);
-    let (year, month, day) = civil_from_days(days);
-    let rest = secs.rem_euclid(86400);
+    let dt =
+        time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    let date = dt.date();
     Header {
-        weekday: weekday_name(days).to_string(),
-        month,
-        day,
+        weekday: weekday_abbr(dt.weekday()).to_string(),
+        month: date.month() as u32,
+        day: date.day() as u32,
         day_zero_padded: false,
-        hour: (rest / 3600) as u32,
-        minute: ((rest % 3600) / 60) as u32,
-        second: (rest % 60) as u32,
-        year,
+        hour: dt.hour() as u32,
+        minute: dt.minute() as u32,
+        second: dt.second() as u32,
+        year: date.year(),
         author: author.to_string(),
         timestamp: secs,
     }
@@ -502,7 +501,7 @@ pub fn generate(
     let header = now_header(author);
     let Some(rendered) = header.render() else {
         // Unreachable in practice: `now_header` builds from the
-        // civil calendar, so the month is always in range. The
+        // `time` calendar, so the month is always in range. The
         // fallible render still needs a total handler here.
         return Err(GeectlError::new(
             ErrorKind::InternalError,
