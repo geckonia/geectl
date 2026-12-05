@@ -4849,7 +4849,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__pool__subcmd__create)
-            opts="-h --project --title --description --org --template --format --debug --debug-body --live --instance --help"
+            opts="-h --project --title --description --org --template --scmsync-base --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4872,6 +4872,10 @@ _geectl() {
                     return 0
                     ;;
                 --template)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --scmsync-base)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

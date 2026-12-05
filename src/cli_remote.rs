@@ -6287,7 +6287,7 @@ const CONVERT_SYNC_POLL: Duration = Duration::from_secs(10);
 /// carries (a test instance: the backend container fetches the
 /// Gitea container by name, while the clone URL names loopback)
 /// syncs the pushed head. Pure, so it is unit-testable.
-fn convert_scmsync_url(
+pub(crate) fn convert_scmsync_url(
     clone_url: &str,
     scmsync_base: Option<&str>,
     branch: &str,

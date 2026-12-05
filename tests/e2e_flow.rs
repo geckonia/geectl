@@ -2820,6 +2820,129 @@ fn e2e_flow_pool_create_from_template() {
     );
 }
 
+/// Flow 6 (new package from the pool template), bridge:
+/// `gitea pool-create` with `--scmsync-base` wires the
+/// backend-fetchable base and the OBS sync lands. The regression
+/// (geckonia/geectl#893, pool path): the leaf built the scmsync
+/// URL from the clone URL, which on a test instance names
+/// loopback — the OBS backend, inside its container, cannot
+/// fetch it, so the sync never lands while the leaf still
+/// reports git_backed (proven live on the 2026-12-05 diagram
+/// sweep: the push landed, the package dirs stayed empty, the
+/// backend log showed the bridge failing to connect to
+/// 127.0.0.1). With the base the package's `_scmsync.obsinfo`
+/// must show the created head. Skips when the bridge is not
+/// provisioned (`SCMSYNC_GITEA_URL` unset).
+#[test]
+fn e2e_flow_pool_create_wires_backend_fetchable_scmsync_and_syncs() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let Some(gbase) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gbase);
+    let obs = live_client_authed(&base);
+    // The template fixture: a template repo in a uniquely-named
+    // org, carrying the pool template's Git Content files on its
+    // default branch.
+    let org = create_org_raw(&http, &gbase);
+    create_template_repo_raw(&http, &gbase, &org, "new_package");
+    let template_branch = client
+        .repo_get(&org, "new_package")
+        .expect("typed repo_get reads the template repository")
+        .default_branch;
+    let addr = RepoAddr {
+        base: &gbase,
+        owner: &org,
+        repo: "new_package",
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        ".gitattributes",
+        "*.tar filter=lfs diff=lfs merge=lfs -text\n",
+        &template_branch,
+        None,
+    );
+    create_commit_raw(
+        &http,
+        &addr,
+        ".gitignore",
+        "*.obscpio\n",
+        &template_branch,
+        None,
+    );
+    // The OBS scratch project the package lands in.
+    let project = format!("geectl-tmp-pool-sync-{}", unique_suffix());
+    obs.create_project(
+        &project,
+        "geectl e2e-flow test",
+        "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+        &DryRun::new(false),
+    )
+    .expect("create project on the live instance");
+    let package = live_package();
+    let _repo_guard = LiveRepo::new(&client, &org, &package);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), Some(&gbase))
+        .args([
+            "--live",
+            "gitea",
+            "pool-create",
+            &package,
+            "--project",
+            &project,
+            "--title",
+            "geectl e2e-flow test",
+            "--description",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            "--org",
+            &org,
+            "--template",
+            &format!("{org}/new_package"),
+            "--scmsync-base",
+            &scmsync_base,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "gitea pool-create");
+    assert_eq!(value["package"], package);
+    assert_eq!(value["project"], project);
+    assert_eq!(value["git_backed"], true);
+    assert_eq!(value["branch"], template_branch);
+    assert_eq!(value["repository"]["full_name"], format!("{org}/{package}"));
+    let scmsync_url = value["scmsync_url"]
+        .as_str()
+        .expect("the pool-create output carries a scmsync URL");
+    assert!(
+        scmsync_url.starts_with(&scmsync_base),
+        "the scmsync URL must use the backend-fetchable base, not the loopback clone URL; got {scmsync_url}"
+    );
+    let head = value["head"]
+        .as_str()
+        .expect("the pool-create output carries the created head");
+    // The OBS package's meta carries the scmsync URL the leaf
+    // reported — the package is git-backed from creation.
+    let meta = obs
+        .package_meta_authenticated(&project, &package)
+        .expect("read the created package meta");
+    assert_eq!(
+        meta.scmsync.as_deref(),
+        Some(scmsync_url),
+        "the OBS package must track the generated repository"
+    );
+    // And the sync must land: the backend fetches the repo from
+    // the base and the obsinfo commit is the created head. With
+    // the loopback URL wired instead, this wait times out after
+    // 300s with no synced commit — the failure the sweep hit.
+    wait_for_scmsync_commit(&base, &project, &package, head);
+}
+
 /// `gitea branch-create` cuts a release branch on a pool repo:
 /// dry-run first (branch absent), live cut from the default
 /// branch, live cut of a second branch from the first. The repo

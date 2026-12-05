@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-gitea\-pool\-create \- Create a package from the pool template: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git\-backed. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the creation. The repository lands in the pool org (`\-\-org` says otherwise) and the OBS package tracks the new repository\*(Aqs default branch — the template\*(Aqs default branch, read back from the created repository. The OBS sync lands asynchronously: the leaf does not wait for it; verify with `remote package\-scmsync`
 .SH SYNOPSIS
-\fBgeectl gitea pool\-create\fR [\fB\-\-org\fR] [\fB\-\-template\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-title\fR> <\fB\-\-description\fR> <\fIPACKAGE\fR> 
+\fBgeectl gitea pool\-create\fR [\fB\-\-org\fR] [\fB\-\-template\fR] [\fB\-\-scmsync\-base\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-title\fR> <\fB\-\-description\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
 Create a package from the pool template: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git\-backed. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the creation. The repository lands in the pool org (`\-\-org` says otherwise) and the OBS package tracks the new repository\*(Aqs default branch — the template\*(Aqs default branch, read back from the created repository. The OBS sync lands asynchronously: the leaf does not wait for it; verify with `remote package\-scmsync`
 .SH OPTIONS
@@ -23,6 +23,9 @@ The organization the new repository is created in; the pool org when unset
 .TP
 \fB\-\-template\fR \fI<TEMPLATE>\fR
 The template repository, as `owner/repo`; the pool template when unset
+.TP
+\fB\-\-scmsync\-base\fR \fI<SCMSYNC_BASE>\fR
+The base URL the OBS backend fetches the scmsync repo from; the clone URL\*(Aqs base when unset. Set it when the backend reaches Gitea by another name than the clone URL carries: a test instance wires the Gitea container by name (`http://geectl\-gitea\-live:3000`) while the clone URL names loopback, which the backend container cannot fetch
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
