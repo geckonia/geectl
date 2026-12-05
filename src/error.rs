@@ -518,6 +518,35 @@ pub struct GeectlError {
     /// text and the `remediation` field in JSON, never alongside
     /// the kind's generic line.
     pub remediation: Option<String>,
+    /// What this failure says about whether the mutation
+    /// landed, when it says anything at all. One value only: a
+    /// request either may have applied, or is proven to have
+    /// created the resource — never both, so no consumer ever
+    /// has to pick a precedence between them. An in-process
+    /// signal for the caller's leftover handling — never part
+    /// of the JSON payload or the display text.
+    mutation_signal: MutationSignal,
+}
+
+/// Whether a failed mutating request left anything behind.
+/// One value only, so the two outcomes can never both be set
+/// on one error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationSignal {
+    /// No signal: the failure says nothing about whether the
+    /// mutation landed (or the request never went out).
+    None,
+    /// The request may have applied although its response was
+    /// lost: a mutating call that failed at the transport, so
+    /// the caller cannot tell whether the mutation landed. Set
+    /// only where the request was actually sent.
+    MayHaveApplied,
+    /// The resource was created and the error already carries
+    /// the delete-and-rerun remedy (a generate read-back
+    /// failure: the create answered 201, the read-back failed).
+    /// The caller returns it as-is, never wraps it again or
+    /// downgrades it to "may have been created".
+    CreationProven,
 }
 
 impl GeectlError {
@@ -526,6 +555,7 @@ impl GeectlError {
             kind,
             context: context.into(),
             remediation: None,
+            mutation_signal: MutationSignal::None,
         }
     }
 
@@ -546,12 +576,44 @@ impl GeectlError {
         self
     }
 
-    /// Re-wrap this error in a new context, keeping its
-    /// per-instance remediation: the new context names the
-    /// failure, the remediation still names the fix.
-    pub fn with_context(self, context: impl Into<String>) -> Self {
-        let remediation = self.remediation_opt().map(str::to_string);
-        GeectlError::new(self.kind(), context).with_remediation_opt(remediation)
+    /// Mark this error as one whose mutating request may have
+    /// applied although its response was lost. The caller that
+    /// sent the request sets this; a failure before the request
+    /// leaves it false. Setting it clears any creation-proven
+    /// signal: the two are one value, never both.
+    pub fn with_may_have_applied(mut self) -> Self {
+        self.mutation_signal = MutationSignal::MayHaveApplied;
+        self
+    }
+
+    /// Whether the failed request may have applied server-side.
+    pub fn may_have_applied(&self) -> bool {
+        self.mutation_signal == MutationSignal::MayHaveApplied
+    }
+
+    /// Mark this error as one that already proves the resource was
+    /// created and already carries the remedy (a generate
+    /// read-back failure). Setting it clears any may-have-applied
+    /// signal: the two are one value, never both.
+    pub fn with_creation_proven(mut self) -> Self {
+        self.mutation_signal = MutationSignal::CreationProven;
+        self
+    }
+
+    /// Whether this error already proves the resource was created.
+    pub fn creation_proven(&self) -> bool {
+        self.mutation_signal == MutationSignal::CreationProven
+    }
+
+    /// Re-wrap this error in a new context, keeping everything
+    /// else: the new context names the failure, the remediation
+    /// still names the fix, and the mutation signal rides along
+    /// unchanged. It mutates in place, so a signal added later
+    /// is carried too — the rebuild cannot drop it.
+    pub fn with_context(mut self, context: impl Into<String>) -> Self {
+        self.context = context.into();
+        self
+    }
     }
 
     /// This instance's remediation, when one was attached.
@@ -629,6 +691,43 @@ impl std::error::Error for GeectlError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutation_signals_survive_rewrap_and_stay_out_of_json() {
+        let err = GeectlError::new(ErrorKind::ServerError, "put failed").with_may_have_applied();
+        assert!(err.may_have_applied());
+        assert!(!err.creation_proven());
+        let rewrapped = err.with_context("create package");
+        assert!(rewrapped.may_have_applied());
+        assert!(rewrapped.to_json()["error"]
+            .get("may_have_applied")
+            .is_none());
+        let proven =
+            GeectlError::new(ErrorKind::ServerError, "read back failed").with_creation_proven();
+        assert!(proven.creation_proven());
+        assert!(!proven.may_have_applied());
+        assert!(proven.to_json()["error"].get("creation_proven").is_none());
+        let rewrapped_proven = proven.with_context("create repo");
+        assert!(rewrapped_proven.creation_proven());
+        assert!(!rewrapped_proven.may_have_applied());
+    }
+
+    #[test]
+    fn mutation_signals_are_exclusive() {
+        // One value only: setting the second signal clears the
+        // first, in both directions, so no consumer ever sees
+        // both set and has to pick a precedence.
+        let err = GeectlError::new(ErrorKind::ServerError, "put failed")
+            .with_may_have_applied()
+            .with_creation_proven();
+        assert!(err.creation_proven());
+        assert!(!err.may_have_applied());
+        let err = GeectlError::new(ErrorKind::ServerError, "put failed")
+            .with_creation_proven()
+            .with_may_have_applied();
+        assert!(err.may_have_applied());
+        assert!(!err.creation_proven());
+    }
 
     #[test]
     fn every_kind_renders_without_panicking() {

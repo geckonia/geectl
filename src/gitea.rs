@@ -2557,7 +2557,9 @@ impl<'a> GiteaClient<'a> {
         // and the name, owner and privacy verified above — so a
         // failed read-back still leaves that repo behind, and the
         // error says so: a probe from the caller cannot prove it
-        // when the same read keeps failing.
+        // when the same read keeps failing. The error carries that
+        // as a typed flag, so the caller returns it as-is instead
+        // of matching the message.
         let created = if created.default_branch.is_empty() {
             self.repo_get(owner, name).map_err(|err| {
                 GeectlError::new(
@@ -2566,6 +2568,7 @@ impl<'a> GiteaClient<'a> {
                         "the generated repository {owner}/{name} could not be read back after creation: {err}; delete the repository and re-run"
                     ),
                 )
+                .with_creation_proven()
             })?
         } else {
             created

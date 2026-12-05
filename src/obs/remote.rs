@@ -7037,7 +7037,32 @@ impl<'a> ObsClient<'a> {
             xml_escape(description),
             scmsync,
         );
-        let body = self.http.put(&package_url, &meta, &self.credentials)?;
+        // The PUT is the only step that can have applied: every
+        // failure above it (invalid names, invalid scmsync, missing
+        // credentials, a git-managed project, an already-existing
+        // package, a failed project-meta read) happens before any
+        // mutation. A lost PUT response leaves the outcome unknown,
+        // so only a failed PUT carries the may-have-applied signal
+        // — and only when the failure is ambiguous: a transport
+        // failure (timeout, network error) or a transient server
+        // error after retries, where the outcome is unknown. A
+        // definitive refusal — a 4xx the server answered, a
+        // redirect, a TLS failure — proves nothing applied, so it
+        // carries no signal; a non-ok body below is the server
+        // answering, so the create was refused, not applied.
+        let body = self
+            .http
+            .put(&package_url, &meta, &self.credentials)
+            .map_err(|err| {
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Timeout | ErrorKind::NetworkError | ErrorKind::ServerError
+                ) {
+                    err.with_may_have_applied()
+                } else {
+                    err
+                }
+            })?;
         if parse_status_ok(&body) {
             Ok(())
         } else {
@@ -11265,6 +11290,192 @@ mod tests {
             )
             .is_err());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn create_package_with_options_pre_request_failures_carry_no_mutation_signal() {
+        // Invalid names and a git-managed project fail before the
+        // PUT: nothing was created, so the error carries no
+        // may-have-applied signal.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_package_with_options(
+                "home:Admin",
+                "",
+                "",
+                "",
+                &CreatePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(!err.may_have_applied());
+        assert!(http.put_calls().is_empty());
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:Admin/_meta",
+            "<project name=\"home:Admin\"><title>Home</title><description>Home project</description><scmsync><url>https://example.com/org/repo</url></scmsync></project>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_package_with_options(
+                "home:Admin",
+                "test-pkg",
+                "",
+                "",
+                &CreatePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(!err.may_have_applied());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn create_package_with_options_lost_put_response_carries_the_mutation_signal() {
+        // The PUT fails at the transport: the create may have
+        // applied while its response was lost, so the error carries
+        // the may-have-applied signal.
+        let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:Admin/_meta",
+                project_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_put_error_sequence(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                &[ErrorKind::ServerError],
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_package_with_options(
+                "home:Admin",
+                "test-GitPkgA",
+                "",
+                "",
+                &CreatePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(err.may_have_applied());
+        assert_eq!(http.put_calls().len(), 1);
+    }
+
+    #[test]
+    fn create_package_with_options_refused_put_carries_no_mutation_signal() {
+        // The PUT reaches the server and the server answers with a
+        // non-ok body: the create was refused, not applied, so no
+        // signal.
+        let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:Admin/_meta",
+                project_meta,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                "<status code=\"error\"><summary>refused</summary></status>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .create_package_with_options(
+                "home:Admin",
+                "test-GitPkgA",
+                "",
+                "",
+                &CreatePackageOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(!err.may_have_applied());
+    }
+
+    #[test]
+    fn create_package_with_options_definitive_put_refusal_carries_no_mutation_signal() {
+        // The PUT reaches the server and the server refuses it
+        // outright — an invalid-input refusal, a 403, a TLS
+        // failure, a redirect — so nothing applied, and the error
+        // carries no may-have-applied signal. Each case made
+        // exactly one PUT call: the refusal came from the PUT
+        // itself, not from a pre-request check.
+        let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::AuthFailed,
+            ErrorKind::TlsError,
+            ErrorKind::Redirect,
+        ] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:Admin/_meta",
+                    project_meta,
+                )
+                .with_get_error(
+                    "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                    ErrorKind::NotFound,
+                )
+                .with_put_error_sequence(
+                    "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                    &[kind],
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-GitPkgA",
+                    "",
+                    "",
+                    &CreatePackageOptions::default(),
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert!(!err.may_have_applied(), "{kind:?} must carry no signal");
+            assert_eq!(http.put_calls().len(), 1);
+        }
+    }
+
+    #[test]
+    fn create_package_with_options_transport_put_failure_carries_the_mutation_signal() {
+        // The PUT fails at the transport — a timeout, a network
+        // error — so the create may have applied while its
+        // response was lost, and the error carries the signal.
+        // Each case made exactly one PUT call.
+        let project_meta = "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>";
+        for kind in [ErrorKind::Timeout, ErrorKind::NetworkError] {
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:Admin/_meta",
+                    project_meta,
+                )
+                .with_get_error(
+                    "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                    ErrorKind::NotFound,
+                )
+                .with_put_error_sequence(
+                    "https://api.opensuse.org/source/home:Admin/test-GitPkgA/_meta",
+                    &[kind],
+                );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let err = client
+                .create_package_with_options(
+                    "home:Admin",
+                    "test-GitPkgA",
+                    "",
+                    "",
+                    &CreatePackageOptions::default(),
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert!(err.may_have_applied(), "{kind:?} must carry the signal");
+            assert_eq!(http.put_calls().len(), 1);
+        }
     }
 
     #[test]
