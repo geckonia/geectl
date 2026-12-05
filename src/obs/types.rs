@@ -669,6 +669,11 @@ pub struct Repository {
 pub struct ProjectMeta {
     /// Project name.
     pub name: String,
+    /// The project kind (`kind` attribute on `<project>`), when the
+    /// meta carries one: `standard`, `maintenance`,
+    /// `maintenance_incident`, or `maintenance_release`. The server
+    /// defaults an absent kind to `standard` on write.
+    pub kind: Option<String>,
     /// Title, when the meta carries one.
     pub title: Option<String>,
     /// Description, when the meta carries one.
@@ -686,6 +691,9 @@ pub struct ProjectMeta {
     pub groups: Vec<NamedRole>,
     /// Repositories.
     pub repositories: Vec<Repository>,
+    /// The projects this project maintains (`<maintenance>` with
+    /// `<maintains project="..."/>` children), in document order.
+    pub maintenance: Vec<String>,
 }
 
 /// A package meta (`<package>`).

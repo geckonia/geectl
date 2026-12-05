@@ -439,6 +439,7 @@ fn missing_gitea_arm() -> GeectlError {
 fn empty_project_meta(project: &str) -> ProjectMeta {
     ProjectMeta {
         name: project.to_string(),
+        kind: None,
         title: None,
         description: None,
         url: None,
@@ -447,6 +448,7 @@ fn empty_project_meta(project: &str) -> ProjectMeta {
         persons: Vec::new(),
         groups: Vec::new(),
         repositories: Vec::new(),
+        maintenance: Vec::new(),
     }
 }
 

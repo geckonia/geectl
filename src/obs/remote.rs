@@ -1688,6 +1688,46 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         }
         found
     };
+    // The `kind` attribute on the `<project>` root: the server
+    // reads it on write (`Project::UpdateFromXmlCommand` sets the
+    // project kind from it, defaulting an absent kind to
+    // `standard`), and renders it back on read for a non-standard
+    // project — so the typed meta carries it, like `scmsync`.
+    // A blank value reads as absent, like the other optional
+    // attributes.
+    let kind = tag_attr(&open_tag, "kind")
+        .map(|value| xml_unescape(&value))
+        .filter(|value| !xml_attr_blank(value));
+    // The `<maintenance>` element: `<maintains project="..."/>`
+    // children naming the projects this project maintains. A
+    // second `<maintenance>` is rejected like a second `<devel>`,
+    // and a `<maintains>` without a project is malformed like a
+    // `<path>` without one.
+    let maintenance = {
+        let maintenance_elements = elements(inner, "maintenance")?;
+        if maintenance_elements.len() > 1 {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS project meta response: duplicate <maintenance> in <project>",
+            ));
+        }
+        let mut maintained = Vec::new();
+        for (_, maint_inner) in maintenance_elements {
+            // The typed model drops this content, so the parse fails
+            // closed on it, like inside a repository.
+            xml_reject_stray_text(&maint_inner, "maintenance", "OBS project meta response")?;
+            for (maintains_tag, _) in elements(&maint_inner, "maintains")? {
+                let project = tag_attr(&maintains_tag, "project").ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ServerError,
+                        "unexpected OBS project meta response: <maintains> without project",
+                    )
+                })?;
+                maintained.push(xml_unescape(&project));
+            }
+        }
+        maintained
+    };
     let mut repositories = Vec::new();
     for (element, repo_inner) in elements(inner, "repository")? {
         // The typed model drops this content, so the parse fails closed on it.
@@ -1865,6 +1905,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
     let (persons, groups) = meta_roles(inner)?;
     Ok(ProjectMeta {
         name: xml_unescape(&name),
+        kind,
         title: element_text(inner, "title"),
         description: element_text(inner, "description"),
         url: element_text(inner, "url"),
@@ -1873,6 +1914,7 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         persons,
         groups,
         repositories,
+        maintenance,
     })
 }
 
@@ -15319,6 +15361,67 @@ mod tests {
                     hostsystem: vec![],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn project_meta_parses_kind_and_maintenance() {
+        // Issue #967: the kind attribute and the <maintenance>
+        // element round-trip through the typed meta — the server
+        // renders the kind back for a non-standard project, and the
+        // maintenance element for a project that maintains others.
+        let meta = parse_project_meta(
+            "<project name=\"openSUSE:Maintenance\" kind=\"maintenance\"><title>Maintenance</title><maintenance><maintains project=\"OBS:Maintained\"/><maintains project=\"OBS:Maintained:Update\"/></maintenance></project>",
+        )
+        .unwrap();
+        assert_eq!(meta.kind.as_deref(), Some("maintenance"));
+        assert_eq!(
+            meta.maintenance,
+            vec![
+                "OBS:Maintained".to_string(),
+                "OBS:Maintained:Update".to_string(),
+            ]
+        );
+        // Absent reads as absent, and a blank kind the same.
+        let plain = parse_project_meta("<project name=\"home:alice\"/>").unwrap();
+        assert_eq!(plain.kind, None);
+        assert!(plain.maintenance.is_empty());
+        let blank = parse_project_meta("<project name=\"home:alice\" kind=\" \"/>").unwrap();
+        assert_eq!(blank.kind, None);
+        // A duplicate <maintenance> and a <maintains> without a
+        // project fail closed, like a duplicate <devel>.
+        let err = parse_project_meta(
+            "<project name=\"home:alice\"><maintenance><maintains project=\"a\"/></maintenance><maintenance><maintains project=\"b\"/></maintenance></project>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("duplicate <maintenance> in <project>"),
+            "{}",
+            err.context
+        );
+        let err = parse_project_meta(
+            "<project name=\"home:alice\"><maintenance><maintains/></maintenance></project>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("<maintains> without project"),
+            "{}",
+            err.context
+        );
+        // Text inside a <maintains> is rejected, like text inside a
+        // <path>: the readers take its project attribute only, so
+        // the text would vanish.
+        let err = parse_project_meta(
+            "<project name=\"home:alice\"><maintenance><maintains project=\"a\">stray</maintains></maintenance></project>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("text in <maintains>"),
+            "{}",
+            err.context
         );
     }
 
