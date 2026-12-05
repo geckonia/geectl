@@ -4329,6 +4329,229 @@ fn e2e_flow_remote_convert_to_gitea_converts_package_live() {
     );
 }
 
+/// Push a newer commit on top of a converted repo's pushed head:
+/// wait for the head to appear, clone it, bump the spec to 2.0,
+/// commit and push. Returns the newer head, or an error message.
+/// The push races the backend's first fetch; the caller retries
+/// the conversion when the push loses.
+fn push_newer_head(
+    gitea_base: &str,
+    owner: &str,
+    repo: &str,
+    package: &str,
+    token: &str,
+) -> Result<String, String> {
+    let remote = format!("{gitea_base}/{owner}/{repo}.git");
+    let mut head = String::new();
+    for _ in 0..600 {
+        let output = Command::new("git")
+            .args(["ls-remote", &remote, "HEAD"])
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .output()
+            .map_err(|err| format!("git ls-remote failed to run: {err}"))?;
+        if output.status.success() {
+            if let Some(sha) = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .next()
+            {
+                if sha.len() == 40 {
+                    head = sha.to_string();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if head.is_empty() {
+        return Err(format!("the pushed head never appeared on {owner}/{repo}"));
+    }
+    let dir = std::env::temp_dir().join(format!("geectl-e2e-pusher-{}", unique_suffix()));
+    let clone = Command::new("git")
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            &remote,
+            dir.to_str().expect("temp dir is UTF-8"),
+        ])
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .output()
+        .map_err(|err| format!("git clone failed to run: {err}"))?;
+    if !clone.status.success() {
+        return Err(format!(
+            "git clone failed; stderr: {}",
+            String::from_utf8_lossy(&clone.stderr)
+        ));
+    }
+    std::fs::write(
+        dir.join(format!("{package}.spec")),
+        format!("Name: {package}\nVersion: 2.0\n"),
+    )
+    .map_err(|err| format!("write the bumped spec failed: {err}"))?;
+    for args in [
+        vec!["add", &format!("{package}.spec")],
+        vec![
+            "-c",
+            "user.name=Tomáš Chvátal",
+            "-c",
+            "user.email=tomas.chvatal@gmail.com",
+            "commit",
+            "-m",
+            "Update to version 2.0",
+        ],
+    ] {
+        let run = Command::new("git")
+            .current_dir(&dir)
+            .args(&args)
+            .output()
+            .map_err(|err| format!("git {} failed to run: {err}", args.join(" ")))?;
+        if !run.status.success() {
+            return Err(format!(
+                "git {} failed; stderr: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        }
+    }
+    let push = Command::new("git")
+        .current_dir(&dir)
+        .args([
+            "-c",
+            &format!("http.extraHeader=Authorization: token {token}"),
+            "push",
+            "origin",
+            "main",
+        ])
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .output()
+        .map_err(|err| format!("git push failed to run: {err}"))?;
+    if !push.status.success() {
+        return Err(format!(
+            "git push failed; stderr: {}",
+            String::from_utf8_lossy(&push.stderr)
+        ));
+    }
+    let newer = git_output(&dir, &["rev-parse", "HEAD"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(newer)
+}
+
+#[test]
+fn e2e_flow_remote_convert_to_gitea_accepts_newer_synced_head() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let obs_client = live_client_authed(&obs_base);
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let token = gitea_token();
+
+    // A newer commit pushed to the same branch while the poll
+    // waits is what the backend fetches on its first sync: the
+    // convert must report the synced head instead of failing the
+    // wait for the pushed head it never sees. The push races the
+    // backend's first fetch, so the leg retries the whole
+    // conversion (fresh fixture each time) until the push wins
+    // the race, up to 3 attempts.
+    for attempt in 1..=3 {
+        let package = live_package();
+        let project = create_source_branch(&obs_client, &package);
+        upload_spec_version(&obs_client, &project, &package, "1.0");
+        let repo = unique_repo_name();
+        let _guard = LiveRepo::new(&client, &owner, &repo);
+        let dir = LiveTempDir::new();
+        let pusher = {
+            let gitea_base = gitea_base.clone();
+            let owner = owner.clone();
+            let repo = repo.clone();
+            let package = package.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                push_newer_head(&gitea_base, &owner, &repo, &package, &token)
+            })
+        };
+        let output = live_geectl_both(&dir, Some(&obs_base), Some(&gitea_base))
+            .args([
+                "--live",
+                "remote",
+                "convert-to-gitea",
+                "--repo",
+                &repo,
+                "--scmsync-base",
+                &scmsync_base,
+                &project,
+                &package,
+            ])
+            .output()
+            .expect("run the geectl binary");
+        let newer = match pusher.join() {
+            Ok(Ok(newer)) => newer,
+            Ok(Err(err)) => panic!("the pusher failed on attempt {attempt}: {err}"),
+            Err(_) => panic!("the pusher thread panicked on attempt {attempt}"),
+        };
+        if !output.status.success() {
+            if attempt < 3 {
+                continue;
+            }
+            panic!(
+                "the conversion failed on attempt {attempt}; stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let value = cli_stdout_json(output, "remote convert-to-gitea");
+        let head = value["head"]
+            .as_str()
+            .expect("the result must carry the synced head");
+        if head != newer {
+            if attempt < 3 {
+                // The backend fetched the pushed head before the
+                // newer commit landed: fresh fixture, try again.
+                continue;
+            }
+            panic!(
+                "the conversion reported the pushed head, not the newer synced head {newer}; output: {value}"
+            );
+        }
+        let synced = obs_sync_commit(&obs_base, &project, &package)
+            .expect("the OBS package must report a synced commit after the conversion");
+        assert_eq!(
+            synced, newer,
+            "the OBS package must have synced the newer head"
+        );
+        let gitea_head = client
+            .branch_head(&owner, &repo, "main")
+            .expect("read the created repo's main head");
+        assert_eq!(
+            gitea_head, newer,
+            "the Gitea main head must be the newer head"
+        );
+        return;
+    }
+    unreachable!("the retry loop returns or panics");
+}
+
 /// Flow 2, Gitea arm, negative companion: a `--base` the target
 /// repo does not carry is refused as `InvalidInput` before anything
 /// is created.

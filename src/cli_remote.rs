@@ -6378,60 +6378,161 @@ fn convert_to_gitea_push_and_wire(
     let merged = merge_package_meta(&fresh, &flags)?;
     let bypass = DevelGuardBypass::from_flag(force);
     client.set_package_meta(project, package, &merged, dry_run, bypass)?;
-    let lag_secs = convert_poll_sync(
+    // The synced commit is the pushed head, or a descendant of
+    // it: a newer commit pushed to the same branch while the poll
+    // waits is what the backend fetches on its first sync. The
+    // check fetches the branch tip, then asks git whether the
+    // pushed head is the synced commit's ancestor; any failure
+    // (fetch, merge-base) is "not yet", never false success.
+    // The poll gates the value to a full SHA before calling this
+    // check, so no server-provided symbolic or option-shaped
+    // value reaches `merge-base` here.
+    let is_current = |synced: &str| -> bool {
+        if synced == head.as_str() {
+            return true;
+        }
+        git("fetch", &["origin", branch], &env).is_ok()
+            && git("merge-base", &["--is-ancestor", head.as_str(), synced], &[]).is_ok()
+    };
+    let (lag_secs, synced) = convert_poll_sync(
         client,
         project,
         package,
         &head,
+        &scmsync_url,
+        &is_current,
         CONVERT_SYNC_TIMEOUT,
         CONVERT_SYNC_POLL,
     )?;
-    confirm_convert_sync(client, project, package, branch, &head)?;
-    Ok((head, scmsync_url, lag_secs))
+    confirm_convert_sync(client, project, package, branch, &synced)?;
+    Ok((synced, scmsync_url, lag_secs))
 }
 
 /// Wait for the OBS side to sync the pushed head, polling every
 /// `poll` until `timeout`. A sync read that fails (the obsinfo
 /// file does not exist until the first sync lands) is "not yet",
 /// not a failure: only the timeout fails, naming the last read
-/// error when there is one. The timeout and interval are
-/// parameters so the timeout error is unit-testable with short
-/// values; the production call passes the real constants.
+/// error when there is one — or the last synced commit, when the
+/// OBS side synced a commit that is not the pushed head. A poll
+/// that keeps seeing a non-current commit re-reads the scmsync
+/// URL: when it names another repository, a concurrent convert
+/// overwrote this convert's wire, and the poll fails fast as
+/// became-git-backed instead of burning the full timeout. The
+/// timeout and interval are parameters so the timeout error is
+/// unit-testable with short values; the production call passes
+/// the real constants.
+///
+/// The synced commit need not be the pushed head itself: a newer
+/// commit pushed to the same branch while the poll waits is what
+/// the backend fetches on its first sync, so the poll accepts any
+/// synced commit `is_current` names — the pushed head or a
+/// descendant of it — and returns the synced commit, so the
+/// confirmation and the result report what OBS actually has, not
+/// the head the convert pushed. A synced commit that is neither
+/// (an unrelated or older head) keeps polling until the timeout.
+/// A fetch or ancestry failure inside `is_current` is "not yet",
+/// never false success: the poll only breaks on a commit the
+/// check proved current. The synced commit is a full SHA first:
+/// a server value that is not one — a branch name, an
+/// abbreviation, an option-shaped string — is "not yet", never
+/// an acceptance, so no server value flows verbatim into the
+/// ancestry check.
+#[allow(clippy::too_many_arguments)]
 fn convert_poll_sync(
     client: &ObsClient,
     project: &str,
     package: &str,
     head: &str,
+    expected_scmsync: &str,
+    is_current: &dyn Fn(&str) -> bool,
     timeout: Duration,
     poll: Duration,
-) -> Result<f64, GeectlError> {
+) -> Result<(f64, String), GeectlError> {
     let started = Instant::now();
     let deadline = started + timeout;
     let mut last_err: Option<String>;
-    loop {
-        match client.scmsync_commit(project, package) {
-            Ok(Some(commit)) if commit == head => break,
+    let mut last_seen: Option<String> = None;
+    let synced = loop {
+        let read = client.scmsync_commit(project, package);
+        match &read {
+            Ok(Some(commit)) if looks_like_full_commit_sha(commit) && is_current(commit) => {
+                break commit.clone();
+            }
+            Ok(Some(commit)) if looks_like_full_commit_sha(commit) => {
+                last_err = None;
+                last_seen = Some(commit.clone());
+            }
             Ok(_) => last_err = None,
             Err(err) => last_err = Some(err.to_string()),
         }
+        // Fail fast when the package is wired to another repo: a
+        // concurrent convert overwrote this convert's wire, so the
+        // OBS side syncs the winner's head and this poll would
+        // otherwise burn the full timeout before failing. The
+        // check runs only on the failure path — a read that
+        // succeeded without a current commit — and only a
+        // successful re-read naming another URL fails: a failed
+        // or absent re-read keeps polling. The success path is
+        // untouched: a current commit breaks above, before this
+        // check, so the wire is never re-read on success.
+        if read.is_ok() {
+            if let Ok(Some((url, _))) = client.package_scmsync_with_obsinfo(None, project, package)
+            {
+                if url != expected_scmsync {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
+                        ),
+                    ));
+                }
+            }
+        }
         if Instant::now() >= deadline {
-            return Err(GeectlError::new(
-                ErrorKind::Timeout,
-                match last_err {
-                    Some(last) => format!(
+            // The timeout names the last commit the OBS side did
+            // sync, when it synced one that is not the pushed
+            // head: "never synced" and "synced something else"
+            // need different fixes — the latter is a package
+            // wired to another repository, where re-triggering
+            // the sync only re-syncs the other repo's head, so
+            // its remediation names the orphan repo instead.
+            let (message, remediation) = match (&last_seen, &last_err) {
+                (Some(seen), _) if seen != head => (
+                    format!(
+                        "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
+                        timeout.as_secs()
+                    ),
+                    format!(
+                        "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
+                    ),
+                ),
+                (_, Some(last)) => (
+                    format!(
                         "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
                         timeout.as_secs()
                     ),
-                    None => format!(
+                    format!(
+                        "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                    ),
+                ),
+                (_, None) => (
+                    format!(
                         "the push landed (head {head}), but the OBS side did not sync it within {} seconds",
                         timeout.as_secs()
                     ),
-                },
-            ));
+                    format!(
+                        "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                    ),
+                ),
+            };
+            return Err(GeectlError::new(ErrorKind::Timeout, message).with_remediation(remediation));
         }
         std::thread::sleep(poll);
-    }
-    Ok((started.elapsed().as_secs_f64() * 10.0).round() / 10.0)
+    };
+    Ok((
+        (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        synced,
+    ))
 }
 
 /// Convert an existing OBS package to a git-backed (Gitea)
@@ -6969,6 +7070,107 @@ fn convert_org_team_setup(
     Ok((team_id, created, members))
 }
 
+/// The note and recovery for a failure after the repo creation:
+/// which team was set up, and what the operator does next. A
+/// sync timeout already names its fix (re-trigger the sync): the
+/// package is already wired, so deleting the repo or re-running
+/// with --repo does not converge — a re-run refuses as already
+/// git-backed either way — and the timeout's remediation wins.
+/// A became-git-backed failure is the concurrent-convert loser:
+/// the package is wired to the winner's repo, so the recovery
+/// names the wired repo and the orphan repo to delete, and never
+/// suggests the re-run — a re-run refuses as already git-backed.
+/// Any other failure keeps the delete/re-run recovery. Pure, so
+/// it is unit-testable.
+fn convert_push_wire_recovery(
+    err: &GeectlError,
+    org_team: &Option<(String, Vec<String>, bool)>,
+) -> (String, String) {
+    let (team_note, recovery) = match org_team {
+        Some((team, _, true)) => (
+            format!(" and team {team}"),
+            format!(
+                "delete the repository and the team {team}, or delete the repository and re-run with the same --repo (a different --repo creates a second team and leaves the first team as it was)"
+            ),
+        ),
+        Some((team, _, false)) => (
+            format!("; team {team} already existed before this run"),
+            "delete the repository and re-run with the same --repo (a different --repo creates a second team and leaves the first team as it was)"
+                .to_string(),
+        ),
+        None => (
+            String::new(),
+            "delete the repository, or re-run with --repo".to_string(),
+        ),
+    };
+    // The loser of a concurrent convert: the package is wired to
+    // the winner's repo, so the re-run half of the generic
+    // recovery does not converge — the operator deletes the
+    // orphan repo (and the team this run created, when one was
+    // created) instead. The wired URL is parsed out of the
+    // error's context; when the context carries none, the
+    // generic recovery stands rather than a half-named one.
+    if err.kind() == ErrorKind::InvalidInput {
+        if let Some(url) = became_git_backed_scmsync_url(&err.context) {
+            let recovery = match org_team {
+                Some((team, _, true)) => format!(
+                    "delete the repository and the team {team}; the package is wired to {url}"
+                ),
+                Some((_, _, false)) => {
+                    format!("delete the repository; the package is wired to {url}")
+                }
+                None => format!("delete your orphan repository; the package is wired to {url}"),
+            };
+            return (team_note, recovery);
+        }
+    }
+    if err.kind() == ErrorKind::Timeout {
+        if let Some(remediation) = err.remediation_opt() {
+            return (team_note, remediation.to_string());
+        }
+    }
+    (team_note, recovery)
+}
+
+/// The wired scmsync URL in a became-git-backed error's context
+/// (`... became git-backed while converting (scmsync: <url>);
+/// nothing to convert`), when the context carries one. The
+/// recovery names the wired repo, so the loser knows which repo
+/// won instead of being told to re-run a convert the package
+/// refuses as already git-backed. `None` when the context is
+/// not a became-git-backed failure, or its shape drifted — the
+/// caller then keeps the generic recovery rather than guessing.
+fn became_git_backed_scmsync_url(context: &str) -> Option<&str> {
+    let context = context.strip_suffix("; nothing to convert")?;
+    context
+        .split_once("became git-backed while converting (scmsync: ")
+        .map(|(_, url)| url)
+}
+
+/// Wrap a failure after the repo creation: the error names the
+/// created repo (and the team, when one was set up) and carries
+/// the recovery for the failure. The re-wrap keeps the inner
+/// error's remediation: without it the JSON `remediation` field
+/// falls back to the kind's generic line — for a timed-out
+/// convert the generic "retry" line, which does not converge (a
+/// retry refuses as already git-backed) — while the working
+/// re-trigger command survives only inside the long context
+/// string, where a remediation-field-only consumer never looks.
+/// In this path only the poll timeout carries a remediation, so
+/// the re-wrap carries exactly the timeout fix. Pure, so it is
+/// unit-testable.
+fn convert_push_wire_wrap_error(
+    err: GeectlError,
+    org_team: &Option<(String, Vec<String>, bool)>,
+    repo: &str,
+) -> GeectlError {
+    let (team_note, recovery) = convert_push_wire_recovery(&err, org_team);
+    let context = format!(
+        "conversion failed after creating Gitea repository {repo}{team_note}: {err}; {recovery}"
+    );
+    err.with_context(context)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_to_gitea(
     client: &ObsClient,
@@ -7261,32 +7463,7 @@ fn convert_to_gitea(
         force,
         dry_run,
     )
-    .map_err(|err| {
-        let (team_note, recovery) = match &org_team {
-            Some((team, _, true)) => (
-                format!(" and team {team}"),
-                format!(
-                    "delete the repository and the team {team}, or delete the repository and re-run with the same --repo (a different --repo creates a second team and leaves the first team as it was)"
-                ),
-            ),
-            Some((team, _, false)) => (
-                format!("; team {team} already existed before this run"),
-                "delete the repository and re-run with the same --repo (a different --repo creates a second team and leaves the first team as it was)"
-                    .to_string(),
-            ),
-            None => (
-                String::new(),
-                "delete the repository, or re-run with --repo".to_string(),
-            ),
-        };
-        GeectlError::new(
-            err.kind(),
-            format!(
-                "conversion failed after creating Gitea repository {}{team_note}: {err}; {recovery}",
-                created.full_name
-            ),
-        )
-    })?;
+    .map_err(|err| convert_push_wire_wrap_error(err, &org_team, &created.full_name))?;
     let team = org_team
         .as_ref()
         .map(|(team, members, _)| (team.as_str(), members.as_slice()));
@@ -15719,6 +15896,8 @@ mod tests {
             "home:alice",
             "foo",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|_| false,
             Duration::from_millis(50),
             Duration::from_millis(10),
         )
@@ -15732,6 +15911,12 @@ mod tests {
             err.to_string().contains("the last sync read failed"),
             "unexpected error: {err}"
         );
+        assert_eq!(
+            err.remediation_opt(),
+            Some("the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            "the timeout must name the re-trigger as its fix; remediation: {:?}",
+            err.remediation_opt()
+        );
     }
 
     #[test]
@@ -15742,16 +15927,398 @@ mod tests {
             &format!("mtime: 1763900000\ncommit: {head}\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
         );
         let (obs, _) = convert_clients(&http);
-        let lag = convert_poll_sync(
+        let (lag, synced) = convert_poll_sync(
             &obs,
             "home:alice",
             "foo",
             head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
             Duration::from_millis(50),
             Duration::from_millis(10),
         )
         .unwrap();
         assert!(lag < 1.0, "unexpected lag: {lag}");
+        assert_eq!(synced, head, "the poll must return the synced head");
+    }
+
+    #[test]
+    fn convert_poll_sync_accepts_a_descendant_head() {
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {newer}\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let (lag, synced) = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head || commit == newer,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert!(lag < 1.0, "unexpected lag: {lag}");
+        assert_eq!(
+            synced, newer,
+            "the poll must return the newer synced head, not the pushed head"
+        );
+    }
+
+    #[test]
+    fn convert_poll_sync_keeps_polling_an_unrelated_head() {
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "cccccccccccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {other}\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn convert_poll_sync_keeps_polling_a_symbolic_synced_commit() {
+        // The obsinfo commit is server data: a branch name must
+        // never be accepted, even by a permissive currency check —
+        // the SHA gate, not the check, rejects it.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1763900000\ncommit: main\nurl: https://example.com/pool/foo.git\nrevision: main\n",
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|_| true,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn convert_poll_sync_keeps_polling_an_option_shaped_synced_commit() {
+        // An option-shaped server value must never reach the
+        // ancestry check as an argument: it is "not yet", never
+        // an acceptance, even for a permissive currency check.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1763900000\ncommit: --is-ancestor\nurl: https://example.com/pool/foo.git\nrevision: main\n",
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|_| true,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+    }
+
+    #[test]
+    fn convert_poll_sync_fails_fast_when_the_wire_changes() {
+        // A concurrent convert overwrote this convert's wire: the
+        // OBS side syncs the winner's head, so the poll must fail
+        // as became-git-backed on the first re-read, not burn the
+        // full timeout and fail as a timeout.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "cccccccccccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {other}\nurl: https://example.com/other\nrevision: main\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/foo#main",
+            &|commit| commit == head,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("became git-backed while converting"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("https://example.com/other#main"),
+            "the refusal must name the wired repo; error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_poll_sync_timeout_names_the_last_seen_commit() {
+        // The OBS side synced a commit that is not the pushed
+        // head, and the wire still names this convert's repo: the
+        // timeout must say which commit it synced, not only that
+        // the push did not land — and its remediation must not
+        // name the re-trigger, which would only re-sync the other
+        // repo's head.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "cccccccccccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {other}\nurl: https://example.com/pool/foo.git\nrevision: main\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(
+            err.to_string()
+                .contains(&format!("last synced commit {other}, not the pushed head")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.remediation_opt(),
+            Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package is wired to another repository; delete the created repository instead of re-triggering the sync"),
+            "the timeout must name the orphan repo, not the re-trigger; remediation: {:?}",
+            err.remediation_opt()
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_names_the_trigger_on_a_sync_timeout() {
+        let err = GeectlError::new(ErrorKind::Timeout, "the push landed")
+            .with_remediation(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`",
+            );
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &None);
+        assert!(team_note.is_empty(), "no team, no note: {team_note}");
+        assert!(
+            recovery.contains("geectl --live service trigger home:alice foo"),
+            "the recovery must name the re-trigger; recovery: {recovery}"
+        );
+        assert!(
+            !recovery.contains("delete the repository"),
+            "the recovery must not name the non-converging delete; recovery: {recovery}"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_keeps_delete_and_rerun_without_a_remediation() {
+        let err = GeectlError::new(ErrorKind::Timeout, "the push landed");
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &None);
+        assert!(team_note.is_empty(), "no team, no note: {team_note}");
+        assert_eq!(
+            recovery, "delete the repository, or re-run with --repo",
+            "without its own remediation the timeout keeps the generic recovery"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_keeps_the_team_note_on_a_timeout() {
+        let err = GeectlError::new(ErrorKind::Timeout, "the push landed")
+            .with_remediation(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`",
+            );
+        let org_team = Some((
+            "foo-maintainers".to_string(),
+            vec!["alice".to_string()],
+            true,
+        ));
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &org_team);
+        assert!(
+            team_note.contains("foo-maintainers"),
+            "the team note must survive the timeout override; note: {team_note}"
+        );
+        assert!(
+            recovery.contains("geectl --live service trigger home:alice foo"),
+            "the recovery must still name the re-trigger; recovery: {recovery}"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_names_the_wired_repo_on_a_became_git_backed_failure() {
+        // The loser of a concurrent convert: the package is wired
+        // to the winner's repo, so the recovery names the wired
+        // repo and the orphan repo to delete — never the re-run,
+        // which refuses as already git-backed.
+        let err = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "package home:alice/foo became git-backed while converting (scmsync: https://example.com/other#main); nothing to convert",
+        );
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &None);
+        assert!(team_note.is_empty(), "no team, no note: {team_note}");
+        assert!(
+            recovery.contains("delete your orphan repository"),
+            "the recovery must name the orphan repo; recovery: {recovery}"
+        );
+        assert!(
+            recovery.contains("the package is wired to https://example.com/other#main"),
+            "the recovery must name the wired repo; recovery: {recovery}"
+        );
+        assert!(
+            !recovery.contains("re-run"),
+            "the recovery must not suggest the re-run; recovery: {recovery}"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_names_the_wired_repo_and_team_on_a_became_git_backed_failure() {
+        let err = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "package home:alice/foo became git-backed while converting (scmsync: https://example.com/other#main); nothing to convert",
+        );
+        let org_team = Some((
+            "foo-maintainers".to_string(),
+            vec!["alice".to_string()],
+            true,
+        ));
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &org_team);
+        assert!(
+            team_note.contains("foo-maintainers"),
+            "the team note must survive; note: {team_note}"
+        );
+        assert!(
+            recovery.contains("delete the repository and the team foo-maintainers"),
+            "the recovery must name the team to delete; recovery: {recovery}"
+        );
+        assert!(
+            recovery.contains("the package is wired to https://example.com/other#main"),
+            "the recovery must name the wired repo; recovery: {recovery}"
+        );
+        assert!(
+            !recovery.contains("re-run"),
+            "the recovery must not suggest the re-run; recovery: {recovery}"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_keeps_the_team_note_on_a_became_git_backed_failure() {
+        let err = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "package home:alice/foo became git-backed while converting (scmsync: https://example.com/other#main); nothing to convert",
+        );
+        let org_team = Some((
+            "foo-maintainers".to_string(),
+            vec!["alice".to_string()],
+            false,
+        ));
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &org_team);
+        assert!(
+            team_note.contains("already existed before this run"),
+            "the team note must say the team pre-existed; note: {team_note}"
+        );
+        assert!(
+            recovery.contains(
+                "delete the repository; the package is wired to https://example.com/other#main"
+            ),
+            "the recovery must name the wired repo; recovery: {recovery}"
+        );
+        assert!(
+            !recovery.contains("re-run"),
+            "the recovery must not suggest the re-run; recovery: {recovery}"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_recovery_keeps_delete_and_rerun_for_other_invalid_input() {
+        // Only a became-git-backed failure rewrites the recovery:
+        // any other refusal after the repo creation keeps the
+        // delete/re-run text.
+        let err = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "package home:alice/foo is linked; its source lives in another package and cannot be converted",
+        );
+        let (team_note, recovery) = convert_push_wire_recovery(&err, &None);
+        assert!(team_note.is_empty(), "no team, no note: {team_note}");
+        assert_eq!(
+            recovery, "delete the repository, or re-run with --repo",
+            "a non-became refusal keeps the generic recovery"
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_wrap_error_propagates_the_timeout_remediation() {
+        // The wrapped timeout error must carry the re-trigger as
+        // its remediation field, not only inside the long context
+        // string: a remediation-field-only consumer otherwise
+        // sees the kind's generic "retry" line, which does not
+        // converge for a timed-out convert.
+        let err = GeectlError::new(ErrorKind::Timeout, "the push landed")
+            .with_remediation(
+                "the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`",
+            );
+        let wrapped = convert_push_wire_wrap_error(err, &None, "alice/foo");
+        assert_eq!(wrapped.kind(), ErrorKind::Timeout);
+        assert!(
+            wrapped
+                .to_string()
+                .contains("conversion failed after creating Gitea repository alice/foo"),
+            "unexpected error: {wrapped}"
+        );
+        assert!(
+            wrapped
+                .to_string()
+                .contains("geectl --live service trigger home:alice foo"),
+            "the wrapped context must still name the re-trigger; error: {wrapped}"
+        );
+        assert_eq!(
+            wrapped.remediation_opt(),
+            Some("the package is already wired to the repository; re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            "the wrapped error must carry the trigger as its remediation; remediation: {:?}",
+            wrapped.remediation_opt()
+        );
+    }
+
+    #[test]
+    fn convert_push_wire_wrap_error_keeps_no_remediation_without_one() {
+        let err = GeectlError::new(ErrorKind::Timeout, "the push landed");
+        let wrapped = convert_push_wire_wrap_error(err, &None, "alice/foo");
+        assert_eq!(wrapped.kind(), ErrorKind::Timeout);
+        assert_eq!(
+            wrapped.remediation_opt(),
+            None,
+            "without an inner remediation the wrapped error carries none"
+        );
+        assert!(
+            wrapped
+                .to_string()
+                .contains("delete the repository, or re-run with --repo"),
+            "unexpected error: {wrapped}"
+        );
     }
 
     #[test]
