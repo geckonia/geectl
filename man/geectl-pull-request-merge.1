@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-pull\-request\-merge \- Merge a pull request. On OBS this accepts the submit request and forwards it to its link parent; a refused forward is reported and the accepted request stands. On Gitea the forward is resolved and validated before the merge lands, and the merged pull request is forwarded to its link parent too, unless `\-\-no\-forward` is given. The forwarded request\*(Aqs `.changes` entry is the original description on the OBS arm and the pull request\*(Aqs text on the Gitea arm, overridable with `\-m` / `\-\-forward\-message`. Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
-\fBgeectl pull\-request merge\fR [\fB\-\-comment\fR] [\fB\-m\fR|\fB\-\-forward\-message\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-method\fR] [\fB\-\-force\fR] [\fB\-\-no\-forward\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
+\fBgeectl pull\-request merge\fR [\fB\-\-comment\fR] [\fB\-m\fR|\fB\-\-forward\-message\fR] [\fB\-\-allow\-missing\-factory\-dep\fR] [\fB\-\-method\fR] [\fB\-\-force\fR] [\fB\-\-no\-forward\fR] [\fB\-\-scmsync\-base\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIREFERENCE\fR> 
 .SH DESCRIPTION
 Merge a pull request. On OBS this accepts the submit request and forwards it to its link parent; a refused forward is reported and the accepted request stands. On Gitea the forward is resolved and validated before the merge lands, and the merged pull request is forwarded to its link parent too, unless `\-\-no\-forward` is given. The forwarded request\*(Aqs `.changes` entry is the original description on the OBS arm and the pull request\*(Aqs text on the Gitea arm, overridable with `\-m` / `\-\-forward\-message`. Dry\-run by default; mutates only with `\-\-live`
 .SH OPTIONS
@@ -42,6 +42,9 @@ Accept past open reviews (OBS only; refused on a Gitea ref)
 .TP
 \fB\-\-no\-forward\fR
 Do not forward the pull request after merging it: by default a merged Gitea pull request is forwarded to its link parent. (Gitea only; refused on an OBS ref.)
+.TP
+\fB\-\-scmsync\-base\fR \fI<SCMSYNC_BASE>\fR
+The base URL the OBS backend fetches the scmsync repo from; the clone URL\*(Aqs base when unset. Set it when the backend reaches Gitea by another name than the clone URL carries: a test instance wires the Gitea container by name (`http://geectl\-gitea\-live:3000`) while the clone URL names loopback, which the backend container cannot fetch. The forward\*(Aqs package lookup searches the base form too, and accepts a package tracked by it. Gitea only; refused on an OBS ref
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
