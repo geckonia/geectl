@@ -3213,9 +3213,9 @@ mod tests {
     }
 
     #[test]
-    fn pool_create_generate_failure_with_failed_probe_names_the_repo_that_may_exist() {
+    fn pool_create_generate_failure_names_the_repo_that_may_exist_even_when_the_probe_fails() {
         // The generate fails after the server may have created the
-        // repo, and the probe read fails too: the error must still
+        // repo, and the probe fails as well: the error must still
         // say a repo may exist at the target coordinate, with the
         // remedy.
         let http = FakeHttp::new()
