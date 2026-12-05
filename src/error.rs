@@ -125,6 +125,10 @@ pub enum ErrorKind {
     /// The checkout is not in a usable state, or its recorded base
     /// coordinates disagree with its base commit.
     WorkingCopyInconsistent,
+    /// The project meta changed while it was being edited, and kept
+    /// changing across every retry — the edit was not applied, so no
+    /// concurrent change was overwritten.
+    ProjectMetaChanged,
     /// A pre-push sanity check failed (a hook, a pushed commit,
     /// or a submodule pointer). The context names the failing
     /// check.
@@ -201,6 +205,7 @@ impl ErrorKind {
             ErrorKind::WorkingCopyNotFound => "working_copy_not_found",
             ErrorKind::WorkingCopyOutdated => "working_copy_outdated",
             ErrorKind::WorkingCopyInconsistent => "working_copy_inconsistent",
+            ErrorKind::ProjectMetaChanged => "project_meta_changed",
             ErrorKind::PrePushCheckFailed => "pre_push_check_failed",
             ErrorKind::FileConflict => "file_conflict",
             ErrorKind::NothingToCommit => "nothing_to_commit",
@@ -260,6 +265,7 @@ impl ErrorKind {
             ErrorKind::WorkingCopyNotFound => "the directory is not a geectl working copy",
             ErrorKind::WorkingCopyOutdated => "the checkout's base revision is behind the server",
             ErrorKind::WorkingCopyInconsistent => "the checkout is not in a usable state",
+            ErrorKind::ProjectMetaChanged => "the project meta changed while it was being edited",
             ErrorKind::PrePushCheckFailed => "a pre-push sanity check failed",
             ErrorKind::FileConflict => "a merge conflict is left in the working tree",
             ErrorKind::NothingToCommit => "there is nothing to commit",
@@ -365,6 +371,9 @@ impl ErrorKind {
             ErrorKind::WorkingCopyInconsistent => {
                 "check the checkout out again into a fresh directory; a fresh checkout replaces repair, and any local edits and unpushed commits in this checkout are lost"
             }
+            ErrorKind::ProjectMetaChanged => {
+                "retry the operation — the meta changed under the edit, so the change was not applied"
+            }
             ErrorKind::PrePushCheckFailed => "fix the named check and retry the commit",
             ErrorKind::FileConflict => {
                 "resolve the conflicted files, then run resolve to mark them resolved"
@@ -430,6 +439,7 @@ impl ErrorKind {
             ErrorKind::WorkingCopyNotFound => 25,
             ErrorKind::WorkingCopyOutdated => 26,
             ErrorKind::WorkingCopyInconsistent => 27,
+            ErrorKind::ProjectMetaChanged => 46,
             ErrorKind::PrePushCheckFailed => 34,
             ErrorKind::FileConflict => 28,
             // Exit 29 is unused: it belonged to a removed kind and
@@ -481,6 +491,7 @@ impl ErrorKind {
             ErrorKind::WorkingCopyNotFound,
             ErrorKind::WorkingCopyOutdated,
             ErrorKind::WorkingCopyInconsistent,
+            ErrorKind::ProjectMetaChanged,
             ErrorKind::PrePushCheckFailed,
             ErrorKind::FileConflict,
             ErrorKind::NothingToCommit,
@@ -855,7 +866,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 43);
+        assert_eq!(ErrorKind::all().len(), 44);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
