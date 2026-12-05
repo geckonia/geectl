@@ -252,10 +252,16 @@ fn truncate_plan_text(text: &str) -> String {
 /// options, so a dry-run plan reads what the delete would have
 /// done. The message is truncated to its first 80 characters: the
 /// plan is one line, and the full message rides the payload.
-fn delete_package_option_suffix(options: &DeletePackageOptions) -> String {
+fn delete_package_option_suffix(
+    options: &DeletePackageOptions,
+    bypass: DevelGuardBypass,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if options.force {
         parts.push("force".to_string());
+    }
+    if bypass.bypasses() {
+        parts.push("bypass-devel-guard".to_string());
     }
     if let Some(message) = &options.message {
         parts.push(format!("message {}", truncate_plan_text(message)));
@@ -2816,8 +2822,9 @@ impl<'a> ObsClient<'a> {
     /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): deleting a package
     /// from its own devel project is refused unless the caller
     /// passes the separate bypass — the CLI derives it from
-    /// `--force`, so a guarded delete that must also force the
-    /// server passes both. That guard is about the target project;
+    /// `--bypass-devel-guard`, so a guarded delete that must also
+    /// force the server passes both flags. That guard is about the
+    /// target project;
     /// the dependents guard above is about other packages
     /// recording this one as their devel package, and `force`
     /// does not bypass that one either.
@@ -2870,7 +2877,7 @@ impl<'a> ObsClient<'a> {
         // a plan that hides them misstates the delete.
         let plan = format!(
             "delete package {project}/{package}{}",
-            delete_package_option_suffix(options)
+            delete_package_option_suffix(options, bypass)
         );
         if !dry_run.allow(&plan) {
             return Ok(());
@@ -13018,6 +13025,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("delete-package"));
+        // The refusal names the bypass flag for this operation:
+        // --force no longer bypasses the guard on delete-package.
+        assert!(err.to_string().contains("--bypass-devel-guard"));
         // The guard's target lookup is the only request: the
         // refusal runs before the dry-run plan, so nothing is
         // read or written past it.
@@ -13081,6 +13091,68 @@ mod tests {
         assert_eq!(
             http.delete_calls()[0].0,
             "https://api.opensuse.org/source/devel:tools/test-pkgA"
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `delete_package_bypass_skips_enabled_guard`: the guard reads
+    /// its opt-in from the process environment, which cannot be set
+    /// in-process without changing what other tests in the shared
+    /// process read. Run directly it does nothing.
+    #[test]
+    fn delete_package_bypass_skips_enabled_guard_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // The guard is on, but the bypass skips it: the delete
+        // proceeds past the guard without looking the target up,
+        // the open-requests precheck still runs, and the DELETE
+        // carries no `force=1`. A guard-off bypass test cannot
+        // prove this — with the guard off, Enforce deletes too.
+        let dependents_url = "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Atools%27%20and%20devel%2F%40package%3D%27test-pkgA%27";
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .package_requests_search_url("devel:tools", "test-pkgA")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(dependents_url, "<collection matches=\"0\"></collection>")
+            .with_delete(
+                "https://api.opensuse.org/source/devel:tools/test-pkgA",
+                "<status code=\"ok\" />",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(obs
+            .delete_package(
+                "devel:tools",
+                "test-pkgA",
+                &DeletePackageOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Bypass,
+            )
+            .is_ok());
+        // The open-requests search and the dependents search are
+        // the only reads: the bypassed guard never looks the
+        // target up, and the DELETE carries no `force=1`.
+        assert_eq!(
+            http.get_calls(),
+            vec![(search_url, true), (dependents_url.to_string(), true),]
+        );
+        assert_eq!(http.delete_calls().len(), 1);
+        assert_eq!(
+            http.delete_calls()[0].0,
+            "https://api.opensuse.org/source/devel:tools/test-pkgA"
+        );
+    }
+    #[test]
+    fn delete_package_bypass_skips_enabled_guard() {
+        run_test_in_subprocess(
+            "obs::remote::tests::delete_package_bypass_skips_enabled_guard_subprocess_helper",
+            &[
+                ("GEECTL_GUARD_DEVEL_WRITES", "1"),
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+            ],
         );
     }
 

@@ -896,18 +896,26 @@ pub enum RemoteCommand {
     /// Without `--force` a package with open submit requests is
     /// refused. A package that is the devel package of another
     /// package is refused, with or without `--force`: move the
-    /// devel link first with change_devel.
+    /// devel link first with change_devel. With
+    /// `GEECTL_GUARD_DEVEL_WRITES=1` a devel-project target is
+    /// refused unless `--bypass-devel-guard` is passed.
     DeletePackage {
         /// The project the package lives in.
         project: String,
         /// The package to delete.
         package: String,
         /// Delete even when open submit requests involve the package.
-        /// Also bypasses the opt-in devel-project write guard
-        /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a devel-project
-        /// target.
+        /// It does not bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): pass
+        /// `--bypass-devel-guard` for a devel-project target.
         #[arg(long)]
         force: bool,
+        /// Bypass the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`): delete a package in
+        /// the package's devel project directly. Without it, an
+        /// opted-in guard refuses the delete.
+        #[arg(long)]
+        bypass_devel_guard: bool,
         /// A message recorded on the delete.
         #[arg(long = "comment", alias = "message", value_name = "COMMENT")]
         message: Option<String>,
@@ -2386,13 +2394,20 @@ pub fn run_remote(
             package,
             force,
             message,
+            bypass_devel_guard,
         } => {
+            // Server force and the guard bypass are separate flags:
+            // `--force` skips the open-request precheck and sends
+            // `force=1`; only `--bypass-devel-guard` bypasses the
+            // opt-in devel-project write guard. A delete that only
+            // wants the guard bypassed must not silently revoke or
+            // decline open requests.
             let options = DeletePackageOptions {
                 force,
                 message: message.clone(),
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            let bypass = DevelGuardBypass::from_flag(force);
+            let bypass = DevelGuardBypass::from_flag(bypass_devel_guard);
             client.delete_package(&project, &package, &options, &dry_run, bypass)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2403,6 +2418,7 @@ pub fn run_remote(
                 &project,
                 &package,
                 &options,
+                bypass,
                 dry_run.enabled(),
                 plan,
             ))
@@ -3274,15 +3290,17 @@ fn delete_token_result(id: u64, dry_run: bool, plan: Option<Vec<String>>) -> (Va
     mutation_result(payload, format!("token: {id}"), result_line, dry_run, plan)
 }
 
-/// The `delete-package` result: the payload carries `force` and the
-/// message; the text carries the force too, in the result line —
-/// the dry-run plan names the force and a truncated message. The
+/// The `delete-package` result: the payload carries `force`,
+/// `bypass_devel_guard` and the message; the text carries the
+/// force and the bypass too, in the result line — the dry-run
+/// plan names the force, the bypass and a truncated message. The
 /// message is long free text, so the result line leaves it out and
 /// it rides the payload only, like the delete-project comment.
 fn delete_package_result(
     project: &str,
     package: &str,
     options: &DeletePackageOptions,
+    bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
@@ -3290,9 +3308,21 @@ fn delete_package_result(
         "project": project,
         "package": package,
         "force": options.force,
+        "bypass_devel_guard": bypass.bypasses(),
         "message": options.message,
     });
-    let suffix = if options.force { " (force)" } else { "" };
+    let mut parts: Vec<&str> = Vec::new();
+    if options.force {
+        parts.push("force");
+    }
+    if bypass.bypasses() {
+        parts.push("bypass-devel-guard");
+    }
+    let suffix = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    };
     let result_line = if dry_run {
         format!("dry-run: would delete package {package} from project {project}{suffix}")
     } else {
@@ -9084,12 +9114,56 @@ mod tests {
         let parsed = parse(&["geectl", "remote", "delete-package", "P", "K"]);
         assert!(matches!(
             parsed,
-            RemoteCommand::DeletePackage { force: false, .. }
+            RemoteCommand::DeletePackage {
+                force: false,
+                bypass_devel_guard: false,
+                ..
+            }
         ));
+        // Server force and the guard bypass are separate flags:
+        // --force alone leaves the bypass unset, and
+        // --bypass-devel-guard alone leaves force unset.
         let parsed = parse(&["geectl", "remote", "delete-package", "P", "K", "--force"]);
         assert!(matches!(
             parsed,
-            RemoteCommand::DeletePackage { force: true, .. }
+            RemoteCommand::DeletePackage {
+                force: true,
+                bypass_devel_guard: false,
+                ..
+            }
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "delete-package",
+            "P",
+            "K",
+            "--bypass-devel-guard",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::DeletePackage {
+                force: false,
+                bypass_devel_guard: true,
+                ..
+            }
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "delete-package",
+            "P",
+            "K",
+            "--force",
+            "--bypass-devel-guard",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::DeletePackage {
+                force: true,
+                bypass_devel_guard: true,
+                ..
+            }
         ));
     }
 
@@ -11458,27 +11532,31 @@ mod tests {
                 force: true,
                 message: Some("cleanup".to_string()),
             },
+            DevelGuardBypass::Bypass,
             false,
             None,
         );
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["force"], true);
+        assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(payload["message"], "cleanup");
         assert_eq!(payload["dry_run"], false);
         assert!(!text.contains("cleanup"));
         assert_eq!(
             text,
-            "project: P package: K\ndry_run: false\ndeleted package K from project P (force)"
+            "project: P package: K\ndry_run: false\ndeleted package K from project P (force, bypass-devel-guard)"
         );
         let (payload, text) = delete_package_result(
             "P",
             "K",
             &DeletePackageOptions::default(),
+            DevelGuardBypass::Enforce,
             true,
             Some(vec!["[dry-run] would: delete package P/K".to_string()]),
         );
         assert_eq!(payload["force"], false);
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["message"], Value::Null);
         assert_eq!(payload["dry_run"], true);
         assert_eq!(payload["plan"][0], "[dry-run] would: delete package P/K");

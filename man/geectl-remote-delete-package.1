@@ -2,15 +2,18 @@
 .el .ds Aq '
 .TH geectl-remote-delete-package 1  "geectl-remote-delete-package 0.3.3" 
 .SH NAME
-geectl\-remote\-delete\-package \- Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without `\-\-force`: move the devel link first with change_devel
+geectl\-remote\-delete\-package \- Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without `\-\-force`: move the devel link first with change_devel. With `GEECTL_GUARD_DEVEL_WRITES=1` a devel\-project target is refused unless `\-\-bypass\-devel\-guard` is passed
 .SH SYNOPSIS
-\fBgeectl remote delete\-package\fR [\fB\-\-force\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+\fBgeectl remote delete\-package\fR [\fB\-\-force\fR] [\fB\-\-bypass\-devel\-guard\fR] [\fB\-\-comment\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
-Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without `\-\-force`: move the devel link first with change_devel
+Delete a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. Without `\-\-force` a package with open submit requests is refused. A package that is the devel package of another package is refused, with or without `\-\-force`: move the devel link first with change_devel. With `GEECTL_GUARD_DEVEL_WRITES=1` a devel\-project target is refused unless `\-\-bypass\-devel\-guard` is passed
 .SH OPTIONS
 .TP
 \fB\-\-force\fR
-Delete even when open submit requests involve the package. Also bypasses the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for a devel\-project target
+Delete even when open submit requests involve the package. It does not bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): pass `\-\-bypass\-devel\-guard` for a devel\-project target
+.TP
+\fB\-\-bypass\-devel\-guard\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): delete a package in the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the delete
 .TP
 \fB\-\-comment\fR \fI<COMMENT>\fR
 A message recorded on the delete

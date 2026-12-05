@@ -10679,7 +10679,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__delete__subcmd__package)
-            opts="-h --force --comment --format --debug --debug-body --live --instance --help"
+            opts="-h --force --bypass-devel-guard --comment --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

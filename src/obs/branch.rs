@@ -26,7 +26,7 @@ use super::ObsClient;
 use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
 use crate::url::build_url;
 use crate::xml::find_attr;
 use crate::xml::xml_escape;
@@ -2112,9 +2112,19 @@ impl<'a> ObsClient<'a> {
         // first. The link bodies are read once here and reused
         // below. Without credentials the listing cannot be read:
         // the auth check below still fails the live call loudly,
-        // and a dry-run records the plan as before.
+        // and a dry-run records the plan as before. The cheap
+        // checks run first, like `refuse_devel_project_target`:
+        // an implausible target never reads the environment or
+        // the listing, and the infallible credentials check runs
+        // before the fallible environment read, so a malformed
+        // `.env` cannot turn a dry-run plan or a missing-credentials
+        // failure into a config error.
         let mut prelinked: Option<Vec<(String, String)>> = None;
-        if !bypass.bypasses() && devel_write_guard_enabled()? && self.has_auth() {
+        if !bypass.bypasses()
+            && is_plausible_devel_target(project)
+            && self.has_auth()
+            && devel_write_guard_enabled()?
+        {
             let url = build_url(&self.base, &["source", project], &[]);
             let directory = self.http.get_with(&url, &self.credentials)?;
             let packages = parse_package_names(&directory)?;
