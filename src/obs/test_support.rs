@@ -133,6 +133,7 @@ pub(crate) struct FakeHttp {
     posts: Mutex<HashMap<String, String>>,
     post_sequences: Mutex<HashMap<String, VecDeque<String>>>,
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    post_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
     post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
     patches: Mutex<HashMap<String, String>>,
     patch_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
@@ -190,6 +191,7 @@ impl FakeHttp {
             posts: Mutex::new(HashMap::new()),
             post_sequences: Mutex::new(HashMap::new()),
             post_errors: Mutex::new(HashMap::new()),
+            post_error_statuses: Mutex::new(HashMap::new()),
             post_error_texts: Mutex::new(HashMap::new()),
             patches: Mutex::new(HashMap::new()),
             patch_errors: Mutex::new(HashMap::new()),
@@ -480,6 +482,19 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), VecDeque::from([kind]));
+        self
+    }
+
+    /// Answer POSTs of `url` with this error carrying this HTTP
+    /// status: lets a test model a 401 and a 403 separately — both
+    /// map to `AuthFailed`, so the kind alone cannot tell them
+    /// apart, and the status rides on the error for the caller
+    /// to match on.
+    pub(crate) fn with_post_error_status(self, url: &str, kind: ErrorKind, status: u16) -> Self {
+        self.post_error_statuses
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), VecDeque::from([(kind, status)]));
         self
     }
 
@@ -1134,6 +1149,17 @@ impl HttpClient for FakeHttp {
             .push(("POST".to_string(), url.to_string()));
         if let Some((kind, message)) = self.post_error_texts.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(kind, message));
+        }
+        if let Some((kind, status)) = self
+            .post_error_statuses
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+        {
+            return Err(
+                GeectlError::new(kind, format!("canned POST error for {url}")).with_status(status),
+            );
         }
         if let Some(kind) = self
             .post_errors

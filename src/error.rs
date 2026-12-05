@@ -534,6 +534,15 @@ pub struct GeectlError {
     /// error. An in-process signal — never part of the JSON
     /// payload or the display text.
     pub refusal_blockers: Vec<String>,
+    /// The HTTP status that produced this error, when it came from
+    /// an HTTP response — the typed datum that distinguishes
+    /// statuses sharing one kind (a 401 from a 403 under
+    /// `AuthFailed`). `None` when the error did not come from an
+    /// HTTP response, or the status is not recorded. Callers match
+    /// on this, never on the context string, which only happens to
+    /// carry the code in its message. Never rendered: the JSON
+    /// shape stays `code`/`message`/`remediation`/`context`.
+    pub status: Option<u16>,
 }
 
 /// Whether a failed mutating request left anything behind.
@@ -565,7 +574,22 @@ impl GeectlError {
             remediation: None,
             mutation_signal: MutationSignal::None,
             refusal_blockers: Vec::new(),
+            status: None,
         }
+    }
+
+    /// Attach the HTTP status that produced this error. The
+    /// transport attaches it when mapping a non-2xx response, so
+    /// a caller can tell a 403 permission refusal from a 401 bad
+    /// token without parsing the context string.
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// The HTTP status that produced this error, when recorded.
+    pub fn status(&self) -> Option<u16> {
+        self.status
     }
 
     /// Attach this instance's remediation: the one action that

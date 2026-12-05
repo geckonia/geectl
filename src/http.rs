@@ -2142,7 +2142,7 @@ enum StatusAction {
 fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusAction {
     // The server's diagnosis, when the error body carried one.
     let suffix = summary.map(|s| format!(": {s}")).unwrap_or_default();
-    match code {
+    let action = match code {
         404 => StatusAction::Return(GeectlError::new(
             ErrorKind::NotFound,
             format!("{safe_url} returned 404{suffix}"),
@@ -2186,6 +2186,13 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             ErrorKind::ServerError,
             format!("{safe_url} returned {code}{suffix}"),
         )),
+    };
+    // The status rides on the error as a typed datum: a caller
+    // that must tell a 403 from a 401 matches on it, never on
+    // the context string.
+    match action {
+        StatusAction::Return(err) => StatusAction::Return(err.with_status(code)),
+        StatusAction::Retry(err) => StatusAction::Retry(err.with_status(code)),
     }
 }
 
@@ -2247,10 +2254,13 @@ fn status_summary(body: &str) -> Option<String> {
 /// status maps as [`status_action`] maps it, with the body's `<summary>` appended when the body parses as an OBS `<status>` document (see [`status_summary`]) — so the error names the cause the server gave, not just the URL and status. A 403 without the marker still maps as an auth failure, summary or not: the marker is the only body-driven mapping change, and the limit refusal keeps its code-only message.
 fn status_action_with_body(code: u16, safe_url: &str, body: &str) -> StatusAction {
     if code == 403 && body.contains(SEARCH_RESULT_LIMIT_CODE) {
-        return StatusAction::Return(GeectlError::new(
-            ErrorKind::ResultLimitExceeded,
-            format!("{safe_url} returned 403"),
-        ));
+        return StatusAction::Return(
+            GeectlError::new(
+                ErrorKind::ResultLimitExceeded,
+                format!("{safe_url} returned 403"),
+            )
+            .with_status(403),
+        );
     }
     status_action(code, safe_url, status_summary(body).as_deref())
 }

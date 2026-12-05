@@ -1082,6 +1082,129 @@ fn create_template_repo_raw(http: &UreqClient, base: &str, org: &str, name: &str
         .expect("POST /api/v1/orgs/{org}/repos on the Gitea instance");
 }
 
+/// Create a low-permission user on the live Gitea instance
+/// through the admin API: a regular user with no org membership
+/// and no team grant, so pool writes refuse it with 403. The test
+/// user is an admin (provision.sh), so the admin call is allowed.
+/// The password never forces a change: a user created with the
+/// default must-change flag cannot mint a token until the password
+/// is changed. Returns the login and the password.
+fn create_lowperm_user_raw(http: &UreqClient, base: &str) -> (String, String) {
+    // A short suffix: Gitea usernames cap at 39 characters, and
+    // `unique_suffix` (pid + nanoseconds + counter) pushes
+    // `geectl-lowperm-` over it. Seconds plus the counter is
+    // unique enough for a user per run.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time is after the epoch")
+        .as_secs();
+    let username = format!(
+        "geectl-lowperm-{secs}-{}",
+        SUFFIX_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let password = "geectl-e2e-lowperm".to_string();
+    let body = serde_json::json!({
+        "login_name": username,
+        "username": username,
+        "email": format!("{username}@test.invalid"),
+        "password": password,
+        "send_notify": false,
+        "must_change_password": false,
+    })
+    .to_string();
+    let created = http
+        .post_json(&format!("{base}/api/v1/admin/users"), &body)
+        .expect("POST /api/v1/admin/users on the Gitea instance");
+    let created: serde_json::Value =
+        serde_json::from_str(&created).expect("POST /api/v1/admin/users returns valid JSON");
+    assert_eq!(
+        created["login"].as_str(),
+        Some(username.as_str()),
+        "POST /api/v1/admin/users did not return the created user; body: {created}"
+    );
+    (username, password)
+}
+
+/// Mint a personal access token for a user, authenticating as the
+/// user (Basic): the token-create route does not accept an admin
+/// token for another user. The token value is the `sha1` field —
+/// the create response carries no `token` field. Scoped to
+/// everything: the denied legs assert the permission refusal, not
+/// a scope refusal.
+fn create_user_token_raw(http: &UreqClient, base: &str, username: &str, password: &str) -> String {
+    let body = serde_json::json!({ "name": "geectl-e2e", "scopes": ["all"] }).to_string();
+    let created = http
+        .post_json_with(
+            &format!("{base}/api/v1/users/{username}/tokens"),
+            &body,
+            &Credentials::Basic {
+                username: username.to_string(),
+                password: password.to_string(),
+            },
+        )
+        .expect("POST /api/v1/users/{username}/tokens on the Gitea instance");
+    let created: serde_json::Value = serde_json::from_str(&created)
+        .expect("POST /api/v1/users/{username}/tokens returns valid JSON");
+    created["sha1"]
+        .as_str()
+        .expect("the token-create response carries the token as `sha1`")
+        .to_string()
+}
+
+/// Delete a user through the admin API. Best effort: the guard
+/// calls it on drop, and a delete failure must not panic out of a
+/// destructor.
+fn delete_user_raw(http: &UreqClient, base: &str, username: &str, admin_token: &str) {
+    let _ = http.delete(
+        &format!("{base}/api/v1/admin/users/{username}"),
+        &Credentials::Bearer {
+            token: admin_token.to_string(),
+        },
+    );
+}
+
+/// Guard a low-permission user: deleted on drop, so a failed
+/// assertion never leaves the user behind on the instance. The
+/// admin token is taken at construction: reading it on drop could
+/// panic during unwinding.
+struct LiveUser<'a> {
+    http: &'a UreqClient,
+    base: String,
+    username: String,
+    admin_token: String,
+}
+
+impl<'a> LiveUser<'a> {
+    fn new(http: &'a UreqClient, base: &str, username: &str, admin_token: &str) -> Self {
+        Self {
+            http,
+            base: base.to_string(),
+            username: username.to_string(),
+            admin_token: admin_token.to_string(),
+        }
+    }
+}
+
+impl Drop for LiveUser<'_> {
+    fn drop(&mut self) {
+        delete_user_raw(self.http, &self.base, &self.username, &self.admin_token);
+    }
+}
+
+/// Create the template repository in an organization when it
+/// does not exist yet: the pool-create denied leg needs the pool
+/// template to exist, and the pool org persists across runs, so a
+/// re-run finds it and leaves it alone.
+fn ensure_template_repo_raw(http: &UreqClient, base: &str, org: &str, name: &str) {
+    match http.get(&format!("{base}/api/v1/repos/{org}/{name}")) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            create_template_repo_raw(http, base, org, name);
+        }
+        Err(err) => panic!("GET the template repository on the Gitea instance: {err}"),
+    }
+}
+
 /// A temp dir under the system temp dir, removed on drop: the
 /// isolated HOME/XDG_CONFIG_HOME for a live CLI run.
 struct LiveTempDir(std::path::PathBuf);
@@ -1225,6 +1348,37 @@ fn cli_stdout_json(output: std::process::Output, what: &str) -> serde_json::Valu
     );
     serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
         .expect("the CLI prints valid JSON on stdout")
+}
+
+/// The stderr of a denied CLI run: exit 4, and the JSON error
+/// carrying code `auth_failed`, the facts in `context`, and the
+/// request venue in `remediation`. The CLI prints errors as JSON
+/// on stderr in the default format.
+fn cli_stderr_json_denied(output: std::process::Output, what: &str) -> serde_json::Value {
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "{what} must exit 4; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stderr).trim())
+            .expect("the CLI prints a JSON error on stderr");
+    assert_eq!(
+        value["error"]["code"],
+        "auth_failed",
+        "{what} must fail as auth_failed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        value["error"]["remediation"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("admin team"),
+        "{what} must name the request venue in the remediation; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    value
 }
 
 /// The incident package name the accept lands: the source package
@@ -2662,6 +2816,245 @@ fn e2e_flow_pool_create_from_template() {
         meta.scmsync.as_deref(),
         Some(scmsync_url),
         "the OBS package must track the generated repository"
+    );
+}
+
+/// `gitea branch-create` cuts a release branch on a pool repo:
+/// dry-run first (branch absent), live cut from the default
+/// branch, live cut of a second branch from the first. The repo
+/// is a template repo in a uniquely-named org (the test Gitea has
+/// no pool org) with a commit on its default branch, so the cut
+/// has a source to name; the template flag is incidental, the
+/// helper is the org-repo creator. Skips when the live Gitea
+/// instance is missing.
+#[test]
+fn e2e_flow_gitea_branch_create() {
+    let Some(gbase) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gbase);
+    let org = create_org_raw(&http, &gbase);
+    create_template_repo_raw(&http, &gbase, &org, "branch-src");
+    let _repo_guard = LiveRepo::new(&client, &org, "branch-src");
+    let default_branch = client
+        .repo_get(&org, "branch-src")
+        .expect("typed repo_get reads the fixture repository")
+        .default_branch;
+    let addr = RepoAddr {
+        base: &gbase,
+        owner: &org,
+        repo: "branch-src",
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "README.md",
+        "branch-create fixture\n",
+        &default_branch,
+        None,
+    );
+    let dir = LiveTempDir::new();
+    // Dry-run: plans, branch absent.
+    let output = live_geectl_both(&dir, None, Some(&gbase))
+        .args([
+            "gitea",
+            "branch-create",
+            &org,
+            "branch-src",
+            "slfo-1.2",
+            "--from",
+            &default_branch,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "gitea branch-create dry-run");
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["branch"], "slfo-1.2");
+    assert!(value["created"].is_null());
+    assert_eq!(
+        client
+            .branch_get(&org, "branch-src", "slfo-1.2")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound,
+        "the dry-run must not create the branch"
+    );
+    // Live cut from the default branch.
+    let output = live_geectl_both(&dir, None, Some(&gbase))
+        .args([
+            "--live",
+            "gitea",
+            "branch-create",
+            &org,
+            "branch-src",
+            "slfo-1.2",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "gitea branch-create");
+    assert_eq!(value["branch"], "slfo-1.2");
+    assert_eq!(value["created"]["name"], "slfo-1.2");
+    let head = client
+        .branch_head(&org, "branch-src", "slfo-1.2")
+        .expect("typed branch_head reads the cut branch");
+    assert_eq!(value["created"]["commit"]["id"], head);
+    // Live cut of a second branch from the first: same head.
+    let output = live_geectl_both(&dir, None, Some(&gbase))
+        .args([
+            "--live",
+            "gitea",
+            "branch-create",
+            &org,
+            "branch-src",
+            "factory",
+            "--from",
+            "slfo-1.2",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "gitea branch-create --from");
+    assert_eq!(value["branch"], "factory");
+    assert_eq!(
+        client
+            .branch_head(&org, "branch-src", "factory")
+            .expect("typed branch_head reads the second cut branch"),
+        head,
+        "the --from cut must start at the source branch head"
+    );
+}
+
+/// `gitea branch-create` as a regular user with no pool
+/// permission fails closed with the creation ask: exit 4, code
+/// `auth_failed`, the context carrying the branch facts and the
+/// remediation carrying the request venue. The user is created
+/// through the admin API with no org membership and no team
+/// grant; its token is minted as the user. Skips when the live
+/// Gitea instance is missing.
+#[test]
+fn e2e_flow_gitea_branch_create_permission_denied() {
+    let Some(gbase) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gbase);
+    let (username, password) = create_lowperm_user_raw(&http, &gbase);
+    let _user_guard = LiveUser::new(&http, &gbase, &username, &gitea_token());
+    let token = create_user_token_raw(&http, &gbase, &username, &password);
+    // The pool org, so the remediation is the pool request venue,
+    // not the generic owner guidance: the fixture repo is unique
+    // per run, so parallel runs never collide on it.
+    ensure_pool_org(&http, &gbase);
+    let repo = format!("branch-src-{}", unique_suffix());
+    create_template_repo_raw(&http, &gbase, "pool", &repo);
+    let _repo_guard = LiveRepo::new(&client, "pool", &repo);
+    let default_branch = client
+        .repo_get("pool", &repo)
+        .expect("typed repo_get reads the fixture repository")
+        .default_branch;
+    let addr = RepoAddr {
+        base: &gbase,
+        owner: "pool",
+        repo: &repo,
+    };
+    create_commit_raw(
+        &http,
+        &addr,
+        "README.md",
+        "denied fixture\n",
+        &default_branch,
+        None,
+    );
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, None, Some(&gbase))
+        .env("GEECTL_GITEA_TOKEN", &token)
+        .args([
+            "--live",
+            "gitea",
+            "branch-create",
+            "pool",
+            &repo,
+            "slfo-1.2",
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let denied = cli_stderr_json_denied(output, "gitea branch-create as a low-permission user");
+    let context = denied["error"]["context"].as_str().unwrap_or_default();
+    assert!(context.contains("slfo-1.2"), "got {context}");
+    assert!(context.contains(&repo), "got {context}");
+    assert!(context.contains("lacks permission"), "got {context}");
+    assert!(
+        client
+            .branch_get("pool", &repo, "slfo-1.2")
+            .unwrap_err()
+            .kind()
+            == ErrorKind::NotFound,
+        "the refused create must not leave the branch behind"
+    );
+}
+
+/// `gitea pool-create` as a regular user with no pool permission
+/// fails closed with the creation ask: exit 4, code
+/// `auth_failed`, the context carrying the package and template
+/// facts and the remediation carrying the request venue. The
+/// template fixture is the same as the pool-create leg; the
+/// generate refuses before any OBS write, so the OBS project is
+/// never touched. Skips when either live instance is missing.
+#[test]
+fn e2e_flow_gitea_pool_create_permission_denied() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let Some(gbase) = gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gbase);
+    let (username, password) = create_lowperm_user_raw(&http, &gbase);
+    let _user_guard = LiveUser::new(&http, &gbase, &username, &gitea_token());
+    let token = create_user_token_raw(&http, &gbase, &username, &password);
+    // The pool org, so the remediation is the pool request venue:
+    // the template persists across runs, so it is created only
+    // when missing.
+    ensure_pool_org(&http, &gbase);
+    ensure_template_repo_raw(&http, &gbase, "pool", "new_package");
+    let org = "pool";
+    let package = live_package();
+    let _repo_guard = LiveRepo::new(&client, org, &package);
+    let project = format!("geectl-tmp-pool-denied-{}", unique_suffix());
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&base), Some(&gbase))
+        .env("GEECTL_GITEA_TOKEN", &token)
+        .args([
+            "--live",
+            "gitea",
+            "pool-create",
+            &package,
+            "--project",
+            &project,
+            "--title",
+            "geectl e2e-flow test",
+            "--description",
+            "Created by the geectl e2e-flow test; the instance is destroyed after the run.",
+            "--org",
+            org,
+            "--template",
+            &format!("{org}/new_package"),
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let denied = cli_stderr_json_denied(output, "gitea pool-create as a low-permission user");
+    let context = denied["error"]["context"].as_str().unwrap_or_default();
+    assert!(context.contains(&package), "got {context}");
+    assert!(
+        context.contains(&format!("{org}/new_package")),
+        "got {context}"
+    );
+    assert!(context.contains("lacks permission"), "got {context}");
+    assert_eq!(
+        client.repo_get(org, &package).unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "the refused generate must not leave the repository behind"
     );
 }
 
