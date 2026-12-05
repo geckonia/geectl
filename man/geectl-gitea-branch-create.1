@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-gitea-branch-create 1  "geectl-gitea-branch-create 0.3.3" 
+.SH NAME
+geectl\-gitea\-branch\-create \- Create a branch on a repository, from a source branch or commit — the release\-branch cut (`factory`, `slfo\-*`) on a pool repo. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the creation. `\-\-from` names the source branch or commit SHA; the repo\*(Aqs default branch when omitted. A missing source branch is an error naming it, and a branch of the target name already existing is a refusal naming it
+.SH SYNOPSIS
+\fBgeectl gitea branch\-create\fR [\fB\-\-from\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIOWNER\fR> <\fIREPO\fR> <\fIBRANCH\fR> 
+.SH DESCRIPTION
+Create a branch on a repository, from a source branch or commit — the release\-branch cut (`factory`, `slfo\-*`) on a pool repo. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the creation. `\-\-from` names the source branch or commit SHA; the repo\*(Aqs default branch when omitted. A missing source branch is an error naming it, and a branch of the target name already existing is a refusal naming it
+.SH OPTIONS
+.TP
+\fB\-\-from\fR \fI<FROM>\fR
+The source branch or full commit SHA; the default branch when omitted
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIOWNER\fR>
+The repository owner
+.TP
+<\fIREPO\fR>
+The repository name
+.TP
+<\fIBRANCH\fR>
+The branch name to create
+.SH VERSION
+v0.3.3
