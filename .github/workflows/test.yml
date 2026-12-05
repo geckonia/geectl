@@ -160,7 +160,7 @@ jobs:
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # Lint runs here as well: clippy is not platform-independent for
   # cfg-gated code, so Linux clippy cannot see macOS-only dead code
-  # (proven by the Windows log on #903). Matches rpmcrab's rust-macos job.
+  # Matches rpmcrab's rust-macos job.
   rust-macos:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -197,7 +197,7 @@ jobs:
   # Platform spread: the CLI must build and pass its tests on Windows too.
   # Lint runs here as well: clippy is not platform-independent for
   # cfg-gated code, so Linux clippy cannot see Windows-only dead code
-  # (proven by the Windows log on #903). Mirrors rust-macos.
+  # Mirrors rust-macos.
   rust-windows:
     runs-on: windows-2025
     timeout-minutes: 30
