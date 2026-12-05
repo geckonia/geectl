@@ -12136,6 +12136,127 @@ fn gitea_build_comment_refuses_a_non_production_host() {
 }
 
 #[test]
+fn gitea_build_comment_web_base_override_links_a_loopback_instance() {
+    // The stub stands in for a loopback OBS: the API host is the
+    // stub address, which the production-only mapping refuses —
+    // with --web-base naming the same address, the link is built
+    // under it and the dry-run plans the post.
+    let results = serve_many(BUILD_COMMENT_RESULTS_XML);
+    let (gitea, recorded) = serve_gitea_comments();
+    let dir = TempDir::new();
+    let link = format!("http://{results}/package/show/testproject/foo");
+    let run = |format: &str| {
+        let mut cmd = geectl_isolated(&dir);
+        cmd.args([
+            "--format",
+            format,
+            "gitea",
+            "build-comment",
+            "gitea:owner/repo#122",
+            "--project",
+            "testproject",
+            "--package",
+            "foo",
+            "--web-base",
+            &format!("http://{results}"),
+        ]);
+        cmd.env("GEECTL_OBS_URL", format!("http://{results}"))
+            .env("GEECTL_OBS_USERNAME", "stub-user")
+            .env("GEECTL_OBS_PASSWORD", "stub-secret")
+            .env("GEECTL_GITEA_URL", format!("http://{gitea}"))
+            .env("GEECTL_GITEA_TOKEN", "dummy-token");
+        cmd.output().unwrap()
+    };
+    let out = run("text");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains(&link), "stdout: {stdout}");
+    assert!(
+        stdout.contains("standard/x86_64: succeeded"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "dry-run: would post the build-link comment on gitea:owner/repo#122 for testproject/foo:"
+        ),
+        "stdout: {stdout}"
+    );
+    let out = run("json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["link"], link);
+    assert_eq!(value["comment"], serde_json::Value::Null);
+    assert_eq!(value["dry_run"], true);
+    assert!(
+        recorded.try_iter().next().is_none(),
+        "dry-run posted to Gitea"
+    );
+}
+
+#[test]
+fn gitea_build_comment_web_base_override_live_posts_the_loopback_link() {
+    let results = serve_many(BUILD_COMMENT_RESULTS_XML);
+    let (gitea, recorded) = serve_gitea_comments();
+    let dir = TempDir::new();
+    let link = format!("http://{results}/package/show/testproject/foo");
+    let mut cmd = geectl_isolated(&dir);
+    cmd.args([
+        "--live",
+        "--format",
+        "text",
+        "gitea",
+        "build-comment",
+        "gitea:owner/repo#122",
+        "--project",
+        "testproject",
+        "--package",
+        "foo",
+        "--web-base",
+        &format!("http://{results}"),
+    ]);
+    cmd.env("GEECTL_OBS_URL", format!("http://{results}"))
+        .env("GEECTL_OBS_USERNAME", "stub-user")
+        .env("GEECTL_OBS_PASSWORD", "stub-secret")
+        .env("GEECTL_GITEA_URL", format!("http://{gitea}"))
+        .env("GEECTL_GITEA_TOKEN", "dummy-token");
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        stdout.contains(
+            "posted the build-link comment on gitea:owner/repo#122 (comment 7 by scarabeusiv) for testproject/foo:"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains(&link), "stdout: {stdout}");
+    let requests: Vec<_> = recorded.try_iter().collect();
+    assert_eq!(requests.len(), 1, "live posts exactly once: {requests:?}");
+    let (method, target, body) = &requests[0];
+    assert_eq!(method, "POST");
+    assert_eq!(target, "/api/v1/repos/owner/repo/issues/122/comments");
+    let posted: serde_json::Value = serde_json::from_str(body).unwrap();
+    let comment = posted["body"].as_str().unwrap();
+    assert!(comment.contains(&link), "posted body: {comment}");
+    assert!(
+        comment.contains("standard/x86_64: succeeded"),
+        "posted body: {comment}"
+    );
+}
+
+#[test]
 fn gitea_build_comment_live_without_credentials_fails_with_config_error() {
     // No credentials, live: the Gitea client is built first, so the
     // missing token fails before the OBS results read — no comment

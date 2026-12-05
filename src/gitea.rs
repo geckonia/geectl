@@ -61,6 +61,7 @@ use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
 use crate::url::normalize_repo_url;
+use crate::url::validate_bare_base;
 use crate::url::UrlBuilder;
 use serde::Deserialize;
 use serde::Serialize;
@@ -6383,23 +6384,7 @@ pub fn validate_gitea_base(base: &str) -> Result<(), GeectlError> {
 /// meta for the backend to fetch — so no loopback restriction
 /// applies. Returns the base with trailing slashes stripped.
 pub fn validate_scmsync_base(base: &str) -> Result<String, GeectlError> {
-    let base = base.trim_end_matches('/');
-    let authority = base
-        .strip_prefix("https://")
-        .or_else(|| base.strip_prefix("http://"))
-        .ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "scmsync base URL must start with https:// (or http:// for a test instance)",
-            )
-        })?;
-    if !is_bare_authority(authority) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "scmsync base URL must be a bare URL (scheme + host, no path, query, fragment, or userinfo)",
-        ));
-    }
-    Ok(base.to_string())
+    validate_bare_base(base, "scmsync base URL")
 }
 
 /// A Gitea owner, repo, organization, or fork name: non-empty,

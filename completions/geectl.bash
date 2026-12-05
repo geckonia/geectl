@@ -4413,7 +4413,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__gitea__subcmd__build__subcmd__comment)
-            opts="-h --project --package --format --debug --debug-body --live --instance --help"
+            opts="-h --project --package --web-base --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4424,6 +4424,10 @@ _geectl() {
                     return 0
                     ;;
                 --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --web-base)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

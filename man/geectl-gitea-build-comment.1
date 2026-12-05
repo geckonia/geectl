@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-gitea\-build\-comment \- Post the build\-link comment on a Gitea pull request: the OBS build results for the test project and package, as a link plus a one\-line per\-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
-\fBgeectl gitea build\-comment\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> <\fIREFERENCE\fR> 
+\fBgeectl gitea build\-comment\fR [\fB\-\-web\-base\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> <\fIREFERENCE\fR> 
 .SH DESCRIPTION
 Post the build\-link comment on a Gitea pull request: the OBS build results for the test project and package, as a link plus a one\-line per\-instance summary. The comment is posted once, on PR opening; there is no polling, no live update, and no edit. Dry\-run by default; mutates only with `\-\-live`
 .SH OPTIONS
@@ -14,6 +14,9 @@ The test project the build results are read from
 .TP
 \fB\-\-package\fR \fI<PACKAGE>\fR
 The package in the test project
+.TP
+\fB\-\-web\-base\fR \fI<WEB_BASE>\fR
+The base URL of the OBS web UI the build link points at; the production `https://build.opensuse.org` mapping when unset. Set it when the instance\*(Aqs web UI lives under another name than the API host maps to: a test instance serves its web UI on loopback (`http://127.0.0.1:3000`), which the production\-only mapping refuses
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
