@@ -64,7 +64,7 @@ use crate::obs::{
 };
 use crate::obs_name::valid_obs_name;
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
-use crate::url::normalize_authority;
+use crate::url::{normalize_authority, sanitize_url_for_error};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -2109,7 +2109,10 @@ fn pool_create_wire_and_verify(
     if clone_url.contains('?') || clone_url.contains('#') {
         return Err(PoolCreateWireFailure::new(GeectlError::new(
             ErrorKind::ServerError,
-            format!("unexpected Gitea clone URL for the created repository: {clone_url:?}"),
+            format!(
+                "unexpected Gitea clone URL for the created repository: {}",
+                sanitize_url_for_error(clone_url)
+            ),
         )));
     }
     let parsed = parse_scmsync_url(clone_url)?;
@@ -2125,7 +2128,8 @@ fn pool_create_wire_and_verify(
         return Err(PoolCreateWireFailure::new(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "the Gitea clone URL {clone_url:?} is on another host; this client is configured for {}",
+                "the Gitea clone URL {} is on another host; this client is configured for {}",
+                sanitize_url_for_error(clone_url),
                 gitea.base_url()
             ),
         )));
@@ -2904,6 +2908,50 @@ mod tests {
             "a non-bare base must be refused naming it; error: {err}"
         );
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_wire_error_names_the_clone_url_sanitized() {
+        // A credential-bearing clone URL must never be echoed in
+        // the wire's own errors: the `?`/`#` check and the host
+        // check both name the URL, so both name the sanitized form
+        // (#969 sanitized the identical messages on the
+        // push-and-wire path; the pool-create wire kept the raw
+        // form).
+        for (clone_url, kind) in [
+            (
+                "https://user:pass@example.com/pool/new-package.git?x=1",
+                ErrorKind::ServerError,
+            ),
+            (
+                "https://user:pass@other.example/pool/new-package.git",
+                ErrorKind::ConfigError,
+            ),
+        ] {
+            let http = FakeHttp::new()
+                .with_get_error(
+                    "https://example.com/api/v1/repos/pool/new-package",
+                    ErrorKind::NotFound,
+                )
+                .with_post(
+                    "https://example.com/api/v1/repos/pool/new_package/generate",
+                    &pool_created_repo_body()
+                        .replace("https://example.com/pool/new-package.git", clone_url),
+                );
+            let (obs, gitea) = pool_clients(&http);
+            let err = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap_err();
+            assert_eq!(err.kind(), kind, "clone URL: {clone_url}; error: {err}");
+            let text = err.to_string();
+            assert!(
+                !text.contains("user:pass") && !text.contains("pass@"),
+                "a userinfo-bearing clone URL must never be echoed in the wire error; clone URL: {clone_url}; error: {text}"
+            );
+            assert!(
+                text.contains("example.com/pool/new-package.git")
+                    || text.contains("other.example/pool/new-package.git"),
+                "the wire error names the sanitized clone URL; clone URL: {clone_url}; error: {text}"
+            );
+        }
     }
 
     #[test]

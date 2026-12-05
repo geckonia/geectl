@@ -168,6 +168,44 @@ pub fn sanitize_url_for_error(url: &str) -> String {
     redact_credential_query_values(&stripped)
 }
 
+/// Strip userinfo from every URL-shaped span in free text (git stderr,
+/// a log line): a `scheme://user:pass@host/...` in a failure line would
+/// otherwise carry the credential into the error message. Each span is
+/// sanitized the same way `sanitize_url_for_error` sanitizes a whole
+/// URL — userinfo stripped, credential query values redacted — so the
+/// rule cannot drift from the whole-URL one. Text with no URL shape
+/// passes through unchanged, including a bare `@` outside a URL.
+pub fn redact_credentials_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        // The scheme is the run of scheme characters before `://`;
+        // anything else bounds it (a quote, a space, the line start).
+        // `rfind` returns the byte index where the bounding char
+        // starts; advance by that char's length, not by one - a
+        // multi-byte char (an ellipsis, an accented letter) directly
+        // before the scheme would otherwise land the slice
+        // mid-char and panic.
+        let scheme_start = rest[..pos]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '+' && *c != '-' && *c != '.')
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        // The URL runs to the first whitespace, quote, or angle
+        // bracket — the rest is prose, not the URL.
+        let url_end = rest[scheme_start..]
+            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
+            .map(|i| scheme_start + i)
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..scheme_start]);
+        out.push_str(&sanitize_url_for_error(&rest[scheme_start..url_end]));
+        rest = &rest[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Redact the values of credential-named query parameters: the query
 /// is part of the URL the debug channel and error messages print, so
 /// a secret carried as a query value (the create-token `scm_token`)
@@ -628,6 +666,70 @@ mod tests {
     }
 
     #[test]
+    fn credentials_in_free_text_are_redacted_per_url() {
+        // Git stderr names the remote URL in a failure line; the
+        // credential in it must not reach the error message, while
+        // the host and path still name the resource.
+        assert_eq!(
+            redact_credentials_in_text(
+                "fatal: unable to access 'https://user:pass@example.com/pool/repo.git/': The requested URL returned error: 403"
+            ),
+            "fatal: unable to access 'https://example.com/pool/repo.git/': The requested URL returned error: 403"
+        );
+        // Last `@` wins, like the whole-URL sanitizer.
+        assert_eq!(
+            redact_credentials_in_text("https://user:p@ss@example.com/x"),
+            "https://example.com/x"
+        );
+        // Two URLs in one line are both redacted.
+        assert_eq!(
+            redact_credentials_in_text(
+                "from https://a:b@one.example/r to https://c:d@two.example/r"
+            ),
+            "from https://one.example/r to https://two.example/r"
+        );
+        // A URL with no path still redacts, and an ssh URL loses
+        // its user the same way the whole-URL sanitizer strips it.
+        assert_eq!(
+            redact_credentials_in_text("https://user:pass@example.com"),
+            "https://example.com"
+        );
+        assert_eq!(
+            redact_credentials_in_text("ssh://git@example.com/pool/repo.git"),
+            "ssh://example.com/pool/repo.git"
+        );
+        // A credential carried as a query value is redacted too.
+        assert_eq!(
+            redact_credentials_in_text("fetch https://example.com/r?token=SECRET failed"),
+            "fetch https://example.com/r?token=[redacted] failed"
+        );
+        // A multi-byte char directly before the scheme must not
+        // panic: the scheme start advances by the char's length.
+        assert_eq!(
+            redact_credentials_in_text("…https://user:pass@example.com/x"),
+            "…https://example.com/x"
+        );
+    }
+
+    #[test]
+    fn at_sign_outside_a_url_is_left_alone_in_free_text() {
+        // No `://` means no URL shape: a bare address or an `@` in
+        // prose is data, not a credential separator.
+        assert_eq!(
+            redact_credentials_in_text("author user@example.com pushed"),
+            "author user@example.com pushed"
+        );
+        assert_eq!(
+            redact_credentials_in_text("https://example.com/path@x"),
+            "https://example.com/path@x"
+        );
+        assert_eq!(
+            redact_credentials_in_text("https://example.com/search?q=a@b"),
+            "https://example.com/search?q=a@b"
+        );
+    }
+
+    #[test]
     fn credential_query_values_are_redacted() {
         // A secret carried as a query value (the create-token
         // `scm_token`) must read `[redacted]` in the sanitized URL
@@ -692,6 +794,22 @@ mod tests {
         ] {
             assert!(normalize_repo_url(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn normalize_repo_url_error_names_the_url_sanitized() {
+        // A credential-bearing URL that fails to normalize must not
+        // leak its userinfo through the error.
+        let err = normalize_repo_url("https://user:pass@example.com").unwrap_err();
+        let text = err.to_string();
+        assert!(
+            !text.contains("user:pass") && !text.contains("pass@"),
+            "a normalize error must never echo a credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.com"),
+            "the normalize error names the sanitized URL; error: {text}"
+        );
     }
 
     #[test]
