@@ -4552,6 +4552,122 @@ fn e2e_flow_remote_convert_to_gitea_accepts_newer_synced_head() {
     unreachable!("the retry loop returns or panics");
 }
 
+/// Two concurrent converts of the same package with different
+/// `--repo` race: both pass the pre-wire re-check, and the second
+/// `set_package_meta` overwrites the first, so the final scmsync
+/// names exactly one repo. Without the post-poll confirm both
+/// report success for different repos; with it, the convert whose
+/// repo is not the wired one fails, so exactly one wins.
+#[test]
+fn e2e_flow_remote_convert_to_gitea_concurrent_converts_exactly_one_wins() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let obs_client = live_client_authed(&obs_base);
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+
+    let package = live_package();
+    let project = create_source_branch(&obs_client, &package);
+    upload_spec_version(&obs_client, &project, &package, "1.0");
+    let repo_a = unique_repo_name();
+    let repo_b = unique_repo_name();
+    let _guard_a = LiveRepo::new(&client, &owner, &repo_a);
+    let _guard_b = LiveRepo::new(&client, &owner, &repo_b);
+
+    let dir_a = LiveTempDir::new();
+    let dir_b = LiveTempDir::new();
+    let (out_a, out_b) = std::thread::scope(|scope| {
+        let handle_a = scope.spawn(|| {
+            live_geectl_both(&dir_a, Some(&obs_base), Some(&gitea_base))
+                .args([
+                    "--live",
+                    "remote",
+                    "convert-to-gitea",
+                    "--repo",
+                    &repo_a,
+                    "--scmsync-base",
+                    &scmsync_base,
+                    &project,
+                    &package,
+                ])
+                .output()
+                .expect("run the geectl binary")
+        });
+        let handle_b = scope.spawn(|| {
+            live_geectl_both(&dir_b, Some(&obs_base), Some(&gitea_base))
+                .args([
+                    "--live",
+                    "remote",
+                    "convert-to-gitea",
+                    "--repo",
+                    &repo_b,
+                    "--scmsync-base",
+                    &scmsync_base,
+                    &project,
+                    &package,
+                ])
+                .output()
+                .expect("run the geectl binary")
+        });
+        (
+            handle_a.join().expect("the first convert thread joins"),
+            handle_b.join().expect("the second convert thread joins"),
+        )
+    });
+    assert!(
+        out_a.status.success() ^ out_b.status.success(),
+        "exactly one convert must win; a={} b={}; stderr a: {}; stderr b: {}",
+        out_a.status,
+        out_b.status,
+        String::from_utf8_lossy(&out_a.stderr),
+        String::from_utf8_lossy(&out_b.stderr),
+    );
+    let (winner_output, loser_output, winner_repo, loser_repo) = if out_a.status.success() {
+        (out_a, out_b, repo_a, repo_b)
+    } else {
+        (out_b, out_a, repo_b, repo_a)
+    };
+    let value = cli_stdout_json(winner_output, "remote convert-to-gitea");
+    let head = value["head"]
+        .as_str()
+        .expect("the winner must carry the synced head");
+    assert_eq!(
+        value["repo"].as_str(),
+        Some(format!("{owner}/{winner_repo}").as_str()),
+        "the winner result must name the winning repo"
+    );
+    let loser_stderr = String::from_utf8_lossy(&loser_output.stderr);
+    assert!(
+        loser_stderr.contains("became git-backed while converting"),
+        "the loser must fail as became-git-backed; stderr: {loser_stderr}"
+    );
+    assert!(
+        loser_stderr.contains(&winner_repo),
+        "the loser error must name the wired repo {winner_repo}; stderr: {loser_stderr}"
+    );
+    let synced = obs_sync_commit(&obs_base, &project, &package)
+        .expect("the OBS package must report a synced commit after the conversion");
+    assert_eq!(
+        synced, head,
+        "the OBS package must have synced the winner head"
+    );
+    let loser_head = client
+        .branch_head(&owner, &loser_repo, "main")
+        .expect("read the loser repo's main head");
+    assert!(
+        !loser_head.is_empty(),
+        "the loser repo must carry its own pushed head"
+    );
+}
+
 /// Flow 2, Gitea arm, negative companion: a `--base` the target
 /// repo does not carry is refused as `InvalidInput` before anything
 /// is created.

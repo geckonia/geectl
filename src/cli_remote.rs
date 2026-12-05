@@ -97,7 +97,8 @@ use crate::gitea::{
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{
-    parse_obsinfo_project_scmsync, parse_obsinfo_revision, parse_obsinfo_tracking_branch,
+    parse_obsinfo_commit, parse_obsinfo_project_scmsync, parse_obsinfo_revision,
+    parse_obsinfo_tracking_branch,
 };
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
@@ -6139,21 +6140,53 @@ fn render_package_meta(meta: &PackageMeta) -> String {
 /// record, not the URL just written. The obsinfo read takes
 /// `None` for the meta scmsync on purpose: passing the written
 /// URL would short-circuit the read and return it unverified,
-/// so the branch check would never run.
+/// so the branch check would never run. The re-read URL must
+/// also be the URL this convert wrote: two converts of one
+/// package pass the pre-wire re-check together, and the second
+/// wire overwrites the first, so the convert whose repo is not
+/// the wired one fails here — after the poll, when both wires
+/// have landed — instead of reporting success for a repo the
+/// package does not sync from. The synced commit need not be the
+/// pushed head itself: a newer commit can land between the poll
+/// breaking and this re-read, so the commit check applies the
+/// poll's `is_current` — the pushed head or a descendant of it.
+/// The URL and the commit come from one obsinfo snapshot: the
+/// commit is parsed from the same body the URL check read, never
+/// a second GET — a winner's wire landing between two reads would
+/// pass the URL check against the loser's repo and the commit
+/// check against the loser's still-synced commit. A wire landing
+/// after the single snapshot is unavoidable check-then-report,
+/// but the two-read gap closes entirely. The commit is gated to
+/// a full SHA first: a non-SHA server value is malformed data,
+/// never an acceptance.
+#[allow(clippy::too_many_arguments)]
 fn confirm_convert_sync(
     client: &ObsClient,
     project: &str,
     package: &str,
     branch: &str,
-    head: &str,
+    synced: &str,
+    pushed_head: &str,
+    expected_scmsync: &str,
+    is_current: &dyn Fn(&str) -> bool,
 ) -> Result<(), GeectlError> {
     let body = match client.package_scmsync_with_obsinfo(None, project, package)? {
-        Some((_, body)) => body,
+        Some((url, body)) => {
+            if url != expected_scmsync {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
+                    ),
+                ));
+            }
+            body
+        }
         None => {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the sync landed (head {head}), but {project}/{package} no longer reports a scmsync URL"
+                    "the sync landed (synced commit {synced}), but {project}/{package} no longer reports a scmsync URL"
                 ),
             ));
         }
@@ -6180,28 +6213,45 @@ fn confirm_convert_sync(
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "{project}/{package} synced head {head} but tracks branch {tracking} instead of {branch}"
+                    "{project}/{package} synced head {synced} but tracks branch {tracking} instead of {branch}"
                 ),
             ));
         }
         None => {}
     }
-    // The poll already broke on commit == head, but the confirm
-    // re-reads the synced commit so the confirmation is against
-    // live state, not the poll's last read.
-    match client.scmsync_commit(project, package)? {
-        Some(commit) if commit == head => {}
+    // The poll broke on a current commit, but the confirm checks
+    // the synced commit from the same obsinfo snapshot the URL
+    // check read, so the confirmation is against live state, not
+    // the poll's last read — and one read cannot straddle a wire
+    // change. A newer commit can land between the poll breaking
+    // and this read, so the check applies the poll's
+    // `is_current` — the pushed head or a descendant of it —
+    // rather than demanding the exact pushed head. The commit is
+    // a full SHA first: a non-SHA server value is malformed data
+    // and fails closed, never an acceptance.
+    match body.as_deref().and_then(parse_obsinfo_commit) {
+        Some(commit) if looks_like_full_commit_sha(&commit) && is_current(&commit) => {}
+        Some(commit) if !looks_like_full_commit_sha(&commit) => {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "{project}/{package} reports a malformed synced commit {commit:?}: expected a full commit SHA"
+                ),
+            ));
+        }
         Some(commit) => {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
-                format!("{project}/{package} synced commit {commit}, not the pushed head {head}"),
+                format!(
+                    "{project}/{package} synced commit {commit}, which is neither the pushed head {pushed_head} nor a descendant of it"
+                ),
             ));
         }
         None => {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the sync landed (head {head}), but {project}/{package} reports no synced commit"
+                    "the sync landed (synced commit {synced}), but {project}/{package} reports no synced commit"
                 ),
             ));
         }
@@ -6404,7 +6454,16 @@ fn convert_to_gitea_push_and_wire(
         CONVERT_SYNC_TIMEOUT,
         CONVERT_SYNC_POLL,
     )?;
-    confirm_convert_sync(client, project, package, branch, &synced)?;
+    confirm_convert_sync(
+        client,
+        project,
+        package,
+        branch,
+        &synced,
+        &head,
+        &scmsync_url,
+        &is_current,
+    )?;
     Ok((synced, scmsync_url, lag_secs))
 }
 
@@ -16724,6 +16783,9 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap();
     }
@@ -16741,6 +16803,9 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -16764,6 +16829,9 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -16789,6 +16857,9 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap();
     }
@@ -16806,6 +16877,9 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#other",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -16832,6 +16906,9 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#abcdef1234567890abcdef1234567890abcdef12",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap();
     }
@@ -16849,12 +16926,209 @@ mod tests {
             "foo",
             "main",
             "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
-            err.to_string().contains("not the pushed head"),
+            err.to_string().contains("neither the pushed head"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_accepts_a_descendant_synced_commit() {
+        // A newer commit can land between the poll breaking and
+        // this re-read: the confirm applies the poll's currency
+        // check, so a descendant of the pushed head passes.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body(newer, Some("main")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            newer,
+            head,
+            "https://example.com/foo#main",
+            &|commit| commit == head || commit == newer,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_non_sha_synced_commit() {
+        // The re-read commit is server data: a branch name must
+        // never be accepted, even by a permissive currency check —
+        // the SHA gate, not the check, rejects it.
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body("main", Some("main")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            head,
+            head,
+            "https://example.com/foo#main",
+            &|_| true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("malformed synced commit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_different_wired_repo() {
+        // Two converts of one package pass the pre-wire re-check
+        // together and the second wire overwrites the first: the
+        // convert whose repo is not the wired one must fail here,
+        // naming the wired repo, instead of reporting success.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/other\nrevision: main\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("became git-backed while converting"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("https://example.com/other#main"),
+            "the refusal must name the wired repo; error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_different_wired_branch() {
+        // The URL check runs before the branch check: a re-read
+        // URL naming another branch is a different wire, not a
+        // branch mismatch on this convert's wire.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/foo\nrevision: other\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("became git-backed while converting"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("https://example.com/foo#other"),
+            "the refusal must name the wired URL; error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_reads_the_obsinfo_once() {
+        // The URL and the commit come from one obsinfo snapshot:
+        // a second GET would let a winner's wire land between
+        // the URL check and the commit check, so the loser passes
+        // the URL against its own repo and the commit against its
+        // still-synced commit.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body("abcdef1234567890abcdef1234567890abcdef12", Some("main")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap();
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| {
+                    url == "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo"
+                })
+                .count(),
+            1,
+            "the confirm must read the obsinfo once"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_mismatch_names_the_pushed_head() {
+        // The poll broke on a descendant H2 of the pushed head
+        // H1, and the re-read commit is unrelated: the mismatch
+        // must name H1 as the pushed head, not H2 — H2 is the
+        // synced head the poll broke on, not the pushed head.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unrelated = "1111111111111111111111111111111111111111";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &convert_obsinfo_body(unrelated, Some("main")),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            newer,
+            head,
+            "https://example.com/foo#main",
+            &|commit| commit == head || commit == newer,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("neither the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.to_string()
+                .contains("neither the pushed head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            "the message must not call the synced head the pushed head; error: {err}"
         );
     }
 }
