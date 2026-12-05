@@ -4824,8 +4824,8 @@ impl<'a> ObsClient<'a> {
     /// GET — and the retry keeps going until the deadline, which
     /// still fails loudly. One pair fails fast instead: when the
     /// POST fails on transport and the read-back fails on transport
-    /// too, the server is unreachable and re-issuing cannot reach
-    /// it — waiting would burn the budget to return the same error.
+    /// too, so treat the server as unreachable for this attempt —
+    /// waiting would burn the budget to return the same error.
     /// That is not a proof the change did not land: a transport
     /// error covers the whole request, so a response lost
     /// mid-transfer reads the same as a refused connection, and the
@@ -4918,11 +4918,11 @@ impl<'a> ObsClient<'a> {
                             ));
                         }
                         Err(read_err) => {
-                            // Both legs failed on transport, so the
-                            // server is unreachable and re-issuing
-                            // cannot reach it: return the POST error
-                            // at once instead of burning the budget
-                            // re-issuing into the void. This is not
+                            // Both legs failed on transport, so treat
+                            // the server as unreachable for this
+                            // attempt: return the POST error at once
+                            // instead of burning the budget re-issuing
+                            // into the void. This is not
                             // a proof the change did not land — a
                             // transport error covers the whole
                             // request, so a response lost mid-transfer
@@ -11083,10 +11083,10 @@ description</description>
 
     #[test]
     fn change_state_transport_failure_on_post_and_read_fails_fast() {
-        // Both legs fail on transport, so the server is
-        // unreachable and re-issuing cannot reach it: the
-        // retry returns the POST error at once instead of
-        // burning the 60 s budget re-issuing into the void.
+        // Both legs fail on transport, so treat the server as
+        // unreachable for this attempt: the retry returns the
+        // POST error at once instead of burning the 60 s
+        // budget re-issuing into the void.
         // One POST, one GET.
         let http = FakeHttp::new()
             .with_post_error_sequence(

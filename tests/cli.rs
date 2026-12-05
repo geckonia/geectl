@@ -16987,8 +16987,8 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
     // concurrently across a small worker pool instead of one
     // after another: the live cells each wait out a network
     // retry cycle against the dead URL, and serially that is
-    // minutes of pure waiting. The assertions are unchanged:
-    // every cell still runs and checks exactly as before.
+    // minutes of pure waiting. The per-cell assertions are
+    // unchanged.
     let cells: Vec<(usize, bool, usize)> = (0..rows.len())
         .flat_map(|r| {
             [false, true]
