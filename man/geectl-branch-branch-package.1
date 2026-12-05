@@ -28,7 +28,7 @@ Ignore the devel project when resolving the link source
 Branch a package that does not exist yet
 .TP
 \fB\-\-force\fR
-Overwrite an existing target package
+Overwrite an existing target package. Also bypasses the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for an explicit devel\-project target
 .TP
 \fB\-\-revision\fR \fI<REVISION>\fR
 Branch from this source revision instead of the latest

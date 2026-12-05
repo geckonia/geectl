@@ -903,6 +903,9 @@ pub enum RemoteCommand {
         /// The package to delete.
         package: String,
         /// Delete even when open submit requests involve the package.
+        /// Also bypasses the opt-in devel-project write guard
+        /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a devel-project
+        /// target.
         #[arg(long)]
         force: bool,
         /// A message recorded on the delete.

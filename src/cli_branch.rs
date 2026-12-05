@@ -145,7 +145,10 @@ pub struct BranchPackageArgs {
     /// Branch a package that does not exist yet.
     #[arg(long)]
     new_package: bool,
-    /// Overwrite an existing target package.
+    /// Overwrite an existing target package. Also bypasses the
+    /// opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for an explicit
+    /// devel-project target.
     #[arg(long)]
     force: bool,
     /// Branch from this source revision instead of the latest.
@@ -317,7 +320,10 @@ pub struct LinkPackageArgs {
     /// The package to link as.
     #[arg(long)]
     target_package: String,
-    /// Replace an existing link in the target package.
+    /// Replace an existing link in the target package. Also
+    /// bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`) for a devel-project
+    /// target.
     #[arg(long)]
     force: bool,
     /// Pin the link at this source revision (a number or an md5).
