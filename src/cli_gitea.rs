@@ -42,17 +42,18 @@
 
 use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth};
 use crate::cli_pull_request::payload_json;
+use crate::cli_remote::convert_scmsync_url;
 use crate::cli_request::add_plan;
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, require_credentials_for_url, validate_gitea_name,
-    write_permission_denied, CleanupForkEntry, CleanupForkOutcome, CleanupForksResult,
-    ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner, GiteaRepository,
-    GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo, Maintainership,
-    PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass,
-    POOL_ORG,
+    validate_scmsync_base, write_permission_denied, CleanupForkEntry, CleanupForkOutcome,
+    CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
+    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo,
+    Maintainership, PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions,
+    ShippedHistoryGuardBypass, POOL_ORG,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
@@ -391,6 +392,15 @@ pub struct PoolCreateArgs {
     /// template when unset.
     #[arg(long)]
     template: Option<String>,
+    /// The base URL the OBS backend fetches the scmsync repo
+    /// from; the clone URL's base when unset. Set it when the
+    /// backend reaches Gitea by another name than the clone
+    /// URL carries: a test instance wires the Gitea container
+    /// by name (`http://geectl-gitea-live:3000`) while the
+    /// clone URL names loopback, which the backend container
+    /// cannot fetch.
+    #[arg(long)]
+    scmsync_base: Option<String>,
 }
 
 /// Arguments for `gitea repo-fork`.
@@ -1680,6 +1690,13 @@ fn pool_create(
             format!("invalid OBS project name: {:?}", args.project),
         ));
     }
+    // Refused before anything is created: a base with a path or
+    // userinfo would be string-concatenated into the scmsync URL.
+    let scmsync_base = args
+        .scmsync_base
+        .as_deref()
+        .map(validate_scmsync_base)
+        .transpose()?;
     if dry_run.enabled() {
         dry_run.note(&format!(
             "would: create Gitea repository {org}/{} from template {template} (with git content)",
@@ -1689,6 +1706,11 @@ fn pool_create(
             "would: create OBS package {}/{} tracking the new repository's default branch",
             args.project, args.package
         ));
+        if let Some(base) = &scmsync_base {
+            dry_run.note(&format!(
+                "would: the OBS backend fetches the scmsync repo from {base}"
+            ));
+        }
         dry_run.note("would: verify the package reports as git-backed");
         return Ok(pool_create_result(
             &args.package,
@@ -1793,6 +1815,7 @@ fn pool_create(
         &args.package,
         &args.title,
         &args.description,
+        scmsync_base.as_deref(),
         dry_run,
     )
     .map_err(|failure| {
@@ -2043,6 +2066,7 @@ fn pool_create_wire_and_verify(
     package: &str,
     title: &str,
     description: &str,
+    scmsync_base: Option<&str>,
     dry_run: &DryRun,
 ) -> Result<(String, String, String), PoolCreateWireFailure> {
     let branch = created.default_branch.clone();
@@ -2127,12 +2151,11 @@ fn pool_create_wire_and_verify(
         }
     };
     // The established scmsync form (branch, maintenance-branch)
-    // names the repo without the clone URL's `.git` suffix.
-    let scmsync_url = format!(
-        "{}#{branch}",
-        clone_url.strip_suffix(".git").unwrap_or(clone_url)
-    );
-    parse_scmsync_url(&scmsync_url)?;
+    // names the repo without the clone URL's `.git` suffix; the
+    // base, when set, replaces the clone URL's base with the one
+    // the OBS backend fetches from (see `convert_scmsync_url`).
+    let clone_url = clone_url.strip_suffix(".git").unwrap_or(clone_url);
+    let scmsync_url = convert_scmsync_url(clone_url, scmsync_base, &branch)?;
     // Create the OBS package tracking the new repo. An existing
     // package is refused (no force: a re-run after a partial
     // failure is refused at the repo pre-check first).
@@ -2666,6 +2689,7 @@ mod tests {
             description: "A new package".to_string(),
             org: None,
             template: None,
+            scmsync_base: None,
         }
     }
 
@@ -2796,6 +2820,93 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/new-package/_meta"
         );
         assert!(puts[0].1.contains(&format!("<scmsync>{scmsync}</scmsync>")));
+    }
+
+    #[test]
+    fn pool_create_scmsync_base_wires_the_backend_fetchable_url() {
+        // The regression (geckonia/geectl#893, pool path): the
+        // leaf built the scmsync URL from the clone URL, which
+        // on a test instance names loopback — the OBS backend,
+        // inside its container, cannot fetch it, so the sync
+        // never lands while the leaf still reports git_backed.
+        // With --scmsync-base the wired URL uses the base the
+        // backend fetches from instead.
+        let scmsync = "http://geectl-gitea-live:3000/pool/new-package#main";
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &pool_package_meta(scmsync),
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let args = PoolCreateArgs {
+            scmsync_base: Some("http://geectl-gitea-live:3000".to_string()),
+            ..pool_args()
+        };
+        let (payload, _) = pool_create(&gitea, &obs, &args, &DryRun::new(false)).unwrap();
+        assert_eq!(payload["scmsync_url"], scmsync);
+        assert_eq!(payload["git_backed"], true);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].1.contains(&format!("<scmsync>{scmsync}</scmsync>")));
+    }
+
+    #[test]
+    fn pool_create_scmsync_base_refuses_a_non_bare_base_before_any_read() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = pool_clients(&http);
+        let args = PoolCreateArgs {
+            scmsync_base: Some("http://geectl-gitea-live:3000/extra".to_string()),
+            ..pool_args()
+        };
+        let err = pool_create(&gitea, &obs, &args, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("scmsync base URL"),
+            "a non-bare base must be refused naming it; error: {err}"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn pool_create_dry_run_with_scmsync_base_names_the_fetch_base() {
+        let http = FakeHttp::new();
+        let (obs, gitea) = pool_clients(&http);
+        let args = PoolCreateArgs {
+            scmsync_base: Some("http://geectl-gitea-live:3000".to_string()),
+            ..pool_args()
+        };
+        let (payload, _) = pool_create(&gitea, &obs, &args, &DryRun::new(true)).unwrap();
+        let plan = payload["plan"].as_array().unwrap();
+        assert_eq!(plan.len(), 4);
+        assert_eq!(
+            plan[2].as_str().unwrap(),
+            "[dry-run] would: the OBS backend fetches the scmsync repo from http://geectl-gitea-live:3000"
+        );
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
