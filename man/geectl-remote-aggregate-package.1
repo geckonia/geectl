@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-remote\-aggregate\-package \- Aggregate a package\*(Aqs binaries into another package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the aggregation. The target package is created from the source package\*(Aqs meta when it does not exist yet; an `_aggregate` file that already exists is refused
 .SH SYNOPSIS
-\fBgeectl remote aggregate\-package\fR [\fB\-\-repository\-map\fR] [\fB\-\-no\-sources\fR] [\fB\-\-disable\-publish\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fISOURCE_PROJECT\fR> <\fISOURCE_PACKAGE\fR> <\fITARGET_PROJECT\fR> <\fITARGET_PACKAGE\fR> 
+\fBgeectl remote aggregate\-package\fR [\fB\-\-repository\-map\fR] [\fB\-\-no\-sources\fR] [\fB\-\-disable\-publish\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fISOURCE_PROJECT\fR> <\fISOURCE_PACKAGE\fR> <\fITARGET_PROJECT\fR> <\fITARGET_PACKAGE\fR> 
 .SH DESCRIPTION
 Aggregate a package\*(Aqs binaries into another package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the aggregation. The target package is created from the source package\*(Aqs meta when it does not exist yet; an `_aggregate` file that already exists is refused
 .SH OPTIONS
@@ -17,6 +17,9 @@ Aggregate binaries only, not the sources
 .TP
 \fB\-\-disable\-publish\fR
 Disable publishing of the aggregate package
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): aggregate into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the aggregation
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

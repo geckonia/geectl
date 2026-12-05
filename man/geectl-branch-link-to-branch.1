@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-branch\-link\-to\-branch \- Turn a link into a branch: replace the link with a copy of the linked files. A mutation: dry\-run is the default
 .SH SYNOPSIS
-\fBgeectl branch link\-to\-branch\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
+\fBgeectl branch link\-to\-branch\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
 .SH DESCRIPTION
 Turn a link into a branch: replace the link with a copy of the linked files. A mutation: dry\-run is the default
 .SH OPTIONS
@@ -14,6 +14,9 @@ The project holding the package
 .TP
 \fB\-\-package\fR \fI<PACKAGE>\fR
 The package whose link to turn into a branch
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): convert the link of a package in the package\*(Aqs devel project into a branch directly. Without it, an opted\-in guard refuses the conversion
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

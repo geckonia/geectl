@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-branch\-set\-link\-rev \- Set the revision a link expands at. A mutation: dry\-run is the default
 .SH SYNOPSIS
-\fBgeectl branch set\-link\-rev\fR [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> <\fB\-\-revision\fR> 
+\fBgeectl branch set\-link\-rev\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> <\fB\-\-revision\fR> 
 .SH DESCRIPTION
 Set the revision a link expands at. A mutation: dry\-run is the default
 .SH OPTIONS
@@ -17,6 +17,9 @@ The package whose link revision to set
 .TP
 \fB\-\-revision\fR \fI<REVISION>\fR
 The revision: `latest`, `expanded`, `unset`, a bare revision (a number or an md5, expanded), or `pinned:<rev>` / `expanded:<rev>`
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): set the link revision of a package in the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the change
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

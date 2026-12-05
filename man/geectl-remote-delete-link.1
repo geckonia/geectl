@@ -4,10 +4,13 @@
 .SH NAME
 geectl\-remote\-delete\-link \- Delete a `_link` file from a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. The package keeps its files and meta, but stops tracking the source
 .SH SYNOPSIS
-\fBgeectl remote delete\-link\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
+\fBgeectl remote delete\-link\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> 
 .SH DESCRIPTION
 Delete a `_link` file from a package. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. The package keeps its files and meta, but stops tracking the source
 .SH OPTIONS
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): delete the link of a package in the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the delete
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
