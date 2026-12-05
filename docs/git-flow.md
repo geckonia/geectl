@@ -215,7 +215,7 @@ flowchart TD
     B -->|"OBS"| C["Create the package on OBS: remote create-package"]
     B -->|"Gitea"| D["Create the package from the pool template: gitea pool-create"]
     C --> E["Upload the sources; submit to devel, then Factory"]
-    D --> F["Verify git-backed; first change via section 2"]
+    D --> F["Verify git-backed; first change via section 6"]
 ```
 
 ### 3a. New package via OBS
@@ -363,6 +363,7 @@ geectl --live gitea build-comment \
 #    package: a target with no `<devel>` record refuses the
 #    merge at preflight, or the forward skips it — record the
 #    devel first with `request file-change-devel`.
+#    For a new package the merge files no incident — see section 6.
 geectl --live pull-request merge gitea:pool/<package>#<n>
 
 # 8. A reviewer accepts the incident; validate the released update.
@@ -383,8 +384,10 @@ the change comes from, as reported by the `maintenance-branch` output.
 ## 6. New package -> Gitea
 
 A new package entering through git: create it from the pool
-template, and the first change goes through the git flow
-(section 2). The repo lives in the pool org, a shared org, not a
+template, and the first change goes through the maintenance
+flow (section 5) for a maintenance release, or the git flow
+(section 2) for the factory branch. The repo lives in the
+pool org, a shared org, not a
 personal namespace: a repo under one owner's account has a single
 owner who can unblock it, while the OBS devel project has many
 maintainers. `pool-create` generates the pool repo from the
@@ -393,14 +396,19 @@ maintainers. `pool-create` generates the pool repo from the
 package tracking the new repo's default branch, and verifies the
 package reports as git-backed. The OBS sync lands asynchronously:
 the leaf does not wait for it. Release branches (`factory`,
-`slfo-*`) are cut from the repo's default branch afterwards, and
-the package re-pointed at them; the leaf wires the default
-branch only.
+`slfo-*`) are cut from the repo's default branch afterwards with
+`gitea branch-create` — `--from` names the source branch or
+full commit SHA, the default branch when omitted;
+`pool-create` wires the default branch only.
 
 ```mermaid
 flowchart TD
     A["Create the package from the pool template: gitea pool-create"] --> B["Verify: remote package-scmsync reports git_backed"]
-    B --> C["First change via section 2"]
+    B --> C["Cut the release branch: gitea branch-create"]
+    C --> D["First change: maintenance via section 5; factory via section 2 steps 2-4 + 5b"]
+    D --> E["Maintenance: file the incident manually: maintenance submit --backend obs"]
+    D --> G["Factory: accept the Factory SR, section 2 step 7b"]
+    E --> F["Maintenance: merge the PR; accept the incident"]
 ```
 
 ```sh
@@ -416,7 +424,52 @@ geectl --live gitea pool-create <package> \
 geectl remote package-scmsync <project> <package>
 # -> git_backed: true, repo: pool/<package>, branch: <branch>
 
-# 3. The first change goes through the git flow (section 2).
+# 3. Cut the release branch from the repo's default branch.
+geectl --live gitea branch-create pool <package> slfo-1.2
+# -> created branch pool/<package>@slfo-1.2 at <sha>
+
+# 4. The first change: for a maintenance release go through the
+#    maintenance flow (section 5) — branch the pool repo at the
+#    release branch, which creates the maintenance branch project,
+#    then follow section 5 steps 3-5 (check out, edit, commit and
+#    push, file the pull request). For the factory branch go through
+#    the git flow (section 2) instead — branch the pool repo at the
+#    factory branch (section 2 steps 2-4), then file the submit
+#    request directly to Factory (section 2 step 5b): a first
+#    submission, which works precisely because Factory records no
+#    devel for the package yet. Do not open a pull request against
+#    the factory branch: the factory branch takes no pull requests,
+#    and the merge would file no Factory SR for a new package — no
+#    OBS package tracks the factory branch yet, so the forward skips.
+geectl --live maintenance maintenance-branch --backend gitea --package <package> --release leap-16.0
+
+# 5. Maintenance release only: file the maintenance incident
+#    manually — the first change's merge files none for a new
+#    package: no OBS package tracks the base branch yet, so the
+#    forward skips. The "incident
+#    files automatically" in sections 5 and 7 holds for updates
+#    to existing packages only. The source is the maintenance
+#    branch project; the target is the maintenance project, and
+#    the release project resolves from it when omitted.
+geectl --live maintenance submit --backend obs \
+  --source-project home:<user>:branches:OBS_Maintained:<package> \
+  --source-package <package> \
+  --target-project openSUSE:Maintenance \
+  --description "<description>"
+
+# 6. Land the change. Maintenance release: merge the pull request
+#    (section 5 step 7) — the change lands on the pool repo's
+#    release branch. The merge files no incident for a new package;
+#    the incident is the one filed manually in step 5. Factory
+#    branch: a reviewer accepts the Factory submit request
+#    (section 2 step 7b) — there is no pull request to merge.
+geectl --live pull-request merge gitea:pool/<package>#<n>
+geectl request accept --live <id>
+
+# 7. Maintenance release: a reviewer accepts the incident; validate
+#    the released update (section 5 step 8).
+geectl request accept --live <incident-id>
+geectl build verdict <release-project> <package>
 ```
 
 For a package whose repo does not live in the pool org, create
@@ -591,6 +644,7 @@ geectl --live gitea build-comment \
 #    recorded devel project and package: a target with no `<devel>`
 #    record refuses the merge at preflight, or the forward skips
 #    it — record the devel first with `request file-change-devel`.
+#    For a new package the merge files no incident — see section 6.
 #    The update releases into the release project the incident
 #    names; read it from the incident.
 geectl --live pull-request merge gitea:pool/<package>#<n>
