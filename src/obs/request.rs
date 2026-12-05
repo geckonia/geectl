@@ -30,6 +30,7 @@ use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
+use crate::text::has_visible_content;
 use crate::url::build_url;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
@@ -5175,7 +5176,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
-        if comment.trim().is_empty() {
+        if !has_visible_content(comment) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "a review needs a reason; an empty comment asks for a review that says nothing",
@@ -11416,9 +11417,10 @@ description</description>
 
     #[test]
     fn add_review_refuses_an_empty_reason() {
-        // An empty reason and a whitespace-only reason are both
-        // refused: a reason that says nothing is not a reason.
-        for comment in ["", " "] {
+        // An empty reason, a whitespace-only reason, and a
+        // zero-width-only reason are all refused: a reason that says
+        // nothing is not a reason.
+        for comment in ["", " ", "\u{200b}", "\u{feff}", "\u{200b}\u{feff} "] {
             let http = FakeHttp::new();
             let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let dry = DryRun::new(false);
@@ -11427,6 +11429,25 @@ description</description>
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(http.post_calls().is_empty());
         }
+    }
+
+    #[test]
+    fn add_review_accepts_a_padded_reason_and_sends_it_verbatim() {
+        // A padded legitimate reason is accepted, and it is sent
+        // verbatim — the reason travels as the POST body unchanged,
+        // so the padding reaches the server as written.
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/request/42?cmd=addreview&by_user=Admin",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let target = ReviewTarget::new(Some("Admin"), None, None, None).unwrap();
+        obs.add_review("42", &target, "  looks good  ", &dry)
+            .expect("a padded reason posts");
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "  looks good  ");
     }
 
     #[test]
