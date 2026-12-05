@@ -1886,6 +1886,36 @@ fn pool_create_wire_error(
     }
 }
 
+/// How many times the branch-list read is tried while it comes
+/// back empty, and how long to wait between reads: a
+/// just-generated repo lists no branches for a variable window
+/// after generate.
+const POOL_CREATE_BRANCH_LIST_ATTEMPTS: usize = 5;
+const POOL_CREATE_BRANCH_LIST_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Read the branch list of a just-generated repo, re-reading
+/// while it comes back empty: the list lags the generate for a
+/// variable window, and the first empty read must not fail a repo
+/// that would have listed its branch a moment later. A read error
+/// fails at once — only an empty list is retried — and a list
+/// that stays empty after the attempts is returned as-is for the
+/// caller to report.
+fn read_branch_list_until_non_empty(
+    gitea: &GiteaClient<'_>,
+    owner: &str,
+    repo: &str,
+) -> Result<Vec<GiteaBranch>, GeectlError> {
+    let mut attempts = 0;
+    loop {
+        let branches = gitea.branch_list(owner, repo)?;
+        if !branches.is_empty() || attempts >= POOL_CREATE_BRANCH_LIST_ATTEMPTS - 1 {
+            return Ok(branches);
+        }
+        attempts += 1;
+        std::thread::sleep(POOL_CREATE_BRANCH_LIST_POLL);
+    }
+}
+
 /// Generate-side follow-through for `pool_create`: read the new
 /// repo's default branch and head (the git content landed), build
 /// the scmsync URL from the server's clone URL, create the OBS
@@ -1954,8 +1984,10 @@ fn pool_create_wire_and_verify(
     // list, not the single-branch endpoint: on a just-generated
     // repo the single-branch read 404s for a variable window
     // after generate even though the branch already exists and
-    // the list already returns it.
-    let branches = gitea.branch_list(&created.owner.login, &created.name)?;
+    // the list already returns it. The list lags too — it comes
+    // back empty for a variable window after generate — so an
+    // empty list is re-read a few times before it fails.
+    let branches = read_branch_list_until_non_empty(gitea, &created.owner.login, &created.name)?;
     let head = match branches.iter().find(|b| b.name == branch) {
         Some(found) => found.commit.id.clone(),
         None => {
@@ -2660,6 +2692,53 @@ mod tests {
             .with_get(
                 "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
                 &format!("[{}]", pool_branch_body()),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/_meta",
+                &pool_project_meta(),
+            )
+            .with_get_error_sequence(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                &pool_package_meta(scmsync),
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/new-package/_meta",
+                r#"<status code="ok"/>"#,
+            );
+        let (obs, gitea) = pool_clients(&http);
+        let (payload, _) = pool_create(&gitea, &obs, &pool_args(), &DryRun::new(false)).unwrap();
+        assert_eq!(payload["branch"], "main");
+        assert_eq!(payload["head"], "0123456789abcdef0123456789abcdef01234567");
+    }
+
+    #[test]
+    fn pool_create_retries_an_empty_branch_list() {
+        // A just-generated repo lists no branches for a variable
+        // window after generate: the first read comes back empty
+        // and the second lists the branch, so the create succeeds
+        // instead of failing on the empty list.
+        let scmsync = "https://example.com/pool/new-package#main";
+        let branches = format!("[{}]", pool_branch_body());
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package",
+                ErrorKind::NotFound,
+            )
+            .with_post(
+                "https://example.com/api/v1/repos/pool/new_package/generate",
+                &pool_created_repo_body(),
+            )
+            .with_get_error(
+                "https://example.com/api/v1/repos/pool/new-package/branches/main",
+                ErrorKind::NotFound,
+            )
+            .with_get_sequence(
+                "https://example.com/api/v1/repos/pool/new-package/branches?page=1&limit=50",
+                &["[]", &branches],
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/_meta",
