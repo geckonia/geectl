@@ -1393,7 +1393,19 @@ impl<'a> Checker<'a> {
         if let Some(tree) = self.rev_trees.get(rev) {
             return Ok(tree.as_ref().is_some_and(|tree| tree.files == devel.files));
         }
-        let spec = RevisionSpec::parse(rev)?;
+        // An unparsable `rev` is an unreadable source revision,
+        // same as an unreadable base: ServerError, so the CLI
+        // reads the package UNKNOWN instead of hard-failing
+        // the batch run.
+        let spec = RevisionSpec::parse(rev).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "cannot read the source listing of {}/{} at rev {rev}: {err}",
+                    self.project, self.package
+                ),
+            )
+        })?;
         let tree = self.expanded_tree(self.project, self.package, Some(&spec))?;
         let current = tree.as_ref().is_some_and(|tree| tree.files == devel.files);
         self.rev_trees.insert(rev.to_string(), tree);
@@ -2216,6 +2228,24 @@ mod tests {
         assert_eq!(result.detail, "1002 by bob review stale");
         assert_eq!(result.request_id, Some(1002));
         assert_eq!(result.current, Some(false));
+    }
+
+    #[test]
+    fn forward_check_open_forward_unparsable_rev_is_unknown() {
+        // A request `rev` no revision parses from is an unreadable
+        // source revision, same as an unreadable base: the library
+        // reports it, and the CLI reads that as UNKNOWN — it never
+        // hard-fails the batch run.
+        let http = factory_meta_absent(base_http()).with_get(
+            &open_forwards_url(),
+            &collection(&[open_forward(1003, "bob", "abc")]),
+        );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("source listing"));
     }
 
     #[test]
