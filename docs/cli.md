@@ -404,7 +404,7 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 ## `person` — unified person lookups
 
 - `geectl person search <QUERY>` — Search for a person: the OBS projects naming the login, and the Gitea users matching the keyword; one list of results, each naming its `source` (`obs` or `gitea`) and `kind` (`project` or `user`); an arm without credentials is skipped and the search runs on the other arm, naming the skipped arm in the result; key flags: --backend <BACKEND>
-- `geectl person memberships <LOGIN>` — List the OBS projects and packages naming a login, each with the login's roles on it; one unified list, projects first, each row naming its `source` (`obs`) and `kind` (`project` or `package`); the roles come from each item's meta, read after the search; key flags: --role <ROLE>, --kind <KIND>
+- `geectl person memberships <LOGIN>` — List the OBS projects and packages and the Gitea repositories naming a login, each with the login's roles on it; one unified list, projects first, then packages, then repositories, each row naming its `source` (`obs` or `gitea`) and `kind` (`project`, `package`, or `repository`); OBS roles come from each item's meta, read after the search, including roles held through a group; Gitea rows are the login's own repositories (role `owner`) and the repositories of the org teams the login belongs to — direct collaborator access outside a team is not listed; a meta read that 404s is reported in `skipped_items` with a stderr line instead of failing the list; `--role` matches case-insensitively; key flags: --role <ROLE>, --kind <KIND>, --backend <BACKEND>
 
 ## `meta` — unified meta write
 

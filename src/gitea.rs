@@ -2016,6 +2016,21 @@ impl<'a> GiteaClient<'a> {
         Ok(parsed)
     }
 
+    /// List the organizations a user belongs to (`GET
+    /// /api/v1/users/{login}/orgs`): the orgs whose teams can
+    /// carry the login's repo roles. A login with no account
+    /// answers 404, which reads as `NotFound`. The list is
+    /// paged like `repo_list` and bounded at 500 entries.
+    pub fn orgs_for_user(&self, login: &str) -> Result<Vec<GiteaOrganization>, GeectlError> {
+        validate_gitea_name(login, "user")?;
+        self.list_paged::<GiteaOrganization>(
+            &["api", "v1", "users", login, "orgs"],
+            &[],
+            &format!("organizations of user {login}"),
+            "the list is bounded at 500 entries",
+        )
+    }
+
     /// Read one user by login (`GET /api/v1/users/{login}`).
     /// A login with no account answers 404, which reads as
     /// `NotFound` — the maintainer-mapping check the convert
@@ -7848,6 +7863,25 @@ mod tests {
         );
         let repo = client(&http).repo_get("pool", "systemd").unwrap();
         assert_eq!(repo.full_name, "Pool/systemd");
+    }
+
+    #[test]
+    fn orgs_for_user_lists_the_users_organizations() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50",
+            r#"[{"username": "geckonia", "full_name": "Geckonia"}, {"username": "openSUSE", "full_name": "openSUSE"}]"#,
+        );
+        let orgs = client(&http).orgs_for_user("alice").unwrap();
+        assert_eq!(orgs.len(), 2);
+        assert_eq!(orgs[0].login, "geckonia");
+        assert_eq!(orgs[1].login, "openSUSE");
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/users/alice/orgs?page=1&limit=50".to_string(),
+                true
+            )]
+        );
     }
 
     #[test]

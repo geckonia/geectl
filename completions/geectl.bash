@@ -9278,7 +9278,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__person__subcmd__memberships)
-            opts="-h --role --kind --format --debug --debug-body --live --instance --help"
+            opts="-h --role --kind --backend --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9289,7 +9289,11 @@ _geectl() {
                     return 0
                     ;;
                 --kind)
-                    COMPREPLY=($(compgen -W "project package" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "project package repository" -- "${cur}"))
+                    return 0
+                    ;;
+                --backend)
+                    COMPREPLY=($(compgen -W "obs gitea" -- "${cur}"))
                     return 0
                     ;;
                 --format)
