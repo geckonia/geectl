@@ -509,11 +509,11 @@ impl<'a> ObsClient<'a> {
         if let Some(target) = &options.target_project {
             refuse_maintained_product_target(target, "branch-package")?;
             // The opt-in devel-project guard, like the refusal
-            // above: off by default, `--force` bypasses it. Only an
-            // explicit target can be a devel project — the server
-            // default is a home branch project. It runs before the
-            // dry-run plan, so the plan refuses a branch the live
-            // path would refuse.
+            // above: off by default, `--bypass-devel-guard`
+            // bypasses it. Only an explicit target can be a devel
+            // project — the server default is a home branch
+            // project. It runs before the dry-run plan, so the plan
+            // refuses a branch the live path would refuse.
             refuse_devel_project_target(
                 self,
                 target,
@@ -3908,6 +3908,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("branch-package"));
+        assert!(err.to_string().contains("--bypass-devel-guard"));
         // The guard's target lookup is the only request: the
         // refusal runs before the dry-run plan, so nothing is
         // read or written past it.
@@ -5156,6 +5157,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("link-package"));
+        assert!(err.to_string().contains("--bypass-devel-guard"));
         // The guard's target lookup is the only request: the
         // refusal runs before the dry-run plan, so nothing is
         // read or written past it.

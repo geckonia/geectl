@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-branch\-link\-package \- Link a package to another package. A mutation: dry\-run is the default
 .SH SYNOPSIS
-\fBgeectl branch link\-package\fR [\fB\-\-force\fR] [\fB\-\-revision\fR] [\fB\-\-vrev\fR] [\fB\-\-cicount\fR] [\fB\-\-missing\-target\fR] [\fB\-\-disable\-build\fR] [\fB\-\-disable\-publish\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-target\-project\fR> <\fB\-\-target\-package\fR> 
+\fBgeectl branch link\-package\fR [\fB\-\-force\fR] [\fB\-\-bypass\-devel\-guard\fR] [\fB\-\-revision\fR] [\fB\-\-vrev\fR] [\fB\-\-cicount\fR] [\fB\-\-missing\-target\fR] [\fB\-\-disable\-build\fR] [\fB\-\-disable\-publish\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-source\-package\fR> <\fB\-\-target\-project\fR> <\fB\-\-target\-package\fR> 
 .SH DESCRIPTION
 Link a package to another package. A mutation: dry\-run is the default
 .SH OPTIONS
@@ -22,7 +22,10 @@ The project to link in
 The package to link as
 .TP
 \fB\-\-force\fR
-Replace an existing link in the target package. Also bypasses the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`) for a devel\-project target
+Replace an existing link in the target package
+.TP
+\fB\-\-bypass\-devel\-guard\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): link a package into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the link
 .TP
 \fB\-\-revision\fR \fI<REVISION>\fR
 Pin the link at this source revision (a number or an md5)
