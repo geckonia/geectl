@@ -526,6 +526,14 @@ pub struct GeectlError {
     /// signal for the caller's leftover handling — never part
     /// of the JSON payload or the display text.
     mutation_signal: MutationSignal,
+    /// The blocking reasons behind a delete-guard refusal, one
+    /// entry per blocker: a guard that refuses names every reason
+    /// it found, and the error carries them as structured data so
+    /// callers (and tests) can tell the arms apart without
+    /// matching the rendered message. Empty for every other
+    /// error. An in-process signal — never part of the JSON
+    /// payload or the display text.
+    pub refusal_blockers: Vec<String>,
 }
 
 /// Whether a failed mutating request left anything behind.
@@ -556,6 +564,7 @@ impl GeectlError {
             context: context.into(),
             remediation: None,
             mutation_signal: MutationSignal::None,
+            refusal_blockers: Vec::new(),
         }
     }
 
@@ -605,15 +614,28 @@ impl GeectlError {
         self.mutation_signal == MutationSignal::CreationProven
     }
 
+    /// Attach the blocking reasons behind a delete-guard
+    /// refusal, one entry per blocker.
+    pub fn with_refusal_blockers(mut self, blockers: Vec<String>) -> Self {
+        self.refusal_blockers = blockers;
+        self
+    }
+
+    /// The blocking reasons behind a delete-guard refusal, when
+    /// this error is one; empty otherwise.
+    pub fn refusal_blockers(&self) -> &[String] {
+        &self.refusal_blockers
+    }
+
     /// Re-wrap this error in a new context, keeping everything
     /// else: the new context names the failure, the remediation
-    /// still names the fix, and the mutation signal rides along
-    /// unchanged. It mutates in place, so a signal added later
-    /// is carried too — the rebuild cannot drop it.
+    /// still names the fix, and the mutation signal and refusal
+    /// blockers ride along unchanged. It mutates in place, so a
+    /// signal added later is carried too — the rebuild cannot
+    /// drop it.
     pub fn with_context(mut self, context: impl Into<String>) -> Self {
         self.context = context.into();
         self
-    }
     }
 
     /// This instance's remediation, when one was attached.
@@ -727,6 +749,20 @@ mod tests {
             .with_may_have_applied();
         assert!(err.may_have_applied());
         assert!(!err.creation_proven());
+    }
+
+    #[test]
+    fn refusal_blockers_survive_rewrap_and_stay_out_of_json() {
+        let err = GeectlError::new(ErrorKind::InvalidInput, "refusing to delete x")
+            .with_refusal_blockers(vec!["in Factory".to_string()]);
+        assert_eq!(err.refusal_blockers().len(), 1);
+        assert_eq!(err.refusal_blockers()[0], "in Factory");
+        let rewrapped = err.with_context("delete guard");
+        assert_eq!(rewrapped.refusal_blockers().len(), 1);
+        assert_eq!(rewrapped.refusal_blockers()[0], "in Factory");
+        assert!(rewrapped.to_json()["error"]
+            .get("refusal_blockers")
+            .is_none());
     }
 
     #[test]

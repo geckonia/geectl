@@ -1081,7 +1081,8 @@ fn refuse_pool_repo_delete_if_shipped(
                 "refusing to delete pool/{package}: {}; or pass --i-know-this-destroys-shipped-history to acknowledge the deletion destroys shipped history",
                 blockers.join("; ")
             ),
-        ));
+        )
+        .with_refusal_blockers(blockers));
     }
     Ok(())
 }
@@ -1219,7 +1220,8 @@ fn refuse_delete_of_scmsync_source_repo(
                 "refusing to delete {owner}/{repo}: {}; or pass --i-know-this-destroys-shipped-history to acknowledge the deletion destroys shipped history",
                 blockers.join("; ")
             ),
-        ));
+        )
+        .with_refusal_blockers(blockers));
     }
     Ok(())
 }
@@ -2484,6 +2486,7 @@ mod tests {
     use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::url::build_url;
     use clap::Parser;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn parse(args: &[&str]) -> GiteaCommand {
         match Cli::parse_from(args).command {
@@ -3694,15 +3697,13 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        // One blocker, naming the Factory project: the refusal is
+        // structural, not a wording match on the rendered message.
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete pool/foo"),
-            "message: {message}"
-        );
-        assert!(message.contains("openSUSE:Factory"), "message: {message}");
-        assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Factory"),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -3734,18 +3735,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete pool/foo"),
-            "message: {message}"
-        );
-        assert!(
-            message.contains("openSUSE:Leap:15.6:Update"),
-            "message: {message}"
-        );
-        assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Leap:15.6:Update"),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -3763,19 +3757,17 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 2);
         assert!(
-            message.contains("refusing to delete pool/foo"),
-            "message: {message}"
-        );
-        assert!(message.contains("openSUSE:Factory"), "message: {message}");
-        assert!(
-            message.contains("openSUSE:Leap:15.6:Update"),
-            "message: {message}"
+            blockers.iter().any(|b| b.contains("openSUSE:Factory")),
+            "blockers: {blockers:?}"
         );
         assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers
+                .iter()
+                .any(|b| b.contains("openSUSE:Leap:15.6:Update")),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -3889,6 +3881,33 @@ mod tests {
         base: String,
     }
 
+    /// The live gate, shared by the live tests and the
+    /// fail-closed test: the live URL when it is set and
+    /// non-empty, `None` when the test must skip. A set-but-empty
+    /// URL counts as missing, like the harness — and like
+    /// `live_obs`, a missing URL panics when the live workflow's
+    /// marker is set instead of silently skipping: the workflow
+    /// promised a live instance and the wiring broke. The
+    /// fail-closed test gates on this too: it never reads the URL
+    /// itself (its base is the hardcoded unreachable loopback),
+    /// but it is still a live test, so the same skip-or-panic
+    /// gate applies. One helper, one message: the wording names
+    /// the gate that fails (the marker set, the URL missing),
+    /// not a URL the calling test may not use.
+    fn live_url_or_skip() -> Option<String> {
+        match std::env::var("GEECTL_LIVE_URL") {
+            Ok(v) if !v.trim().is_empty() => Some(v),
+            _ => {
+                if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
+                    panic!(
+                        "GEECTL_LIVE_REQUIRED is set but GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
+                    );
+                }
+                None
+            }
+        }
+    }
+
     fn live_obs() -> Option<LiveObs> {
         // Mirrors the live harness (`tests/live_obs.rs` `live_url`
         // / `validate_live_base`): a missing URL skips, unless the
@@ -3897,17 +3916,7 @@ mod tests {
         // URL must be a bare loopback http:// base: these probes
         // mutate (create/delete project/package), so pointing them
         // at a real server must fail fast, not silently.
-        let raw = match std::env::var("GEECTL_LIVE_URL") {
-            Ok(v) if !v.trim().is_empty() => v,
-            _ => {
-                if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
-                    panic!(
-                        "GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
-                    );
-                }
-                return None;
-            }
-        };
+        let raw = live_url_or_skip()?;
         let base = raw.trim().trim_end_matches('/').trim().to_string();
         // The scheme is checked first: the bare-base check below
         // sees the `//` in any `scheme://` URL, so a non-http URL
@@ -3943,12 +3952,23 @@ mod tests {
         })
     }
 
+    /// A per-call counter folded into the suffix: the clock
+    /// reading alone is not enough — two parallel tests can read
+    /// the same nanosecond tick (the clock's granularity is
+    /// coarser than a nanosecond), and the dedup guard then trips
+    /// on the shared name (issue #39). The counter makes every
+    /// call distinct within the process; the pid keeps it distinct
+    /// across processes. Same shape as the harness
+    /// (`tests/live_obs.rs` `unique_suffix`).
+    static LIVE_SUFFIX_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     fn live_unique_suffix() -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system time is after the epoch")
             .as_nanos();
-        format!("{}-{nanos}", std::process::id())
+        let n = LIVE_SUFFIX_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{}-{nanos}-{n}", std::process::id())
     }
 
     #[test]
@@ -3983,10 +4003,12 @@ mod tests {
             ShippedHistoryGuardBypass::Enforce,
         )
         .unwrap_err();
-        let message = err.to_string();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("still in openSUSE:Factory"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Factory"),
+            "blockers: {blockers:?}"
         );
         // The override allows it — and the scratch instance carries
         // no maintained products, so the maintained arm is empty.
@@ -4065,9 +4087,10 @@ mod tests {
         let meta = format!(
             "<package name=\"{devel_package}\" project=\"{FACTORY_PROJECT}\"><title>probe</title><description>probe</description><devel project=\"{project}\" package=\"{package}\"/></package>"
         );
-        let url = format!(
-            "{}/source/{FACTORY_PROJECT}/{devel_package}/_meta",
-            live.base
+        let url = build_url(
+            &live.base,
+            &["source", FACTORY_PROJECT, &devel_package, "_meta"],
+            &[],
         );
         live.http
             .put(&url, &meta, &live.credentials)
@@ -4086,15 +4109,30 @@ mod tests {
             ShippedHistoryGuardBypass::Enforce,
         )
         .unwrap_err();
-        let message = err.to_string();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // Two blockers, both naming the source package: the
+        // Factory arm and the devel arm. The arms are told apart
+        // by the identifiers they carry, not the rendered prose —
+        // only the devel arm names the Factory package recording
+        // the link.
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 2, "blockers: {blockers:?}");
+        let source = format!("{project}/{package}");
+        let devel_link = format!("{FACTORY_PROJECT}/{devel_package}");
         assert!(
-            message.contains("still in openSUSE:Factory"),
-            "message: {message}"
+            blockers.iter().all(|b| b.contains(source.as_str())),
+            "blockers: {blockers:?}"
         );
-        assert!(message.contains("devel source for"), "message: {message}");
-        // Clear both blockers: the Factory package and the devel
-        // link go first — the devel guard refuses deleting the
-        // source while the link still points at it.
+        assert!(
+            blockers.iter().any(|b| b.contains(devel_link.as_str())),
+            "blockers: {blockers:?}"
+        );
+        // Clear both blockers one at a time, proving each arm
+        // independently: the devel link goes first — the Factory
+        // arm still refuses on its own — then the Factory package,
+        // and the guard passes. (The devel link goes before the
+        // source package below: the devel guard refuses deleting
+        // the source while the link still points at it.)
         let no_options = crate::obs::DeletePackageOptions {
             force: false,
             message: None,
@@ -4102,6 +4140,23 @@ mod tests {
         live.obs
             .delete_package(FACTORY_PROJECT, &devel_package, &no_options, &dry)
             .expect("delete the Factory devel-link package");
+        // The devel link is gone but the Factory package remains:
+        // the Factory arm still refuses, on its own — one blocker.
+        let err = refuse_delete_of_scmsync_source_repo(
+            &live.obs,
+            &clone_url,
+            "pool",
+            &repo,
+            ShippedHistoryGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
+        assert!(
+            blockers[0].contains("openSUSE:Factory"),
+            "blockers: {blockers:?}"
+        );
         live.obs
             .delete_package(FACTORY_PROJECT, &package, &no_options, &dry)
             .expect("delete the Factory package");
@@ -4133,12 +4188,7 @@ mod tests {
         // (1s + 2s + 4s per guard call) never slows the default suite.
         // Like the harness, a missing URL panics when the live
         // workflow's marker is set: a silent skip would hide drift.
-        if std::env::var("GEECTL_LIVE_URL").is_err() {
-            if std::env::var_os("GEECTL_LIVE_REQUIRED").is_some() {
-                panic!(
-                    "GEECTL_LIVE_URL is not set or empty: the live workflow must wire it (see .github/workflows/live.yml)"
-                );
-            }
+        if live_url_or_skip().is_none() {
             return;
         }
         let credentials = Credentials::Basic {
@@ -4270,16 +4320,15 @@ mod tests {
             );
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete scarabeusiv/gitea"),
-            "message: {message}"
+            blockers[0].contains("devel:tools/gitea"),
+            "blockers: {blockers:?}"
         );
-        assert!(message.contains("devel:tools/gitea"), "message: {message}");
-        assert!(message.contains("openSUSE:Factory"), "message: {message}");
         assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Factory"),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -4297,21 +4346,17 @@ mod tests {
             );
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        // One blocker: the devel arm, naming the source package
+        // and the Factory package recording the link.
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete scarabeusiv/gitea"),
-            "message: {message}"
+            blockers[0].contains("devel:tools/gitea"),
+            "blockers: {blockers:?}"
         );
-        assert!(message.contains("devel:tools/gitea"), "message: {message}");
-        assert!(message.contains("devel source for"), "message: {message}");
         assert!(
-            message.contains("openSUSE:Factory/gitea"),
-            "message: {message}"
-        );
-        assert!(message.contains("change_devel"), "message: {message}");
-        assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Factory/gitea"),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -4326,19 +4371,15 @@ mod tests {
             .with_post(&maintained_instances_url("gitea"), maintained_report());
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete scarabeusiv/gitea"),
-            "message: {message}"
-        );
-        assert!(message.contains("still shipped on"), "message: {message}");
-        assert!(
-            message.contains("openSUSE:Leap:15.6:Update"),
-            "message: {message}"
+            blockers[0].contains("devel:tools/gitea"),
+            "blockers: {blockers:?}"
         );
         assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Leap:15.6:Update"),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -4355,20 +4396,21 @@ mod tests {
             .with_post(&maintained_instances_url("gitea"), maintained_report());
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 2);
         assert!(
-            message.contains("refusing to delete scarabeusiv/gitea"),
-            "message: {message}"
-        );
-        assert!(message.contains("devel:tools/gitea"), "message: {message}");
-        assert!(message.contains("openSUSE:Factory"), "message: {message}");
-        assert!(
-            message.contains("openSUSE:Leap:15.6:Update"),
-            "message: {message}"
+            blockers.iter().all(|b| b.contains("devel:tools/gitea")),
+            "blockers: {blockers:?}"
         );
         assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers.iter().any(|b| b.contains("openSUSE:Factory")),
+            "blockers: {blockers:?}"
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.contains("openSUSE:Leap:15.6:Update")),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -4405,16 +4447,15 @@ mod tests {
             );
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 2);
         assert!(
-            message.contains("refusing to delete scarabeusiv/gitea"),
-            "message: {message}"
+            blockers.iter().any(|b| b.contains("devel:tools/gitea")),
+            "blockers: {blockers:?}"
         );
-        assert!(message.contains("devel:tools/gitea"), "message: {message}");
-        assert!(message.contains("home:alice/gitea"), "message: {message}");
         assert!(
-            message.contains("--i-know-this-destroys-shipped-history"),
-            "message: {message}"
+            blockers.iter().any(|b| b.contains("home:alice/gitea")),
+            "blockers: {blockers:?}"
         );
     }
 
@@ -4546,16 +4587,12 @@ mod tests {
             );
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete scarabeusiv/gitea"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Factory/gitea"),
+            "blockers: {blockers:?}"
         );
-        assert!(
-            message.contains("openSUSE:Factory/gitea"),
-            "message: {message}"
-        );
-        assert!(message.contains("openSUSE:Factory"), "message: {message}");
     }
 
     #[test]
@@ -4622,12 +4659,12 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let message = err.to_string();
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 1);
         assert!(
-            message.contains("refusing to delete pool/systemd"),
-            "message: {message}"
+            blockers[0].contains("openSUSE:Leap:15.6:Update/systemd"),
+            "blockers: {blockers:?}"
         );
-        assert!(message.contains("openSUSE:Factory"), "message: {message}");
     }
 
     #[test]
