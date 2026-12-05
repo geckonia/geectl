@@ -2603,6 +2603,61 @@ fn add_repository_to_meta(
     Ok(())
 }
 
+/// Whether the project meta document `doc` already carries a
+/// repository identical to `wanted`: the same definition — name,
+/// architectures, rebuild paths, and the remaining repository
+/// settings (rebuild, block, and linked-build modes, downloads,
+/// release targets, host systems). The comparison is over the
+/// modeled `Repository` shape — the fields the OBS repository
+/// schema defines — and `parse_repositories` preserves exactly
+/// those fields, so a repository document carrying anything
+/// outside that shape would compare as equal on the modeled
+/// fields: the check is model-complete, not document-complete.
+/// Architectures and paths compare
+/// as sets — their document order carries no meaning, and a repeated
+/// entry counts once. The remaining list-valued settings compare as
+/// sets the same way. A document that cannot be parsed fails closed
+/// with the parse error; a document with no repository of that name
+/// does not match.
+fn repository_definition_matches(doc: &XmlDoc, wanted: &Repository) -> Result<bool, GeectlError> {
+    let existing = parse_repositories(&doc.render())?;
+    let Some(existing) = existing.into_iter().find(|repo| repo.name == wanted.name) else {
+        return Ok(false);
+    };
+    let mut existing_arch = existing.arch.clone();
+    let mut wanted_arch = wanted.arch.clone();
+    existing_arch.sort();
+    existing_arch.dedup();
+    wanted_arch.sort();
+    wanted_arch.dedup();
+    if existing_arch != wanted_arch {
+        return Ok(false);
+    }
+    let mut existing_paths = existing.paths.clone();
+    let mut wanted_paths = wanted.paths.clone();
+    existing_paths.sort();
+    existing_paths.dedup();
+    wanted_paths.sort();
+    wanted_paths.dedup();
+    if existing_paths != wanted_paths {
+        return Ok(false);
+    }
+    Ok(existing.rebuild == wanted.rebuild
+        && existing.block == wanted.block
+        && existing.linkedbuild == wanted.linkedbuild
+        && same_elements(&existing.downloads, &wanted.downloads)
+        && same_elements(&existing.release_targets, &wanted.release_targets)
+        && same_elements(&existing.hostsystem, &wanted.hostsystem))
+}
+
+/// Whether two lists hold the same elements, ignoring order and
+/// repeats: set comparison for element types that only implement
+/// `PartialEq`. The lists here are tiny (a handful of entries at
+/// most), so the quadratic scan is not a concern.
+fn same_elements<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+}
+
 /// Remove the repository named `name` from the project meta document
 /// `doc`, along with its publish-disable entry when one is set.
 /// Returns true when anything was removed: a repository that is not
@@ -2618,22 +2673,25 @@ fn remove_repository_from_meta(doc: &mut XmlDoc, name: &str) -> Result<bool, Gee
 /// entry for the repository named `name`: `<publish><disable
 /// repository="name"/></publish>`, added to an existing `<publish>`
 /// when there is one. An entry already there is left alone.
-fn set_publish_disabled(doc: &mut XmlDoc, name: &str) -> Result<(), GeectlError> {
+/// Returns true when an entry was added.
+fn set_publish_disabled(doc: &mut XmlDoc, name: &str) -> Result<bool, GeectlError> {
     let Some(publish) = doc.child("publish") else {
-        return doc.replace_or_insert_element(
+        doc.replace_or_insert_element(
             "publish",
             &format!(
                 "<publish><disable repository=\"{}\"/></publish>",
                 xml_escape(name)
             ),
-        );
+        )?;
+        return Ok(true);
     };
     let mut publish_doc = XmlDoc::parse(&publish)?;
     if publish_doc.has_element_with_attr("disable", "repository", name) {
-        return Ok(());
+        return Ok(false);
     }
     publish_doc.append_element(&format!("<disable repository=\"{}\"/>", xml_escape(name)))?;
-    doc.replace_or_insert_element("publish", &publish_doc.render())
+    doc.replace_or_insert_element("publish", &publish_doc.render())?;
+    Ok(true)
 }
 
 /// Drop the publish-disable entries for the repository named `name`
@@ -4564,13 +4622,27 @@ impl<'a> ObsClient<'a> {
     /// with the project meta edited in place): the repository's name,
     /// architectures, and the repositories it builds against. A
     /// repository with the same name already there is an error, not a
-    /// no-op — like `osc repo add`, which refuses a duplicate. With
+    /// no-op — like `osc repo add`, which refuses a duplicate. A
+    /// concurrent same-name add that lands mid-edit is not an error
+    /// when the repository already there matches the one asked for
+    /// (the same definition: name, architectures, rebuild paths,
+    /// and the remaining repository settings): the retry
+    /// succeeds, writing only a missing publish-disable entry when
+    /// one was asked for, and nothing at all otherwise. A same-name
+    /// repository with a different definition is an error, like a
+    /// duplicate on the first try. With
     /// `disable_publish`, the added repository is also publish
     /// disabled. Requires OBS credentials. In dry-run the
     /// addition is recorded in the plan and nothing is written — the
     /// guard runs before the credentials check, like
-    /// [`ObsClient::create_project`]. Returns true when the
-    /// repository was added.
+    /// [`ObsClient::create_project`]. Returns true when this call
+    /// changed the project meta: the repository was added, or — on
+    /// a re-applied add that finds it already there with the same
+    /// definition — the publish-disable entry was added when one
+    /// was asked for. Returns false when nothing changed: the
+    /// repository was already there with the same definition (a
+    /// concurrent same-name add that lands mid-edit counts as
+    /// success), and dry-run always returns false.
     pub fn add_repository(
         &self,
         project: &str,
@@ -4601,9 +4673,40 @@ impl<'a> ObsClient<'a> {
                 format!("cannot add a repository without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
-        self.edit_project_meta(project, |doc| {
-            add_repository_to_meta(doc, repository, disable_publish)?;
-            Ok(true)
+        self.edit_project_meta(project, |doc, attempt| {
+            match add_repository_to_meta(doc, repository, disable_publish) {
+                Ok(()) => Ok(true),
+                Err(err) if attempt > 0 && err.kind() == ErrorKind::AlreadyExists => {
+                    // A re-applied add that finds the repository
+                    // already there: a concurrent same-name add may
+                    // have landed mid-edit — or a different
+                    // repository that happens to share the name.
+                    // Compare the existing entry with the one asked
+                    // for; only an identical definition counts as
+                    // success. A mismatch fails loudly, like a
+                    // duplicate on the first application, so the
+                    // wrong configuration is never silently left in
+                    // place. Only the publish-disable entry may
+                    // still be missing, so add it when asked for and
+                    // report whether anything changed.
+                    if repository_definition_matches(doc, repository)? {
+                        if disable_publish {
+                            set_publish_disabled(doc, &repository.name)
+                        } else {
+                            Ok(false)
+                        }
+                    } else {
+                        Err(GeectlError::new(
+                            ErrorKind::AlreadyExists,
+                            format!(
+                                "repository {:?} already exists in project meta with a different definition",
+                                repository.name
+                            ),
+                        ))
+                    }
+                }
+                Err(err) => Err(err),
+            }
         })
     }
 
@@ -4648,13 +4751,13 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        self.edit_project_meta(project, |doc| remove_repository_from_meta(doc, name))
+        self.edit_project_meta(project, |doc, _| remove_repository_from_meta(doc, name))
     }
 
-    /// Attempts for a project-meta edit: the first try plus
-    /// re-reads. A concurrent edit is re-applied onto the fresh
-    /// document; only a meta that keeps changing across all
-    /// attempts fails.
+    /// Attempts for a project-meta edit: 3 in total — the first
+    /// try plus up to two re-reads. A concurrent edit is
+    /// re-applied onto the fresh document; only a meta that
+    /// keeps changing across all attempts fails.
     const PROJECT_META_EDIT_ATTEMPTS: usize = 3;
 
     /// Edit the project meta of `project` with `edit`, guarding the
@@ -4671,17 +4774,20 @@ impl<'a> ObsClient<'a> {
     /// the window but does not close it: a change that lands between
     /// the final re-read and the PUT is still overwritten, because
     /// the PUT itself is unconditional — only a change the re-read
-    /// observes is preserved. An edit that changes nothing writes
-    /// nothing and needs no re-read. Returns the edit's value on the
-    /// document that was actually PUT.
+    /// observes is preserved. The edit receives the attempt index:
+    /// 0 on the first try, incremented on each re-application, so
+    /// it can tell a first application from a retry. An edit that
+    /// changes nothing writes nothing and needs no re-read,
+    /// returning `Ok(false)`. Otherwise returns the edit's value on
+    /// the document that was actually PUT.
     fn edit_project_meta<F>(&self, project: &str, edit: F) -> Result<bool, GeectlError>
     where
-        F: Fn(&mut XmlDoc) -> Result<bool, GeectlError>,
+        F: Fn(&mut XmlDoc, usize) -> Result<bool, GeectlError>,
     {
         let (mut raw, mut doc) = self.read_project_meta_doc(project)?;
         let mut attempts = 0;
         loop {
-            let changed = edit(&mut doc)?;
+            let changed = edit(&mut doc, attempts)?;
             if !changed {
                 return Ok(false);
             }
@@ -12289,6 +12395,13 @@ mod tests {
     const PROJECT_META: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository></project>";
 
     const PROJECT_META_WITH_PUBLISH: &str = "<project name=\"test:factory\"><title>Test factory</title><publish><disable repository=\"standard\"/></publish><repository name=\"standard\"><arch>x86_64</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"test:factory\" repository=\"standard\"/><path project=\"test:devel\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO_DISABLED: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><publish><disable repository=\"new-repo\"/></publish><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"test:factory\" repository=\"standard\"/><path project=\"test:devel\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO_DIFFERENT_ARCH: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\"><arch>x86_64</arch><arch>ppc64</arch><path project=\"test:factory\" repository=\"standard\"/><path project=\"test:devel\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO_DIFFERENT_PATHS: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"test:factory\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO_REORDERED: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\"><arch>aarch64</arch><arch>x86_64</arch><path project=\"test:devel\" repository=\"standard\"/><path project=\"test:factory\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO_DIFFERENT_BLOCK: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\" block=\"local\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"test:factory\" repository=\"standard\"/><path project=\"test:devel\" repository=\"standard\"/></repository></project>";
+    const WITH_NEW_REPO_DUPLICATE_ARCH: &str = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"new-repo\"><arch>x86_64</arch><arch>x86_64</arch><arch>aarch64</arch><path project=\"test:factory\" repository=\"standard\"/><path project=\"test:devel\" repository=\"standard\"/></repository></project>";
 
     fn new_repo() -> Repository {
         Repository {
@@ -12638,6 +12751,194 @@ mod tests {
     }
 
     #[test]
+    fn add_repository_retry_treats_concurrent_same_name_add_as_success() {
+        // The guard re-read sees the same repository added
+        // concurrently: the wanted end state already holds, so
+        // the retry treats "already there" as success instead
+        // of failing with AlreadyExists — and nothing is PUT.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(!client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retry_with_disable_publish_succeeds_when_already_disabled() {
+        // The guard re-read sees the same repository added
+        // concurrently with publishing already disabled: the
+        // wanted end state holds, so the retry succeeds with
+        // nothing written.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO_DISABLED],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(!client
+            .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retry_with_disable_publish_writes_the_missing_entry() {
+        // The guard re-read sees the same repository added
+        // concurrently without the publish-disable entry: the
+        // retry adds just the missing entry and PUTs it — the
+        // repository itself is not duplicated.
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[PROJECT_META, WITH_NEW_REPO, WITH_NEW_REPO],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 3);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        let body = &puts[0].1;
+        assert!(
+            body.contains("<disable repository=\"new-repo\"/>"),
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("<disable repository=\"new-repo\"/>").count(),
+            1,
+            "{body}"
+        );
+        // The pre-existing repository survives and the added one
+        // is not duplicated: the PUT carries both, once each.
+        let repos = parse_repositories(body).unwrap();
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name, "standard");
+        assert_eq!(repos[1], new_repo());
+    }
+
+    #[test]
+    fn add_repository_retry_with_same_name_different_arch_is_an_error() {
+        // The guard re-read sees a same-name repository added
+        // concurrently with different architectures: the wanted
+        // end state does not hold, so the retry fails loudly
+        // with AlreadyExists instead of silently returning Ok —
+        // and nothing is PUT.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO_DIFFERENT_ARCH],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(
+            err.context.contains("different definition"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retry_with_same_name_different_paths_is_an_error() {
+        // The guard re-read sees a same-name repository added
+        // concurrently with different rebuild paths: the wanted
+        // end state does not hold, so the retry fails loudly
+        // with AlreadyExists instead of silently returning Ok —
+        // and nothing is PUT.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO_DIFFERENT_PATHS],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(
+            err.context.contains("different definition"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retry_with_same_definition_reordered_succeeds() {
+        // The guard re-read sees the same repository added
+        // concurrently with the architectures and paths in a
+        // different document order: the definition is identical
+        // as a set, so the retry still treats it as success —
+        // and nothing is PUT.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO_REORDERED],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(!client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retry_with_same_name_different_block_is_an_error() {
+        // The guard re-read sees a same-name repository added
+        // concurrently with a different block mode: the wanted
+        // end state does not hold, so the retry fails loudly
+        // with AlreadyExists instead of silently returning Ok —
+        // and nothing is PUT.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO_DIFFERENT_BLOCK],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(
+            err.context.contains("different definition"),
+            "{}",
+            err.context
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retry_with_duplicate_arch_entry_succeeds() {
+        // The guard re-read sees the same repository added
+        // concurrently with a repeated architecture entry: the
+        // definition is identical as a set, so the retry still
+        // treats it as success — and nothing is PUT.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, WITH_NEW_REPO_DUPLICATE_ARCH],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(!client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
     fn remove_repository_keeps_other_repos_and_publish_entries() {
         let meta = "<project name=\"test:factory\"><title>Test factory</title><publish><disable repository=\"standard\"/><disable repository=\"ports\"/></publish><repository name=\"standard\"><arch>x86_64</arch></repository><repository name=\"ports\"><arch>aarch64</arch></repository></project>";
         let http = FakeHttp::new()
@@ -12968,9 +13269,9 @@ mod tests {
             "<project name=\"p\"><publish><disable repository=\"x\"/></publish></project>",
         )
         .unwrap();
-        set_publish_disabled(&mut doc, "x").unwrap();
+        assert!(!set_publish_disabled(&mut doc, "x").unwrap());
         assert_eq!(doc.render().matches("<disable").count(), 1);
-        set_publish_disabled(&mut doc, "y").unwrap();
+        assert!(set_publish_disabled(&mut doc, "y").unwrap());
         assert_eq!(doc.render().matches("<disable").count(), 2);
     }
 
