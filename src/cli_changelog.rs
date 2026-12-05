@@ -32,7 +32,8 @@ use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::{ObsClient, Person};
+use crate::obs::remote::parse_link;
+use crate::obs::{DirectoryListing, ObsClient, Person, RevisionSpec};
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -47,6 +48,9 @@ pub enum ChangelogCommand {
     /// `--target-project`/`--target-package` the target-relative
     /// rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest-vs-target, ChangesFileFormat older entries, UpstreamReleases
     /// release coverage) run against the target's current files.
+    /// `--target-git-ref` compares against a git ref instead, and
+    /// `--target-dir` against a directory holding the target's
+    /// files; exactly one target source.
     /// UpstreamReleases fetches the upstream release list for the local spec's
     /// forge or registry, only when a spec's Version moved up to a
     /// non-snapshot release; a failed fetch skips the rule with a
@@ -67,6 +71,20 @@ pub enum ChangelogCommand {
         /// The target package to compare against.
         #[arg(long)]
         target_package: Option<String>,
+        /// The git ref to compare against instead of an OBS target:
+        /// the target snapshot is the package directory as it
+        /// stands at this ref (the upstream branch of a fork PR,
+        /// or the base revision of a working copy). Refused together
+        /// with --target-project/--target-package and --target-dir.
+        #[arg(long)]
+        target_git_ref: Option<String>,
+        /// A directory holding the target's files instead of an OBS
+        /// target: the target snapshot is read from it (a baseline
+        /// snapshot, or an osc checkout's committed copy in
+        /// `.osc/sources`). Refused together with
+        /// --target-project/--target-package and --target-git-ref.
+        #[arg(long)]
+        target_dir: Option<PathBuf>,
         /// Newest N entries to lint for format, and the number of
         /// new entries the submission may carry vs the target
         /// (default 1: one entry per SR).
@@ -84,7 +102,7 @@ pub enum ChangelogCommand {
         /// judged, so frozen history never refuses. Old entries are
         /// left alone, except a foreign-style header (no timestamp
         /// shape), whose minimal repair is sanctioned. Needs a
-        /// target (`--target-project`/`--target-package`).
+        /// target (`--target-project`/`--target-package`, `--target-git-ref`, or `--target-dir`).
         #[arg(long)]
         submission: bool,
     },
@@ -165,6 +183,8 @@ pub fn run_changelog(
             dir,
             target_project,
             target_package,
+            target_git_ref,
+            target_dir,
             entries,
             git_ref,
             submission,
@@ -172,6 +192,8 @@ pub fn run_changelog(
             &dir,
             target_project,
             target_package,
+            target_git_ref,
+            target_dir,
             entries,
             git_ref,
             submission,
@@ -365,6 +387,24 @@ fn load_from_git_ref(
     Ok((PackageSnapshot { files }, service_text))
 }
 
+/// Read the package snapshot at a git ref: the committed files, not
+/// the working tree. A ref with no `.spec` file is an input error:
+/// a wrong subdir or a ref predating the package must never read as
+/// an empty target — or, for the package itself, as a new package.
+fn load_git_ref_snapshot(
+    dir: &Path,
+    git_ref: &str,
+) -> Result<(PackageSnapshot, Option<String>), GeectlError> {
+    let (snapshot, service) = load_from_git_ref(dir, git_ref)?;
+    if snapshot.spec_names().is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no .spec file at ref {git_ref} in {}", dir.display()),
+        ));
+    }
+    Ok((snapshot, service))
+}
+
 /// Follow a symlink entry in the ref's tree to the blob it names:
 /// the link's blob holds the target path, resolved against the
 /// link's directory. The target may name a blob anywhere in the
@@ -477,18 +517,65 @@ fn git_ref_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
     GeectlError::new(ErrorKind::InvalidInput, message)
 }
 
+/// Where the target snapshot comes from: an OBS project/package,
+/// a git ref in the checkout, or a directory holding the target's
+/// files. Exactly one source; the three spell the same comparison
+/// against three baselines the skill's `changes-patches.sh` knew
+/// as `--target`, `--git-base` and `--base`.
+#[derive(Debug, Clone)]
+enum Target {
+    Obs((String, String)),
+    GitRef(String),
+    Dir(PathBuf),
+}
+
 fn resolve_target(
     target_project: Option<String>,
     target_package: Option<String>,
-) -> Result<Option<(String, String)>, GeectlError> {
-    match (target_project, target_package) {
-        (Some(project), Some(package)) => Ok(Some((project, package))),
-        (None, None) => Ok(None),
-        _ => Err(GeectlError::new(
+    target_git_ref: Option<String>,
+    target_dir: Option<PathBuf>,
+) -> Result<Option<Target>, GeectlError> {
+    match (target_project, target_package, target_git_ref, target_dir) {
+        (Some(project), Some(package), None, None) => {
+            Ok(Some(Target::Obs((project, package))))
+        }
+        (None, None, Some(git_ref), None) => Ok(Some(Target::GitRef(git_ref))),
+        (None, None, None, Some(dir)) => Ok(Some(Target::Dir(dir))),
+        (None, None, None, None) => Ok(None),
+        (Some(_), None, _, _) | (None, Some(_), _, _) => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "--target-project and --target-package go together: pass both or neither",
         )),
+        _ => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--target-project/--target-package, --target-git-ref and --target-dir are three ways to name the target: pass exactly one",
+        )),
     }
+}
+
+/// Read the target snapshot from a directory: the `.spec` and
+/// `.changes` files by content, every other file by name — the same
+/// shape `load_local` reads. A missing directory is an input error:
+/// a mistyped baseline must never read as a new package. An
+/// existing-but-empty or spec-less directory is the same error: it
+/// carries no spec to compare against.
+fn load_target_dir(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
+    let snapshot = PackageSnapshot::from_dir(dir).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read target directory {}: {err}", dir.display()),
+        )
+    })?;
+    // The same check `load_local` applies to the package itself: a
+    // spec-less target reads as a new package and skips the
+    // target-relative rules.
+    if snapshot.spec_names().is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no .spec file in target directory {}", dir.display()),
+        ));
+    }
+    Ok(snapshot)
 }
 
 fn load_local(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
@@ -525,25 +612,254 @@ fn fetch_target(
     let client =
         ObsClient::with_base_and_credentials(&http, &base, crate::auth::Credentials::None)?
             .with_debug(debug.clone());
-    let files = match client.list_files(project, package, None, false) {
-        Ok(listing) => listing.entries,
-        Err(err) if err.kind == ErrorKind::NotFound => return Ok(None),
+    fetch_target_with_client(&client, debug, project, package)
+}
+
+/// One level of a link chain: where it points, the revision it
+/// is listed at, and the md5 each of its files carries. The md5 is
+/// what names the level a merged file's content comes from: a file
+/// is read from the level whose listing carries the merged
+/// listing's md5 for it, the copy the build sees, at that level's
+/// revision. The revision is the one the link pointing at the
+/// level pins; the link package itself is read at latest.
+struct ChainLevel {
+    project: String,
+    package: String,
+    rev: Option<RevisionSpec>,
+    files: BTreeMap<String, Option<String>>,
+}
+
+impl ChainLevel {
+    fn from_listing(
+        project: &str,
+        package: &str,
+        rev: Option<RevisionSpec>,
+        listing: &DirectoryListing,
+    ) -> Self {
+        ChainLevel {
+            project: project.to_string(),
+            package: package.to_string(),
+            rev,
+            files: listing
+                .entries
+                .iter()
+                .map(|entry| (entry.name.clone(), entry.md5.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// Read one `.changes`/`.spec` file of the target snapshot: the
+/// levels of the link chain, final target first — but a file is
+/// read from the level whose listing carries the merged listing's
+/// md5 for it, the copy the build sees. An intermediate overlay
+/// is read from the intermediate level, not the final target's
+/// stale copy; a branch's stale baserev copy is never read when
+/// the target carries the current one. Only a file the merged
+/// listing carries with no md5 — a ghost or overlay-only file,
+/// legitimately absent from every level — is skipped (`None`):
+/// the caller keeps it out of the snapshot and notes it. A file
+/// the merged listing names with an md5 no level carries, or one
+/// whose carrying level deleted it between the listing read and
+/// the file read, is a race/pin-drift and errors instead of
+/// reading as a complete target. Any other failure propagates — a
+/// failed lookup must never read as good news.
+fn fetch_target_file<T>(
+    levels: &[&ChainLevel],
+    expected_md5: Option<&str>,
+    name: &str,
+    fetch: impl Fn(&str, &str, &str, Option<&RevisionSpec>) -> Result<T, GeectlError>,
+) -> Result<Option<T>, GeectlError> {
+    let mut any_carried = false;
+    for level in levels {
+        let carries = match (expected_md5, level.files.get(name)) {
+            // The merged listing carries no md5 for the file: the
+            // level cannot be told apart, so the first level that
+            // has it wins, final target first.
+            (None, Some(_)) => true,
+            (Some(expected), Some(Some(md5))) => md5 == expected,
+            _ => false,
+        };
+        if !carries {
+            continue;
+        }
+        any_carried = true;
+        match fetch(&level.project, &level.package, name, level.rev.as_ref()) {
+            Ok(content) => return Ok(Some(content)),
+            Err(err) if err.kind == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    match expected_md5 {
+        // The merged listing carries no md5 for the file: a ghost
+        // or overlay-only file, legitimately absent — skip it.
+        None => Ok(None),
+        // The listing names the file with an md5 no level carries,
+        // or every carrying level's read failed: a race/pin-drift,
+        // never a complete target — fail closed.
+        Some(md5) if !any_carried => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "target file {name} is listed with md5 {md5} but no level of the link chain carries it: the listing is stale or the pin moved"
+            ),
+        )),
+        Some(md5) => Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "target file {name} is listed with md5 {md5} but the level carrying it could not be read: the file was deleted or moved between the listing and the read"
+            ),
+        )),
+    }
+}
+
+/// The client-injected fetch_target: the file list is the
+/// link-expanded one (`expand_link`, the skill's
+/// `changes-patches.sh` merge: a plain link overlays the package's
+/// own files on the target's, a branch link merges three ways
+/// against its baserev), so a linked target compares against the
+/// files the build sees, not the bare `_link` entry. The
+/// `.changes`/`.spec` contents come from the level of the link
+/// chain whose listing carries the merged listing's md5 for the
+/// file, final target first: a submission is judged against the
+/// copies the build sees — an intermediate overlay from the
+/// intermediate level, never the final target's stale copy, and
+/// never a branch's stale baserev copy when the target carries the
+/// current one. Each level is listed and read at the revision the
+/// link pointing at it pins, so a rev-pinned target is walked at
+/// the pin, not latest. A file the merged listing carries with no
+/// md5 is skipped with a note on the debug channel instead of
+/// aborting the whole validation over one file; a file listed with
+/// an md5 no level carries errors instead. A dangling link — the
+/// package exists but its target does not — is an error, not a new
+/// package: only a genuinely missing target reads as `None`. A
+/// level that vanishes mid-walk existed moments ago inside the
+/// first expansion, so the validation fails instead of reading the
+/// merged files as no target at all.
+fn fetch_target_with_client(
+    client: &ObsClient,
+    debug: &Debug,
+    project: &str,
+    package: &str,
+) -> Result<Option<PackageSnapshot>, GeectlError> {
+    let expanded = match client.expand_link(project, package, None) {
+        Ok(expanded) => expanded,
+        Err(err) if err.kind == ErrorKind::NotFound => {
+            // The first expansion 404s for a missing package and
+            // for a link whose target does not exist alike, so
+            // probe the package itself: a missing package is a new
+            // package, an existing one is a dangling link, and the
+            // validation must fail instead of reading the link
+            // package's own files as the target.
+            return match client.list_files(project, package, None, false) {
+                Ok(_) => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "the link for {project}/{package} is dangling: the package exists but its link target cannot be read"
+                    ),
+                )),
+                Err(probe) if probe.kind == ErrorKind::NotFound => Ok(None),
+                Err(probe) => Err(probe),
+            };
+        }
         Err(err) => return Err(err),
     };
+    // The chain, link package first: the first expansion already
+    // merged every level's files, so the walk only needs each
+    // level's listing — its link target and its files' md5s — one
+    // directory read per level, never a fresh expansion. Each
+    // level is listed at the revision the link pointing at it
+    // pins: the link package at latest, its target at the `_link`'s
+    // rev, and so on down the chain — the merged listing is the
+    // pin's files, so a level listed at latest would carry md5s
+    // the merged listing never names and its `.spec`/`.changes`
+    // would fall through to None. The `_link` is read at the same
+    // revision as its level's listing, so the chain follows the
+    // link definition at the revision asked for, as expand_link
+    // does. A level that fails mid-walk existed moments ago inside
+    // the first expansion: a delete race, never a new package —
+    // fail closed instead of returning the merged files as no
+    // target; a `_link` that cannot be read fails the same way.
+    let mut levels = Vec::new();
+    let mut current_project = project.to_string();
+    let mut current_package = package.to_string();
+    let mut current_rev: Option<RevisionSpec> = None;
+    let mut final_target;
+    let mut depth = 0;
+    loop {
+        let listing = client.list_files(
+            &current_project,
+            &current_package,
+            current_rev.as_ref(),
+            false,
+        )?;
+        let is_link = listing.linkinfo.is_some();
+        levels.push(ChainLevel::from_listing(
+            &current_project,
+            &current_package,
+            current_rev.clone(),
+            &listing,
+        ));
+        final_target = (current_project.clone(), current_package.clone());
+        if !is_link {
+            break;
+        }
+        depth += 1;
+        if depth > 5 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
+                ),
+            ));
+        }
+        let link_text = client.cat(
+            &current_project,
+            &current_package,
+            "_link",
+            current_rev.clone(),
+        )?;
+        let link = parse_link(&link_text, &current_project, &current_package)?;
+        current_project = link.project;
+        current_package = link.package;
+        current_rev = link.rev;
+    }
+    let candidates: Vec<&ChainLevel> = levels.iter().rev().collect();
     let mut snapshot = PackageSnapshot::default();
-    for file in files {
-        if file.name.ends_with(".changes") {
-            let bytes = client.cat_bytes(project, package, &file.name, None)?;
-            snapshot
-                .files
-                .insert(file.name, normalize_changes_content(&bytes));
+    for file in expanded.files {
+        // The content of a `.changes`/`.spec` file; any other file
+        // needs its name alone for the file-list rules
+        // (PatchesMentionedInChangelog), and a binary file must
+        // never be read as text.
+        let content = if file.name.ends_with(".changes") {
+            fetch_target_file(
+                &candidates,
+                file.md5.as_deref(),
+                &file.name,
+                |target_project, target_package, name, rev| {
+                    client.cat_bytes(target_project, target_package, name, rev.cloned())
+                },
+            )?
+            .map(|bytes| normalize_changes_content(&bytes))
         } else if file.name.ends_with(".spec") {
-            let content = client.cat(project, package, &file.name, None)?;
-            snapshot.files.insert(file.name, content);
+            fetch_target_file(
+                &candidates,
+                file.md5.as_deref(),
+                &file.name,
+                |target_project, target_package, name, rev| {
+                    client.cat(target_project, target_package, name, rev.cloned())
+                },
+            )?
         } else {
-            // The name alone is enough for the file-list rules (PatchesMentionedInChangelog);
-            // a binary file must never be read as text.
-            snapshot.files.insert(file.name, String::new());
+            Some(String::new())
+        };
+        match content {
+            Some(content) => {
+                snapshot.files.insert(file.name, content);
+            }
+            None => debug.emit(&format!(
+                "changelog: {} is on no level of the link chain from {}/{} to {}/{}; skipped from the target snapshot",
+                file.name, project, package, final_target.0, final_target.1
+            )),
         }
     }
     Ok(Some(snapshot))
@@ -670,40 +986,35 @@ fn run_validate(
     dir: &Path,
     target_project: Option<String>,
     target_package: Option<String>,
+    target_git_ref: Option<String>,
+    target_dir: Option<PathBuf>,
     entries: usize,
     git_ref: Option<String>,
     submission: bool,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let target = resolve_target(target_project, target_package)?;
+    let target = resolve_target(target_project, target_package, target_git_ref, target_dir)?;
     // `--submission` without a target is refused before any work:
     // validating first and refusing after would run the NEWS and
     // identity lookups for a report that is then thrown away.
     if submission && target.is_none() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "--submission needs a target; pass --target-project and --target-package",
+            "--submission needs a target; pass --target-project and --target-package, --target-git-ref, or --target-dir",
         ));
     }
     let (local, service_text) = match &git_ref {
-        Some(git_ref) => {
-            let (snapshot, service) = load_from_git_ref(dir, git_ref)?;
-            if snapshot.spec_names().is_empty() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("no .spec file at ref {git_ref} in {}", dir.display()),
-                ));
-            }
-            (snapshot, service)
-        }
+        Some(git_ref) => load_git_ref_snapshot(dir, git_ref)?,
         None => (
             load_local(dir)?,
             std::fs::read_to_string(dir.join("_service")).ok(),
         ),
     };
     let target_snapshot = match &target {
-        Some((project, package)) => fetch_target(debug, project, package, instance)?,
+        Some(Target::Obs((project, package))) => fetch_target(debug, project, package, instance)?,
+        Some(Target::GitRef(git_ref)) => Some(load_git_ref_snapshot(dir, git_ref)?.0),
+        Some(Target::Dir(path)) => Some(load_target_dir(path)?),
         None => None,
     };
     let releases = match &target_snapshot {
@@ -746,10 +1057,12 @@ fn run_validate(
         report
     };
     let skipped = report.skipped.clone();
-    let target_text = target
-        .as_ref()
-        .map(|(project, package)| format!(" target: {project}/{package}"))
-        .unwrap_or_default();
+    let target_text = match &target {
+        Some(Target::Obs((project, package))) => format!(" target: {project}/{package}"),
+        Some(Target::GitRef(git_ref)) => format!(" target ref: {git_ref}"),
+        Some(Target::Dir(path)) => format!(" target dir: {}", path.display()),
+        None => String::new(),
+    };
     let ref_text = git_ref
         .as_ref()
         .map(|git_ref| format!(" ref: {git_ref}"))
@@ -758,8 +1071,22 @@ fn run_validate(
         let payload = json!({
             "dir": dir.display().to_string(),
             "git_ref": git_ref.as_ref(),
-            "target_project": target.as_ref().map(|(project, _)| project),
-            "target_package": target.as_ref().map(|(_, package)| package),
+            "target_project": match &target {
+                Some(Target::Obs((project, _))) => Some(project.as_str()),
+                _ => None,
+            },
+            "target_package": match &target {
+                Some(Target::Obs((_, package))) => Some(package.as_str()),
+                _ => None,
+            },
+            "target_git_ref": match &target {
+                Some(Target::GitRef(git_ref)) => Some(git_ref.as_str()),
+                _ => None,
+            },
+            "target_dir": match &target {
+                Some(Target::Dir(path)) => Some(path.display().to_string()),
+                _ => None,
+            },
             "findings": [],
             "skipped": skipped.iter().map(|s| json!({
                 "rule": s.rule.id(),
@@ -1272,10 +1599,13 @@ fn run_generate(
             ));
         }
     }
-    let target = resolve_target(target_project, target_package)?;
+    let target = resolve_target(target_project, target_package, None, None)?;
     let local = load_local(dir)?;
     let target_snapshot = match &target {
-        Some((project, package)) => fetch_target(debug, project, package, instance)?,
+        Some(Target::Obs((project, package))) => fetch_target(debug, project, package, instance)?,
+        // Generate has no --target-git-ref/--target-dir flags, so
+        // its target is always an OBS project/package or none.
+        Some(_) => unreachable!("generate names its target only as an OBS project/package"),
         None => None,
     };
     // NEWS is only looked up for a new version: when the version
@@ -1306,8 +1636,14 @@ fn run_generate(
     );
     let mut payload = json!({
         "dir": dir.display().to_string(),
-        "target_project": target.as_ref().map(|(project, _)| project),
-        "target_package": target.as_ref().map(|(_, package)| package),
+        "target_project": match &target {
+            Some(Target::Obs((project, _))) => Some(project.as_str()),
+            _ => None,
+        },
+        "target_package": match &target {
+            Some(Target::Obs((_, package))) => Some(package.as_str()),
+            _ => None,
+        },
         "entry": generation.entry,
         "needs_detail": generation.needs_detail,
         "news_found": generation.news_found,
@@ -1947,8 +2283,19 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("foo-2.0.tar.gz"), b"not a tarball at all").unwrap();
         let (debug, lines) = Debug::captured(true, false);
-        let err = run_validate(dir.path(), None, None, 1, None, false, &debug, None)
-            .expect_err("a bare update is an EntryNeedsDetail finding");
+        let err = run_validate(
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+            false,
+            &debug,
+            None,
+        )
+        .expect_err("a bare update is an EntryNeedsDetail finding");
         assert!(err.context.contains("finding(s)"), "{}", err.context);
         let lines = lines.lock().unwrap();
         assert!(
@@ -2143,6 +2490,230 @@ mod tests {
         let (by_branch, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
         let (by_sha, _) = load_from_git_ref(&pkg, &sha).unwrap();
         assert_eq!(by_branch.files, by_sha.files);
+    }
+
+    /// A repo with two commits: the first holds only a README (the
+    /// package does not exist yet), the second adds pkg/foo.spec +
+    /// pkg/foo.changes. Returns the temp dir, the repo root, and
+    /// the package dir.
+    fn two_commit_package_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(root.join("README"), "base\n").unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Git Author"]);
+        git(&["config", "--local", "user.email", "git@example.com"]);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+        );
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &changes).unwrap();
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "package",
+        ]);
+        (dir, root, pkg)
+    }
+
+    #[test]
+    fn load_target_dir_errors_on_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load_target_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no .spec file in target directory"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn load_target_dir_errors_on_a_spec_less_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let sep = "-".repeat(67);
+        std::fs::write(
+            dir.path().join("foo.changes"),
+            format!(
+                "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
+            ),
+        )
+        .unwrap();
+        let err = load_target_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no .spec file in target directory"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn load_target_dir_reads_a_directory_with_a_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        let snapshot = load_target_dir(dir.path()).unwrap();
+        assert_eq!(snapshot.spec_names(), vec!["foo.spec"]);
+    }
+
+    #[test]
+    fn load_git_ref_snapshot_errors_for_a_ref_predating_the_package() {
+        // The Target::GitRef arm must fail closed like the local
+        // --git-ref arm: a ref predating the package has no spec,
+        // so it must never read as an empty target.
+        let (_dir, _root, pkg) = two_commit_package_repo();
+        let err = load_git_ref_snapshot(&pkg, "HEAD~1").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no .spec file at ref HEAD~1"),
+            "{}",
+            err.context
+        );
+        let (snapshot, _) = load_git_ref_snapshot(&pkg, "HEAD").unwrap();
+        assert!(!snapshot.spec_names().is_empty());
+    }
+
+    #[test]
+    fn load_git_ref_snapshot_errors_for_a_subdir_with_no_spec_at_the_ref() {
+        // A subdir that exists on disk but was never committed at
+        // the ref reads as an empty snapshot — same fail-closed
+        // check, not an empty target.
+        let (_dir, root, _pkg) = two_commit_package_repo();
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("bar.spec"),
+            "Name:           bar\nVersion:        1.0\nLicense:        GPL-3.0-only\n\n%changelog\n",
+        )
+        .unwrap();
+        let err = load_git_ref_snapshot(&other, "HEAD").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no .spec file at ref HEAD"),
+            "{}",
+            err.context
+        );
+    }
+
+    /// One level of a link chain for the `fetch_target_file` tests:
+    /// `files` maps a file name to the md5 its listing carries.
+    fn chain_level(project: &str, files: &[(&str, Option<&str>)]) -> ChainLevel {
+        ChainLevel {
+            project: project.to_string(),
+            package: "pkg".to_string(),
+            rev: None,
+            files: files
+                .iter()
+                .map(|(name, md5)| (name.to_string(), md5.map(str::to_string)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fetch_target_file_errors_when_no_level_carries_the_listed_md5() {
+        let level = chain_level("proj", &[("foo.spec", Some("aaa"))]);
+        let levels = [&level];
+        let err = fetch_target_file(&levels, Some("bbb"), "foo.spec", |_, _, _, _| {
+            Ok("content".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("no level of the link chain carries it"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn fetch_target_file_errors_when_the_carrying_level_404s() {
+        let level = chain_level("proj", &[("foo.spec", Some("aaa"))]);
+        let levels = [&level];
+        let err = fetch_target_file(&levels, Some("aaa"), "foo.spec", |_, _, _, _| {
+            Err::<String, GeectlError>(GeectlError::new(ErrorKind::NotFound, "gone"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(err.context.contains("could not be read"), "{}", err.context);
+    }
+
+    #[test]
+    fn fetch_target_file_skips_when_the_listing_carries_no_md5() {
+        // A ghost/overlay-only file: the listing names it with no
+        // md5 and no level has it — still a skip, not an error.
+        let level = chain_level("proj", &[("other.spec", Some("aaa"))]);
+        let levels = [&level];
+        let got = fetch_target_file(&levels, None, "foo.spec", |_, _, _, _| {
+            Ok("content".to_string())
+        })
+        .unwrap();
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn fetch_target_file_reads_from_the_level_carrying_the_md5() {
+        let first = chain_level("first", &[("foo.spec", Some("aaa"))]);
+        let second = chain_level("second", &[("foo.spec", Some("bbb"))]);
+        let levels = [&first, &second];
+        let fetched = std::cell::RefCell::new(String::new());
+        let got = fetch_target_file(&levels, Some("bbb"), "foo.spec", |project, _, _, _| {
+            *fetched.borrow_mut() = project.to_string();
+            Ok(format!("from {project}"))
+        })
+        .unwrap();
+        assert_eq!(got.as_deref(), Some("from second"));
+        assert_eq!(*fetched.borrow(), "second");
+    }
+
+    #[test]
+    fn fetch_target_file_falls_back_to_a_second_level_carrying_the_same_md5() {
+        let first = chain_level("first", &[("foo.spec", Some("aaa"))]);
+        let second = chain_level("second", &[("foo.spec", Some("aaa"))]);
+        let levels = [&first, &second];
+        let got = fetch_target_file(&levels, Some("aaa"), "foo.spec", |project, _, _, _| {
+            if project == "first" {
+                Err(GeectlError::new(ErrorKind::NotFound, "gone"))
+            } else {
+                Ok("second copy".to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(got.as_deref(), Some("second copy"));
     }
 
     #[test]
@@ -2469,11 +3040,939 @@ mod tests {
         )
         .unwrap();
         let (debug, _) = Debug::captured(true, false);
-        let err = run_validate(dir.path(), None, None, 1, None, true, &debug, None)
-            .expect_err("--submission without a target is refused");
+        let err = run_validate(
+            dir.path(),
+            None,
+            None,
+            None,
+            None,
+            1,
+            None,
+            true,
+            &debug,
+            None,
+        )
+        .expect_err("--submission without a target is refused");
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert!(
             err.context.contains("--submission needs a target"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn fetch_target_reads_a_plain_link_from_its_target() {
+        // A plain link's file list is the overlay: the merged
+        // listing carries the link package's md5 for the spec it
+        // overlays, so the spec content comes from the link
+        // package, while the changes file the target alone carries
+        // comes from the target.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const TARGET_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        const LINK_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                TARGET_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                TARGET_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                LINK_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a linked target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["foo.changes", "foo.patch", "foo.spec"]);
+        assert_eq!(snapshot.files["foo.changes"], TARGET_CHANGES);
+        assert_eq!(snapshot.files["foo.spec"], LINK_SPEC);
+        assert_eq!(snapshot.files["foo.patch"], "");
+        // The link package and target listings are each read twice:
+        // once inside expand_link, once to walk the chain and collect
+        // the levels' md5s — and the walk reads the link package's
+        // `_link` again for the revision it pins.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec".to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fetch_target_reads_a_rev_pinned_link_at_the_pin() {
+        // A plain link pinning its target at a revision: the
+        // merged listing is the pin's files, so the walk lists
+        // and reads the target at the pin, not latest — the
+        // target's current files carry md5s the merged listing
+        // never names, so a walk at latest would skip the
+        // .spec/.changes as on no level of the chain.
+        const PINNED_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" rev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_AT_PIN: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"99999999999999999999999999999999\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"88888888888888888888888888888888\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const PINNED_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const PINNED_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PINNED_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                TARGET_AT_PIN,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_CURRENT,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                PINNED_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                PINNED_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a rev-pinned target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["foo.changes", "foo.patch", "foo.spec"]);
+        assert_eq!(snapshot.files["foo.changes"], PINNED_CHANGES);
+        assert_eq!(snapshot.files["foo.spec"], PINNED_SPEC);
+        assert_eq!(snapshot.files["foo.patch"], "");
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fetch_target_reads_a_branch_link_from_its_final_target() {
+        // The branch renamed the tarball and changed the spec; the
+        // target changed the changes file and added a file since
+        // baserev. The merged list is the branch's, and each
+        // .changes/.spec content comes from the level whose md5 the
+        // merged listing carries: the branch's changed spec from
+        // the branch, the changes file the branch did not touch
+        // from the target's current copy — the branch's stale
+        // copies are never read.
+        const BRANCH_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><patches><branch/></patches></link>";
+        const BRANCH_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"88888888888888888888888888888888\" size=\"150\" mtime=\"1700000003\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"55555555555555555555555555555555\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"66666666666666666666666666666666\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"99999999999999999999999999999999\" size=\"150\" mtime=\"1700000003\"/><entry name=\"newfile\" md5=\"77777777777777777777777777777777\" size=\"400\" mtime=\"1700000003\"/></directory>";
+        const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"55555555555555555555555555555555\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"00000000000000000000000000000000\" size=\"150\" mtime=\"1700000003\"/></directory>";
+        const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const TARGET_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        const BRANCH_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                BRANCH_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                BRANCH_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_CURRENT,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                TARGET_AT_BASEREV,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                TARGET_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                TARGET_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                BRANCH_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a linked target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "foo-2.0.tar.gz",
+                "foo.changes",
+                "foo.conf",
+                "foo.spec",
+                "newfile"
+            ]
+        );
+        assert_eq!(snapshot.files["foo.changes"], TARGET_CHANGES);
+        assert_eq!(snapshot.files["foo.spec"], BRANCH_SPEC);
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec".to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fetch_target_returns_none_for_a_missing_target() {
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        assert!(
+            fetch_target_with_client(&client, &debug, "home:alice", "foo")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fetch_target_falls_back_to_the_link_package_for_an_overlay_only_changes_file() {
+        // A plain link whose own .changes file the target does not
+        // carry: the merged listing names it, the final target 404s
+        // on it, and the link package's copy is read instead of
+        // aborting the validation.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"22222222222222222222222222222222\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.patch\" md5=\"33333333333333333333333333333333\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/></directory>";
+        const LINK_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const TARGET_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        const LINK_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                TARGET_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                LINK_SPEC,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes",
+                LINK_CHANGES.as_bytes(),
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a linked target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["foo.changes", "foo.patch", "foo.spec"]);
+        assert_eq!(snapshot.files["foo.changes"], LINK_CHANGES);
+        assert_eq!(snapshot.files["foo.spec"], LINK_SPEC);
+        assert_eq!(snapshot.files["foo.patch"], "");
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fetch_target_falls_back_to_the_branch_for_a_renamed_spec() {
+        // The branch renamed foo.spec to bar.spec: the merged
+        // listing names bar.spec, the final target 404s on it, and
+        // the branch's copy is read instead of aborting the
+        // validation. The .changes file the branch did not touch
+        // still comes from the final target.
+        const BRANCH_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><patches><branch/></patches></link>";
+        const BRANCH_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"bar.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const BRANCH_SPEC: &str =
+            "Name:           bar\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                BRANCH_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                BRANCH_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_CURRENT,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                TARGET_AT_BASEREV,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                TARGET_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec",
+                BRANCH_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a linked target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["bar.spec", "foo.changes"]);
+        assert_eq!(snapshot.files["bar.spec"], BRANCH_SPEC);
+        assert_eq!(snapshot.files["foo.changes"], TARGET_CHANGES);
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/bar.spec".to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fetch_target_errors_for_a_file_deleted_between_listing_and_read() {
+        // A file the merged listing names with an md5 whose
+        // carrying level deleted it between the listing read and
+        // the file read is a race, not a skip: the validation
+        // errors instead of reading the target as complete.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"ghost.spec\" md5=\"55555555555555555555555555555555\" size=\"100\" mtime=\"1700000001\"/></directory>";
+        const TARGET_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        const LINK_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                TARGET_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                LINK_SPEC,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/ghost.spec",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("ghost.spec") && err.context.contains("could not be read"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn fetch_target_errors_on_a_dangling_link() {
+        // A link whose target does not exist is not a new package:
+        // the package exists, so the first expansion's NotFound
+        // means the link is dangling, and the validation fails
+        // instead of reading the link package's own files as the
+        // target.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .expect_err("a dangling link is an error, not a new package");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(err.context.contains("dangling"), "{}", err.context);
+    }
+
+    #[test]
+    fn fetch_target_fails_closed_when_an_intermediate_link_vanishes() {
+        // A chained link whose middle level is deleted between the
+        // first expansion and the chain walk: the level existed
+        // moments ago, so this is a delete race, never a new
+        // package — the validation fails instead of reading the
+        // merged files as no target at all.
+        const LINK_A: &str = "<link project=\"home:alice\" package=\"bar\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LISTING_A: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"bar\"/></directory>";
+        const LINK_B: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LISTING_B: &str = "<directory name=\"bar\" rev=\"6\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const LISTING_C: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"55555555555555555555555555555555\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LISTING_A,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                LINK_A,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                LISTING_B,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar/_link",
+                LINK_B,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                LISTING_C,
+            )
+            .with_get_error_after(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                1,
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .expect_err("a level that vanishes mid-walk fails closed");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn fetch_target_reads_a_chained_file_from_its_middle_level() {
+        // A chained plain link A -> B -> C: B overlays foo.changes
+        // and carries bar.spec alone. The merged listing names
+        // B's md5 for foo.changes, so its content is read from B,
+        // not the final target's stale copy; bar.spec is read from
+        // B, not skipped as on neither.
+        const LINK_A: &str = "<link project=\"home:alice\" package=\"bar\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LISTING_A: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"bar\"/></directory>";
+        const LINK_B: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LISTING_B: &str = "<directory name=\"bar\" rev=\"6\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.changes\" md5=\"55555555555555555555555555555555\" size=\"300\" mtime=\"1700000002\"/><entry name=\"bar.spec\" md5=\"66666666666666666666666666666666\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const LISTING_C: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"77777777777777777777777777777777\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const B_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0 (branch)\n";
+        const B_SPEC: &str =
+            "Name:           bar\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        const C_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LISTING_A,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                LINK_A,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                LISTING_B,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar/_link",
+                LINK_B,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                LISTING_C,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/home:alice/bar/foo.changes",
+                B_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec",
+                B_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                C_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a chained target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["bar.spec", "foo.changes", "foo.patch", "foo.spec"]);
+        assert_eq!(snapshot.files["foo.changes"], B_CHANGES);
+        assert_eq!(snapshot.files["bar.spec"], B_SPEC);
+        assert_eq!(snapshot.files["foo.spec"], C_SPEC);
+        assert_eq!(snapshot.files["foo.patch"], "");
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/bar".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/bar/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/bar".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/bar/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/bar/bar.spec".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec"
+                        .to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/home:alice/bar/foo.changes".to_string(),
+                false
+            )]
+        );
+    }
+
+    /// A package in a git repo: `pkg` under `root`, committed at
+    /// HEAD with two entries, so --target-git-ref has a base to
+    /// compare the working tree against.
+    fn git_repo_with_package() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let sep = "-".repeat(67);
+        let committed = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#1234567)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("foo.changes"), &committed).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Jane Packager"]);
+        git(&["config", "--local", "user.email", "jane@example.com"]);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+        (dir, pkg)
+    }
+
+    #[test]
+    fn run_validate_target_git_ref_compares_against_the_ref() {
+        // The working tree adds foo-fix.patch with a new entry; the
+        // ref is the base, so the patch counts as new there — and
+        // the entry must mention it.
+        let (_dir, pkg) = git_repo_with_package();
+        let (debug, _) = Debug::captured(true, false);
+        // The newest entry is author-checked against the resolved
+        // submitter identity: file it under that identity when one
+        // resolves, under Jane when none does, so the test passes
+        // on a configured machine as well as in CI.
+        let author = resolve_validate_identity(&debug, None, &pkg)
+            .unwrap_or_else(|| "Jane Packager <jane@example.com>".to_string());
+        let sep = "-".repeat(67);
+        std::fs::write(
+            pkg.join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         foo-fix.patch\n\n%changelog\n",
+        )
+        .unwrap();
+        let committed = std::fs::read_to_string(pkg.join("foo.changes")).unwrap();
+        let unmentioned = format!(
+            "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n\n{committed}"
+        );
+        std::fs::write(pkg.join("foo.changes"), &unmentioned).unwrap();
+        std::fs::write(pkg.join("foo-fix.patch"), "--- a/foo.c\n").unwrap();
+        let err = run_validate(
+            &pkg,
+            None,
+            None,
+            Some("HEAD".to_string()),
+            None,
+            1,
+            None,
+            false,
+            &debug,
+            None,
+        )
+        .expect_err("an unmentioned new patch is a finding");
+        assert!(err.context.contains("finding(s)"), "{}", err.context);
+        // Mentioned, the same tree passes — and the text names the ref.
+        let mentioned = format!(
+            "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{committed}"
+        );
+        std::fs::write(pkg.join("foo.changes"), &mentioned).unwrap();
+        let (_payload, text) = run_validate(
+            &pkg,
+            None,
+            None,
+            Some("HEAD".to_string()),
+            None,
+            1,
+            None,
+            false,
+            &debug,
+            None,
+        )
+        .expect("a mentioned patch passes");
+        assert!(text.contains("target ref: HEAD"), "{text}");
+    }
+
+    #[test]
+    fn run_validate_target_dir_compares_against_the_directory() {
+        let sep = "-".repeat(67);
+        let base = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#1234567)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target_spec = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n";
+        let local_spec = "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         foo-fix.patch\n\n%changelog\n";
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("foo.spec"), target_spec).unwrap();
+        std::fs::write(target.path().join("foo.changes"), &base).unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let (debug, _) = Debug::captured(true, false);
+        // The newest entry is author-checked against the resolved
+        // submitter identity: file it under that identity when one
+        // resolves, under Jane when none does, so the test passes
+        // on a configured machine as well as in CI.
+        let author = resolve_validate_identity(&debug, None, local.path())
+            .unwrap_or_else(|| "Jane Packager <jane@example.com>".to_string());
+        std::fs::write(local.path().join("foo.spec"), local_spec).unwrap();
+        let unmentioned = format!(
+            "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n\n{base}"
+        );
+        std::fs::write(local.path().join("foo.changes"), &unmentioned).unwrap();
+        std::fs::write(local.path().join("foo-fix.patch"), "--- a/foo.c\n").unwrap();
+        let err = run_validate(
+            local.path(),
+            None,
+            None,
+            None,
+            Some(target.path().to_path_buf()),
+            1,
+            None,
+            false,
+            &debug,
+            None,
+        )
+        .expect_err("an unmentioned new patch is a finding");
+        assert!(err.context.contains("finding(s)"), "{}", err.context);
+        let mentioned = format!(
+            "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{base}"
+        );
+        std::fs::write(local.path().join("foo.changes"), &mentioned).unwrap();
+        let (_payload, text) = run_validate(
+            local.path(),
+            None,
+            None,
+            None,
+            Some(target.path().to_path_buf()),
+            1,
+            None,
+            false,
+            &debug,
+            None,
+        )
+        .expect("a mentioned patch passes");
+        assert!(text.contains("target dir: "), "{text}");
+    }
+
+    #[test]
+    fn run_validate_refuses_two_target_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let (debug, _) = Debug::captured(true, false);
+        let err = run_validate(
+            dir.path(),
+            Some("home:alice".to_string()),
+            Some("foo".to_string()),
+            Some("HEAD".to_string()),
+            None,
+            1,
+            None,
+            false,
+            &debug,
+            None,
+        )
+        .expect_err("two target sources are refused");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("three ways to name the target"),
             "{}",
             err.context
         );

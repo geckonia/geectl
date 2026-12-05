@@ -119,6 +119,9 @@ pub(crate) struct FakeHttp {
     get_errors: Mutex<HashMap<String, ErrorKind>>,
     get_error_statuses: Mutex<HashMap<String, (ErrorKind, u16)>>,
     get_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
+    /// (successful GETs still to answer, error) per URL: the URL
+    /// answers normally until the count runs out, then errors.
+    get_error_after: Mutex<HashMap<String, (usize, ErrorKind)>>,
     get_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
     /// The canned event-stream body for `get_event_stream`.
     event_stream: Mutex<Option<String>>,
@@ -184,6 +187,7 @@ impl FakeHttp {
             get_errors: Mutex::new(HashMap::new()),
             get_error_statuses: Mutex::new(HashMap::new()),
             get_error_sequences: Mutex::new(HashMap::new()),
+            get_error_after: Mutex::new(HashMap::new()),
             get_error_texts: Mutex::new(HashMap::new()),
             event_stream: Mutex::new(None),
             event_stream_sequence: Mutex::new(VecDeque::new()),
@@ -349,6 +353,18 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), kinds.iter().copied().collect());
+        self
+    }
+
+    /// Answer the first `ok_calls` GETs of `url` normally, then
+    /// answer with this error: lets a test model a resource that
+    /// vanishes mid-operation (a package deleted between the
+    /// listing read and the chain walk).
+    pub(crate) fn with_get_error_after(self, url: &str, ok_calls: usize, kind: ErrorKind) -> Self {
+        self.get_error_after
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (ok_calls, kind));
         self
     }
 
@@ -784,6 +800,23 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push((url.to_string(), bearer));
+        let error_after = {
+            let mut map = self.get_error_after.lock().unwrap();
+            match map.get_mut(url) {
+                Some((remaining, _)) if *remaining > 0 => {
+                    *remaining -= 1;
+                    None
+                }
+                Some((_, kind)) => Some(*kind),
+                None => None,
+            }
+        };
+        if let Some(kind) = error_after {
+            return Err(GeectlError::new(
+                kind,
+                format!("canned GET error for {url}"),
+            ));
+        }
         if let Some(kind) = self
             .get_error_sequences
             .lock()
