@@ -161,14 +161,14 @@ pub enum GiteaCommand {
         /// The branch name.
         branch: String,
     },
-    /// Create a branch on a repository, from a source branch or
-    /// commit — the release-branch cut (`factory`, `slfo-*`) on a
-    /// pool repo. A mutation: dry-run is the default (only the
-    /// plan is printed); `--live` performs the creation. `--from`
-    /// names the source branch or commit SHA; the repo's default
-    /// branch when omitted. A missing source branch is an error
-    /// naming it, and a branch of the target name already existing
-    /// is a refusal naming it.
+    /// Create a branch on a repository, from a source branch —
+    /// the release-branch cut (`factory`, `slfo-*`) on a pool
+    /// repo. A mutation: dry-run is the default (only the plan
+    /// is printed); `--live` performs the creation. `--from`
+    /// names the source branch; the repo's default branch when
+    /// omitted. A missing source branch is an error naming it,
+    /// and a branch of the target name already existing is a
+    /// refusal naming it.
     BranchCreate {
         /// The repository owner.
         owner: String,
@@ -176,7 +176,7 @@ pub enum GiteaCommand {
         repo: String,
         /// The branch name to create.
         branch: String,
-        /// The source branch or full commit SHA; the default branch when omitted.
+        /// The source branch; the default branch when omitted.
         #[arg(long)]
         from: Option<String>,
     },

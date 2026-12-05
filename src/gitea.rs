@@ -3509,25 +3509,49 @@ impl<'a> GiteaClient<'a> {
         Ok(self.branch_get(owner, repo, branch)?.commit.id)
     }
 
+    /// Delete a branch (`DELETE
+    /// /api/v1/repos/{owner}/{repo}/branches/{branch}`): the
+    /// cleanup for a cut that landed at the wrong head. A
+    /// branch already gone is already gone, never an error —
+    /// the caller wants the branch absent, not a deletion
+    /// receipt.
+    pub fn branch_delete(&self, owner: &str, repo: &str, branch: &str) -> Result<(), GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        validate_git_branch_name(branch)?;
+        let url = build_url(
+            &self.base,
+            &["api", "v1", "repos", owner, repo, "branches", branch],
+            &[],
+        );
+        match self.http.delete(&url, &self.credentials) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Create a branch on a repository (`POST
     /// /api/v1/repos/{owner}/{repo}/branches`): the
-    /// release-branch cut — a new branch from a source branch or
-    /// commit, the repo's default branch when `--from` is
-    /// omitted. The source is verified to exist first: a missing
-    /// source branch is `NotFound` naming it, and a commit SHA
-    /// that does not resolve fails the create itself, closed —
-    /// nothing is created either way. A branch of the target name
-    /// already existing is a refusal naming it — at the
-    /// pre-check, and at the create too: a 409 from the create
-    /// means a branch of this name landed between the check and
-    /// the create, and maps to the same refusal. The response is
-    /// verified like `branch_get`, and the created head must
-    /// match the source head: a server that answers for another
-    /// branch, or cuts the branch from another ref, did not do
-    /// what was asked for. The create pins the resolved
-    /// source head: `old_branch_name` carries the head SHA, so a
-    /// source branch that moves between the read and the POST
-    /// cannot cut the branch at the wrong commit. In dry-run
+    /// release-branch cut — a new branch from a source branch,
+    /// the repo's default branch when `--from` is omitted. The
+    /// source is verified to exist first: a missing source
+    /// branch is `NotFound` naming it. A commit SHA is refused
+    /// outright: Gitea resolves `old_branch_name` as a branch
+    /// name only, so a SHA answers 404 (proven against Gitea
+    /// 1.24.7) — no endpoint on this Gitea cuts a branch from
+    /// a bare SHA. A branch of the target name already existing
+    /// is a refusal naming it — at the pre-check, and at the
+    /// create too: a 409 from the create means a branch of this
+    /// name landed between the check and the create, and maps
+    /// to the same refusal. The response is verified like
+    /// `branch_get`, and the created head must match the source
+    /// head: a server that answers for another branch, or cuts
+    /// the branch from another ref, did not do what was asked
+    /// for. The pin is enforced by that check: the create names
+    /// the source branch, and a source that moves between the
+    /// read and the POST is caught by the mismatch — the cut
+    /// branch is removed and the call fails. In dry-run
     /// the create is recorded in the plan and nothing is created
     /// — no server read runs, like `repo_create_from_template`.
     pub fn branch_create(
@@ -3542,9 +3566,15 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(repo, "repo")?;
         validate_git_branch_name(branch)?;
         if let Some(from) = from {
-            if !looks_like_full_commit_sha(from) {
-                validate_git_branch_name(from)?;
+            if looks_like_full_commit_sha(from) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "cannot cut branch {branch} on {owner}/{repo} from commit {from}: Gitea's branch-create endpoint takes a branch name for the source, not a commit SHA; pass --from <branch> instead"
+                    ),
+                ));
             }
+            validate_git_branch_name(from)?;
         }
         if !dry_run.allow(&format!(
             "create branch {branch} on {owner}/{repo} from {}",
@@ -3554,14 +3584,12 @@ impl<'a> GiteaClient<'a> {
         }
         // The source must exist before the create: a missing
         // source branch is NotFound naming it, never a 404 from
-        // the POST. A commit SHA skips the branch read — it is not
-        // a branch name — and the create itself fails closed when
-        // it does not resolve. The source head is resolved with
-        // it: the create response must cut the branch at exactly
-        // this commit, so a server answering with another head
-        // is caught below.
+        // the POST. A commit SHA never reaches here — it is
+        // refused above. The source head is resolved with the
+        // branch read: the create response must cut the branch
+        // at exactly this commit, so a server answering with
+        // another head is caught below.
         let (source, source_head) = match from {
-            Some(from) if looks_like_full_commit_sha(from) => (from.to_string(), from.to_string()),
             Some(from) => {
                 let head = self.branch_get(owner, repo, from)?.commit.id;
                 (from.to_string(), head)
@@ -3572,7 +3600,7 @@ impl<'a> GiteaClient<'a> {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
                         format!(
-                            "Gitea repository {owner}/{repo} has no default branch; pass --from <branch> (or a commit SHA) to name the source"
+                            "Gitea repository {owner}/{repo} has no default branch; pass --from <branch> to name the source"
                         ),
                     ));
                 }
@@ -3596,13 +3624,16 @@ impl<'a> GiteaClient<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        // The create pins the resolved source head: the
-        // `old_branch_name` carries the head SHA, so a source
-        // branch that moves between the read and the POST cannot
-        // cut the branch at the wrong commit.
+        // The create names the source branch: Gitea resolves
+        // `old_branch_name` as a branch name only — a full
+        // commit SHA answers 404 (proven against Gitea 1.24.7),
+        // so the resolved head SHA cannot ride in the request.
+        // The pin is enforced below instead: the created head
+        // must match the resolved source head, and a mismatch
+        // removes the cut branch.
         let request = CreateBranchRequest {
             new_branch_name: branch.to_string(),
-            old_branch_name: source_head.clone(),
+            old_branch_name: source.clone(),
         };
         let body = serde_json::to_string(&request).map_err(|err| {
             GeectlError::new(
@@ -3653,13 +3684,28 @@ impl<'a> GiteaClient<'a> {
             })?;
         let created = parse_branch(&response, owner, repo, branch)?;
         if !created.commit.id.eq_ignore_ascii_case(&source_head) {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected Gitea branch response for {owner}/{repo}@{branch}: the server cut it at {} instead of {source_head}",
-                    created.commit.id
+            // The source moved between the read and the POST:
+            // the server cut the branch at another head. The
+            // cut branch is removed, so a retry is not blocked
+            // by the already-exists pre-check — a failed removal
+            // is reported with the mismatch, never swallowed.
+            let removed = self.branch_delete(owner, repo, branch);
+            return Err(match removed {
+                Ok(()) => GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea branch response for {owner}/{repo}@{branch}: the server cut it at {} instead of {source_head}; the cut branch was removed",
+                        created.commit.id
+                    ),
                 ),
-            ));
+                Err(delete_err) => GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea branch response for {owner}/{repo}@{branch}: the server cut it at {} instead of {source_head}; removing the cut branch failed: {delete_err}",
+                        created.commit.id
+                    ),
+                ),
+            });
         }
         Ok(Some(created))
     }
@@ -10994,7 +11040,7 @@ mod tests {
             http.post_calls(),
             vec![(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/branches".to_string(),
-                format!(r#"{{"new_branch_name":"slfo-1.2","old_branch_name":"{sha}"}}"#),
+                r#"{"new_branch_name":"slfo-1.2","old_branch_name":"main"}"#.to_string(),
                 true
             )]
         );
@@ -11029,7 +11075,7 @@ mod tests {
             http.post_calls(),
             vec![(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/branches".to_string(),
-                format!(r#"{{"new_branch_name":"slfo-1.2","old_branch_name":"{sha}"}}"#),
+                r#"{"new_branch_name":"slfo-1.2","old_branch_name":"main"}"#.to_string(),
                 true
             )]
         );
@@ -11063,18 +11109,10 @@ mod tests {
     }
 
     #[test]
-    fn branch_create_from_a_sha_skips_the_branch_read() {
+    fn branch_create_from_a_sha_is_refused() {
         let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
-                ErrorKind::NotFound,
-            )
-            .with_post(
-                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
-                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
-            );
-        let created = client(&http)
+        let http = FakeHttp::new();
+        let err = client(&http)
             .branch_create(
                 "pool",
                 "systemd",
@@ -11082,27 +11120,19 @@ mod tests {
                 Some(sha),
                 &DryRun::new(false),
             )
-            .unwrap()
-            .expect("a live create returns the created branch");
-        assert_eq!(created.name, "slfo-1.2");
-        assert_eq!(created.commit.id, sha);
-        // No source-branch read: a SHA is not a branch name, so
-        // the only GET is the target pre-check.
-        assert_eq!(
-            http.get_calls(),
-            vec![(
-                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2".to_string(),
-                true
-            )]
+            .unwrap_err();
+        // Gitea resolves `old_branch_name` as a branch name
+        // only — a SHA answers 404 — so a SHA source is refused
+        // client-side with the reason, never posted.
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains(sha), "got {}", err.context);
+        assert!(
+            err.context.contains("--from <branch>"),
+            "got {}",
+            err.context
         );
-        assert_eq!(
-            http.post_calls(),
-            vec![(
-                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches".to_string(),
-                format!(r#"{{"new_branch_name":"slfo-1.2","old_branch_name":"{sha}"}}"#),
-                true
-            )]
-        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -11186,6 +11216,10 @@ mod tests {
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
                 &branch_json("slfo-1.2", other, "OBS bridge sync", false),
+            )
+            .with_delete(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                "",
             );
         let err = client(&http)
             .branch_create(
@@ -11199,25 +11233,102 @@ mod tests {
         // The server answered for the right branch but cut it
         // from another ref: the created head must match the
         // source head, or the cut did not do what was asked for.
+        // The cut branch is removed, so a retry is not blocked
+        // by the already-exists pre-check.
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.context.contains(other), "got {}", err.context);
         assert!(err.context.contains(sha), "got {}", err.context);
+        assert!(
+            err.context.contains("the cut branch was removed"),
+            "got {}",
+            err.context
+        );
+        assert_eq!(
+            http.delete_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2".to_string(),
+                true
+            )]
+        );
     }
 
     #[test]
-    fn branch_create_uppercase_sha_source_matches_case_insensitively() {
+    fn branch_create_wrong_head_response_delete_failure_names_both() {
         let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
-        let upper = sha.to_uppercase();
+        let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/main",
+                &branch_json("main", sha, "OBS bridge sync", false),
+            )
             .with_get_error(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
                 ErrorKind::NotFound,
             )
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/branches",
-                &branch_json("slfo-1.2", sha, "OBS bridge sync", false),
+                &branch_json("slfo-1.2", other, "OBS bridge sync", false),
+            )
+            .with_delete_error(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+                ErrorKind::ServerError,
             );
-        let created = client(&http)
+        let err = client(&http)
+            .branch_create(
+                "pool",
+                "systemd",
+                "slfo-1.2",
+                Some("main"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        // The mismatch is reported, and the failed removal with
+        // it — never swallowed.
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains(other), "got {}", err.context);
+        assert!(err.context.contains(sha), "got {}", err.context);
+        assert!(
+            err.context.contains("removing the cut branch failed"),
+            "got {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn branch_delete_sends_the_branch_delete() {
+        let http = FakeHttp::new().with_delete(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+            "",
+        );
+        client(&http)
+            .branch_delete("pool", "systemd", "slfo-1.2")
+            .unwrap();
+        assert_eq!(
+            http.delete_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn branch_delete_missing_branch_is_already_gone() {
+        let http = FakeHttp::new().with_delete_error(
+            "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/slfo-1.2",
+            ErrorKind::NotFound,
+        );
+        client(&http)
+            .branch_delete("pool", "systemd", "slfo-1.2")
+            .unwrap();
+    }
+
+    #[test]
+    fn branch_create_from_an_uppercase_sha_is_refused() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let upper = sha.to_uppercase();
+        let http = FakeHttp::new();
+        let err = client(&http)
             .branch_create(
                 "pool",
                 "systemd",
@@ -11225,13 +11336,13 @@ mod tests {
                 Some(upper.as_str()),
                 &DryRun::new(false),
             )
-            .unwrap()
-            .expect("a live create returns the created branch");
-        // A user-supplied uppercase SHA is a SHA — the server
-        // answers with the lowercase head, and the match must not
-        // fail on case.
-        assert_eq!(created.name, "slfo-1.2");
-        assert_eq!(created.commit.id, sha);
+            .unwrap_err();
+        // An uppercase SHA is still a SHA: the refusal does not
+        // depend on case.
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains(&upper), "got {}", err.context);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
