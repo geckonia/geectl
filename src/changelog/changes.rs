@@ -5,8 +5,10 @@
 //! then `-` / `*` bullets with indented continuations. The parser is
 //! lenient about what it accepts — validation decides what is wrong —
 //! but strict about what it reports: a header that does not parse is
-//! `None`, never a guessed date. No date library is involved: the
-//! civil-date conversion is the standard days-from-civil algorithm.
+//! `None`, never a guessed date. The civil-date conversion is the
+//! `time` crate's calendar (`Date::from_calendar_date`); the shape
+//! rules around it — token count, the `day_zero_padded` flag, the UTC
+//! zone demand, the year range — are RPM policy, not calendar math.
 
 use crate::text::{decode_mixed, guessed_can_error, split_text_preamble, TextPreamble};
 
@@ -92,60 +94,12 @@ fn month_number(name: &str) -> Option<u32> {
     MONTHS.iter().position(|m| *m == name).map(|i| i as u32 + 1)
 }
 
-fn is_leap(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Days from the civil date to the Unix epoch (Howard Hinnant's
-/// algorithm). The inverse is [`civil_from_days`].
-pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year } as i64;
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp as i64 + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// The civil date of `days` since the Unix epoch.
-pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y } as i32, month, day)
-}
-
-/// Weekday of `days` since the epoch, 0 = Monday. 1970-01-01 was a
-/// Thursday.
-pub fn weekday_from_days(days: i64) -> usize {
-    (((days + 3) % 7 + 7) % 7) as usize
-}
-
-/// The weekday name of `days` since the epoch.
-pub fn weekday_name(days: i64) -> &'static str {
-    WEEKDAYS[weekday_from_days(days)]
+/// The abbreviated English weekday name (`Mon`..`Sun`) for a
+/// [`time::Weekday`]: the RPM header spelling, as [`Header::render`]
+/// writes it. The table is the same one [`parse_header`] validates
+/// the weekday token against.
+pub fn weekday_abbr(weekday: time::Weekday) -> &'static str {
+    WEEKDAYS[weekday.number_from_monday() as usize - 1]
 }
 
 /// Parse a header line. `None` when the line does not carry a
@@ -180,17 +134,23 @@ pub fn parse_header(line: &str) -> Option<Header> {
     if time_parts.next().is_some() {
         return None;
     }
-    if !(1..=12).contains(&month)
-        || day < 1
-        || day > days_in_month(year, month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-        || !(1000..=9999).contains(&year)
-    {
+    if hour > 23 || minute > 59 || second > 59 || !(1000..=9999).contains(&year) {
         return None;
     }
-    let days = days_from_civil(year, month, day);
+    // The calendar check: the month must name one (`try_from` fails
+    // for 0 and 13+) and the day must exist in it (Feb 29 only in a
+    // leap year). The year range above is RPM policy — `time` alone
+    // would accept -9999..=9999.
+    let date = time::Date::from_calendar_date(
+        year,
+        time::Month::try_from(month as u8).ok()?,
+        u8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let timestamp = date.midnight().assume_utc().unix_timestamp()
+        + hour as i64 * 3600
+        + minute as i64 * 60
+        + second as i64;
     Some(Header {
         weekday: weekday.to_string(),
         month,
@@ -201,7 +161,7 @@ pub fn parse_header(line: &str) -> Option<Header> {
         second,
         year,
         author,
-        timestamp: days * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64,
+        timestamp,
     })
 }
 
@@ -573,6 +533,7 @@ mod tests {
                 .expect("canonical header parses");
         assert_eq!(header.weekday, "Wed");
         assert_eq!((header.year, header.month, header.day), (2026, 5, 27));
+        assert_eq!(header.timestamp, 1779899508);
         assert_eq!((header.hour, header.minute, header.second), (16, 31, 48));
         assert_eq!(header.author, "Jane Packager <jane@example.com>");
         assert!(header.author_is_full_form());
@@ -655,17 +616,19 @@ mod tests {
     }
 
     #[test]
-    fn civil_round_trips() {
-        for (y, m, d) in [(1970, 1, 1), (2026, 5, 27), (2020, 2, 29), (2000, 2, 29)] {
-            let days = days_from_civil(y, m, d);
-            assert_eq!(civil_from_days(days), (y, m, d));
+    fn weekday_abbr_spells_all_seven_days() {
+        use time::Weekday::*;
+        for (weekday, name) in [
+            (Monday, "Mon"),
+            (Tuesday, "Tue"),
+            (Wednesday, "Wed"),
+            (Thursday, "Thu"),
+            (Friday, "Fri"),
+            (Saturday, "Sat"),
+            (Sunday, "Sun"),
+        ] {
+            assert_eq!(weekday_abbr(weekday), name);
         }
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(weekday_from_days(0), 3); // Thursday
-        assert_eq!(
-            WEEKDAYS[weekday_from_days(days_from_civil(2026, 5, 27))],
-            "Wed"
-        );
     }
 
     #[test]

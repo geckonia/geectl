@@ -635,38 +635,29 @@ fn strip_python3_prefix(lower: &str) -> String {
 }
 
 // ---------- civil dates ----------
-// No date crate: the day math is Howard Hinnant's civil
-// algorithms, days since the Unix epoch.
+// The day math is the `time` crate's calendar; the `YYYY-MM-DD`
+// shapes around it are this module's own policy.
 
-/// Days since the Unix epoch for a civil date.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
+/// The last instant the `time` calendar represents:
+/// 9999-12-31T23:59:59Z.
+const MAX_UNIX_SECS: u64 = 253402300799;
 
-/// The civil date for days since the Unix epoch.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let days = days + 719_468;
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let doe = days - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
-/// The UTC date of a Unix timestamp, `YYYY-MM-DD`.
-pub(crate) fn ymd_from_unix(secs: u64) -> String {
-    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
-    format!("{year:04}-{month:02}-{day:02}")
+/// The UTC date of a Unix timestamp, `YYYY-MM-DD`, or `None` when
+/// the instant falls outside the `time` calendar (past year 9999):
+/// an out-of-range instant fails here instead of saturating to a
+/// valid-looking epoch date.
+pub(crate) fn ymd_from_unix(secs: u64) -> Option<String> {
+    if secs > MAX_UNIX_SECS {
+        return None;
+    }
+    let dt = time::OffsetDateTime::from_unix_timestamp_nanos(secs as i128 * 1_000_000_000).ok()?;
+    let date = dt.date();
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        date.month() as u8,
+        date.day()
+    ))
 }
 
 /// The UTC date `days` ago, `YYYY-MM-DD`: the `--mine` default
@@ -676,11 +667,15 @@ pub(crate) fn ymd_days_ago(days: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    ymd_from_unix(now.saturating_sub(days * 86_400))
+    // The local clock is clamped to the calendar's range before the
+    // subtraction, so the conversion below cannot fail and this
+    // stays infallible.
+    let secs = now.min(MAX_UNIX_SECS).saturating_sub(days * 86_400);
+    ymd_from_unix(secs).expect("clamped now minus days is in range")
 }
 
 /// A real `YYYY-MM-DD` date: the shape and the ranges, proved by
-/// round-tripping through the civil conversion.
+/// the `time` calendar.
 pub(crate) fn valid_ymd_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -693,14 +688,13 @@ pub(crate) fn valid_ymd_date(value: &str) -> bool {
     {
         return false;
     }
-    let year: i64 = value[0..4].parse().unwrap_or(-1);
+    let year: i32 = value[0..4].parse().unwrap_or(-1);
     let month: u32 = value[5..7].parse().unwrap_or(0);
     let day: u32 = value[8..10].parse().unwrap_or(0);
-    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+    let Ok(month) = time::Month::try_from(month as u8) else {
         return false;
-    }
-    let (back_year, back_month, back_day) = civil_from_days(days_from_civil(year, month, day));
-    back_year == year && back_month == month && back_day == day
+    };
+    time::Date::from_calendar_date(year, month, day as u8).is_ok()
 }
 
 /// The `<link project=".." package=".." rev=".."/>` element of a
@@ -1414,7 +1408,16 @@ impl<'a> Checker<'a> {
                 format!("unreadable {}/{} package log", self.project, self.package),
             ));
         };
-        Ok(ymd_from_unix(when))
+        let Some(since) = ymd_from_unix(when) else {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "{}/{} package log has an out-of-range timestamp: {when}",
+                    self.project, self.package
+                ),
+            ));
+        };
+        Ok(since)
     }
 
     /// Whether an accepted request of yours created the devel
@@ -2552,6 +2555,28 @@ mod tests {
     }
 
     #[test]
+    fn forward_check_out_of_range_history_time_fails_closed() {
+        // 253402300800 is one second past year 9999: the server
+        // timestamp is out of the `time` calendar's range, so the
+        // check fails closed instead of reading forwards since
+        // the saturated epoch date.
+        let http = factory_tree_present(factory_meta_absent(base_http()))
+            .with_get(
+                &history_url(PROJECT, PACKAGE, Some(1)),
+                &history_xml(&[(2, DEVEL_SRCMD5, 253402300800, Some(99))]),
+            )
+            .with_get(
+                &forwards_search_url(vec![RequestState::Accepted], Some("1970-01-01")),
+                &collection(&[]),
+            );
+        let client = obs_client(&http);
+        let err = client
+            .forward_check(PROJECT, PACKAGE, USER, None)
+            .expect_err("out-of-range history time fails closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
     fn forward_check_link_expansion_compares_expanded_files() {
         // The forward's revision is not the devel srcmd5, so
         // `carries` reads the devel package at that revision and
@@ -2848,8 +2873,12 @@ mod tests {
 
     #[test]
     fn ymd_from_unix_matches_known_dates() {
-        assert_eq!(ymd_from_unix(1700000000), "2023-11-14");
-        assert_eq!(ymd_from_unix(0), "1970-01-01");
+        assert_eq!(ymd_from_unix(1700000000), Some("2023-11-14".to_string()));
+        assert_eq!(ymd_from_unix(0), Some("1970-01-01".to_string()));
+        // The last representable instant, 9999-12-31T23:59:59Z.
+        assert_eq!(ymd_from_unix(253402300799), Some("9999-12-31".to_string()));
+        // One second past year 9999 is out of range, not the epoch.
+        assert_eq!(ymd_from_unix(253402300800), None);
     }
 
     #[test]
