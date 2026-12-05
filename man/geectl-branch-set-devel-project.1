@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-branch\-set\-devel\-project \- Set (or, without `\-\-devel\-project`, remove) the devel project of a package. A mutation: dry\-run is the default
 .SH SYNOPSIS
-\fBgeectl branch set\-devel\-project\fR [\fB\-\-devel\-project\fR] [\fB\-\-devel\-package\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
+\fBgeectl branch set\-devel\-project\fR [\fB\-\-devel\-project\fR] [\fB\-\-devel\-package\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> <\fB\-\-package\fR> 
 .SH DESCRIPTION
 Set (or, without `\-\-devel\-project`, remove) the devel project of a package. A mutation: dry\-run is the default
 .SH OPTIONS
@@ -20,6 +20,9 @@ The devel project. Without it, the devel project is removed
 .TP
 \fB\-\-devel\-package\fR \fI<DEVEL_PACKAGE>\fR
 The devel package. Without it, the devel project alone is set
+.TP
+\fB\-\-force\fR
+Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): set the devel project of a package in the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the change
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
