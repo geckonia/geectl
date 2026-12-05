@@ -1169,19 +1169,31 @@ fn refuse_delete_of_scmsync_source_repo(
     // just the first check that failed. A read failure still
     // fails closed immediately, with or without the override.
     let mut blockers: Vec<String> = Vec::new();
+    // The maintained lookup below is keyed by package name only,
+    // so its answer is shared by every same-named candidate:
+    // track which names already reported, so the shipment is
+    // named once, not once per candidate.
+    let mut shipped_reported: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (project, package) in resolve_scmsync_source_packages(obs, repo_url, owner, repo)? {
-        // In Factory: present means not dropped. A 404 is absence;
-        // any other read failure fails closed.
-        match obs.package_meta_authenticated(FACTORY_PROJECT, &package) {
-            Ok(_) => {
-                if !bypass.bypasses() {
-                    blockers.push(format!(
-                        "it is the scmsync source for {project}/{package}, which is still in openSUSE:Factory; drop it from Factory first"
-                    ));
+        // In Factory: present means not dropped — but only the
+        // candidate that IS the Factory package counts. The arm
+        // is project-aware: a same-named package in another
+        // project must not inherit the Factory package's blocker
+        // (its own candidate carries that blocker, naming
+        // Factory). A 404 is absence; any other read failure
+        // fails closed.
+        if project == FACTORY_PROJECT {
+            match obs.package_meta_authenticated(FACTORY_PROJECT, &package) {
+                Ok(_) => {
+                    if !bypass.bypasses() {
+                        blockers.push(format!(
+                            "it is the scmsync source for {project}/{package}, which is still in openSUSE:Factory; drop it from Factory first"
+                        ));
+                    }
                 }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
         }
         // A devel source for Factory: a Factory package records
         // this package as its devel. Only Factory matches count.
@@ -1198,19 +1210,24 @@ fn refuse_delete_of_scmsync_source_repo(
             ));
         }
         // Shipped in a product: any maintained instance means
-        // shipped on a maintained product outside Factory.
-        let instances = obs.maintained_instances(&package, &MaintenanceBranchOptions::new())?;
-        if !instances.is_empty() && !bypass.bypasses() {
-            let mut products: Vec<String> = instances
-                .iter()
-                .map(|instance| instance.source_project.clone())
-                .collect();
-            products.sort();
-            products.dedup();
-            blockers.push(format!(
-                "it is the scmsync source for {project}/{package}, which is still shipped on {}; retire it from those products first",
-                products.join(", ")
-            ));
+        // shipped on a maintained product outside Factory. The
+        // dry-run is keyed by package name only, so every
+        // same-named candidate reports the same shipment — report
+        // it once, on the first candidate carrying the name.
+        if shipped_reported.insert(package.clone()) {
+            let instances = obs.maintained_instances(&package, &MaintenanceBranchOptions::new())?;
+            if !instances.is_empty() && !bypass.bypasses() {
+                let mut products: Vec<String> = instances
+                    .iter()
+                    .map(|instance| instance.source_project.clone())
+                    .collect();
+                products.sort();
+                products.dedup();
+                blockers.push(format!(
+                    "it is the scmsync source for {project}/{package}, which is still shipped on {}; retire it from those products first",
+                    products.join(", ")
+                ));
+            }
         }
     }
     if !blockers.is_empty() {
@@ -4024,21 +4041,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        // Two blockers, both naming the source package: the
-        // Factory arm and the devel arm. The arms are told apart
-        // by the identifiers they carry, not the rendered prose —
-        // only the devel arm names the Factory package recording
-        // the link.
+        // Two blockers, one per arm: the Factory arm names the
+        // Factory package itself (project-aware — the same-named
+        // source package does not inherit it), and the devel arm
+        // names the source package and the Factory package
+        // recording the link. The arms are told apart by the
+        // identifiers they carry, not the rendered prose.
         let blockers = err.refusal_blockers();
         assert_eq!(blockers.len(), 2, "blockers: {blockers:?}");
         let source = format!("{project}/{package}");
+        let factory_package = format!("{FACTORY_PROJECT}/{package}");
         let devel_link = format!("{FACTORY_PROJECT}/{devel_package}");
         assert!(
-            blockers.iter().all(|b| b.contains(source.as_str())),
+            blockers
+                .iter()
+                .any(|b| b.contains(factory_package.as_str())
+                    && b.contains("still in openSUSE:Factory")),
             "blockers: {blockers:?}"
         );
         assert!(
-            blockers.iter().any(|b| b.contains(devel_link.as_str())),
+            blockers
+                .iter()
+                .any(|b| b.contains(source.as_str()) && b.contains(devel_link.as_str())),
+            "blockers: {blockers:?}"
+        );
+        // Exactly one blocker names the source package: the
+        // Factory arm no longer fires on it.
+        assert_eq!(
+            blockers
+                .iter()
+                .filter(|b| b.contains(source.as_str()))
+                .count(),
+            1,
             "blockers: {blockers:?}"
         );
         // Clear both blockers one at a time, proving each arm
@@ -4222,10 +4256,26 @@ mod tests {
 
     #[test]
     fn scmsync_source_guard_refuses_when_package_in_factory() {
+        // The Factory package itself syncs from the repo (found
+        // via the name search, verified via obsinfo): the Factory
+        // arm refuses, naming the Factory package — the devel
+        // candidate alongside it contributes no blocker.
         let http = scmsync_guard_http()
+            .with_get(
+                &name_search_url("gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
             .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
             .with_get(
+                &obsinfo_url("openSUSE:Factory", "gitea"),
+                &obsinfo_body(SCMSYNC_REPO_URL),
+            )
+            .with_get(
                 &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_get(
+                &devel_package_search_url("openSUSE:Factory", "gitea"),
                 &search_hits(&[]),
             )
             .with_post(
@@ -4237,13 +4287,28 @@ mod tests {
         let blockers = err.refusal_blockers();
         assert_eq!(blockers.len(), 1);
         assert!(
-            blockers[0].contains("devel:tools/gitea"),
+            blockers[0].contains("openSUSE:Factory/gitea"),
             "blockers: {blockers:?}"
         );
-        assert!(
-            blockers[0].contains("openSUSE:Factory"),
-            "blockers: {blockers:?}"
-        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_passes_when_factory_sibling_does_not_sync_from_repo() {
+        // A same-named Factory package that does not sync from
+        // this repo does not block: the Factory arm is
+        // project-aware, so the source package does not inherit
+        // its sibling's presence in Factory.
+        let http = scmsync_guard_http()
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(
+                &maintained_instances_url("gitea"),
+                "<collection></collection>",
+            );
+        scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap();
     }
 
     #[test]
@@ -4299,12 +4364,22 @@ mod tests {
 
     #[test]
     fn scmsync_source_guard_names_every_blocker_for_one_package() {
-        // In Factory and shipped on a maintained product: one
-        // refusal names both, not just the first check.
-        let http = scmsync_guard_http()
+        // The Factory package itself, in Factory and shipped on
+        // a maintained product: one refusal names both, not just
+        // the first check.
+        let http = FakeHttp::new()
+            .with_get(&scmsync_search_url(SCMSYNC_REPO_URL), &search_hits(&[]))
+            .with_get(
+                &name_search_url("gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
             .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
             .with_get(
-                &devel_package_search_url("devel:tools", "gitea"),
+                &obsinfo_url("openSUSE:Factory", "gitea"),
+                &obsinfo_body(SCMSYNC_REPO_URL),
+            )
+            .with_get(
+                &devel_package_search_url("openSUSE:Factory", "gitea"),
                 &search_hits(&[]),
             )
             .with_post(&maintained_instances_url("gitea"), maintained_report());
@@ -4313,7 +4388,9 @@ mod tests {
         let blockers = err.refusal_blockers();
         assert_eq!(blockers.len(), 2);
         assert!(
-            blockers.iter().all(|b| b.contains("devel:tools/gitea")),
+            blockers
+                .iter()
+                .all(|b| b.contains("openSUSE:Factory/gitea")),
             "blockers: {blockers:?}"
         );
         assert!(
@@ -4330,29 +4407,33 @@ mod tests {
 
     #[test]
     fn scmsync_source_guard_names_every_blocking_package() {
-        // Two packages sync from the repo, both still in
-        // Factory: one refusal names both, not just the first.
+        // Two packages sync from the repo: the Factory package
+        // itself, and a devel source for Factory — one refusal
+        // names both, not just the first.
         let http = FakeHttp::new()
             .with_get(
                 &scmsync_search_url(SCMSYNC_REPO_URL),
-                &search_hits(&[("devel:tools", "gitea"), ("home:alice", "gitea")]),
+                &search_hits(&[("devel:tools", "gitea")]),
             )
-            .with_get(&name_search_url("gitea"), &search_hits(&[]))
+            .with_get(
+                &name_search_url("gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
             .with_get(
                 &package_meta_url("devel:tools", "gitea"),
                 &scmsync_meta("devel:tools", "gitea", SCMSYNC_URL),
             )
-            .with_get(
-                &package_meta_url("home:alice", "gitea"),
-                &scmsync_meta("home:alice", "gitea", SCMSYNC_URL),
-            )
             .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
             .with_get(
-                &devel_package_search_url("devel:tools", "gitea"),
-                &search_hits(&[]),
+                &obsinfo_url("openSUSE:Factory", "gitea"),
+                &obsinfo_body(SCMSYNC_REPO_URL),
             )
             .with_get(
-                &devel_package_search_url("home:alice", "gitea"),
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
+            .with_get(
+                &devel_package_search_url("openSUSE:Factory", "gitea"),
                 &search_hits(&[]),
             )
             .with_post(
@@ -4368,7 +4449,68 @@ mod tests {
             "blockers: {blockers:?}"
         );
         assert!(
-            blockers.iter().any(|b| b.contains("home:alice/gitea")),
+            blockers
+                .iter()
+                .any(|b| b.contains("openSUSE:Factory/gitea")),
+            "blockers: {blockers:?}"
+        );
+    }
+
+    #[test]
+    fn scmsync_source_guard_names_shipped_blocker_once_for_same_named_packages() {
+        // Two same-named candidates, one shipment: the maintained
+        // dry-run is keyed by package name, so the shipped blocker
+        // is named once, on the first candidate carrying the name
+        // — not once per candidate.
+        let http = FakeHttp::new()
+            .with_get(
+                &scmsync_search_url(SCMSYNC_REPO_URL),
+                &search_hits(&[("devel:tools", "gitea")]),
+            )
+            .with_get(
+                &name_search_url("gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
+            .with_get(
+                &package_meta_url("devel:tools", "gitea"),
+                &scmsync_meta("devel:tools", "gitea", SCMSYNC_URL),
+            )
+            .with_get(&factory_meta_url("gitea"), &factory_meta("gitea"))
+            .with_get(
+                &obsinfo_url("openSUSE:Factory", "gitea"),
+                &obsinfo_body(SCMSYNC_REPO_URL),
+            )
+            .with_get(
+                &devel_package_search_url("devel:tools", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_get(
+                &devel_package_search_url("openSUSE:Factory", "gitea"),
+                &search_hits(&[]),
+            )
+            .with_post(&maintained_instances_url("gitea"), maintained_report());
+        let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Enforce).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let blockers = err.refusal_blockers();
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(
+            blockers
+                .iter()
+                .filter(|b| b.contains("still shipped on"))
+                .count(),
+            1,
+            "blockers: {blockers:?}"
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.contains("devel:tools/gitea") && b.contains("still shipped on")),
+            "blockers: {blockers:?}"
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.contains("openSUSE:Factory/gitea")),
             "blockers: {blockers:?}"
         );
     }
@@ -4529,8 +4671,15 @@ mod tests {
 
     #[test]
     fn scmsync_source_guard_factory_read_error_fails_closed_even_with_override() {
-        let http =
-            scmsync_guard_http().with_get_error(&factory_meta_url("gitea"), ErrorKind::ServerError);
+        // The Factory package syncs from the repo, so resolving
+        // it reads its meta — and that read fails: the guard fails
+        // closed even with the override.
+        let http = scmsync_guard_http()
+            .with_get(
+                &name_search_url("gitea"),
+                &search_hits(&[("openSUSE:Factory", "gitea")]),
+            )
+            .with_get_error(&factory_meta_url("gitea"), ErrorKind::ServerError);
         let err = scmsync_guard(&http, ShippedHistoryGuardBypass::Bypass).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -4539,14 +4688,20 @@ mod tests {
     fn scmsync_source_guard_refuses_pool_repo_with_factory_package() {
         // The pool case, through the scmsync arm: a package synced
         // from pool/systemd that is still in Factory refuses with
-        // the same semantics as the pool guard.
+        // the same semantics as the pool guard. The Factory
+        // package itself syncs from the pool repo (found via the
+        // name search, verified via obsinfo); the Leap candidate
+        // alongside it does not inherit its blocker.
         let pool_url = "https://src.opensuse.org/pool/systemd";
         let http = FakeHttp::new()
             .with_get(
                 &scmsync_search_url(pool_url),
                 &search_hits(&[("openSUSE:Leap:15.6:Update", "systemd")]),
             )
-            .with_get(&name_search_url("systemd"), &search_hits(&[]))
+            .with_get(
+                &name_search_url("systemd"),
+                &search_hits(&[("openSUSE:Factory", "systemd")]),
+            )
             .with_get(
                 &package_meta_url("openSUSE:Leap:15.6:Update", "systemd"),
                 &scmsync_meta(
@@ -4557,7 +4712,15 @@ mod tests {
             )
             .with_get(&factory_meta_url("systemd"), &factory_meta("systemd"))
             .with_get(
+                &obsinfo_url("openSUSE:Factory", "systemd"),
+                &obsinfo_body(pool_url),
+            )
+            .with_get(
                 &devel_package_search_url("openSUSE:Leap:15.6:Update", "systemd"),
+                &search_hits(&[]),
+            )
+            .with_get(
+                &devel_package_search_url("openSUSE:Factory", "systemd"),
                 &search_hits(&[]),
             )
             .with_post(
@@ -4576,7 +4739,7 @@ mod tests {
         let blockers = err.refusal_blockers();
         assert_eq!(blockers.len(), 1);
         assert!(
-            blockers[0].contains("openSUSE:Leap:15.6:Update/systemd"),
+            blockers[0].contains("openSUSE:Factory/systemd"),
             "blockers: {blockers:?}"
         );
     }
