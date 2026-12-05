@@ -1391,11 +1391,15 @@ pub enum LinkRevision {
 /// checked client-side in [`parse_request_ids_for_action`]. The search
 /// match cannot express these: a delete search cannot match "no target
 /// package" (the whole-project form), so a package filing's search
-/// would never see an open whole-project delete; and the server's
+/// would never see an open whole-project delete; the server's
 /// incident identity includes the release project
 /// (`BsRequestActionMaintenanceIncident#uniq_key`), which the search
-/// does not match on. The forward supersede search narrows the same
-/// way, on the hop identity — source plus target in one action.
+/// does not match on; and the server's maintenance-release refusal
+/// covers the target's prefix family (`<prefix>.<anything>` — the
+/// incident extension files releases under
+/// `<package>.<incident-number>`), which the search does not match
+/// on. The forward supersede search narrows the same way, on the hop
+/// identity — source plus target in one action.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ActionShape<'a> {
     /// Any action of the type counts.
@@ -1452,6 +1456,22 @@ pub(crate) enum ActionShape<'a> {
         source_project: &'a str,
         source_package: Option<&'a str>,
     },
+    /// Only maintenance-release actions whose target package is the
+    /// filing target, or — when `prefix_family` is set — starts with
+    /// the filing target's prefix (the target minus a trailing
+    /// numeric incident suffix, plus `.`): the server refuses a
+    /// release on an exact target match, and for a non-patchinfo
+    /// source also when an open release targets the same prefix
+    /// (`BsRequestActionMaintenanceRelease#check_permissions!`:
+    /// `target_package = ? or target_package like '<prefix>.%'`).
+    /// A patchinfo source refuses on the exact match only, so
+    /// `prefix_family` is false for it. A dotted base package keeps
+    /// its whole name as the prefix: only a numeric last segment is
+    /// an incident suffix.
+    MaintenanceReleaseTarget {
+        target_package: &'a str,
+        prefix_family: bool,
+    },
 }
 
 impl<'a> ActionShape<'a> {
@@ -1464,13 +1484,15 @@ impl<'a> ActionShape<'a> {
     /// blocks for every other shape: for `DeleteTarget` it reads as
     /// carrying nothing, and for `ReleaseProject(Some(_))` a missing
     /// target is malformed, so it blocks fail-closed rather than
-    /// slipping past the dedup. For `SubmitHop` the direction is the
-    /// other way: an action that cannot be verified as the hop never
+    /// slipping past the dedup. For `SubmitHop` and
+    /// `MaintenanceReleaseTarget` the direction is the other way: an
+    /// action that cannot be verified as the hop or the release never
     /// counts, because counting it would supersede a request that is
-    /// not the same hop. For `ReleaseSource` the direction is
-    /// fail-closed like `ReleaseProject`: an action with no `<source>`
-    /// counts, because a release action without a source is malformed,
-    /// and a source with no package counts for any package, because a
+    /// not the same hop, or refuse a filing that is not the same
+    /// release. For `ReleaseSource` the direction is fail-closed like
+    /// `ReleaseProject`: an action with no `<source>` counts, because
+    /// a release action without a source is malformed, and a source
+    /// with no package counts for any package, because a
     /// project-level release covers every package.
     pub(crate) fn matches_action(&self, inner: Option<&str>) -> bool {
         match self {
@@ -1552,8 +1574,79 @@ impl<'a> ActionShape<'a> {
                     }
                 }
             }
+            ActionShape::MaintenanceReleaseTarget {
+                target_package,
+                prefix_family,
+            } => {
+                let target = inner.and_then(|inner| find_element_tag(inner, "target"));
+                let open_package = target.and_then(|tag| tag_attr(tag, "package"));
+                // An action whose target package cannot be read never
+                // counts: counting it would refuse a filing that is
+                // not the same release.
+                let Some(open_package) = open_package else {
+                    return false;
+                };
+                if open_package.as_str() == *target_package {
+                    return true;
+                }
+                if !*prefix_family {
+                    return false;
+                }
+                // The prefix is the filing target minus a trailing
+                // numeric incident suffix (`foo.19707` -> `foo`,
+                // `foo.bar.19707` -> `foo.bar`); a target whose last
+                // segment is not numeric is a dotted base package and
+                // keeps its whole name (`foo.bar` -> `foo.bar`), so
+                // an open `foo.qux` does not block it. An open
+                // release under `<prefix>.anything` blocks too. The
+                // dot boundary matters: `foobar` shares the prefix
+                // `foo` but is a different package, not a member of
+                // the family. The match mirrors the server's `like
+                // '<prefix>.%'`: `_` in the prefix matches any one
+                // character, so an open `fooxbar.1` counts for a
+                // filing target `foo_bar`.
+                let prefix = release_prefix(target_package);
+                like_family_match(&open_package, prefix)
+            }
         }
     }
+}
+
+/// The prefix of a maintenance-release filing target: the target
+/// minus a trailing numeric incident suffix (`foo.19707` -> `foo`,
+/// `foo.bar.19707` -> `foo.bar`); a target whose last segment is
+/// not numeric keeps its whole name (`foo.bar` -> `foo.bar`). The
+/// server strips the last segment unconditionally, so it refuses a
+/// dotted base on a sibling's open release where this does not —
+/// the server stays the backstop for that wider refusal.
+fn release_prefix(target_package: &str) -> &str {
+    match target_package.rsplit_once('.') {
+        Some((prefix, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => target_package,
+    }
+}
+
+/// True when an open target package is in the prefix family: it
+/// starts with `prefix` plus a `.` boundary, mirroring the
+/// server's `like '<prefix>.%'` — `_` in the prefix matches any
+/// one character, everything else matches literally, and the
+/// trailing `%` matches anything.
+fn like_family_match(open_package: &str, prefix: &str) -> bool {
+    let mut open = open_package.chars();
+    for expected in prefix.chars() {
+        match open.next() {
+            None => return false,
+            Some(found) if expected == '_' || expected == found => {}
+            Some(_) => return false,
+        }
+    }
+    // The dot boundary: the open name must continue with `.` after
+    // the prefix, so `foobar` is not in the family of `foo`.
+    matches!(open.next(), Some('.'))
 }
 
 /// What a dedup check matches on: the action type plus the

@@ -183,6 +183,7 @@ pub use self::common::parse_project_package;
 pub(crate) use self::common::parse_request_ids;
 pub(crate) use self::common::parse_request_ids_for_action;
 pub(crate) use self::common::parse_request_ids_with_creators;
+pub(crate) use self::common::parse_request_ids_with_targets;
 pub(crate) use self::common::parse_search_matches;
 pub(crate) use self::common::parse_status_code;
 pub(crate) use self::common::parse_status_invoked;

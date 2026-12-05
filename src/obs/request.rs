@@ -3322,9 +3322,15 @@ impl<'a> ObsClient<'a> {
             }
             // A delete search leaves the package out: the whole-project
             // form has no target package, and a match on one would
-            // never see an open whole-project delete. The parser
-            // narrows by shape instead.
-            if !matches!(target.shape, ActionShape::DeleteTarget { .. }) {
+            // never see an open whole-project delete. A
+            // maintenance-release search leaves it out too: the server
+            // refuses on the target's prefix family as well as the
+            // exact target, and the search match cannot express that
+            // family. The parser narrows by shape instead.
+            if !matches!(
+                target.shape,
+                ActionShape::DeleteTarget { .. } | ActionShape::MaintenanceReleaseTarget { .. }
+            ) {
                 action_parts.push(format!("target/@package='{target_package}'"));
             }
         }
@@ -3497,6 +3503,19 @@ impl<'a> ObsClient<'a> {
         target: &ActionTarget<'_>,
     ) -> Result<Vec<String>, GeectlError> {
         self.open_action_request_ids_for_creator(target, None)
+    }
+
+    /// The raw body of the open-request search for `target`: the same
+    /// search [`open_action_request_ids`] runs, without parsing it —
+    /// a filing with several actions on one target project (a
+    /// maintenance release) fetches once and narrows per action by
+    /// shape instead of re-issuing the identical search per action.
+    /// Requires credentials, like the search itself.
+    pub(crate) fn open_action_request_body(
+        &self,
+        target: &ActionTarget<'_>,
+    ) -> Result<String, GeectlError> {
+        self.search_action_request_body(target)
     }
 
     /// File `payload` as a submit request: render it and POST it to
