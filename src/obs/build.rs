@@ -4601,10 +4601,10 @@ impl<'a> ObsClient<'a> {
                 format!("cannot add a repository without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
-        let mut doc = self.read_project_meta_doc(project)?;
-        add_repository_to_meta(&mut doc, repository, disable_publish)?;
-        self.put_project_meta(project, &doc.render())?;
-        Ok(true)
+        self.edit_project_meta(project, |doc| {
+            add_repository_to_meta(doc, repository, disable_publish)?;
+            Ok(true)
+        })
     }
 
     /// Remove the repository named `name` from `project` (`PUT
@@ -4648,21 +4648,70 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let mut doc = self.read_project_meta_doc(project)?;
-        if !remove_repository_from_meta(&mut doc, name)? {
-            return Ok(false);
-        }
-        self.put_project_meta(project, &doc.render())?;
-        Ok(true)
+        self.edit_project_meta(project, |doc| remove_repository_from_meta(doc, name))
     }
 
-    /// Read the project meta of `project` as an editable document.
-    /// The fetched document must be a `<project>` document: a 200
-    /// with another root (a `<status>` error document, a package
-    /// meta) is a server error, not a document to edit and PUT back
-    /// — the same fail-closed rule `parse_repositories` applies to
-    /// the same response.
-    fn read_project_meta_doc(&self, project: &str) -> Result<XmlDoc, GeectlError> {
+    /// Attempts for a project-meta edit: the first try plus
+    /// re-reads. A concurrent edit is re-applied onto the fresh
+    /// document; only a meta that keeps changing across all
+    /// attempts fails.
+    const PROJECT_META_EDIT_ATTEMPTS: usize = 3;
+
+    /// Edit the project meta of `project` with `edit`, guarding the
+    /// read-modify-write against concurrent edits. The OBS API
+    /// ignores `If-Match` on meta PUTs (proven live against the test
+    /// stack: a PUT with a bogus ETag still answers `<status
+    /// code="ok"/>`), so there is no server-side conditional write
+    /// — the guard is a re-read before the PUT. When the re-read
+    /// differs from the read the edit was applied to, the edit is
+    /// re-applied to the fresh document and tried again, up to
+    /// `PROJECT_META_EDIT_ATTEMPTS` attempts. When the meta keeps
+    /// changing across all attempts, the edit fails loudly with
+    /// `ProjectMetaChanged` and nothing is PUT. The re-read narrows
+    /// the window but does not close it: a change that lands between
+    /// the final re-read and the PUT is still overwritten, because
+    /// the PUT itself is unconditional — only a change the re-read
+    /// observes is preserved. An edit that changes nothing writes
+    /// nothing and needs no re-read. Returns the edit's value on the
+    /// document that was actually PUT.
+    fn edit_project_meta<F>(&self, project: &str, edit: F) -> Result<bool, GeectlError>
+    where
+        F: Fn(&mut XmlDoc) -> Result<bool, GeectlError>,
+    {
+        let (mut raw, mut doc) = self.read_project_meta_doc(project)?;
+        let mut attempts = 0;
+        loop {
+            let changed = edit(&mut doc)?;
+            if !changed {
+                return Ok(false);
+            }
+            let (fresh_raw, fresh_doc) = self.read_project_meta_doc(project)?;
+            if fresh_raw == raw {
+                self.put_project_meta(project, &doc.render())?;
+                return Ok(true);
+            }
+            attempts += 1;
+            if attempts >= Self::PROJECT_META_EDIT_ATTEMPTS {
+                return Err(GeectlError::new(
+                    ErrorKind::ProjectMetaChanged,
+                    format!(
+                        "project meta of {project} changed while it was being edited; the change was not applied"
+                    ),
+                ));
+            }
+            (raw, doc) = (fresh_raw, fresh_doc);
+        }
+    }
+
+    /// Read the project meta of `project` as its raw text plus the
+    /// editable document. The raw text is the guard for the
+    /// read-modify-write: a re-read that differs from it means the
+    /// meta changed under the edit. The fetched document must be a
+    /// `<project>` document: a 200 with another root (a `<status>`
+    /// error document, a package meta) is a server error, not a
+    /// document to edit and PUT back — the same fail-closed rule
+    /// `parse_repositories` applies to the same response.
+    fn read_project_meta_doc(&self, project: &str) -> Result<(String, XmlDoc), GeectlError> {
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let meta = self.http.get_with(&url, &self.credentials)?;
         let doc = XmlDoc::parse(&meta)?;
@@ -4680,7 +4729,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        Ok(doc)
+        Ok((meta, doc))
     }
 
     /// PUT the project meta of `project` back to the server, and fail
@@ -12290,12 +12339,20 @@ mod tests {
         assert!(puts[0]
             .1
             .contains("<description>A test project</description>"));
+        // Two reads: the edit read plus the guard re-read before the
+        // PUT — the re-read is what catches a concurrent meta change.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/test:factory/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/test:factory/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/test:factory/_meta".to_string(),
+                    true
+                )
+            ]
         );
     }
 
@@ -12498,6 +12555,86 @@ mod tests {
         assert!(!puts[0].1.contains("<publish"));
         assert!(!puts[0].1.contains("<repository"));
         assert!(puts[0].1.contains("<title>Test factory</title>"));
+    }
+
+    #[test]
+    fn remove_repository_retries_when_meta_changes_under_the_edit() {
+        // The guard re-read sees a repository added concurrently:
+        // the removal is re-applied to the fresh meta, so the
+        // concurrent addition survives the PUT.
+        let with_ports = "<project name=\"test:factory\"><title>Test factory</title><repository name=\"standard\"><arch>x86_64</arch></repository><repository name=\"ports\"><arch>aarch64</arch></repository></project>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[PROJECT_META, with_ports, with_ports],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .remove_repository("test:factory", "standard", &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 3);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        let body = &puts[0].1;
+        // The concurrently added repository survives; only the
+        // removed one is gone.
+        assert!(body.contains("<repository name=\"ports\">"));
+        assert!(!body.contains("<repository name=\"standard\">"));
+    }
+
+    #[test]
+    fn remove_repository_fails_loudly_when_meta_keeps_changing() {
+        // Every re-read sees a different meta: after the bounded
+        // retries the removal fails loudly instead of overwriting
+        // a concurrent change, and nothing is PUT.
+        let second = "<project name=\"test:factory\"><title>Test factory</title><repository name=\"standard\"><arch>x86_64</arch></repository><repository name=\"ports\"><arch>aarch64</arch></repository></project>";
+        let third = "<project name=\"test:factory\"><title>Test factory</title><description>changed again</description><repository name=\"standard\"><arch>x86_64</arch></repository><repository name=\"ports\"><arch>aarch64</arch></repository></project>";
+        let fourth = "<project name=\"test:factory\"><title>Test factory</title><description>changed a third time</description><repository name=\"standard\"><arch>x86_64</arch></repository><repository name=\"ports\"><arch>aarch64</arch></repository></project>";
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/test:factory/_meta",
+            &[PROJECT_META, second, third, fourth],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .remove_repository("test:factory", "standard", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ProjectMetaChanged);
+        assert!(err.context.contains("test:factory"), "{}", err.context);
+        assert_eq!(http.get_calls().len(), 4);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn add_repository_retries_when_meta_changes_under_the_edit() {
+        // The guard re-read sees a repository added concurrently:
+        // the addition is re-applied to the fresh meta, so the
+        // concurrent addition survives the PUT.
+        let with_ports = "<project name=\"test:factory\"><title>Test factory</title><description>A test project</description><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"ports\"><arch>aarch64</arch></repository></project>";
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                &[PROJECT_META, with_ports, with_ports],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+            .unwrap());
+        assert_eq!(http.get_calls().len(), 3);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        let repos = parse_repositories(&puts[0].1).unwrap();
+        assert_eq!(repos.len(), 3);
+        assert_eq!(repos[0].name, "standard");
+        assert_eq!(repos[1].name, "ports");
+        assert_eq!(repos[2], new_repo());
     }
 
     #[test]

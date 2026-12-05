@@ -15543,13 +15543,18 @@ mod tests {
                     // edits it: the old definition for the add, the
                     // compare and the remove, then the empty
                     // project for the re-add, then the new Factory
-                    // definition for the Tumbleweed add.
+                    // definition for the Tumbleweed add. Each
+                    // mutating leaf reads the meta twice — the edit
+                    // read and the guard re-read — and the guard
+                    // sees the same meta, so no retry fires.
                     .with_get_sequence(
                         "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &[
                             &target_meta_old,
                             &target_meta_old,
                             &target_meta_old,
+                            &target_meta_old,
+                            &target_meta_empty,
                             &target_meta_empty,
                         ],
                     )
@@ -15674,10 +15679,13 @@ mod tests {
                     // reads it: the first read resolves
                     // Tumbleweed's path while Factory is still
                     // there, the next three serve the replace
-                    // (add, compare, remove), the fifth is the
-                    // mid-replacement state for the re-add, and
-                    // later reads fall back to the new Factory
-                    // definition for the Tumbleweed add.
+                    // (add, compare, remove), the remove's guard
+                    // re-read sees the same old definition, the
+                    // sixth is the mid-replacement state for the
+                    // re-add, the re-add's guard re-read sees the
+                    // same empty project, and later reads fall back
+                    // to the new Factory definition for the
+                    // Tumbleweed add.
                     .with_get_sequence(
                         "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &[
@@ -15685,6 +15693,8 @@ mod tests {
                             &target_meta_old,
                             &target_meta_old,
                             &target_meta_old,
+                            &target_meta_old,
+                            &target_meta_empty,
                             &target_meta_empty,
                         ],
                     )
