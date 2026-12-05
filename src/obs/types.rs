@@ -985,6 +985,11 @@ pub struct AggregateOptions {
     /// Disable publishing of the aggregate package: a
     /// `<publish><disable/></publish>` is added to the target meta.
     pub disable_publish: bool,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): aggregate into the
+    /// package's devel project directly. Without it, an opted-in
+    /// guard refuses the aggregation.
+    pub force: DevelGuardBypass,
 }
 
 /// Options for [`ObsClient::release_package`] and

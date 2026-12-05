@@ -440,6 +440,12 @@ impl<'a> ObsClient<'a> {
     /// Success is the server's `<status code="ok"/>` carrying the
     /// branch target as `<data>` elements; any other body is a server
     /// error, never success.
+    /// `options.force` bypasses the opt-in devel-project write
+    /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an
+    /// opted-in guard refuses branching into the package's devel
+    /// project — with an explicit target only; the server default
+    /// is a home branch project, never a devel project.
+    ///
     pub fn branch_package(
         &self,
         project: &str,
@@ -497,6 +503,19 @@ impl<'a> ObsClient<'a> {
         // branch project, which is never a maintained product.
         if let Some(target) = &options.target_project {
             refuse_maintained_product_target(target, "branch-package")?;
+            // The opt-in devel-project guard, like the refusal
+            // above: off by default, `--force` bypasses it. Only an
+            // explicit target can be a devel project — the server
+            // default is a home branch project. It runs before the
+            // dry-run plan, so the plan refuses a branch the live
+            // path would refuse.
+            refuse_devel_project_target(
+                self,
+                target,
+                options.target_package.as_deref().unwrap_or(package),
+                "branch-package",
+                DevelGuardBypass::from_flag(options.force),
+            )?;
         }
         // The dry-run guard: in dry-run the branch is recorded in the
         // plan and nothing is branched — not even the credentials
@@ -1321,6 +1340,11 @@ impl<'a> ObsClient<'a> {
     /// The server refuses a devel whose package does not exist in
     /// the devel project, so the devel package must be created
     /// there first.
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses setting the devel project of a package in the
+    /// package's devel project.
+    ///
     pub fn set_devel_project(
         &self,
         project: &str,
@@ -1328,6 +1352,7 @@ impl<'a> ObsClient<'a> {
         devel_project: Option<&str>,
         devel_package: Option<&str>,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -1353,6 +1378,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a change the live path would refuse.
+        refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
         // The dry-run guard: in dry-run the change is recorded in the
         // plan and nothing is changed — not even the credentials check
         // runs.
@@ -1456,6 +1485,11 @@ impl<'a> ObsClient<'a> {
     /// other body is a server error, never success. A missing source
     /// package reads as `NotFound` from the source meta GET, before
     /// anything is written.
+    /// `options.force` bypasses the opt-in devel-project write
+    /// guard (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an
+    /// opted-in guard refuses linking into the package's devel
+    /// project.
+    ///
     pub fn link_package(
         &self,
         source_project: &str,
@@ -1478,6 +1512,16 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a link the live path would refuse.
+        refuse_devel_project_target(
+            self,
+            target_project,
+            target_package,
+            "link-package",
+            DevelGuardBypass::from_flag(options.force),
+        )?;
         // The dry-run guard: in dry-run the link is recorded in the
         // plan and nothing is linked — not even the credentials check
         // runs.
@@ -1754,11 +1798,17 @@ impl<'a> ObsClient<'a> {
     /// `_link` PUT; any other body is a server error, never
     /// success. A missing package reads as `NotFound` from the
     /// directory GET, before anything is written.
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses repairing the link of a package in the
+    /// package's devel project.
+    ///
     pub fn repair_link(
         &self,
         project: &str,
         package: &str,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -1768,6 +1818,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a repair the live path would refuse.
+        refuse_devel_project_target(self, project, package, "repair-link", bypass)?;
         // The dry-run guard: in dry-run the repair is recorded in
         // the plan and nothing is repaired — not even the
         // credentials check runs.
@@ -1936,12 +1990,18 @@ impl<'a> ObsClient<'a> {
     /// success. A missing link reads as `NotFound` from the
     /// `_link` GET, before anything is written; expanding a
     /// broken link reads as the server's 400, propagated.
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses setting the link revision of a package in
+    /// the package's devel project.
+    ///
     pub fn set_link_rev(
         &self,
         project: &str,
         package: &str,
         revision: &LinkRevision,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<Option<String>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -1951,6 +2011,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a change the live path would refuse.
+        refuse_devel_project_target(self, project, package, "set-link-rev", bypass)?;
         let plan = match revision {
             LinkRevision::Unset => format!("unset link revision of {project}/{package}"),
             LinkRevision::Latest => {
@@ -2236,11 +2300,17 @@ impl<'a> ObsClient<'a> {
     ///
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success.
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses converting the link of a package in the
+    /// package's devel project into a branch.
+    ///
     pub fn link_to_branch(
         &self,
         project: &str,
         package: &str,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -2250,6 +2320,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a conversion the live path would refuse.
+        refuse_devel_project_target(self, project, package, "link-to-branch", bypass)?;
         // The dry-run guard: in dry-run the conversion is recorded
         // in the plan and nothing is converted — not even the
         // credentials check runs.
@@ -5290,7 +5364,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         // The patches are stripped; the existing baserev stands.
         let puts = http.put_calls();
@@ -5330,7 +5404,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         // The repaired link is pinned at the target revision the
         // last working expansion resolved to.
@@ -5382,7 +5456,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         // No last-working revision is recorded (the breakage came
         // from the link itself), so the pin comes from the link's
@@ -5427,7 +5501,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         // The base was broken too, so the pin comes from the last
         // working expansion, replacing the old baserev.
@@ -5446,7 +5520,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5461,7 +5535,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5487,7 +5561,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5508,7 +5582,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
@@ -5534,7 +5608,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(http.put_calls().is_empty());
@@ -5564,7 +5638,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         assert_eq!(
             http.put_calls()[0].1,
@@ -5578,7 +5652,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &dry_run)
+            .repair_link("test:factory", "test-pkgA", &dry_run, DevelGuardBypass::Enforce)
             .is_ok());
         assert_eq!(
             dry_run.plan(),
@@ -5596,7 +5670,7 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_err());
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
@@ -5607,7 +5681,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .repair_link("test/factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test/factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -5620,7 +5694,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(http.put_calls().is_empty());
@@ -5650,7 +5724,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .repair_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .repair_link("test:factory", "test-pkgA", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -5702,7 +5776,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Latest,
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("42".to_string())
@@ -5744,7 +5818,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Latest,
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some(md5.to_string())
@@ -5789,7 +5863,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Latest,
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some(rev.clone())
@@ -5821,7 +5895,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -5851,7 +5925,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Pinned("42".to_string()),
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("42".to_string())
@@ -5885,7 +5959,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Expanded,
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())
@@ -5919,7 +5993,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -5951,7 +6025,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Expanded,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -5975,7 +6049,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Expanded,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -6001,7 +6075,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::Unset,
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             None
@@ -6030,7 +6104,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Unset,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -6057,7 +6131,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Unset,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Unsetting a missing revision still PUTs the unchanged link.
@@ -6092,7 +6166,7 @@ mod tests {
                     "osctest",
                     "simple",
                     &LinkRevision::PinnedExpanded("2".to_string()),
-                    &DryRun::new(false),
+                    &DryRun::new(false), DevelGuardBypass::Enforce,
                 )
                 .unwrap(),
             Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())
@@ -6126,7 +6200,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         // The numeric revision has no versions within it: the vrev
@@ -6155,7 +6229,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Pinned("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         // Pinning resolves nothing, so there is no vrev to set — and
@@ -6182,7 +6256,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -6201,7 +6275,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -6215,7 +6289,7 @@ mod tests {
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
-                .set_link_rev("osctest", "simple", &LinkRevision::Latest, &dry_run,)
+                .set_link_rev("osctest", "simple", &LinkRevision::Latest, &dry_run, DevelGuardBypass::Enforce,)
                 .unwrap(),
             None
         );
@@ -6239,7 +6313,7 @@ mod tests {
                 "osctest",
                 "simple",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6255,7 +6329,7 @@ mod tests {
                 "osctest",
                 "simple/pkg",
                 &LinkRevision::Latest,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6351,7 +6425,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .link_to_branch("osctest", "simple", &DryRun::new(false))
+            .link_to_branch("osctest", "simple", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
@@ -6369,7 +6443,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
-            .link_to_branch("osctest", "simple", &DryRun::new(false))
+            .link_to_branch("osctest", "simple", &DryRun::new(false), DevelGuardBypass::Enforce)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -6379,7 +6453,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(client.link_to_branch("osctest", "simple", &dry_run).is_ok());
+        assert!(client.link_to_branch("osctest", "simple", &dry_run, DevelGuardBypass::Enforce).is_ok());
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: convert link osctest/simple to a branch".to_string()]
@@ -6395,7 +6469,7 @@ mod tests {
         );
         let client = ObsClient::new(&http);
         assert!(client
-            .link_to_branch("osctest", "simple", &DryRun::new(false))
+            .link_to_branch("osctest", "simple", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -6405,7 +6479,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .link_to_branch("osctest", "simple/pkg", &DryRun::new(false))
+            .link_to_branch("osctest", "simple/pkg", &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_err());
         assert!(http.post_calls().is_empty());
     }
@@ -6694,7 +6768,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         let puts = http.put_calls();
@@ -6725,7 +6799,7 @@ mod tests {
                 "test-pkgB",
                 Some("test:devel"),
                 Some("test-pkgA"),
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
@@ -6748,7 +6822,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
-            .set_devel_project("test:factory", "test-pkgA", None, None, &DryRun::new(false))
+            .set_devel_project("test:factory", "test-pkgA", None, None, &DryRun::new(false), DevelGuardBypass::Enforce)
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
         assert!(!http.put_calls()[0].1.contains("<devel"));
@@ -6769,7 +6843,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.get_calls().len(), 1);
@@ -6794,7 +6868,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(http.get_calls().len(), 1);
@@ -6814,7 +6888,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -6834,7 +6908,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6851,7 +6925,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(client
@@ -6860,7 +6934,7 @@ mod tests {
                 "test-pkgA",
                 Some("test/devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .is_err());
         assert!(http.get_calls().is_empty());
@@ -6877,7 +6951,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &dry_run,
+                &dry_run, DevelGuardBypass::Enforce,
             )
             .is_ok());
         assert_eq!(
@@ -6910,7 +6984,7 @@ mod tests {
                 "test-pkgA",
                 Some("test:devel"),
                 None,
-                &DryRun::new(false),
+                &DryRun::new(false), DevelGuardBypass::Enforce,
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);

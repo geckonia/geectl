@@ -294,6 +294,12 @@ pub struct SetDevelProjectArgs {
     /// The devel package. Without it, the devel project alone is set.
     #[arg(long, requires = "devel_project")]
     devel_package: Option<String>,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): set the devel project of
+    /// a package in the package's devel project directly.
+    /// Without it, an opted-in guard refuses the change.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Arguments for `branch link-package`.
@@ -343,6 +349,12 @@ pub struct RepairLinkArgs {
     /// The package whose link to repair.
     #[arg(long)]
     package: String,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): repair the link of a
+    /// package in the package's devel project directly.
+    /// Without it, an opted-in guard refuses the repair.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Arguments for `branch set-link-rev`.
@@ -359,6 +371,12 @@ pub struct SetLinkRevArgs {
     /// `expanded:<rev>`.
     #[arg(long)]
     revision: String,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): set the link revision of
+    /// a package in the package's devel project directly.
+    /// Without it, an opted-in guard refuses the change.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Arguments for `branch set-link-rev-project`.
@@ -383,6 +401,13 @@ pub struct LinkToBranchArgs {
     /// The package whose link to turn into a branch.
     #[arg(long)]
     package: String,
+    /// Bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): convert the link of a
+    /// package in the package's devel project into a branch
+    /// directly. Without it, an opted-in guard refuses the
+    /// conversion.
+    #[arg(long)]
+    force: bool,
 }
 
 /// Arguments for `branch detach-branch`.
@@ -1018,6 +1043,7 @@ fn set_devel_project(
         args.devel_project.as_deref(),
         args.devel_package.as_deref(),
         &dry_run,
+        DevelGuardBypass::from_flag(args.force),
     )?;
     let payload = json!({
         "project": args.project,
@@ -1098,7 +1124,12 @@ fn repair_link(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    client.repair_link(&args.project, &args.package, &dry_run)?;
+    client.repair_link(
+        &args.project,
+        &args.package,
+        &dry_run,
+        DevelGuardBypass::from_flag(args.force),
+    )?;
     let payload = json!({
         "project": args.project,
         "package": args.package,
@@ -1128,7 +1159,13 @@ fn set_link_rev(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    let set = client.set_link_rev(&args.project, &args.package, &revision, &dry_run)?;
+    let set = client.set_link_rev(
+        &args.project,
+        &args.package,
+        &revision,
+        &dry_run,
+        DevelGuardBypass::from_flag(args.force),
+    )?;
     // None is dry-run (the guard) or live-unset (the link follows
     // its target again): the handler tells them apart by `live`.
     let payload = json!({
@@ -1221,7 +1258,12 @@ fn link_to_branch(
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = obs_client(&http, debug, live, instance)?;
-    client.link_to_branch(&args.project, &args.package, &dry_run)?;
+    client.link_to_branch(
+        &args.project,
+        &args.package,
+        &dry_run,
+        DevelGuardBypass::from_flag(args.force),
+    )?;
     let payload = json!({
         "project": args.project,
         "package": args.package,

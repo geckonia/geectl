@@ -2835,6 +2835,14 @@ impl<'a> ObsClient<'a> {
     /// out is to move the devel link first with change_devel
     /// (source = the new devel project, target = the package).
     ///
+    /// `force` DOES bypass the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): with the guard on, deleting
+    /// a package from its own devel project is refused unless
+    /// `force` is set. That guard is about the target project; the
+    /// dependents guard above is about other packages recording
+    /// this one as their devel package, and `force` does not bypass
+    /// that one.
+    ///
     /// `message` is forwarded as `comment` to the API, recorded on
     /// the delete like osc's `-m` — the same parameter
     /// `delete_project` sends. An unset message means the server's
@@ -2867,6 +2875,20 @@ impl<'a> ObsClient<'a> {
         if let Some(message) = &options.message {
             validate_delete_message(message)?;
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a delete the live path would refuse
+        // — the same position as `undelete_package`. It does not
+        // replace the devel-package guard below: that one refuses
+        // deleting a package other packages record as their devel
+        // package, with or without `force`.
+        refuse_devel_project_target(
+            self,
+            project,
+            package,
+            "delete-package",
+            DevelGuardBypass::from_flag(options.force),
+        )?;
         // The dry-run guard: in dry-run the delete is recorded in the
         // plan and nothing is deleted — not even the pre-check search
         // runs, since a dry-run delete has nothing it must read.
@@ -6104,6 +6126,11 @@ impl<'a> ObsClient<'a> {
     /// the package keeps its files and meta, but stops tracking the
     /// source. A link that is not there is refused by the server.
     ///
+    /// `bypass` bypasses the opt-in devel-project write guard
+    /// (`GEECTL_GUARD_DEVEL_WRITES=1`): without it, an opted-in
+    /// guard refuses deleting the link of a package in the
+    /// package's devel project.
+    ///
     /// Success is the `<status code="ok"/>` body; any other body is
     /// a server error, never success.
     pub fn delete_link(
@@ -6111,6 +6138,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         dry_run: &DryRun,
+        bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
@@ -6120,6 +6148,10 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses a delete the live path would refuse.
+        refuse_devel_project_target(self, project, package, "delete-link", bypass)?;
         if !dry_run.allow(&format!("delete link of {project}/{package}")) {
             return Ok(());
         }
@@ -6375,6 +6407,11 @@ impl<'a> ObsClient<'a> {
     /// does not exist. A source and target that are the same package
     /// are refused.
     ///
+    /// `force` on `AggregateOptions` bypasses the opt-in
+    /// devel-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
+    /// without it, an opted-in guard refuses aggregating into the
+    /// package's devel project.
+    ///
     /// Success is the revision document on the `_aggregate` PUT; any
     /// other body is a server error, never success.
     pub fn aggregate_package(
@@ -6415,6 +6452,17 @@ impl<'a> ObsClient<'a> {
                 "cannot aggregate a package into itself",
             ));
         }
+        // The opt-in devel-project guard: off by default,
+        // `--force` bypasses it. It runs before the dry-run plan,
+        // so the plan refuses an aggregation the live path would
+        // refuse.
+        refuse_devel_project_target(
+            self,
+            target_project,
+            target_package,
+            "aggregate-package",
+            options.force,
+        )?;
         // The dry-run guard: in dry-run the aggregate is recorded in
         // the plan and nothing is aggregated — not even the
         // credentials check runs.
@@ -12881,7 +12929,12 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(obs
-            .delete_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .delete_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .is_ok());
         let deleted = http.delete_calls();
         assert_eq!(deleted.len(), 1);
@@ -12897,7 +12950,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        assert!(obs.delete_link("test:factory", "test-pkgA", &dry).is_ok());
+        assert!(obs.delete_link("test:factory", "test-pkgA", &dry, DevelGuardBypass::Enforce).is_ok());
         assert!(http.delete_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -12910,14 +12963,24 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = obs
-            .delete_link("bad/project", "test-pkgA", &DryRun::new(false))
+            .delete_link(
+                "bad/project",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
         use crate::auth::Credentials;
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let err = obs
-            .delete_link("test:factory", "test-pkgA", &DryRun::new(false))
+            .delete_link(
+                "test:factory",
+                "test-pkgA",
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(http.delete_calls().is_empty());
