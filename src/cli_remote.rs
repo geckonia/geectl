@@ -6144,9 +6144,13 @@ fn render_package_meta(meta: &PackageMeta) -> String {
 /// also be the URL this convert wrote: two converts of one
 /// package pass the pre-wire re-check together, and the second
 /// wire overwrites the first, so the convert whose repo is not
-/// the wired one fails here — after the poll, when both wires
-/// have landed — instead of reporting success for a repo the
-/// package does not sync from. The synced commit need not be the
+/// the wired one fails here — once the winner's wire has landed —
+/// instead of reporting success for a repo the package does not
+/// sync from. A loser whose poll tick and this re-read both
+/// complete before the winner's wire lands still succeeds, so
+/// exactly one wins in practice, not by construction: the window
+/// is the inter-wire gap against the poll interval and the sync
+/// lag. The synced commit need not be the
 /// pushed head itself: a newer commit can land between the poll
 /// breaking and this re-read, so the commit check applies the
 /// poll's `is_current` — the pushed head or a descendant of it.
@@ -6156,7 +6160,8 @@ fn render_package_meta(meta: &PackageMeta) -> String {
 /// pass the URL check against the loser's repo and the commit
 /// check against the loser's still-synced commit. A wire landing
 /// after the single snapshot is unavoidable check-then-report,
-/// but the two-read gap closes entirely. The commit is gated to
+/// but the two-read gap closes in practice, not by
+/// construction. The commit is gated to
 /// a full SHA first: a non-SHA server value is malformed data,
 /// never an acceptance.
 #[allow(clippy::too_many_arguments)]
@@ -6551,20 +6556,51 @@ fn convert_poll_sync(
             // The timeout names the last commit the OBS side did
             // sync, when it synced one that is not the pushed
             // head: "never synced" and "synced something else"
-            // need different fixes — the latter is a package
-            // wired to another repository, where re-triggering
-            // the sync only re-syncs the other repo's head, so
-            // its remediation names the orphan repo instead.
+            // need different fixes. "Synced something else"
+            // splits again: a package wired to another
+            // repository, where re-triggering the sync only
+            // re-syncs the other repo's head, so its remediation
+            // names the orphan repo instead — and a package
+            // wired to this repository that synced an unexpected
+            // commit, where the fix is re-pushing the head. The
+            // last-seen commit alone cannot tell them apart —
+            // the fail-fast re-reads may have failed or gone
+            // stale — so the arm re-reads the wire once more at
+            // timeout time and names the orphan repo only when
+            // the wire names another repo.
             let (message, remediation) = match (&last_seen, &last_err) {
-                (Some(seen), _) if seen != head => (
-                    format!(
+                (Some(seen), _) => {
+                    let message = format!(
                         "the push landed (head {head}), but the OBS side did not sync it within {} seconds; last synced commit {seen}, not the pushed head",
                         timeout.as_secs()
-                    ),
-                    format!(
-                        "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
-                    ),
-                ),
+                    );
+                    // The wire is re-checked at timeout time: the
+                    // fail-fast re-reads run only on successful
+                    // reads, so a foreign wire can reach this arm
+                    // when every re-read failed — and a wire that
+                    // still names this repo reaches it whenever a
+                    // foreign commit landed on the repo mid-poll.
+                    // Only a re-read naming another repo earns the
+                    // orphan remediation; a wire naming this repo,
+                    // no scmsync info at all, or a re-read that
+                    // fails means the package synced an unexpected
+                    // commit on this repository, so the fix is
+                    // re-pushing the head.
+                    let wired_elsewhere = matches!(
+                        client.package_scmsync_with_obsinfo(None, project, package),
+                        Ok(Some((url, _))) if url != expected_scmsync
+                    );
+                    let remediation = if wired_elsewhere {
+                        format!(
+                            "the OBS side synced commit {seen}, not the pushed head {head}: the package is wired to another repository; delete the created repository instead of re-triggering the sync"
+                        )
+                    } else {
+                        format!(
+                            "the OBS side synced commit {seen}, not the pushed head {head}: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger {project} {package}`"
+                        )
+                    };
+                    (message, remediation)
+                }
                 (_, Some(last)) => (
                     format!(
                         "the push landed (head {head}), but the OBS side did not sync it within {} seconds; the last sync read failed: {last}",
@@ -16142,9 +16178,10 @@ mod tests {
         // The OBS side synced a commit that is not the pushed
         // head, and the wire still names this convert's repo: the
         // timeout must say which commit it synced, not only that
-        // the push did not land — and its remediation must not
-        // name the re-trigger, which would only re-sync the other
-        // repo's head.
+        // the push did not land — and its remediation must name
+        // re-pushing the head, not deleting the repo: the package
+        // is wired to this repository, so the synced commit is
+        // unexpected here, not another repo's head.
         let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let other = "cccccccccccccccccccccccccccccccccccccccc";
         let http = FakeHttp::new().with_get(
@@ -16171,8 +16208,91 @@ mod tests {
         );
         assert_eq!(
             err.remediation_opt(),
+            Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            "the timeout must name the re-push, not the orphan repo; remediation: {:?}",
+            err.remediation_opt()
+        );
+    }
+
+    #[test]
+    fn convert_poll_sync_timeout_rereads_the_wire_before_naming_the_orphan_repo() {
+        // The wire changed to another repo after the last
+        // successful re-read, and every poll read after that
+        // failed, so the fail-fast never fired: the timeout must
+        // re-read the wire once more and name the orphan repo
+        // only because that re-read names another repo. A zero
+        // timeout makes the deadline land after exactly one poll
+        // iteration, so the three GETs answer from the sequence
+        // in order: the poll read, the fail-fast re-read, then
+        // the timeout re-read.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "cccccccccccccccccccccccccccccccccccccccc";
+        let this_repo = format!(
+            "mtime: 1763900000\ncommit: {other}\nurl: https://example.com/pool/foo.git\nrevision: main\n"
+        );
+        let other_repo = format!(
+            "mtime: 1763900000\ncommit: {other}\nurl: https://example.com/other\nrevision: main\n"
+        );
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &[&this_repo, &this_repo, &other_repo],
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
+            Duration::ZERO,
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(
+            err.remediation_opt(),
             Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package is wired to another repository; delete the created repository instead of re-triggering the sync"),
-            "the timeout must name the orphan repo, not the re-trigger; remediation: {:?}",
+            "the timeout must name the orphan repo when the timeout re-read names another repo; remediation: {:?}",
+            err.remediation_opt()
+        );
+    }
+
+    #[test]
+    fn convert_poll_sync_timeout_names_the_repush_when_the_wire_cannot_be_reread() {
+        // The obsinfo body carries a commit but no url or
+        // revision, so every re-read fails as unusable while the
+        // poll reads succeed: the wire cannot be proven foreign
+        // at timeout time, so the timeout must name re-pushing
+        // the head, not deleting the repo.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "cccccccccccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {other}\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/pool/foo.git#main",
+            &|commit| commit == head,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert!(
+            err.to_string()
+                .contains(&format!("last synced commit {other}, not the pushed head")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            err.remediation_opt(),
+            Some("the OBS side synced commit cccccccccccccccccccccccccccccccccccccccc, not the pushed head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the package synced an unexpected commit on this repository; re-push the head and re-trigger the sync with `geectl --live service trigger home:alice foo`"),
+            "the timeout must name the re-push when the wire cannot be re-read; remediation: {:?}",
             err.remediation_opt()
         );
     }
