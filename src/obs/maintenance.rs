@@ -12,10 +12,12 @@ use super::MaintenanceBranchResult;
 use super::MaintenanceIncidentResult;
 use super::ObsClient;
 use super::FACTORY_PROJECT;
-use crate::auth::snapshot_env;
+use crate::auth::{snapshot_env, OBS_CREDENTIALS_HINT};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{is_maintained_product, is_plausible_devel_target, valid_obs_name};
+use crate::obs_name::{
+    is_maintained_product, is_maintenance_incident, is_plausible_devel_target, valid_obs_name,
+};
 use crate::url::build_url;
 
 /// Refuse a write into a maintained product: the target project
@@ -47,6 +49,47 @@ pub(crate) fn refuse_maintained_product_target(
         ));
     }
     Ok(())
+}
+
+/// Require an incident project for a server-mediated maintenance
+/// command: the patchinfo leaves apply only to
+/// `openSUSE:Maintenance:<id>`. An incident project passes
+/// without the maintained-product refusal — the carve-out is
+/// server-mediated maintenance commands inside the incident
+/// process, whose outputs are reviewed at request accept; direct
+/// source writes stay refused. An `:Update` project or the bare
+/// `openSUSE:Maintenance` project keeps the maintained-product
+/// refusal; any other project is out of scope for the leaf.
+pub(crate) fn require_maintenance_incident(
+    project: &str,
+    operation: &str,
+) -> Result<(), GeectlError> {
+    if is_maintenance_incident(project) {
+        return Ok(());
+    }
+    refuse_maintained_product_target(project, operation)?;
+    Err(GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!("{operation} applies only to a maintenance incident project (openSUSE:Maintenance:<id>), not {project:?}"),
+    ))
+}
+
+/// True when `name` is a patchinfo package: the server names it
+/// `patchinfo` or `_patchinfo`, exactly. A longer name that merely
+/// starts with either (`patchinfo-foo`) is a different package, not
+/// the patchinfo — counting it would refuse a create with a spurious
+/// AlreadyExists or re-create the wrong package under `--force`.
+fn is_patchinfo_package(name: &str) -> bool {
+    name == "_patchinfo" || name == "patchinfo"
+}
+
+/// The patchinfo packages among `packages`, in listing order.
+fn patchinfo_matches(packages: &[String]) -> Vec<String> {
+    packages
+        .iter()
+        .filter(|name| is_patchinfo_package(name))
+        .cloned()
+        .collect()
 }
 
 /// The opt-in variable for the devel-project write guard:
@@ -680,6 +723,166 @@ impl<'a> ObsClient<'a> {
         })?;
         result.project = target;
         Ok(Some(result))
+    }
+
+    /// Create the patchinfo of incident project `project`
+    /// (`POST /source/<project>?cmd=createpatchinfo&name=<N>`),
+    /// and return the package it landed in. Server-side only:
+    /// the server generates the file content; no file is written
+    /// by this leaf. The name is `patchinfo` when the project
+    /// holds no patchinfo package, else the single matched name;
+    /// `force` re-creates the file in the existing package
+    /// (`force=1`). A single existing patchinfo without `force`
+    /// is AlreadyExists; several is InvalidInput (update one
+    /// explicitly). The post-create re-list reports the one
+    /// match; zero or several is a server error. Ordering:
+    /// name, incident scope, dry-run plan (zero I/O — not even
+    /// the package list), credentials, credentialed probe, POST.
+    /// Requires credentials; the probe reads the credentialed
+    /// project listing (the public listing is blind on embargoed
+    /// incidents). In dry-run None is returned and the plan is
+    /// recorded. No new error kinds or exits.
+    pub fn patchinfo_create(
+        &self,
+        project: &str,
+        force: bool,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        require_maintenance_incident(project, "patchinfo-create")?;
+        if !dry_run.allow(&format!(
+            "create patchinfo in {project} (unverified: dry-run does not list packages{})",
+            if force { "; force" } else { "" }
+        )) {
+            return Ok(None);
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "cannot create patchinfo in {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        let matches = patchinfo_matches(&self.list_packages_authenticated(project)?);
+        let name = match matches.len() {
+            0 => "patchinfo".to_string(),
+            1 if !force => {
+                return Err(GeectlError::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "patchinfo {} already exists in {project}: use --force to re-create it, or patchinfo-update to update it",
+                        matches[0]
+                    ),
+                ));
+            }
+            1 => matches[0].clone(),
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "several patchinfo packages exist in {project} ({}): use patchinfo-update explicitly",
+                        matches.join(", ")
+                    ),
+                ));
+            }
+        };
+        let mut query: Vec<(&str, &str)> = vec![("cmd", "createpatchinfo"), ("name", &name)];
+        if force {
+            query.push(("force", "1"));
+        }
+        let url = build_url(&self.base, &["source", project], &query);
+        self.http.post(&url, "", &self.credentials)?;
+        let after = patchinfo_matches(&self.list_packages_authenticated(project)?);
+        match after.len() {
+            1 => {
+                let name = after[0].clone();
+                if !valid_obs_name(&name) {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected OBS response: patchinfo create in {project} reported an invalid package name: {name:?}"
+                        ),
+                    ));
+                }
+                Ok(Some(name))
+            }
+            0 => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS response: patchinfo create succeeded in {project} yet no patchinfo package exists"
+                ),
+            )),
+            _ => Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS response: several patchinfo packages exist in {project} after create ({}): concurrent create?",
+                    after.join(", ")
+                ),
+            )),
+        }
+    }
+
+    /// Update the patchinfo of `package` in incident project
+    /// `project` (`POST /source/<project>/<package>?cmd=updatepatchinfo`),
+    /// and return the package. Server-side only: the server
+    /// collects the issues and packages; no file is written by
+    /// this leaf. An absent package is NotFound, from the
+    /// pre-check and from the server's 404 alike — the server
+    /// also answers 404 (`patchinfo_not_found`) for a package
+    /// that exists but carries no patchinfo, so that surfaces
+    /// as NotFound through the generic status mapping, not
+    /// InvalidInput. Ordering: names, incident scope, dry-run
+    /// plan (zero I/O), credentials, credentialed probe, POST.
+    /// Requires credentials. In dry-run None is returned and
+    /// the plan is recorded. No new error kinds or exits.
+    pub fn patchinfo_update(
+        &self,
+        project: &str,
+        package: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        require_maintenance_incident(project, "patchinfo-update")?;
+        if !dry_run.allow(&format!(
+            "update patchinfo for {project}/{package} (unverified: dry-run does not list packages)"
+        )) {
+            return Ok(None);
+        }
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "cannot update patchinfo for {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        let packages = self.list_packages_authenticated(project)?;
+        if !packages.iter().any(|name| name == package) {
+            return Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("package {package} not found in {project}"),
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["source", project, package],
+            &[("cmd", "updatepatchinfo")],
+        );
+        self.http.post(&url, "", &self.credentials)?;
+        Ok(Some(package.to_string()))
     }
 }
 
@@ -2035,5 +2238,363 @@ mod tests {
             );
             assert!(http.get_calls().is_empty());
         }
+    }
+
+    /// The incident project every patchinfo test reads: the
+    /// credentialed project listing and the patchinfo POSTs all
+    /// carry it.
+    const PATCHINFO_PROJECT: &str = "openSUSE:Maintenance:1234";
+    /// The credentialed project listing for the patchinfo tests.
+    const PATCHINFO_LIST_URL: &str = "https://api.opensuse.org/source/openSUSE:Maintenance:1234";
+    /// The create POST with no existing patchinfo.
+    const PATCHINFO_CREATE_URL: &str = "https://api.opensuse.org/source/openSUSE:Maintenance:1234?cmd=createpatchinfo&name=patchinfo";
+    /// The create POST forcing a re-create of the existing one.
+    const PATCHINFO_CREATE_FORCE_URL: &str = "https://api.opensuse.org/source/openSUSE:Maintenance:1234?cmd=createpatchinfo&name=patchinfo&force=1";
+    /// The update POST for the patchinfo package.
+    const PATCHINFO_UPDATE_URL: &str =
+        "https://api.opensuse.org/source/openSUSE:Maintenance:1234/patchinfo?cmd=updatepatchinfo";
+    /// The server's create acknowledgement: the leaf ignores the
+    /// POST body, so the shape is incidental.
+    const PATCHINFO_OK: &str = "<status code=\"ok\"><summary>Ok</summary></status>";
+
+    /// A directory listing naming `names`, in order.
+    fn directory_of(names: &[&str]) -> String {
+        let entries: Vec<String> = names
+            .iter()
+            .map(|name| format!("<entry name=\"{name}\"/>"))
+            .collect();
+        format!("<directory>{}</directory>", entries.join(""))
+    }
+
+    /// A live-mode client with credentials for the patchinfo
+    /// tests.
+    fn patchinfo_client(http: &FakeHttp) -> ObsClient<'_> {
+        ObsClient::with_credentials(http, basic_credentials()).unwrap()
+    }
+
+    #[test]
+    fn patchinfo_create_creates_patchinfo_when_none_exists() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                PATCHINFO_LIST_URL,
+                &[&directory_of(&["foo"]), &directory_of(&["patchinfo"])],
+            )
+            .with_post(PATCHINFO_CREATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let created = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(created, Some("patchinfo".to_string()));
+        // The probe is the credentialed project listing, not the
+        // public route: both reads carry credentials.
+        let gets = http.get_calls();
+        assert_eq!(
+            gets,
+            vec![
+                (PATCHINFO_LIST_URL.to_string(), true),
+                (PATCHINFO_LIST_URL.to_string(), true),
+            ]
+        );
+        // One POST, the create shape, empty body.
+        assert_eq!(
+            http.post_calls(),
+            vec![(PATCHINFO_CREATE_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn patchinfo_create_with_force_recreates_the_existing_one() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                PATCHINFO_LIST_URL,
+                &[
+                    &directory_of(&["patchinfo", "foo"]),
+                    &directory_of(&["patchinfo", "foo"]),
+                ],
+            )
+            .with_post(PATCHINFO_CREATE_FORCE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let created = client
+            .patchinfo_create(PATCHINFO_PROJECT, true, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(created, Some("patchinfo".to_string()));
+        assert_eq!(
+            http.post_calls(),
+            vec![(PATCHINFO_CREATE_FORCE_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn patchinfo_create_without_force_refuses_an_existing_patchinfo() {
+        let http =
+            FakeHttp::new().with_get(PATCHINFO_LIST_URL, &directory_of(&["patchinfo", "foo"]));
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn patchinfo_create_refuses_several_patchinfo_packages() {
+        let http = FakeHttp::new().with_get(
+            PATCHINFO_LIST_URL,
+            &directory_of(&["patchinfo", "_patchinfo", "foo"]),
+        );
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn patchinfo_create_post_create_zero_matches_is_a_server_error() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                PATCHINFO_LIST_URL,
+                &[&directory_of(&["foo"]), &directory_of(&["foo"])],
+            )
+            .with_post(PATCHINFO_CREATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn patchinfo_create_post_create_several_matches_is_a_server_error() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                PATCHINFO_LIST_URL,
+                &[
+                    &directory_of(&["foo"]),
+                    &directory_of(&["patchinfo", "_patchinfo"]),
+                ],
+            )
+            .with_post(PATCHINFO_CREATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn patchinfo_create_server_400_is_invalid_input() {
+        // The live server answers a raced create (the patchinfo
+        // appeared between probe and POST) with 400
+        // `patchinfo_file_exists`. The canned error carries the
+        // recorded status, so the test pins the server's answer;
+        // the 400→InvalidInput mapping itself lives in the http
+        // status test (`status_codes_map_to_the_right_action`).
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_LIST_URL, &directory_of(&["foo"]))
+            .with_post_error_status(PATCHINFO_CREATE_URL, ErrorKind::InvalidInput, 400);
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.status(), Some(400));
+    }
+
+    #[test]
+    fn patchinfo_update_updates_the_patchinfo_package() {
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_LIST_URL, &directory_of(&["patchinfo", "foo"]))
+            .with_post(PATCHINFO_UPDATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let updated = client
+            .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &DryRun::new(false))
+            .unwrap();
+        assert_eq!(updated, Some("patchinfo".to_string()));
+        assert_eq!(
+            http.post_calls(),
+            vec![(PATCHINFO_UPDATE_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn patchinfo_update_absent_package_is_not_found() {
+        let http = FakeHttp::new().with_get(PATCHINFO_LIST_URL, &directory_of(&["foo"]));
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn patchinfo_update_server_404_is_not_found() {
+        // The canned error carries the recorded status, so the
+        // test pins the server's answer; the 404→NotFound mapping
+        // itself lives in the http status test
+        // (`status_codes_map_to_the_right_action`).
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_LIST_URL, &directory_of(&["patchinfo", "foo"]))
+            .with_post_error_status(PATCHINFO_UPDATE_URL, ErrorKind::NotFound, 404);
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(404));
+    }
+
+    #[test]
+    fn patchinfo_update_present_non_patchinfo_package_server_404_is_not_found() {
+        // The live server answers a present package that carries
+        // no patchinfo with 404 `patchinfo_not_found`: the
+        // generic status mapping carries it as NotFound, not
+        // InvalidInput. The canned error carries the recorded
+        // status, so the test pins the server's answer.
+        let update_url = "https://api.opensuse.org/source/openSUSE:Maintenance:1234/plainpkg?cmd=updatepatchinfo";
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_LIST_URL, &directory_of(&["plainpkg"]))
+            .with_post_error_status(update_url, ErrorKind::NotFound, 404);
+        let client = patchinfo_client(&http);
+        let err = client
+            .patchinfo_update(PATCHINFO_PROJECT, "plainpkg", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.status(), Some(404));
+    }
+
+    #[test]
+    fn patchinfo_dry_run_plans_with_zero_http() {
+        // The plan needs neither credentials nor I/O: the
+        // dry-run check runs before the credential check and
+        // the probe, so even an uncredentialed client plans.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let dry_run = DryRun::default();
+        assert_eq!(
+            client
+                .patchinfo_create(PATCHINFO_PROJECT, false, &dry_run)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .patchinfo_update(PATCHINFO_PROJECT, "patchinfo", &dry_run)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: create patchinfo in openSUSE:Maintenance:1234 (unverified: dry-run does not list packages)".to_string(),
+                "[dry-run] would: update patchinfo for openSUSE:Maintenance:1234/patchinfo (unverified: dry-run does not list packages)".to_string(),
+            ]
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn patchinfo_matches_only_exact_patchinfo_packages() {
+        // A longer name that merely starts with either is a
+        // different package: `patchinfo-foo` must not count as
+        // the existing patchinfo.
+        assert_eq!(
+            patchinfo_matches(&[
+                "patchinfo".to_string(),
+                "_patchinfo".to_string(),
+                "patchinfo-foo".to_string(),
+                "_patchinfo-foo".to_string(),
+                "foo".to_string(),
+            ]),
+            vec!["patchinfo".to_string(), "_patchinfo".to_string()]
+        );
+    }
+
+    #[test]
+    fn patchinfo_dry_run_plan_encodes_force() {
+        // Create with and without --force must preview
+        // differently: the live behavior differs (AlreadyExists
+        // vs force=1 re-create), so the plan — text and JSON
+        // alike — must carry the flag.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let dry_run = DryRun::default();
+        assert_eq!(
+            client
+                .patchinfo_create(PATCHINFO_PROJECT, true, &dry_run)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: create patchinfo in openSUSE:Maintenance:1234 (unverified: dry-run does not list packages; force)"
+                .to_string()]
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn patchinfo_create_without_credentials_is_a_config_error() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let err = client
+            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn patchinfo_scope_guard_refuses_non_incident_projects() {
+        let http = FakeHttp::new();
+        let client = patchinfo_client(&http);
+        // The guard runs identically for both leaves: the scope
+        // check precedes the dry-run plan, the credential check,
+        // and the probe, so neither leaf issues HTTP here.
+        for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Maintenance"] {
+            for leaf in ["create", "update"] {
+                let err = match leaf {
+                    "create" => client
+                        .patchinfo_create(project, false, &DryRun::new(false))
+                        .unwrap_err(),
+                    _ => client
+                        .patchinfo_update(project, "patchinfo", &DryRun::new(false))
+                        .unwrap_err(),
+                };
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::MaintainedProductWrite,
+                    "{project} must keep the maintained-product refusal for {leaf}"
+                );
+            }
+        }
+        for project in ["home:alice", "openSUSE:Factory"] {
+            for leaf in ["create", "update"] {
+                let err = match leaf {
+                    "create" => client
+                        .patchinfo_create(project, false, &DryRun::new(false))
+                        .unwrap_err(),
+                    _ => client
+                        .patchinfo_update(project, "patchinfo", &DryRun::new(false))
+                        .unwrap_err(),
+                };
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::InvalidInput,
+                    "{project} is out of scope for the {leaf} leaf"
+                );
+            }
+        }
+        let err = client
+            .patchinfo_create("foo/bar", false, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
     }
 }

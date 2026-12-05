@@ -4125,6 +4125,31 @@ impl<'a> ObsClient<'a> {
             .collect())
     }
 
+    /// List the packages of `project` through the credentialed
+    /// source route (`GET /source/<project>`): the public listing
+    /// is blind on embargoed incidents — the public access check
+    /// cannot see them — so a caller that must see the project's
+    /// real packages reads here, with the client's credentials
+    /// (whatever they are — no fail-closed pre-check: a client
+    /// without credentials gets the server's 401 as an error,
+    /// like any other authenticated read). The patchinfo
+    /// pre-check reads here.
+    pub fn list_packages_authenticated(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        let url = build_url(&self.base, &["source", project], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        Ok(parse_directory(&body)?
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect())
+    }
+
     /// List the top-level projects (`GET /source`): the names of
     /// every project on the server, sorted. The top-level listing
     /// has no public route, so the read uses the client's
@@ -14978,6 +15003,31 @@ mod tests {
                 "multibuild-pkg:flavor1".to_string(),
                 "multibuild-pkg:flavor2".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn list_packages_authenticated_reads_the_credentialed_route() {
+        // The credentialed listing, not the public one: the
+        // embargoed incidents the patchinfo pre-check must see
+        // are invisible on the public route.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Maintenance:1234",
+            "<directory><entry name=\"patchinfo\"/><entry name=\"foo\"/></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .list_packages_authenticated("openSUSE:Maintenance:1234")
+                .unwrap(),
+            vec!["patchinfo".to_string(), "foo".to_string()]
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Maintenance:1234".to_string(),
+                true
+            )]
         );
     }
 

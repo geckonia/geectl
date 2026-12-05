@@ -31,6 +31,20 @@ pub fn is_maintained_product(project: &str) -> bool {
         || project.starts_with("openSUSE:Maintenance:")
 }
 
+/// True when `project` is a maintenance incident project:
+/// `openSUSE:Maintenance:<id>` with a numeric id, a single
+/// segment. The bare `openSUSE:Maintenance` project is the
+/// maintenance project's own namespace, not an incident, and a
+/// trailing colon with nothing after it, a non-numeric
+/// remainder, or anything after the number names no incident
+/// either — the incident scope is one numeric segment, like
+/// the PTF check.
+pub fn is_maintenance_incident(project: &str) -> bool {
+    project
+        .strip_prefix("openSUSE:Maintenance:")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// True when `project` could be the devel project of a Factory
 /// package: any project except the ones that can never be a devel
 /// — a home project, a branch project, a staging project, or a
@@ -175,6 +189,32 @@ mod tests {
             assert!(
                 !is_maintained_product(project),
                 "{project} is not a maintained product"
+            );
+        }
+    }
+
+    #[test]
+    fn is_maintenance_incident_matches_only_incident_projects() {
+        for project in ["openSUSE:Maintenance:1234", "openSUSE:Maintenance:1"] {
+            assert!(
+                is_maintenance_incident(project),
+                "{project} is a maintenance incident project"
+            );
+        }
+        for project in [
+            "openSUSE:Maintenance",
+            "openSUSE:Maintenance:",
+            "openSUSE:Maintenance:1234:foo",
+            "openSUSE:Maintenance:abc",
+            "openSUSE:Maintenance:geectl-123-456",
+            "openSUSE:Leap:15.6:Update",
+            "openSUSE:MaintenanceFoo",
+            "home:alice:branches:openSUSE:Maintenance:1234",
+            "openSUSE:Factory",
+        ] {
+            assert!(
+                !is_maintenance_incident(project),
+                "{project} is not a maintenance incident project"
             );
         }
     }
