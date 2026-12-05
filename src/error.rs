@@ -395,7 +395,7 @@ impl ErrorKind {
                 "file against the git source the target syncs from instead; a scmsync-fed project takes no submit requests"
             }
             ErrorKind::DevelProjectWrite => {
-                "branch the package into your home project and file it from there, or pass --force to write into the devel project directly"
+                "branch the package into your home project and file it from there, or bypass the guard to write into the devel project directly"
             }
         }
     }

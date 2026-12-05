@@ -1262,11 +1262,11 @@ pub enum DevelGuardBypass {
 }
 
 impl DevelGuardBypass {
-    /// From a `--force` flag: set means bypass, unset means enforce.
+    /// From a guard-bypass flag: set means bypass, unset means enforce.
     /// The single conversion point from the CLI bool to the named
     /// value; library code never converts a bool itself.
-    pub fn from_flag(force: bool) -> Self {
-        if force {
+    pub fn from_flag(bypass: bool) -> Self {
+        if bypass {
             Self::Bypass
         } else {
             Self::Enforce

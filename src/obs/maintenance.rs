@@ -93,8 +93,9 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// package into the home project first and iterate there. A
 /// package with no devel mapping in Factory has nothing to
 /// protect, so it is allowed; a failed lookup is an error, never
-/// a silent allow. `bypass` is the `--force` bypass
-/// ([`DevelGuardBypass::Bypass`]). The refusal runs before the
+/// a silent allow. `bypass` is the guard-bypass flag
+/// ([`DevelGuardBypass::Bypass`]) — `--force` on most operations,
+/// `--bypass-devel-guard` on delete-package. The refusal runs before the
 /// dry-run plan, like the maintained-product refusal, so the plan
 /// refuses a write the live path would refuse. `operation` names
 /// the refused leaf (`commit`, `upload-file`, `copy-package`,
@@ -127,10 +128,19 @@ pub(crate) fn refuse_devel_project_target(
     }
     match client.devel_project(FACTORY_PROJECT, package)? {
         Some((devel_project, _)) if devel_project.as_str() == project => {
+            // The bypass flag differs per operation: delete-package
+            // split server force from the guard bypass, so its
+            // bypass is --bypass-devel-guard; every other operation
+            // still bypasses with --force.
+            let bypass_flag = if operation == "delete-package" {
+                "--bypass-devel-guard"
+            } else {
+                "--force"
+            };
             Err(GeectlError::new(
                 ErrorKind::DevelProjectWrite,
                 format!(
-                    "refusing to {operation} into devel project {project} for package {package}: branch the package into your home project first, or pass --force"
+                    "refusing to {operation} into devel project {project} for package {package}: branch the package into your home project first, or pass {bypass_flag}"
                 ),
             ))
         }
