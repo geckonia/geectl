@@ -16043,7 +16043,7 @@ mod tests {
             .with_post_error_text(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 ErrorKind::InvalidInput,
-                "The request contains no actions",
+                "The request contains no actions. Submit requests without source changes may have skipped!",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -16053,7 +16053,9 @@ mod tests {
         let err = filing.file_release(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            err.context.contains("The request contains no actions"),
+            err.context.contains(
+                "The request contains no actions. Submit requests without source changes may have skipped!",
+            ),
             "refusal carries the server's summary: {err}"
         );
         assert_eq!(http.get_calls().len(), 1);

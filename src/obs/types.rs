@@ -1436,7 +1436,9 @@ pub(crate) enum ActionShape<'a> {
         target_package: &'a str,
     },
     /// Only release actions whose `<source>` names `source_project` —
-    /// and `source_package` when given — in the same action. The
+    /// and `source_package` when given — in the same action. A stored
+    /// source with no package is a project-level release: it covers
+    /// every package, so it matches a per-package check too. The
     /// search already narrows to requests with a release action and
     /// a matching source, but its predicates are request-level: a
     /// mixed-type multi-action request (a release for another source
@@ -1467,7 +1469,9 @@ impl<'a> ActionShape<'a> {
     /// counts, because counting it would supersede a request that is
     /// not the same hop. For `ReleaseSource` the direction is
     /// fail-closed like `ReleaseProject`: an action with no `<source>`
-    /// counts, because a release action without a source is malformed.
+    /// counts, because a release action without a source is malformed,
+    /// and a source with no package counts for any package, because a
+    /// project-level release covers every package.
     pub(crate) fn matches_action(&self, inner: Option<&str>) -> bool {
         match self {
             ActionShape::Any => true,
@@ -1537,7 +1541,13 @@ impl<'a> ActionShape<'a> {
                     Some(tag) => {
                         tag_attr(tag, "project").as_deref() == Some(*source_project)
                             && source_package.is_none_or(|package| {
-                                tag_attr(tag, "package").as_deref() == Some(package)
+                                // A stored source with no package is
+                                // a project-level release: it covers
+                                // every package, so it blocks a
+                                // per-package filing too.
+                                tag_attr(tag, "package")
+                                    .as_deref()
+                                    .is_none_or(|found| found == package)
                             })
                     }
                 }
