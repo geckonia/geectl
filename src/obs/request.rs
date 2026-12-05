@@ -4789,7 +4789,19 @@ impl<'a> ObsClient<'a> {
     /// "state unknown" —
     /// the same backend that 500s the POST can 500 the follow-up
     /// GET — and the retry keeps going until the deadline, which
-    /// still fails loudly. The retry sleeps 500 ms between
+    /// still fails loudly. One pair fails fast instead: when the
+    /// POST fails on transport and the read-back fails on transport
+    /// too, the server is unreachable and re-issuing cannot reach
+    /// it — waiting would burn the budget to return the same error.
+    /// That is not a proof the change did not land: a transport
+    /// error covers the whole request, so a response lost
+    /// mid-transfer reads the same as a refused connection, and the
+    /// change may already be in. The worst case is a loud false
+    /// failure, never a duplicate (this path never re-issues) and
+    /// never a false success. The old code could still succeed if
+    /// the network recovered inside the 60 s budget; the fail-fast
+    /// trades that recovery window for a loud failure instead. The
+    /// retry sleeps 500 ms between
     /// attempts, so a request that never changes state still fails
     /// loudly once the budget runs out instead of hanging.
     ///
@@ -4872,7 +4884,38 @@ impl<'a> ObsClient<'a> {
                                 state.as_str()
                             ));
                         }
-                        Err(_) => {
+                        Err(read_err) => {
+                            // Both legs failed on transport, so the
+                            // server is unreachable and re-issuing
+                            // cannot reach it: return the POST error
+                            // at once instead of burning the budget
+                            // re-issuing into the void. This is not
+                            // a proof the change did not land — a
+                            // transport error covers the whole
+                            // request, so a response lost mid-transfer
+                            // reads the same as a refused connection.
+                            // The worst case is a loud false failure,
+                            // never a duplicate (this path never
+                            // re-issues) and never a false success.
+                            // Any other read failure keeps the retry:
+                            // a 500 or a timeout means the backend is
+                            // up but struggling (the POST may have
+                            // landed), and a 404 means the request is
+                            // not registered yet (the just-filed race
+                            // the budget exists for). The narrow pair
+                            // matters: a POST that 500s with an
+                            // unreachable read-back still retries,
+                            // because that POST may have landed while
+                            // the network broke.
+                            if matches!(err.kind(), ErrorKind::NetworkError)
+                                && matches!(read_err.kind(), ErrorKind::NetworkError)
+                            {
+                                self.debug.emit(&format!(
+                                    "decision: request {id} state unknown and unreachable, not re-issuing {}",
+                                    state.as_str()
+                                ));
+                                return Err(err);
+                            }
                             probe += 1;
                             self.debug.emit(&format!(
                                 "retry: change_state request {id} probe {probe}/{}: state unknown",
@@ -10991,6 +11034,66 @@ description</description>
                 ErrorKind::ServerError,
             ],
         );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .post_changestate_with_retry(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "looks good",
+                42,
+                RequestState::Accepted,
+                std::time::Duration::from_millis(400),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn change_state_transport_failure_on_post_and_read_fails_fast() {
+        // Both legs fail on transport, so the server is
+        // unreachable and re-issuing cannot reach it: the
+        // retry returns the POST error at once instead of
+        // burning the 60 s budget re-issuing into the void.
+        // One POST, one GET.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::NetworkError],
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::NetworkError,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .post_changestate_with_retry(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "looks good",
+                42,
+                RequestState::Accepted,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_server_error_with_unreachable_read_keeps_retrying() {
+        // The narrow pair matters: a POST that 500s may have
+        // landed, so an unreachable read-back does not fail
+        // fast — the retry keeps going until the budget runs
+        // out, and returns the server error.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::ServerError, ErrorKind::ServerError],
+            )
+            .with_get_error(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                ErrorKind::NetworkError,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = obs
             .post_changestate_with_retry(
