@@ -628,18 +628,18 @@ type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
 /// A `_link`'s coordinates: the target, the revision it pins, the
 /// baserev when it is a branch link carrying one, and whether it
 /// carries a `<branch/>` patch.
-struct LinkRef {
+pub(crate) struct LinkRef {
     /// The project the link points at.
-    project: String,
+    pub(crate) project: String,
     /// The package the link points at.
-    package: String,
+    pub(crate) package: String,
     /// The revision the link pins, when it names one.
-    rev: Option<RevisionSpec>,
+    pub(crate) rev: Option<RevisionSpec>,
     /// The baserev the branch was made at, when the link is a
     /// branch link carrying one.
-    baserev: Option<RevisionSpec>,
+    pub(crate) baserev: Option<RevisionSpec>,
     /// Whether the link carries a `<branch/>` patch.
-    branch: bool,
+    pub(crate) branch: bool,
 }
 
 /// Parse a `_link` document: the target coordinates, the pinned
@@ -648,7 +648,7 @@ struct LinkRef {
 /// link does not name defaults to the linking package's own. The
 /// baserev is read only for a branch link: a plain link carrying
 /// one still overlays two ways, as the skill's gate does.
-fn parse_link(
+pub(crate) fn parse_link(
     text: &str,
     default_project: &str,
     default_package: &str,
