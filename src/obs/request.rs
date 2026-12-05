@@ -2,6 +2,7 @@ use super::common::map_maintenance_permission_denied;
 use super::parse_created_request;
 use super::parse_request_ids;
 use super::parse_request_ids_for_action;
+use super::parse_request_ids_with_creators;
 use super::parse_search_matches;
 use super::parse_status_ok;
 use super::parse_submit_request_ids;
@@ -3277,29 +3278,10 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// The ids of the open requests (`new` or `review` state) whose
-    /// single action matches `target` exactly. The search filters on
-    /// source/target, state, and action type (`action/@type`); the
-    /// parser re-checks the type and narrows by shape where the
-    /// search cannot — a delete search cannot match "no target
-    /// package", and the incident identity includes the release
-    /// project. The match mirrors the server's action identity —
-    /// delete shapes are compared by subsumption, not by key (a
-    /// whole-project target subsumes package/repository targets):
-    /// the incident keys on target and source package — and on the
-    /// release project when one is given, while a filing without one
-    /// matches any stored release project — and change-devel keys on
-    /// the target alone. A declined request is closed
-    /// and does not block a re-file, so it is not in the state set —
-    /// only genuinely open requests block a filing. Requires
-    /// credentials; an unexpected response is an error, never an
-    /// empty list. A creator filter narrows to requests created by
-    /// that user; None matches every creator.
-    pub(crate) fn open_action_request_ids_for_creator(
-        &self,
-        target: &ActionTarget<'_>,
-        creator: Option<&str>,
-    ) -> Result<Vec<String>, GeectlError> {
+    /// The raw body of the open-request search for `target`: one
+    /// search, shared by the id list and the creator-partitioned
+    /// list, so both read the same server state.
+    fn search_action_request_body(&self, target: &ActionTarget<'_>) -> Result<String, GeectlError> {
         let states = "(state/@name='new' or state/@name='review')";
         let mut action_parts: Vec<String> = Vec::new();
         if let Some(source_project) = target.source_project {
@@ -3376,6 +3358,33 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let body = self.http.get_with(&url, &self.credentials)?;
+        Ok(body)
+    }
+
+    /// The ids of the open requests (`new` or `review` state) whose
+    /// single action matches `target` exactly. The search filters on
+    /// source/target, state, and action type (`action/@type`); the
+    /// parser re-checks the type and narrows by shape where the
+    /// search cannot — a delete search cannot match "no target
+    /// package", and the incident identity includes the release
+    /// project. The match mirrors the server's action identity —
+    /// delete shapes are compared by subsumption, not by key (a
+    /// whole-project target subsumes package/repository targets):
+    /// the incident keys on target and source package — and on the
+    /// release project when one is given, while a filing without one
+    /// matches any stored release project — and change-devel keys on
+    /// the target alone. A declined request is closed
+    /// and does not block a re-file, so it is not in the state set —
+    /// only genuinely open requests block a filing. Requires
+    /// credentials; an unexpected response is an error, never an
+    /// empty list. A creator filter narrows to requests created by
+    /// that user; None matches every creator.
+    pub(crate) fn open_action_request_ids_for_creator(
+        &self,
+        target: &ActionTarget<'_>,
+        creator: Option<&str>,
+    ) -> Result<Vec<String>, GeectlError> {
+        let body = self.search_action_request_body(target)?;
         parse_request_ids_for_action(&body, target.action_type, target.shape, creator).ok_or_else(
             || {
                 GeectlError::new(
@@ -3387,6 +3396,30 @@ impl<'a> ObsClient<'a> {
                 )
             },
         )
+    }
+
+    /// The ids of the open requests (`new` or `review` state) whose
+    /// single action matches `target` exactly, each with the creator
+    /// the search response names (`None` when the response names
+    /// none): one search, so the open list and the ownership
+    /// partition a caller derives from it cannot disagree — an
+    /// incident that closes between two reads would read as foreign
+    /// in the difference. Requires credentials; an unexpected
+    /// response is an error, never an empty list.
+    pub(crate) fn open_action_request_ids_with_creators(
+        &self,
+        target: &ActionTarget<'_>,
+    ) -> Result<Vec<(String, Option<String>)>, GeectlError> {
+        let body = self.search_action_request_body(target)?;
+        parse_request_ids_with_creators(&body, target.action_type, target.shape).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS search response for {} requests",
+                    target.action_type
+                ),
+            )
+        })
     }
 
     /// The ids of the open requests (`new` or `review` state) whose

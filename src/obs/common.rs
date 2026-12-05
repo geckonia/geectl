@@ -552,25 +552,26 @@ pub(crate) fn parse_submit_request_ids_for_forward_hop(
     )
 }
 
-/// The ids of the requests in a search-response collection whose
-/// action is of type `action_type` (state is whatever the search
-/// matched) and matches `shape`. The search already filters on the
-/// type server-side; the parser re-checks it here, so a misshapen
-/// response cannot let a wrong-type id through to the caller — and it
-/// applies the shape where the search cannot. A `creator` filter
-/// narrows to requests created by that user, read from the request
-/// tag's `creator` attribute; None keeps every creator. None when
-/// the body is not a collection at all, or when the count says there
-/// are requests but none parsed at all — the server changed shape
-/// underneath us, and an empty list there would read as no request
-/// blocking the filing. A collection of only other action types reads as an empty
-/// list, not None.
-pub(crate) fn parse_request_ids_for_action(
+/// The ids in a search-response collection whose action is of type
+/// `action_type` and matches `shape`, each with the creator the
+/// request tag names (`None` when the tag carries none): the open
+/// list and the ownership partition from one response, so a caller
+/// that needs both never compares two reads — an incident that
+/// closes between them would read as foreign in the difference.
+/// The search already filters on the type server-side; the parser
+/// re-checks it here, so a misshapen response cannot let a
+/// wrong-type id through to the caller — and it applies the shape
+/// where the search cannot. None when the body is not a collection
+/// at all, or when the count says there are requests but none parsed
+/// at all — the server changed shape underneath us, and an empty
+/// list there would read as no request blocking the filing. A
+/// collection of only other action types reads as an empty list,
+/// not None.
+pub(crate) fn parse_request_ids_with_creators(
     body: &str,
     action_type: &str,
     shape: ActionShape<'_>,
-    creator: Option<&str>,
-) -> Option<Vec<String>> {
+) -> Option<Vec<(String, Option<String>)>> {
     if !body.contains("<collection") {
         return None;
     }
@@ -603,14 +604,8 @@ pub(crate) fn parse_request_ids_for_action(
         // A truncated action block is a malformed response, not a
         // match: the parse fails so the caller reports a server
         // error instead of treating the request as blocking.
-        // A creator filter narrows to requests created by that user:
-        // the attribute is read from the request tag itself, so a
-        // request carrying no creator cannot be attributed and never
-        // matches.
-        let creator_matches =
-            creator.is_none_or(|creator| tag_attr(tag, "creator").as_deref() == Some(creator));
-        if creator_matches && request_block_matches_action(&inner[..close], action_type, shape)? {
-            ids.push(id);
+        if request_block_matches_action(&inner[..close], action_type, shape)? {
+            ids.push((id, tag_attr(tag, "creator")));
         }
         rest = &inner[close + "</request>".len()..];
     }
@@ -618,6 +613,40 @@ pub(crate) fn parse_request_ids_for_action(
         return None;
     }
     Some(ids)
+}
+
+/// The ids of the requests in a search-response collection whose
+/// action is of type `action_type` (state is whatever the search
+/// matched) and matches `shape`. The search already filters on the
+/// type server-side; the parser re-checks it here, so a misshapen
+/// response cannot let a wrong-type id through to the caller — and it
+/// applies the shape where the search cannot. A `creator` filter
+/// narrows to requests created by that user, read from the request
+/// tag's `creator` attribute; None keeps every creator. None when
+/// the body is not a collection at all, or when the count says there
+/// are requests but none parsed at all — the server changed shape
+/// underneath us, and an empty list there would read as no request
+/// blocking the filing. A collection of only other action types reads as an empty
+/// list, not None.
+pub(crate) fn parse_request_ids_for_action(
+    body: &str,
+    action_type: &str,
+    shape: ActionShape<'_>,
+    creator: Option<&str>,
+) -> Option<Vec<String>> {
+    // A creator filter narrows to requests created by that user:
+    // the attribute is read from the request tag itself, so a
+    // request carrying no creator cannot be attributed and never
+    // matches.
+    parse_request_ids_with_creators(body, action_type, shape).map(|pairs| {
+        pairs
+            .into_iter()
+            .filter(|(_, request_creator)| {
+                creator.is_none_or(|creator| request_creator.as_deref() == Some(creator))
+            })
+            .map(|(id, _)| id)
+            .collect()
+    })
 }
 
 /// True when a `<request>` element's inner XML contains an `<action>`
@@ -1697,6 +1726,25 @@ mod tests {
         // The submit path delegates to the same parser.
         assert_eq!(
             parse_submit_request_ids(body).unwrap(),
+            vec!["1".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_request_ids_with_creators_partitions_one_response() {
+        let body = "<collection matches=\"3\"><request id=\"1\" creator=\"alice\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"2\" creator=\"bob\"><action type=\"submit\"><source project=\"home:bob\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"3\"><action type=\"submit\"><source project=\"home:carol\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>";
+        assert_eq!(
+            parse_request_ids_with_creators(body, "submit", ActionShape::Any).unwrap(),
+            vec![
+                ("1".to_string(), Some("alice".to_string())),
+                ("2".to_string(), Some("bob".to_string())),
+                ("3".to_string(), None),
+            ]
+        );
+        // The creator filter is the same partition narrowed: an
+        // unattributed request never matches a creator.
+        assert_eq!(
+            parse_request_ids_for_action(body, "submit", ActionShape::Any, Some("alice")).unwrap(),
             vec!["1".to_string()]
         );
     }
