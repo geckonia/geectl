@@ -5450,9 +5450,15 @@ impl BuildContainer {
     ) -> Result<std::process::Output, GeectlError> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            // The build aborts on a spent budget: kill the
+            // container like a timed-out command does, so a
+            // timeout never leaves the container running — and
+            // say so, so the message is the same whichever phase
+            // the deadline lands in.
+            self.kill();
             return Err(GeectlError::new(
                 ErrorKind::BuildTimeout,
-                "build container budget exhausted before the command started",
+                "build container budget exhausted before the command started; the build container was killed",
             ));
         }
         run_with_timeout(cmd, remaining).map_err(|e| {
@@ -5460,7 +5466,7 @@ impl BuildContainer {
                 self.kill();
                 GeectlError::new(
                     ErrorKind::BuildTimeout,
-                    format!("build container command timed out: {what}"),
+                    format!("build container command timed out: {what}; the build container was killed"),
                 )
             } else {
                 GeectlError::new(
@@ -5523,9 +5529,15 @@ impl BuildContainer {
     ) -> Result<std::process::Output, GeectlError> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            // The build aborts on a spent budget: kill the
+            // container like a timed-out command does, so a
+            // timeout never leaves the container running — and
+            // say so, so the message is the same whichever phase
+            // the deadline lands in.
+            self.kill();
             return Err(GeectlError::new(
                 ErrorKind::BuildTimeout,
-                "build container budget exhausted before the command started",
+                "build container budget exhausted before the command started; the build container was killed",
             ));
         }
         run_with_stdin(cmd, stdin_bytes, remaining).map_err(|e| {
@@ -5533,7 +5545,7 @@ impl BuildContainer {
                 self.kill();
                 GeectlError::new(
                     ErrorKind::BuildTimeout,
-                    format!("build container command timed out: {what}"),
+                    format!("build container command timed out: {what}; the build container was killed"),
                 )
             } else {
                 GeectlError::new(
@@ -11028,9 +11040,14 @@ impl ServiceContainer {
     ) -> Result<std::process::Output, GeectlError> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            // The service run aborts on a spent budget: kill the
+            // container like a timed-out command does, so the
+            // message is the same whichever phase the deadline
+            // lands in.
+            self.kill();
             return Err(GeectlError::new(
                 ErrorKind::BuildTimeout,
-                "service container budget exhausted before the command started",
+                "service container budget exhausted before the command started; the service container was killed",
             ));
         }
         let budget_secs = remaining.as_secs();
@@ -11046,7 +11063,7 @@ impl ServiceContainer {
                 GeectlError::new(
                     ErrorKind::BuildTimeout,
                     format!(
-                        "service container command timed out after {budget_secs}s: {}",
+                        "service container command timed out after {budget_secs}s: {}; the service container was killed",
                         argv.first().map(String::as_str).unwrap_or("")
                     ),
                 )
@@ -20636,6 +20653,40 @@ exit 0
             // The timeout kills the build container by name, so
             // the message says so.
             assert!(err.context.contains("the build container was killed"));
+        }
+
+        // A timeout that lands in setup names the killed
+        // container, like an engine timeout does: the deadline is
+        // one budget for the whole build, so on a slow machine it
+        // can fire during the engine install instead of the
+        // engine run, and the build reports `BuildTimeout` either
+        // way. The message must not depend on which phase the
+        // deadline lands in, or `build_times_out_on_a_sleeping_engine`
+        // flakes on its "the build container was killed"
+        // assertion whenever setup eats the budget.
+        #[test]
+        fn timeout_in_engine_install_reports_the_killed_container() {
+            let dir = TempDir::new();
+            // A stub podman whose engine install sleeps 6 s: with
+            // a 5 s budget the deadline lands in the install, not
+            // in the engine run.
+            let slow_podman = dir.path().join("podman-slow-install");
+            write_script(
+                &slow_podman,
+                "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then if [ \"$3\" = \"install\" ]; then sleep 6; fi; exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then sleep 30; fi; exit 0; fi\nexit 0\n",
+            );
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), slow_podman);
+            let source = write_source(dir.path(), "foo.spec");
+            let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
+            req.timeout_secs = 5;
+            let err = vertical.build(&req).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
+            assert!(
+                err.context.contains("the build container was killed"),
+                "error: {err}"
+            );
         }
 
         #[test]
