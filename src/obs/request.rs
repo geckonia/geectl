@@ -4944,7 +4944,7 @@ impl<'a> ObsClient<'a> {
                                 && matches!(read_err.kind(), ErrorKind::NetworkError)
                             {
                                 self.debug.emit(&format!(
-                                    "decision: request {id} state unknown and unreachable, not re-issuing {}",
+                                    "decision: request {id} state unknown, treating server as unreachable for this attempt, not re-issuing {}",
                                     state.as_str()
                                 ));
                                 return Err(err);
