@@ -3400,6 +3400,64 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The ids of the open requests (`new` or `review` state) whose
+    /// single `release` action names `source_project` — and
+    /// `source_package` when given — from any creator. The
+    /// source-scoped counterpart of [`open_action_request_ids`]: a
+    /// release names no target at filing time (the server resolves
+    /// the release target from the source project's release
+    /// targets), so the target-scoped search cannot see it. A
+    /// project-level search names no package: any open release from
+    /// the project counts, because the server expands a
+    /// project-level release into one action per package. Requires
+    /// credentials; an unexpected response is an error, never an
+    /// empty list.
+    pub(crate) fn open_release_request_ids(
+        &self,
+        source_project: &str,
+        source_package: Option<&str>,
+    ) -> Result<Vec<String>, GeectlError> {
+        let states = "(state/@name='new' or state/@name='review')";
+        if !valid_obs_name(source_project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name for source project: {source_project:?}"),
+            ));
+        }
+        let mut action_parts = vec![format!("source/@project='{source_project}'")];
+        if let Some(source_package) = source_package {
+            if !valid_obs_name(source_package) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS package name for source package: {source_package:?}"),
+                ));
+            }
+            action_parts.push(format!("source/@package='{source_package}'"));
+        }
+        let match_expr = format!(
+            "{states} and action/@type='release' and action[{}]",
+            action_parts.join(" and ")
+        );
+        let url = build_url(
+            &self.base,
+            &["search", "request"],
+            &[("match", &match_expr)],
+        );
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "checking for open requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_request_ids_for_action(&body, "release", ActionShape::Any, None).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "unexpected OBS search response for release requests",
+            )
+        })
+    }
+
+    /// The ids of the open requests (`new` or `review` state) whose
     /// single action matches `target` exactly, each with the creator
     /// the search response names (`None` when the response names
     /// none): one search, so the open list and the ownership

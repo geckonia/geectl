@@ -77,10 +77,10 @@ use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest,
     ForwardActionResult, ForwardCheckResult, ForwardResult, FreshnessOutcome,
-    MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel, ObsClient, Request,
-    RequestAction, RequestComment, RequestHistory, RequestReview, RequestSearch, RequestStaleness,
-    RequestStalenessVerdict, RequestState, RequestStateInfo, ReviewState, ReviewTarget, SrFiling,
-    SrPayload, FACTORY_PROJECT,
+    MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel, ObsClient,
+    ReleasePayload, Request, RequestAction, RequestComment, RequestHistory, RequestReview,
+    RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo,
+    ReviewState, ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -491,6 +491,14 @@ pub enum RequestCommand {
         #[command(flatten)]
         release: MaintenanceReleaseArgs,
     },
+    /// File a release request: release a normal project (or
+    /// packages in it) through its manual release targets, without
+    /// rebuilding. The server resolves the release target from the
+    /// source project's release targets.
+    FileRelease {
+        #[command(flatten)]
+        release: ReleaseArgs,
+    },
 }
 
 /// The flags shared by `request file` and `request refile`: the
@@ -600,6 +608,28 @@ pub struct MaintenanceReleaseArgs {
     /// package by stripping the incident suffix.
     #[arg(long)]
     target_package: Vec<String>,
+    /// The request description. Values starting with `-` are
+    /// taken literally: a description may open with a `- ` bullet.
+    #[arg(long, allow_hyphen_values = true)]
+    description: String,
+}
+
+/// The flags for `request file-release`: the release payload,
+/// mirroring [`ReleasePayload::new`]. Unlike a maintenance release,
+/// the target is resolved by the server from the source project's
+/// release targets, so there is no `--target-project`: the source
+/// names the project (and packages) to release, and the server
+/// releases each into its configured target.
+#[derive(Debug, Args)]
+pub struct ReleaseArgs {
+    /// The project the release comes from.
+    #[arg(long)]
+    source_project: String,
+    /// A package in the source project. Repeatable: one action per
+    /// package; omit it to release the whole project, which the
+    /// server expands into one action per package.
+    #[arg(long)]
+    source_package: Vec<String>,
     /// The request description. Values starting with `-` are
     /// taken literally: a description may open with a `- ` bullet.
     #[arg(long, allow_hyphen_values = true)]
@@ -1102,6 +1132,7 @@ pub fn run(
         RequestCommand::FileMaintenanceRelease { release } => {
             file_maintenance_release(debug, live, instance, &release)
         }
+        RequestCommand::FileRelease { release } => file_release(debug, live, instance, &release),
         RequestCommand::Supersede { old_id, new_id } => {
             // The ids are validated before the client is built: a
             // malformed, zero, or identical pair must fail here,
@@ -1987,6 +2018,59 @@ fn file_maintenance_release_text(id: Option<&str>, payload: &MaintenanceReleaseP
     match id {
         Some(id) => format!("filed maintenance release request {id} for {coords}"),
         None => format!("dry-run: would file maintenance release request for {coords}"),
+    }
+}
+
+fn file_release(
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    release: &ReleaseArgs,
+) -> Result<(Value, String), GeectlError> {
+    let source_packages: Vec<&str> = release.source_package.iter().map(String::as_str).collect();
+    let payload = ReleasePayload::new(
+        &release.source_project,
+        &source_packages,
+        &release.description,
+    )?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    with_client(debug, !live, instance, |client| {
+        let filing = SrFiling::new(client, &dry_run).with_debug(debug.clone());
+        let id = filing.file_release(&payload)?;
+        let filed = filed_payload(&id, &dry_run, |id| file_release_json(id, &payload));
+        let text = file_release_text(id.as_deref(), &payload);
+        Ok((filed, text))
+    })
+}
+
+/// The filed JSON for `file-release`: the filed (or would-file)
+/// request id and the filing coordinates. There is no target: the
+/// server resolves it from the source project's release targets.
+fn file_release_json(id: Option<&str>, payload: &ReleasePayload) -> Value {
+    json!({
+        "id": id.map(request_id_json).unwrap_or(Value::Null),
+        "source_project": payload.source_project(),
+        "source_packages": payload.source_packages(),
+        "description": payload.description(),
+    })
+}
+
+/// The filing text for `file-release`: the filed (or would-file)
+/// request id, every source package, and the source project. The
+/// description is long free text and stays JSON-only.
+fn file_release_text(id: Option<&str>, payload: &ReleasePayload) -> String {
+    let coords = if payload.source_packages().is_empty() {
+        payload.source_project().to_string()
+    } else {
+        format!(
+            "{} from {}",
+            payload.source_packages().join(", "),
+            payload.source_project()
+        )
+    };
+    match id {
+        Some(id) => format!("filed release request {id} for {coords}"),
+        None => format!("dry-run: would file release request for {coords}"),
     }
 }
 
@@ -4612,6 +4696,52 @@ mod tests {
     }
 
     #[test]
+    fn clap_parses_the_release_flags() {
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file-release",
+            "--source-project",
+            "home:alice",
+            "--source-package",
+            "foo",
+            "--source-package",
+            "bar",
+            "--description",
+            "Release foo and bar",
+        ])
+        .expect("file-release parses");
+        match cli.command {
+            RequestCommand::FileRelease { release } => {
+                assert_eq!(release.source_project, "home:alice");
+                assert_eq!(release.source_package, vec!["foo", "bar"]);
+                assert_eq!(release.description, "Release foo and bar");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_file_release_without_packages() {
+        // No --source-package releases the whole project: the flag
+        // is repeatable, not required.
+        let cli = TestCli::try_parse_from([
+            "geectl",
+            "file-release",
+            "--source-project",
+            "home:alice",
+            "--description",
+            "Release everything",
+        ])
+        .expect("file-release without packages parses");
+        match cli.command {
+            RequestCommand::FileRelease { release } => {
+                assert!(release.source_package.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn clap_refuses_the_old_per_command_live_flag() {
         // The leaf defines no `--live` (it is a global on the
         // top-level `Cli`).
@@ -5848,6 +5978,46 @@ mod tests {
         let value = file_maintenance_release_json(None, &payload);
         assert_eq!(value["id"], serde_json::Value::Null);
         assert_eq!(value["target_packages"], json!(["foo"]));
+    }
+
+    #[test]
+    fn file_release_text_names_source_packages() {
+        let payload = ReleasePayload::new("home:alice", &["foo", "bar"], "Release foo and bar")
+            .expect("test release payload");
+        assert_eq!(
+            file_release_text(Some("123"), &payload),
+            "filed release request 123 for foo, bar from home:alice"
+        );
+        assert_eq!(
+            file_release_text(None, &payload),
+            "dry-run: would file release request for foo, bar from home:alice"
+        );
+    }
+
+    #[test]
+    fn file_release_text_project_level_names_the_project_only() {
+        let payload = ReleasePayload::new("home:alice", &[], "Release everything")
+            .expect("test release payload");
+        assert_eq!(
+            file_release_text(Some("123"), &payload),
+            "filed release request 123 for home:alice"
+        );
+        assert_eq!(
+            file_release_text(None, &payload),
+            "dry-run: would file release request for home:alice"
+        );
+    }
+
+    #[test]
+    fn file_release_json_carries_source_packages_and_null_id_in_dry_run() {
+        let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
+            .expect("test release payload");
+        let value = file_release_json(Some("1400001"), &payload);
+        assert_eq!(value["id"], json!(1400001));
+        assert_eq!(value["source_packages"], json!(["foo"]));
+        let value = file_release_json(None, &payload);
+        assert_eq!(value["id"], serde_json::Value::Null);
+        assert_eq!(value["source_packages"], json!(["foo"]));
     }
 
     /// The design doc's worked example for `request show`, pinned

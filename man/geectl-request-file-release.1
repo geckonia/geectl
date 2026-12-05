@@ -1,0 +1,24 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-request-file-release 1  "geectl-request-file-release 0.3.3" 
+.SH NAME
+geectl\-request\-file\-release \- File a release request: release a normal project (or packages in it) through its manual release targets, without rebuilding. The server resolves the release target from the source project\*(Aqs release targets
+.SH SYNOPSIS
+\fBgeectl request file\-release\fR [\fB\-\-source\-package\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-source\-project\fR> <\fB\-\-description\fR> 
+.SH DESCRIPTION
+File a release request: release a normal project (or packages in it) through its manual release targets, without rebuilding. The server resolves the release target from the source project\*(Aqs release targets
+.SH OPTIONS
+.TP
+\fB\-\-source\-project\fR \fI<SOURCE_PROJECT>\fR
+The project the release comes from
+.TP
+\fB\-\-source\-package\fR \fI<SOURCE_PACKAGE>\fR
+A package in the source project. Repeatable: one action per package; omit it to release the whole project, which the server expands into one action per package
+.TP
+\fB\-\-description\fR \fI<DESCRIPTION>\fR
+The request description. Values starting with `\-` are taken literally: a description may open with a `\- ` bullet
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH VERSION
+v0.3.3

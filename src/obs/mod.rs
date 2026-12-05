@@ -220,6 +220,7 @@ pub use self::payload::MaintenanceIncidentPayload;
 pub use self::payload::MaintenanceIncidentResult;
 pub use self::payload::MaintenanceReleasePayload;
 pub use self::payload::NoRecordedDevel;
+pub use self::payload::ReleasePayload;
 pub use self::payload::ScmHead;
 pub use self::payload::ScmHeadResolver;
 pub use self::payload::SourceUpdate;

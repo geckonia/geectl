@@ -91,9 +91,9 @@ use geectl::obs::{
     DeleteProjectOptions, DeleteTarget, DevelGuardBypass, DownloadMaster, DryRun, FilePatchStatus,
     HistoryEntry, LinkOptions, LinkRevision, MaintenanceBranchOptions, MaintenanceIncidentPayload,
     MaintenanceReleasePayload, NamedRole, ObsClient, PackageDiffStatus, PrjconfFindingKind,
-    ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload, Request, RequestAction,
-    RequestSearch, RequestState, ResultsQuery, ReviewState, ReviewTarget, RevisionRange,
-    RevisionSpec, RoleGrant, ScmsyncProjectList, SourceUpdate, SrFiling, SrPayload,
+    ReleaseOptions, ReleasePayload, ReleaseTarget, Repository, RepositoryDownload, Request,
+    RequestAction, RequestSearch, RequestState, ResultsQuery, ReviewState, ReviewTarget,
+    RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceUpdate, SrFiling, SrPayload,
     StagingReadOptions,
 };
 use geectl::pull_request::{
@@ -6379,6 +6379,115 @@ fn live_maintenance_release_accept_lands_package_on_server() {
         "release {id} must be accepted; body: {accepted}"
     );
     wait_until_present(&base, &format!("{release_project}/{package}"));
+}
+
+/// Project meta with a single repository carrying a manual release
+/// target: the source side of a live release filing.
+fn project_meta_with_release_target(
+    project: &str,
+    repo: &str,
+    arch: &str,
+    target_project: &str,
+    target_repo: &str,
+) -> String {
+    format!(
+        "<project name=\"{project}\"><title>geectl live test project</title><description>Created by the geectl live test; the instance is destroyed after the run.</description><repository name=\"{repo}\"><releasetarget project=\"{target_project}\" repository=\"{target_repo}\" trigger=\"manual\"/><arch>{arch}</arch></repository></project>"
+    )
+}
+
+/// A source project with a manual release target plus a package with
+/// content, and the target project it releases into. Returns
+/// `(source_project, target_project, package)`.
+fn setup_release_filing(client: &ObsClient<'_>, base: &str) -> (String, String, String) {
+    let package = live_package();
+    let source_project = create_source_branch(client, &package);
+    upload_spec(client, &source_project, &package);
+    let target_project = create_path_target(client, base);
+    set_project_meta(
+        base,
+        &source_project,
+        &project_meta_with_release_target(
+            &source_project,
+            "standard",
+            "x86_64",
+            &target_project,
+            "standard",
+        ),
+    );
+    (source_project, target_project, package)
+}
+
+/// Filing a real release request and reading it back from the
+/// server, then filing the same release again: the second filing
+/// refuses — the server files duplicates happily, so the
+/// client-side dedup is the only guard.
+#[test]
+fn live_file_release_filed_and_dedup_on_server() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, package) = setup_release_filing(&client, &base);
+    let dry = DryRun::new(false);
+    let filing = SrFiling::new(&client, &dry);
+    let payload = ReleasePayload::new(
+        &source_project,
+        &[&package],
+        &format!("Release {package}: live test"),
+    )
+    .expect("live release payload");
+    let id = filing
+        .file_release(&payload)
+        .expect("file a release on the live instance")
+        .expect("live filing returns a request id");
+    let body = request_xml(&base, &id);
+    // The filed release is open, from the source project, and the
+    // server resolved the manual release target into the action —
+    // and the filing pinned source_rev, so the source carries a rev.
+    assert_eq!(
+        request_state(&body).as_deref(),
+        Some("new"),
+        "filed release {id} must be new; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<action ", "type").as_deref(),
+        Some("release"),
+        "filed request {id} must be a release; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "project").as_deref(),
+        Some(source_project.as_str()),
+        "filed release {id} must come from the source project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<source ", "package").as_deref(),
+        Some(package.as_str()),
+        "filed release {id} must carry the source package; body: {body}"
+    );
+    assert!(
+        xml_attr_after(&body, "<source ", "rev").is_some(),
+        "filed release {id} must pin source_rev (addrevision=1); body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "project").as_deref(),
+        Some(target_project.as_str()),
+        "filed release {id} must target the release target project; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "package").as_deref(),
+        Some(package.as_str()),
+        "filed release {id} must land under the same package name; body: {body}"
+    );
+    assert_eq!(
+        xml_attr_after(&body, "<target ", "repository").as_deref(),
+        Some("standard"),
+        "filed release {id} must target the standard repository; body: {body}"
+    );
+    // Filing the same release again refuses: the open release stands.
+    let err = filing
+        .file_release(&payload)
+        .expect_err("filing the same release again must refuse");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
 /// The login of the live credentials (the bootstrap admin by
