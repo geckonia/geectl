@@ -485,6 +485,9 @@ geectl request file --source-project home:alice:branches:openSUSE:Factory --sour
 geectl maintenance maintained-instances --package vim
 geectl maintenance maintenance-branch --package vim
 
+Program Temporary Fixes (PTFs) follow the leaf sequence in
+[docs/ptf-flow.md](ptf-flow.md).
+
 # Services
 geectl service list openSUSE:Factory vim
 geectl service state openSUSE:Factory vim
