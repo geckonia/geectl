@@ -433,6 +433,7 @@ fn live_cross_instance_copy() {
                 disable_publish: false,
             },
             &live,
+            DevelGuardBypass::Enforce,
         )
         .expect("create the link package on instance A");
     let options = CopyOptions {

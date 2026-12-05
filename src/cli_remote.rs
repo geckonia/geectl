@@ -2390,7 +2390,8 @@ pub fn run_remote(
                 message: message.clone(),
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            client.delete_package(&project, &package, &options, &dry_run)?;
+            let bypass = DevelGuardBypass::from_flag(force);
+            client.delete_package(&project, &package, &options, &dry_run, bypass)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
             } else {
@@ -9168,6 +9169,20 @@ mod tests {
     }
 
     #[test]
+    fn delete_link_parses_force() {
+        let parsed = parse(&["geectl", "remote", "delete-link", "P", "K"]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::DeleteLink { force: false, .. }
+        ));
+        let parsed = parse(&["geectl", "remote", "delete-link", "P", "K", "--force"]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::DeleteLink { force: true, .. }
+        ));
+    }
+
+    #[test]
     fn delete_link_result_carries_coordinates_in_both_formats() {
         let (payload, text) = delete_link_result(
             "P",
@@ -11697,6 +11712,37 @@ mod tests {
                 disable_publish: false,
                 ..
             } if repository_map.is_empty()
+        ));
+    }
+
+    #[test]
+    fn aggregate_package_parses_force() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "aggregate-package",
+            "SP",
+            "SK",
+            "TP",
+            "TK",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::AggregatePackage { force: false, .. }
+        ));
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "aggregate-package",
+            "SP",
+            "SK",
+            "TP",
+            "TK",
+            "--force",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::AggregatePackage { force: true, .. }
         ));
     }
 

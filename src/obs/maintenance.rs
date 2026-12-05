@@ -56,12 +56,14 @@ pub(crate) fn refuse_maintained_product_target(
 /// The guard covers direct package writes into the package's
 /// own devel project: `commit`, `upload-file`, `copy-package`
 /// (including the cross-instance copy and `detach-branch`),
-/// `delete-file`, `set-package-meta`,
-/// `update-package-meta-from-spec`, and `undelete-package`.
+/// `delete-file`, `delete-package`, `delete-link`,
+/// `set-package-meta`, `update-package-meta-from-spec`,
+/// `undelete-package`, `set-devel-project`, `link-package`,
+/// `branch-package` (explicit target only), `repair-link`,
+/// `set-link-rev`, `aggregate-package`, and `link-to-branch`.
 /// Project-scoped writes carry no package to resolve a devel
 /// mapping from, so `set-project-meta` and `undelete-project`
-/// are not covered. `delete-package` and `delete-link` are
-/// likewise not covered.
+/// are not covered.
 pub(crate) const DEVEL_WRITE_GUARD_VAR: &str = "GEECTL_GUARD_DEVEL_WRITES";
 
 /// Whether the value of the opt-in variable opts into the
@@ -96,9 +98,11 @@ pub(crate) fn devel_write_guard_enabled() -> Result<bool, GeectlError> {
 /// dry-run plan, like the maintained-product refusal, so the plan
 /// refuses a write the live path would refuse. `operation` names
 /// the refused leaf (`commit`, `upload-file`, `copy-package`,
-/// `delete-file`, `set-package-meta`,
-/// `update-package-meta-from-spec`, `undelete-package`,
-/// `detach-branch`).
+/// `delete-file`, `delete-package`, `delete-link`,
+/// `set-package-meta`, `update-package-meta-from-spec`,
+/// `undelete-package`, `detach-branch`, `set-devel-project`,
+/// `link-package`, `branch-package`, `repair-link`,
+/// `set-link-rev`, `aggregate-package`, `link-to-branch`).
 ///
 /// The cheap checks run first: a bypassed write, and a target
 /// that cannot be a devel project, never read the environment
@@ -1127,10 +1131,19 @@ mod tests {
             "upload-file",
             "copy-package",
             "delete-file",
+            "delete-package",
+            "delete-link",
             "set-package-meta",
             "update-package-meta-from-spec",
             "undelete-package",
             "detach-branch",
+            "set-devel-project",
+            "link-package",
+            "branch-package",
+            "repair-link",
+            "set-link-rev",
+            "aggregate-package",
+            "link-to-branch",
         ] {
             let http = FakeHttp::new().with_get(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",

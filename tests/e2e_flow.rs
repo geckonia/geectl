@@ -1843,6 +1843,7 @@ fn e2e_flow_home_to_devel_accept_cleans_up_branch() {
             &setup.package,
             &BranchOptions::default(),
             &dry,
+            DevelGuardBypass::Enforce,
         )
         .expect("branch the origin package on the live instance")
         .expect("live branching returns a target");
@@ -2227,6 +2228,7 @@ fn e2e_flow_full_chain_home_devel_factory() {
             &setup.package,
             &BranchOptions::default(),
             &dry,
+            DevelGuardBypass::Enforce,
         )
         .expect("branch the origin package on the live instance")
         .expect("live branching returns a target");
@@ -2543,7 +2545,13 @@ fn e2e_flow_home_to_devel_accept_creates_new_package() {
     );
     let dry = DryRun::new(false);
     let branched = client
-        .branch_package(&origin_project, &package, &BranchOptions::default(), &dry)
+        .branch_package(
+            &origin_project,
+            &package,
+            &BranchOptions::default(),
+            &dry,
+            DevelGuardBypass::Enforce,
+        )
         .expect("branch the origin package on the live instance")
         .expect("live branching returns a target");
     let branch_project = branched.target_project;
@@ -4165,7 +4173,13 @@ fn e2e_flow_maintenance_submit_update_from_factory_accept_creates_incident() {
     create_factory_package(&client, &package);
     let dry = DryRun::new(false);
     let branched = client
-        .branch_package(FACTORY_PROJECT, &package, &BranchOptions::default(), &dry)
+        .branch_package(
+            FACTORY_PROJECT,
+            &package,
+            &BranchOptions::default(),
+            &dry,
+            DevelGuardBypass::Enforce,
+        )
         .expect("branch the Factory package on the live instance")
         .expect("live branching returns a target");
     let branch_project = branched.target_project;

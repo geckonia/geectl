@@ -2639,6 +2639,7 @@ mod tests {
     };
     use crate::obs::maintenance::NO_MAINTAINED_INSTANCES_DIAGNOSIS;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::DevelGuardBypass;
     use crate::url::build_url;
     use clap::Parser;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4429,6 +4430,7 @@ mod tests {
                     message: None,
                 },
                 &dry,
+                DevelGuardBypass::Enforce,
             )
             .expect("delete the Factory package");
         // Dropped from Factory: the guard passes.
@@ -4561,7 +4563,13 @@ mod tests {
             message: None,
         };
         live.obs
-            .delete_package(FACTORY_PROJECT, &devel_package, &no_options, &dry)
+            .delete_package(
+                FACTORY_PROJECT,
+                &devel_package,
+                &no_options,
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
             .expect("delete the Factory devel-link package");
         // The devel link is gone but the Factory package remains:
         // the Factory arm still refuses, on its own — one blocker.
@@ -4581,7 +4589,13 @@ mod tests {
             "blockers: {blockers:?}"
         );
         live.obs
-            .delete_package(FACTORY_PROJECT, &package, &no_options, &dry)
+            .delete_package(
+                FACTORY_PROJECT,
+                &package,
+                &no_options,
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
             .expect("delete the Factory package");
         refuse_delete_of_scmsync_source_repo(
             &live.obs,
@@ -4592,7 +4606,13 @@ mod tests {
         )
         .unwrap();
         live.obs
-            .delete_package(&project, &package, &no_options, &dry)
+            .delete_package(
+                &project,
+                &package,
+                &no_options,
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
             .expect("delete the source package");
         let _ = live.obs.delete_project(
             &project,
