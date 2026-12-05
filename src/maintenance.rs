@@ -69,12 +69,12 @@ pub enum MaintenanceCommand {
     /// where it landed. A mutation: dry-run is the default (only
     /// the plan is printed); the global `--live` files it.
     Submit(SubmitArgs),
-    /// Create the patchinfo of a maintenance incident project:
+    /// Create the patchinfo of a maintenance incident or PTF project:
     /// the server generates the file content. A mutation:
     /// dry-run is the default (only the plan is printed); the
     /// global `--live` performs the create.
     PatchinfoCreate(PatchinfoCreateArgs),
-    /// Update the patchinfo of a maintenance incident project:
+    /// Update the patchinfo of a maintenance incident or PTF project:
     /// the server collects the issues and packages. A mutation:
     /// dry-run is the default (only the plan is printed); the
     /// global `--live` performs the update.
@@ -235,8 +235,8 @@ pub struct CreateIncidentArgs {
 /// Arguments for `maintenance patchinfo-create`.
 #[derive(Debug, Args)]
 pub struct PatchinfoCreateArgs {
-    /// The maintenance incident project to create the patchinfo
-    /// in (`openSUSE:Maintenance:<id>`).
+    /// The maintenance incident (`openSUSE:Maintenance:<id>`) or
+    /// PTF (`PTF:<bug>`) project to create the patchinfo in.
     #[arg(long)]
     project: String,
     /// Force generation of a new patchinfo file, do not update
@@ -248,8 +248,8 @@ pub struct PatchinfoCreateArgs {
 /// Arguments for `maintenance patchinfo-update`.
 #[derive(Debug, Args)]
 pub struct PatchinfoUpdateArgs {
-    /// The maintenance incident project holding the patchinfo
-    /// package (`openSUSE:Maintenance:<id>`).
+    /// The maintenance incident (`openSUSE:Maintenance:<id>`) or
+    /// PTF (`PTF:<bug>`) project holding the patchinfo package.
     #[arg(long)]
     project: String,
     /// The patchinfo package to update.
@@ -619,7 +619,7 @@ fn create_incident(
 }
 
 /// The `maintenance patchinfo-create` leaf: create the
-/// patchinfo of an incident project.
+/// patchinfo of an incident or PTF project.
 fn patchinfo_create(
     args: PatchinfoCreateArgs,
     debug: &Debug,
@@ -659,7 +659,7 @@ fn patchinfo_create(
 }
 
 /// The `maintenance patchinfo-update` leaf: update the patchinfo
-/// of an incident project.
+/// of an incident or PTF project.
 fn patchinfo_update(
     args: PatchinfoUpdateArgs,
     debug: &Debug,

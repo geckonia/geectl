@@ -3067,7 +3067,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (patchinfo-create)
 _arguments "${_arguments_options[@]}" : \
-'--project=[The maintenance incident project to create the patchinfo in (\`openSUSE\:Maintenance\:<id>\`)]:PROJECT:_default' \
+'--project=[The maintenance incident (\`openSUSE\:Maintenance\:<id>\`) or PTF (\`PTF\:<bug>\`) project to create the patchinfo in]:PROJECT:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--force[Force generation of a new patchinfo file, do not update the existing one]' \
@@ -3080,7 +3080,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (patchinfo-update)
 _arguments "${_arguments_options[@]}" : \
-'--project=[The maintenance incident project holding the patchinfo package (\`openSUSE\:Maintenance\:<id>\`)]:PROJECT:_default' \
+'--project=[The maintenance incident (\`openSUSE\:Maintenance\:<id>\`) or PTF (\`PTF\:<bug>\`) project holding the patchinfo package]:PROJECT:_default' \
 '--package=[The patchinfo package to update]:PACKAGE:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
@@ -7178,8 +7178,8 @@ _geectl__subcmd__help__subcmd__maintenance_commands() {
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
 'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
-'patchinfo-create:Create the patchinfo of a maintenance incident project\: the server generates the file content. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the create' \
-'patchinfo-update:Update the patchinfo of a maintenance incident project\: the server collects the issues and packages. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the update' \
+'patchinfo-create:Create the patchinfo of a maintenance incident or PTF project\: the server generates the file content. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the create' \
+'patchinfo-update:Update the patchinfo of a maintenance incident or PTF project\: the server collects the issues and packages. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the update' \
     )
     _describe -t commands 'geectl help maintenance commands' commands "$@"
 }
@@ -8114,8 +8114,8 @@ _geectl__subcmd__maintenance_commands() {
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
 'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
-'patchinfo-create:Create the patchinfo of a maintenance incident project\: the server generates the file content. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the create' \
-'patchinfo-update:Update the patchinfo of a maintenance incident project\: the server collects the issues and packages. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the update' \
+'patchinfo-create:Create the patchinfo of a maintenance incident or PTF project\: the server generates the file content. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the create' \
+'patchinfo-update:Update the patchinfo of a maintenance incident or PTF project\: the server collects the issues and packages. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the update' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl maintenance commands' commands "$@"
@@ -8132,8 +8132,8 @@ _geectl__subcmd__maintenance__subcmd__help_commands() {
 'maintenance-branch:Branch a maintained package into its maintenance branch project and report where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the branch' \
 'create-incident:Create a maintenance incident directly in the maintenance project and report the incident project it opened. The team side of the incident flow\: only a responsible maintenance team may do this. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` creates it' \
 'submit:File a maintenance update on the named forge\: an OBS maintenance incident or a Gitea pull request against a maintained branch. One operation for both forges, through the unified pull-request surface\: the caller names the forge with \`--backend\`, and the returned handle records where it landed. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` files it' \
-'patchinfo-create:Create the patchinfo of a maintenance incident project\: the server generates the file content. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the create' \
-'patchinfo-update:Update the patchinfo of a maintenance incident project\: the server collects the issues and packages. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the update' \
+'patchinfo-create:Create the patchinfo of a maintenance incident or PTF project\: the server generates the file content. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the create' \
+'patchinfo-update:Update the patchinfo of a maintenance incident or PTF project\: the server collects the issues and packages. A mutation\: dry-run is the default (only the plan is printed); the global \`--live\` performs the update' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl maintenance help commands' commands "$@"
