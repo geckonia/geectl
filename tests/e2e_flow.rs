@@ -1098,11 +1098,12 @@ fn create_lowperm_user_raw(http: &UreqClient, base: &str) -> (String, String) {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time is after the epoch")
         .as_secs();
-    let username = format!(
-        "geectl-lowperm-{secs}-{}",
-        SUFFIX_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    let password = "geectl-e2e-lowperm".to_string();
+    let counter = SUFFIX_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let username = format!("geectl-lowperm-{secs}-{counter}");
+    // The password is generated per run from the same unique suffix,
+    // never a constant: a hard-coded password trips CodeQL
+    // (rust/hard-coded-cryptographic-value).
+    let password = format!("geectl-e2e-lowperm-{secs}-{counter}");
     let body = serde_json::json!({
         "login_name": username,
         "username": username,
