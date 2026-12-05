@@ -45,6 +45,25 @@ pub fn is_maintenance_incident(project: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// True when `project` is a PTF project: `PTF:<bug>` where
+/// `<bug>` is the Bugzilla number, all digits, non-empty.
+/// The PTF namespace holds one project per bug; a trailing
+/// colon with nothing after it, a non-numeric remainder, or
+/// anything after the number names no PTF project. PTFs use
+/// patchinfo too, so the patchinfo leaves apply to PTF
+/// projects as well as to incident projects.
+pub fn is_ptf_project(project: &str) -> bool {
+    project
+        .strip_prefix("PTF:")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// True when `project` is in scope for the patchinfo leaves:
+/// a maintenance incident project or a PTF project.
+pub fn is_patchinfo_project(project: &str) -> bool {
+    is_maintenance_incident(project) || is_ptf_project(project)
+}
+
 /// True when `project` could be the devel project of a Factory
 /// package: any project except the ones that can never be a devel
 /// — a home project, a branch project, a staging project, or a
@@ -189,6 +208,50 @@ mod tests {
             assert!(
                 !is_maintained_product(project),
                 "{project} is not a maintained product"
+            );
+        }
+    }
+
+    #[test]
+    fn is_ptf_project_matches_only_ptf_projects() {
+        for project in ["PTF:284686", "PTF:1"] {
+            assert!(is_ptf_project(project), "{project} is a PTF project");
+        }
+        for project in [
+            "PTF:",
+            "PTF:abc",
+            "PTF:12a",
+            "PTF:284686:foo",
+            "PTF",
+            "openSUSE:Maintenance:1234",
+            "home:alice:branches:PTF:284686",
+        ] {
+            assert!(!is_ptf_project(project), "{project} is not a PTF project");
+        }
+    }
+
+    #[test]
+    fn is_patchinfo_project_matches_incident_and_ptf_projects() {
+        for project in ["openSUSE:Maintenance:1234", "PTF:284686"] {
+            assert!(
+                is_patchinfo_project(project),
+                "{project} is in scope for the patchinfo leaves"
+            );
+        }
+        for project in [
+            "openSUSE:Maintenance",
+            "openSUSE:Maintenance:",
+            "openSUSE:Maintenance:1234:foo",
+            "openSUSE:Maintenance:abc",
+            "PTF:",
+            "PTF:abc",
+            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Factory",
+            "home:alice",
+        ] {
+            assert!(
+                !is_patchinfo_project(project),
+                "{project} is out of scope for the patchinfo leaves"
             );
         }
     }

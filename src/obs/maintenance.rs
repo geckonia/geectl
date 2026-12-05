@@ -16,7 +16,7 @@ use crate::auth::{snapshot_env, OBS_CREDENTIALS_HINT};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{
-    is_maintained_product, is_maintenance_incident, is_plausible_devel_target, valid_obs_name,
+    is_maintained_product, is_patchinfo_project, is_plausible_devel_target, valid_obs_name,
 };
 use crate::url::build_url;
 
@@ -51,26 +51,24 @@ pub(crate) fn refuse_maintained_product_target(
     Ok(())
 }
 
-/// Require an incident project for a server-mediated maintenance
-/// command: the patchinfo leaves apply only to
-/// `openSUSE:Maintenance:<id>`. An incident project passes
+/// Require a patchinfo project for a server-mediated maintenance
+/// command: the patchinfo leaves apply to maintenance incident
+/// projects (`openSUSE:Maintenance:<id>`) and to PTF projects
+/// (`PTF:<bug>`) — PTFs use patchinfo too. Either shape passes
 /// without the maintained-product refusal — the carve-out is
 /// server-mediated maintenance commands inside the incident
-/// process, whose outputs are reviewed at request accept; direct
-/// source writes stay refused. An `:Update` project or the bare
+/// or PTF process, whose outputs are reviewed before delivery;
+/// direct source writes stay refused. An `:Update` project or the bare
 /// `openSUSE:Maintenance` project keeps the maintained-product
 /// refusal; any other project is out of scope for the leaf.
-pub(crate) fn require_maintenance_incident(
-    project: &str,
-    operation: &str,
-) -> Result<(), GeectlError> {
-    if is_maintenance_incident(project) {
+pub(crate) fn require_patchinfo_project(project: &str, operation: &str) -> Result<(), GeectlError> {
+    if is_patchinfo_project(project) {
         return Ok(());
     }
     refuse_maintained_product_target(project, operation)?;
     Err(GeectlError::new(
         ErrorKind::InvalidInput,
-        format!("{operation} applies only to a maintenance incident project (openSUSE:Maintenance:<id>), not {project:?}"),
+        format!("{operation} applies only to a maintenance incident project (openSUSE:Maintenance:<id>) or a PTF project (PTF:<bug>), not {project:?}"),
     ))
 }
 
@@ -725,7 +723,7 @@ impl<'a> ObsClient<'a> {
         Ok(Some(result))
     }
 
-    /// Create the patchinfo of incident project `project`
+    /// Create the patchinfo of incident or PTF project `project`
     /// (`POST /source/<project>?cmd=createpatchinfo&name=<N>`),
     /// and return the package it landed in. Server-side only:
     /// the server generates the file content; no file is written
@@ -736,7 +734,7 @@ impl<'a> ObsClient<'a> {
     /// is AlreadyExists; several is InvalidInput (update one
     /// explicitly). The post-create re-list reports the one
     /// match; zero or several is a server error. Ordering:
-    /// name, incident scope, dry-run plan (zero I/O — not even
+    /// name, patchinfo-project scope, dry-run plan (zero I/O — not even
     /// the package list), credentials, credentialed probe, POST.
     /// Requires credentials; the probe reads the credentialed
     /// project listing (the public listing is blind on embargoed
@@ -754,7 +752,7 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS project name: {project:?}"),
             ));
         }
-        require_maintenance_incident(project, "patchinfo-create")?;
+        require_patchinfo_project(project, "patchinfo-create")?;
         if !dry_run.allow(&format!(
             "create patchinfo in {project} (unverified: dry-run does not list packages{})",
             if force { "; force" } else { "" }
@@ -828,7 +826,7 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Update the patchinfo of `package` in incident project
+    /// Update the patchinfo of `package` in incident or PTF project
     /// `project` (`POST /source/<project>/<package>?cmd=updatepatchinfo`),
     /// and return the package. Server-side only: the server
     /// collects the issues and packages; no file is written by
@@ -837,7 +835,7 @@ impl<'a> ObsClient<'a> {
     /// also answers 404 (`patchinfo_not_found`) for a package
     /// that exists but carries no patchinfo, so that surfaces
     /// as NotFound through the generic status mapping, not
-    /// InvalidInput. Ordering: names, incident scope, dry-run
+    /// InvalidInput. Ordering: names, patchinfo-project scope, dry-run
     /// plan (zero I/O), credentials, credentialed probe, POST.
     /// Requires credentials. In dry-run None is returned and
     /// the plan is recorded. No new error kinds or exits.
@@ -855,7 +853,7 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        require_maintenance_incident(project, "patchinfo-update")?;
+        require_patchinfo_project(project, "patchinfo-update")?;
         if !dry_run.allow(&format!(
             "update patchinfo for {project}/{package} (unverified: dry-run does not list packages)"
         )) {
@@ -2256,6 +2254,17 @@ mod tests {
     /// The server's create acknowledgement: the leaf ignores the
     /// POST body, so the shape is incidental.
     const PATCHINFO_OK: &str = "<status code=\"ok\"><summary>Ok</summary></status>";
+    /// The PTF project the PTF patchinfo tests read: bug 284686,
+    /// the wiki's example number.
+    const PATCHINFO_PTF_PROJECT: &str = "PTF:284686";
+    /// The credentialed project listing for the PTF tests.
+    const PATCHINFO_PTF_LIST_URL: &str = "https://api.opensuse.org/source/PTF:284686";
+    /// The create POST with no existing patchinfo, in the PTF project.
+    const PATCHINFO_PTF_CREATE_URL: &str =
+        "https://api.opensuse.org/source/PTF:284686?cmd=createpatchinfo&name=patchinfo";
+    /// The update POST for the patchinfo package, in the PTF project.
+    const PATCHINFO_PTF_UPDATE_URL: &str =
+        "https://api.opensuse.org/source/PTF:284686/patchinfo?cmd=updatepatchinfo";
 
     /// A directory listing naming `names`, in order.
     fn directory_of(names: &[&str]) -> String {
@@ -2550,7 +2559,53 @@ mod tests {
     }
 
     #[test]
-    fn patchinfo_scope_guard_refuses_non_incident_projects() {
+    fn patchinfo_create_creates_patchinfo_in_ptf_project() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                PATCHINFO_PTF_LIST_URL,
+                &[&directory_of(&["foo"]), &directory_of(&["patchinfo"])],
+            )
+            .with_post(PATCHINFO_PTF_CREATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let created = client
+            .patchinfo_create(PATCHINFO_PTF_PROJECT, false, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(created, Some("patchinfo".to_string()));
+        // The probe is the credentialed project listing, not the
+        // public route: both reads carry credentials.
+        let gets = http.get_calls();
+        assert_eq!(
+            gets,
+            vec![
+                (PATCHINFO_PTF_LIST_URL.to_string(), true),
+                (PATCHINFO_PTF_LIST_URL.to_string(), true),
+            ]
+        );
+        // One POST, the create shape, empty body.
+        assert_eq!(
+            http.post_calls(),
+            vec![(PATCHINFO_PTF_CREATE_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn patchinfo_update_updates_patchinfo_in_ptf_project() {
+        let http = FakeHttp::new()
+            .with_get(PATCHINFO_PTF_LIST_URL, &directory_of(&["patchinfo"]))
+            .with_post(PATCHINFO_PTF_UPDATE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let updated = client
+            .patchinfo_update(PATCHINFO_PTF_PROJECT, "patchinfo", &DryRun::new(false))
+            .unwrap();
+        assert_eq!(updated, Some("patchinfo".to_string()));
+        assert_eq!(
+            http.post_calls(),
+            vec![(PATCHINFO_PTF_UPDATE_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn patchinfo_scope_guard_refuses_non_patchinfo_projects() {
         let http = FakeHttp::new();
         let client = patchinfo_client(&http);
         // The guard runs identically for both leaves: the scope

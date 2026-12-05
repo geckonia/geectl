@@ -2,15 +2,15 @@
 .el .ds Aq '
 .TH geectl-maintenance-patchinfo-create 1  "geectl-maintenance-patchinfo-create 0.3.3" 
 .SH NAME
-geectl\-maintenance\-patchinfo\-create \- Create the patchinfo of a maintenance incident project: the server generates the file content. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` performs the create
+geectl\-maintenance\-patchinfo\-create \- Create the patchinfo of a maintenance incident or PTF project: the server generates the file content. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` performs the create
 .SH SYNOPSIS
 \fBgeectl maintenance patchinfo\-create\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR> 
 .SH DESCRIPTION
-Create the patchinfo of a maintenance incident project: the server generates the file content. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` performs the create
+Create the patchinfo of a maintenance incident or PTF project: the server generates the file content. A mutation: dry\-run is the default (only the plan is printed); the global `\-\-live` performs the create
 .SH OPTIONS
 .TP
 \fB\-\-project\fR \fI<PROJECT>\fR
-The maintenance incident project to create the patchinfo in (`openSUSE:Maintenance:<id>`)
+The maintenance incident (`openSUSE:Maintenance:<id>`) or PTF (`PTF:<bug>`) project to create the patchinfo in
 .TP
 \fB\-\-force\fR
 Force generation of a new patchinfo file, do not update the existing one
