@@ -853,6 +853,12 @@ _geectl() {
             geectl__subcmd__help__subcmd__maintenance,maintenance-branch)
                 cmd="geectl__subcmd__help__subcmd__maintenance__subcmd__maintenance__subcmd__branch"
                 ;;
+            geectl__subcmd__help__subcmd__maintenance,patchinfo-create)
+                cmd="geectl__subcmd__help__subcmd__maintenance__subcmd__patchinfo__subcmd__create"
+                ;;
+            geectl__subcmd__help__subcmd__maintenance,patchinfo-update)
+                cmd="geectl__subcmd__help__subcmd__maintenance__subcmd__patchinfo__subcmd__update"
+                ;;
             geectl__subcmd__help__subcmd__maintenance,submit)
                 cmd="geectl__subcmd__help__subcmd__maintenance__subcmd__submit"
                 ;;
@@ -1273,6 +1279,12 @@ _geectl() {
             geectl__subcmd__maintenance,maintenance-branch)
                 cmd="geectl__subcmd__maintenance__subcmd__maintenance__subcmd__branch"
                 ;;
+            geectl__subcmd__maintenance,patchinfo-create)
+                cmd="geectl__subcmd__maintenance__subcmd__patchinfo__subcmd__create"
+                ;;
+            geectl__subcmd__maintenance,patchinfo-update)
+                cmd="geectl__subcmd__maintenance__subcmd__patchinfo__subcmd__update"
+                ;;
             geectl__subcmd__maintenance,submit)
                 cmd="geectl__subcmd__maintenance__subcmd__submit"
                 ;;
@@ -1287,6 +1299,12 @@ _geectl() {
                 ;;
             geectl__subcmd__maintenance__subcmd__help,maintenance-branch)
                 cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__maintenance__subcmd__branch"
+                ;;
+            geectl__subcmd__maintenance__subcmd__help,patchinfo-create)
+                cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__patchinfo__subcmd__create"
+                ;;
+            geectl__subcmd__maintenance__subcmd__help,patchinfo-update)
+                cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__patchinfo__subcmd__update"
                 ;;
             geectl__subcmd__maintenance__subcmd__help,submit)
                 cmd="geectl__subcmd__maintenance__subcmd__help__subcmd__submit"
@@ -6539,7 +6557,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__maintenance)
-            opts="maintained-instances maintenance-branch create-incident submit"
+            opts="maintained-instances maintenance-branch create-incident submit patchinfo-create patchinfo-update"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6581,6 +6599,34 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__maintenance__subcmd__maintenance__subcmd__branch)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__maintenance__subcmd__patchinfo__subcmd__create)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__maintenance__subcmd__patchinfo__subcmd__update)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -8933,7 +8979,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance)
-            opts="-h --format --debug --debug-body --live --instance --help maintained-instances maintenance-branch create-incident submit help"
+            opts="-h --format --debug --debug-body --live --instance --help maintained-instances maintenance-branch create-incident submit patchinfo-create patchinfo-update help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8989,7 +9035,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance__subcmd__help)
-            opts="maintained-instances maintenance-branch create-incident submit help"
+            opts="maintained-instances maintenance-branch create-incident submit patchinfo-create patchinfo-update help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9045,6 +9091,34 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance__subcmd__help__subcmd__maintenance__subcmd__branch)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__maintenance__subcmd__help__subcmd__patchinfo__subcmd__create)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__maintenance__subcmd__help__subcmd__patchinfo__subcmd__update)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -9138,6 +9212,62 @@ _geectl() {
                     return 0
                     ;;
                 --scmsync-base)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__maintenance__subcmd__patchinfo__subcmd__create)
+            opts="-h --project --force --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__maintenance__subcmd__patchinfo__subcmd__update)
+            opts="-h --project --package --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --package)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

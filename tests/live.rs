@@ -340,6 +340,51 @@ fn live_create_project_shows_up_on_server() {
     );
 }
 
+/// Create a maintenance incident project on the live instance,
+/// create its patchinfo through geectl, read the generated file
+/// back from the server, and update it — the create→update
+/// round-trip against a real server. The project name is unique
+/// per run (process id plus a nanosecond timestamp): the live
+/// tests run in parallel, and the instance is shared with the
+/// `live_obs` target's tests. The project is left behind — the
+/// instance is destroyed after the run.
+#[test]
+fn live_patchinfo_create_update_round_trip() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time is after the epoch")
+        .as_nanos();
+    let project = format!("openSUSE:Maintenance:{}{nanos}", std::process::id());
+    client
+        .create_project(
+            &project,
+            "geectl live test incident project",
+            "Created by the geectl live test; the instance is destroyed after the run.",
+            &DryRun::new(false),
+        )
+        .expect("create an incident project on the live instance");
+    let created = client
+        .patchinfo_create(&project, false, &DryRun::new(false))
+        .expect("create patchinfo on the live instance");
+    assert_eq!(created, Some("patchinfo".to_string()));
+    // The file the server generated exists: read it back.
+    let body = client
+        .cat(&project, "patchinfo", "_patchinfo", None)
+        .expect("read the generated _patchinfo back from the server");
+    assert!(
+        body.contains("<patchinfo>"),
+        "the generated _patchinfo must be a patchinfo document; body: {body}"
+    );
+    let updated = client
+        .patchinfo_update(&project, "patchinfo", &DryRun::new(false))
+        .expect("update patchinfo on the live instance");
+    assert_eq!(updated, Some("patchinfo".to_string()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -69,6 +69,16 @@ pub enum MaintenanceCommand {
     /// where it landed. A mutation: dry-run is the default (only
     /// the plan is printed); the global `--live` files it.
     Submit(SubmitArgs),
+    /// Create the patchinfo of a maintenance incident project:
+    /// the server generates the file content. A mutation:
+    /// dry-run is the default (only the plan is printed); the
+    /// global `--live` performs the create.
+    PatchinfoCreate(PatchinfoCreateArgs),
+    /// Update the patchinfo of a maintenance incident project:
+    /// the server collects the issues and packages. A mutation:
+    /// dry-run is the default (only the plan is printed); the
+    /// global `--live` performs the update.
+    PatchinfoUpdate(PatchinfoUpdateArgs),
 }
 
 /// Arguments for `maintenance submit`: the OBS arm's flags and
@@ -222,6 +232,31 @@ pub struct CreateIncidentArgs {
     message: Option<String>,
 }
 
+/// Arguments for `maintenance patchinfo-create`.
+#[derive(Debug, Args)]
+pub struct PatchinfoCreateArgs {
+    /// The maintenance incident project to create the patchinfo
+    /// in (`openSUSE:Maintenance:<id>`).
+    #[arg(long)]
+    project: String,
+    /// Force generation of a new patchinfo file, do not update
+    /// the existing one.
+    #[arg(long)]
+    force: bool,
+}
+
+/// Arguments for `maintenance patchinfo-update`.
+#[derive(Debug, Args)]
+pub struct PatchinfoUpdateArgs {
+    /// The maintenance incident project holding the patchinfo
+    /// package (`openSUSE:Maintenance:<id>`).
+    #[arg(long)]
+    project: String,
+    /// The patchinfo package to update.
+    #[arg(long)]
+    package: String,
+}
+
 /// Run a `maintenance` subcommand: returns `(payload, text)` — the JSON
 /// payload and its human rendering. The caller selects by `--format`;
 /// both arms carry the same data. `live` is the global `--live` flag:
@@ -241,6 +276,8 @@ pub fn run(
         }
         MaintenanceCommand::CreateIncident(args) => create_incident(args, debug, live, instance),
         MaintenanceCommand::Submit(args) => submit(args, debug, live, instance),
+        MaintenanceCommand::PatchinfoCreate(args) => patchinfo_create(args, debug, live, instance),
+        MaintenanceCommand::PatchinfoUpdate(args) => patchinfo_update(args, debug, live, instance),
     }
 }
 
@@ -581,6 +618,87 @@ fn create_incident(
     }
 }
 
+/// The `maintenance patchinfo-create` leaf: create the
+/// patchinfo of an incident project.
+fn patchinfo_create(
+    args: PatchinfoCreateArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let dry_run = dry_run_for(live, debug);
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let client = obs_client(&http, debug, !live, instance)?;
+    match client.patchinfo_create(&args.project, args.force, &dry_run)? {
+        // Dry-run: the guard returned None and recorded the plan —
+        // the plan is the payload.
+        None => {
+            let plan = dry_run.plan();
+            let payload = json!({
+                "project": args.project,
+                "dry_run": true,
+                "plan": plan,
+            });
+            Ok((
+                payload,
+                render_patchinfo_dry_run_text(&args.project, None, &plan),
+            ))
+        }
+        Some(package) => {
+            let payload = json!({
+                "project": args.project,
+                "package": package,
+                "dry_run": false,
+            });
+            Ok((
+                payload,
+                render_patchinfo_result_text(&args.project, &package),
+            ))
+        }
+    }
+}
+
+/// The `maintenance patchinfo-update` leaf: update the patchinfo
+/// of an incident project.
+fn patchinfo_update(
+    args: PatchinfoUpdateArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let dry_run = dry_run_for(live, debug);
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let client = obs_client(&http, debug, !live, instance)?;
+    match client.patchinfo_update(&args.project, &args.package, &dry_run)? {
+        // Dry-run: the guard returned None and recorded the plan —
+        // the plan is the payload.
+        None => {
+            let plan = dry_run.plan();
+            let payload = json!({
+                "project": args.project,
+                "package": args.package,
+                "dry_run": true,
+                "plan": plan,
+            });
+            Ok((
+                payload,
+                render_patchinfo_dry_run_text(&args.project, Some(&args.package), &plan),
+            ))
+        }
+        Some(package) => {
+            let payload = json!({
+                "project": args.project,
+                "package": package,
+                "dry_run": false,
+            });
+            Ok((
+                payload,
+                render_patchinfo_result_text(&args.project, &package),
+            ))
+        }
+    }
+}
+
 /// A live create-incident result as JSON: the maintenance project
 /// and the incident project the server opened.
 fn create_incident_result_json(result: &MaintenanceIncidentResult) -> Value {
@@ -616,6 +734,26 @@ fn render_create_incident_result_text(result: &MaintenanceIncidentResult) -> Str
         format!("incident_project: {}", result.incident_project),
     ]
     .join("\n")
+}
+
+/// Render a patchinfo dry-run plan as `key: value` lines: the
+/// query coordinates first, then the plan. The create plan names
+/// no package — the package is unverified until the live probe
+/// lists the project.
+fn render_patchinfo_dry_run_text(project: &str, package: Option<&str>, plan: &[String]) -> String {
+    let mut lines = vec![format!("project: {project}")];
+    if let Some(package) = package {
+        lines.push(format!("package: {package}"));
+    }
+    lines.push("dry_run: true".to_string());
+    lines.extend(plan.iter().cloned());
+    lines.join("\n")
+}
+
+/// Render a live patchinfo result as `key: value` lines: the
+/// project and the package it landed in, and that it was live.
+fn render_patchinfo_result_text(project: &str, package: &str) -> String {
+    format!("project: {project}\npackage: {package}\ndry_run: false")
 }
 
 /// The `--version` form of `maintenance maintenance-branch`:
@@ -1166,6 +1304,8 @@ mod tests {
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1191,6 +1331,8 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1217,6 +1359,46 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn patchinfo_create_parses_project_and_force() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "patchinfo-create",
+            "--project",
+            "openSUSE:Maintenance:1234",
+            "--force",
+        ]) {
+            MaintenanceCommand::PatchinfoCreate(args) => {
+                assert_eq!(args.project, "openSUSE:Maintenance:1234");
+                assert!(args.force);
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+        }
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "patchinfo-create",
+            "--project",
+            "openSUSE:Maintenance:1234",
+        ]) {
+            MaintenanceCommand::PatchinfoCreate(args) => {
+                assert!(!args.force);
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1234,6 +1416,31 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn patchinfo_update_parses_project_and_package() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "patchinfo-update",
+            "--project",
+            "openSUSE:Maintenance:1234",
+            "--package",
+            "patchinfo",
+        ]) {
+            MaintenanceCommand::PatchinfoUpdate(args) => {
+                assert_eq!(args.project, "openSUSE:Maintenance:1234");
+                assert_eq!(args.package, "patchinfo");
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1258,6 +1465,8 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1278,6 +1487,8 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1483,6 +1694,8 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
         match maintenance_command(&[
             "geectl",
@@ -1509,6 +1722,8 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::MaintenanceBranch(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
     }
 
@@ -1715,6 +1930,8 @@ mod tests {
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
             MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoUpdate(_) => panic!("wrong subcommand"),
         }
         assert!(dry_run_for(false, &Debug::disabled()).enabled());
         assert!(!dry_run_for(true, &Debug::disabled()).enabled());
@@ -1742,8 +1959,11 @@ mod tests {
                 );
             }
             MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
-            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
             MaintenanceCommand::CreateIncident(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::PatchinfoCreate(_) | MaintenanceCommand::PatchinfoUpdate(_) => {
+                panic!("wrong subcommand")
+            }
         }
     }
 
