@@ -3495,6 +3495,60 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
 }
 
 #[test]
+fn remote_set_project_meta_invalid_kind_fails_in_dry_run() {
+    // --kind is validated up front in the handler: a dry run never
+    // reaches the write path, so a misspelling must fail before any
+    // plan is printed, like --devel-package without --devel-project.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--kind",
+            "bogus-kind",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert_eq!(
+        value["error"]["context"],
+        "invalid project kind \"bogus-kind\": expected one of standard, maintenance, maintenance_incident, maintenance_release"
+    );
+}
+
+#[test]
+fn remote_set_project_meta_invalid_devel_fails_in_dry_run() {
+    // --devel-project is validated up front in the handler, dry-run
+    // only: a dry run never reaches the write path, so a misspelling
+    // must fail before any plan is printed, like --kind.
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--devel-project",
+            "foo/bar",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert_eq!(
+        value["error"]["context"],
+        "invalid OBS project name: \"foo/bar\""
+    );
+}
+
+#[test]
 fn remote_repo_remove_dry_run_fails_with_config_error() {
     // Credentials resolve the same in dry-run and live: a
     // half-configured set fails fast before any work.
@@ -3984,6 +4038,59 @@ fn remote_set_project_meta_live_keeps_scmsync() {
         puts[0].contains(&format!("<scmsync>{scmsync}</scmsync>")),
         "PUT body: {}",
         puts[0]
+    );
+}
+
+#[test]
+fn remote_set_project_meta_live_retained_invalid_devel_puts_nothing() {
+    // A live --devel-project naming the legacy value the server
+    // already holds is a no-op: the write validates devel only on
+    // change, so the flag check must not fail it as typed.
+    let legacy =
+        "<project name=\"home:alice\"><title>Old title</title><devel project=\"legacy/project\"/></project>";
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            ("GET", "/public/source/home:alice/_meta", &[(404, "")]),
+            ("GET", "/source/home:alice/_meta", &[(200, legacy)]),
+            (
+                "PUT",
+                "/source/home:alice/_meta",
+                &[(200, "<status code=\"ok\" />")],
+            ),
+        ],
+    );
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--live",
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--devel-project",
+            "legacy/project",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], false, "payload: {value}");
+    assert_eq!(value["devel"], "legacy/project", "payload: {value}");
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        requests
+            .iter()
+            .all(|(_, target, _)| !target.starts_with("/public/")),
+        "no public read: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|(method, _, _)| method != "PUT"),
+        "no PUT for a no-op write: {requests:?}"
     );
 }
 
@@ -4594,7 +4701,7 @@ fn remote_set_project_meta_without_any_flag_fails() {
     assert_eq!(value["error"]["code"], "invalid_input");
     assert_eq!(
         value["error"]["context"],
-        "set-project-meta needs at least one of --from-file, --title, --description, --url, --scmsync, --devel-project, --add-person, --remove-person"
+        "set-project-meta needs at least one of --from-file, --title, --description, --url, --scmsync, --devel-project, --kind, --add-person, --remove-person"
     );
 }
 

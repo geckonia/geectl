@@ -297,12 +297,13 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (set-project-meta)
 _arguments "${_arguments_options[@]}" : \
-'(--title --description --url --scmsync --devel-project --add-person --remove-person)--from-file=[Write the given meta file as the whole meta instead of setting fields\: the file is the typed JSON \`remote project-meta\` emits (an OBS XML \`<project>\` document stays accepted as a legacy format) whose name matches the project. Conflicts with every field and person flag]:FROM_FILE:_files' \
+'(--title --description --url --scmsync --devel-project --kind --add-person --remove-person)--from-file=[Write the given meta file as the whole meta instead of setting fields\: the file is the typed JSON \`remote project-meta\` emits (an OBS XML \`<project>\` document stays accepted as a legacy format) whose name matches the project. Conflicts with every field and person flag]:FROM_FILE:_files' \
 '(--from-file)--title=[The new title]:TITLE:_default' \
 '(--from-file)--description=[The new description]:DESCRIPTION:_default' \
 '(--from-file)--url=[The new URL]:URL:_default' \
 '(--from-file)--scmsync=[The new scmsync URL]:SCMSYNC:_default' \
 '(--from-file)--devel-project=[The new devel project]:DEVEL_PROJECT:_default' \
+'(--from-file)--kind=[The new project kind\: \`standard\`, \`maintenance\`, \`maintenance_incident\`, or \`maintenance_release\`. Marks the project a maintenance project (or a maintenance release target) — the kind the OBS server'\''s maintenance check reads]:KIND:_default' \
 '(--from-file)*--add-person=[Grant a role to a person\: \`LOGIN\:ROLE\`, repeatable]:ADD_PERSON:_default' \
 '(--from-file)*--remove-person=[Remove a person\: every role the login holds, repeatable]:REMOVE_PERSON:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \

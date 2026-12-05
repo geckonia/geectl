@@ -206,6 +206,7 @@ pub use self::common::SUPPORTED_PRODUCTS;
 pub use self::forward_check::ForwardCheckResult;
 pub use self::forward_check::ForwardCheckVerdict;
 pub use self::meta::validate_meta_file_roles;
+pub(crate) use self::meta::validate_project_kind;
 pub use self::meta::validate_role;
 pub use self::payload::AddRolePayload;
 pub use self::payload::ChangeDevelPayload;
