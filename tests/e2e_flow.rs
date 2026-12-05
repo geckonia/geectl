@@ -4438,6 +4438,99 @@ fn e2e_flow_maintenance_branch_gitea_forks_pool_and_tracks_maintenance_branch() 
     );
 }
 
+/// `maintenance maintenance-branch --backend gitea` with
+/// `--scmsync-base` wires the backend-fetchable base and the OBS
+/// sync lands. With the base the package's `_scmsync.obsinfo`
+/// must show the created head. Skips when the bridge is not
+/// provisioned (`SCMSYNC_GITEA_URL` unset).
+#[test]
+fn e2e_flow_maintenance_branch_scmsync_base_wires_backend_fetchable_scmsync_and_syncs() {
+    let Some(obs_base) = live_url() else {
+        return;
+    };
+    let Some(gitea_base) = gitea_url() else {
+        return;
+    };
+    let Some(scmsync_base) = scmsync_gitea_url() else {
+        return;
+    };
+    let http = gitea_client();
+    let client = typed_client(&http, &gitea_base);
+    let owner = gitea_user();
+    let package = live_package();
+    ensure_pool_org(&http, &gitea_base);
+    let _pool_guard = LiveRepo::new(&client, "pool", &package);
+    client
+        .repo_create(
+            &package,
+            &RepoCreateOptions {
+                private: false,
+                description: None,
+                default_branch: Some("main".to_string()),
+                org: Some("pool".to_string()),
+            },
+            &DryRun::new(false),
+        )
+        .expect("create the pool repo on the Gitea instance")
+        .expect("a non-dry-run create returns the repo");
+    let addr = RepoAddr {
+        base: &gitea_base,
+        owner: "pool",
+        repo: &package,
+    };
+    create_commit_raw(&http, &addr, "README.md", "e2e-flow test\n", "main", None);
+    create_commit_raw(
+        &http,
+        &addr,
+        "slfo.txt",
+        "codestream branch\n",
+        "main",
+        Some("slfo-1.2"),
+    );
+    let pool_head = client
+        .branch_head("pool", &package, "slfo-1.2")
+        .expect("read the pool branch head");
+    let _fork_guard = LiveRepo::new(&client, &owner, &package);
+    let dir = LiveTempDir::new();
+    let output = live_geectl_both(&dir, Some(&obs_base), Some(&gitea_base))
+        .args([
+            "--live",
+            "maintenance",
+            "maintenance-branch",
+            "--backend",
+            "gitea",
+            "--package",
+            &package,
+            "--release",
+            "leap-16.0",
+            "--scmsync-base",
+            &scmsync_base,
+        ])
+        .output()
+        .expect("run the geectl binary");
+    let value = cli_stdout_json(output, "maintenance maintenance-branch");
+    assert_eq!(value["backend"], "gitea", "output: {value}");
+    assert_eq!(value["owner"], owner, "output: {value}");
+    assert_eq!(value["repo"], package, "output: {value}");
+    assert_eq!(value["branch"], "slfo-1.2", "output: {value}");
+    assert_eq!(value["head"], pool_head, "output: {value}");
+    let expected_scmsync = format!("{scmsync_base}/{owner}/{package}#slfo-1.2");
+    assert_eq!(value["scmsync"], expected_scmsync, "output: {value}");
+    let target_project = format!("home:{}:branches:OBS_Maintained:{package}", live_username());
+    assert_eq!(value["target_project"], target_project, "output: {value}");
+    assert_eq!(value["target_package"], package, "output: {value}");
+    let meta = package_meta(&obs_base, &target_project, &package);
+    assert!(
+        meta.contains(&format!("<scmsync>{expected_scmsync}</scmsync>")),
+        "the OBS package meta must carry the backend-fetchable scmsync URL; meta: {meta}"
+    );
+    // And the sync must land: the backend fetches the fork from
+    // the base and the obsinfo commit is the pool branch head.
+    // With the loopback URL wired instead, this wait times out
+    // after 300s with no synced commit.
+    wait_for_scmsync_commit(&obs_base, &target_project, &package, &pool_head);
+}
+
 /// Flow 2, Gitea arm, dry-run companion: the maintenance-branch
 /// plan names the fork and the maintenance branch package without
 /// touching either forge — no pool repo is needed, so the plan is

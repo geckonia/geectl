@@ -407,7 +407,7 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
     let invalid = |reason: &str| {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("invalid repo URL {url:?}: {reason}"),
+            format!("invalid repo URL {}: {reason}", sanitize_url_for_error(url)),
         )
     };
     let (scheme, rest) = url.split_once("://").ok_or_else(|| invalid("no scheme"))?;

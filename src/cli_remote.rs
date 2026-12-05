@@ -2806,7 +2806,10 @@ fn gitea_client_for_scmsync<'a>(
         .ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::InvalidInput,
-                format!("invalid scmsync URL {scmsync:?}: no https/http scheme"),
+                format!(
+                    "invalid scmsync URL {}: no https/http scheme",
+                    crate::url::sanitize_url_for_error(scmsync)
+                ),
             )
         })?;
     let base = format!("{scheme}://{}", parsed.authority);
@@ -6344,6 +6347,25 @@ pub(crate) fn convert_scmsync_url(
             Ok(url)
         }
         None => {
+            // The wire carries the clone URL verbatim, so a
+            // userinfo part would land in the OBS meta: the parse
+            // strips it for comparison only. Refuse it here; the
+            // Some arm rebuilds from the parsed owner/repo, so it
+            // never wires userinfo.
+            if let Some(authority) = clone_url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split_once('/').map(|(authority, _)| authority))
+            {
+                if authority.contains('@') {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected Gitea clone URL {}: a userinfo part must not reach the scmsync URL",
+                            crate::url::sanitize_url_for_error(clone_url)
+                        ),
+                    ));
+                }
+            }
             let url = format!("{clone_url}#{branch}");
             parse_scmsync_url(&url)?;
             Ok(url)
@@ -6375,7 +6397,10 @@ fn convert_to_gitea_push_and_wire(
     if clone_url.contains('?') || clone_url.contains('#') {
         return Err(GeectlError::new(
             ErrorKind::ServerError,
-            format!("unexpected Gitea clone URL for the created repository: {clone_url:?}"),
+            format!(
+                "unexpected Gitea clone URL for the created repository: {}",
+                crate::url::sanitize_url_for_error(clone_url)
+            ),
         ));
     }
     let parsed = parse_scmsync_url(clone_url)?;
@@ -6391,7 +6416,8 @@ fn convert_to_gitea_push_and_wire(
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!(
-                "the Gitea clone URL {clone_url:?} is on another host; this client is configured for {}",
+                "the Gitea clone URL {} is on another host; this client is configured for {}",
+                crate::url::sanitize_url_for_error(clone_url),
                 gitea.base_url()
             ),
         ));
@@ -14486,6 +14512,82 @@ mod tests {
                 "a non-bare base must be refused naming it; base: {base}; error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn convert_scmsync_url_refuses_a_clone_url_with_userinfo() {
+        // The None arm wires the clone URL verbatim, so a userinfo
+        // part would land in the OBS meta; the parse strips it for
+        // comparison only.
+        let err = convert_scmsync_url(
+            "http://user:pass@127.0.0.1:3002/alice/foo.git",
+            None,
+            "main",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("userinfo"),
+            "a userinfo-bearing clone URL must be refused naming it; error: {err}"
+        );
+        // The diagnostic names the sanitized URL, never the
+        // password: the refusal fires on the exact path where the
+        // userinfo was just detected.
+        let text = err.to_string();
+        assert!(
+            !text.contains("user:pass") && !text.contains("pass@"),
+            "a userinfo refusal must never echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("http://127.0.0.1:3002/alice/foo.git"),
+            "the refusal names the sanitized URL; error: {text}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_push_and_wire_refuses_a_userinfo_clone_url_without_echoing_it() {
+        // The ?/# and off-host refusals in the push-and-wire path
+        // echo the clone URL: a userinfo URL must never leak its
+        // password into the diagnostic. Both refusals fire before
+        // any HTTP or git call, so no fixture is needed.
+        let http = FakeHttp::new();
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        for (clone_url, expected) in [
+            (
+                "https://user:pass@example.com/pool/foo.git?trackingbranch=main",
+                "unexpected Gitea clone URL",
+            ),
+            (
+                "https://user:pass@other.example.com/pool/foo.git",
+                "on another host",
+            ),
+        ] {
+            let err = convert_to_gitea_push_and_wire(
+                &obs,
+                &gitea,
+                "home:alice",
+                "foo",
+                "main",
+                clone_url,
+                None,
+                "token",
+                Path::new("/nonexistent"),
+                false,
+                &dry_run,
+            )
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                !text.contains("user:pass") && !text.contains("pass@"),
+                "a userinfo clone URL must never leak its password; url: {clone_url}; error: {text}"
+            );
+            assert!(
+                text.contains(expected),
+                "the refusal names the problem; error: {text}"
+            );
+        }
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]

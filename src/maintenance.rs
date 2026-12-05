@@ -174,6 +174,15 @@ pub struct BranchArgs {
     /// (`home:<user>:branches:OBS_Maintained:<package>`).
     #[arg(long)]
     target_project: Option<String>,
+    /// The base URL the OBS backend fetches the scmsync repo
+    /// from; the clone URL's base when unset. Set it when the
+    /// backend reaches Gitea by another name than the clone
+    /// URL carries: a test instance wires the Gitea container
+    /// by name (`http://geectl-gitea-live:3000`) while the
+    /// clone URL names loopback, which the backend container
+    /// cannot fetch. Gitea only.
+    #[arg(long)]
+    scmsync_base: Option<String>,
     /// Print the version of the maintained package (osc
     /// `mbranch --version`): one line per maintained instance
     /// with the version from its source revision. A read-only
@@ -392,6 +401,12 @@ fn branch_backend(args: &BranchArgs) -> Result<BranchBackend, GeectlError> {
                     "--release does not apply to an OBS maintenance branch: it belongs to a Gitea maintenance branch",
                 ));
             }
+            if args.scmsync_base.is_some() {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    "--scmsync-base does not apply to an OBS maintenance branch: it belongs to a Gitea maintenance branch",
+                ));
+            }
             Ok(BranchBackend::Obs)
         }
         PullRequestBackend::Gitea => {
@@ -585,6 +600,7 @@ fn maintenance_branch_gitea(
 ) -> Result<(Value, String), GeectlError> {
     let options = GiteaMaintenanceBranchOptions {
         target_project: args.target_project.clone(),
+        scmsync_base: args.scmsync_base.clone(),
     };
     let obs = obs_client(http, debug, !live, instance)?;
     let gitea = crate::cli_gitea::gitea_client(http, debug, instance, live)?;
@@ -1164,6 +1180,7 @@ mod tests {
             attribute: None,
             update_project_attribute: None,
             target_project: None,
+            scmsync_base: None,
             version: false,
         }
     }
@@ -1178,6 +1195,7 @@ mod tests {
             attribute: None,
             update_project_attribute: None,
             target_project: None,
+            scmsync_base: None,
             version: false,
         }
     }
@@ -1204,6 +1222,11 @@ mod tests {
         let err = branch_backend(&args).expect_err("a Gitea flag on an OBS branch must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--release"));
+        let mut args = obs_branch_args();
+        args.scmsync_base = Some("http://geectl-gitea-live:3000".to_string());
+        let err = branch_backend(&args).expect_err("a Gitea flag on an OBS branch must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--scmsync-base"));
         let mut args = gitea_branch_args();
         args.attribute = Some("OBS:Maintained".to_string());
         let err = branch_backend(&args).expect_err("an OBS flag on a Gitea branch must fail");
@@ -1539,6 +1562,32 @@ mod tests {
         }
         assert!(dry_run_for(false, &Debug::disabled()).enabled());
         assert!(!dry_run_for(true, &Debug::disabled()).enabled());
+    }
+
+    #[test]
+    fn scmsync_base_parses_on_the_branch_command() {
+        match maintenance_command(&[
+            "geectl",
+            "maintenance",
+            "maintenance-branch",
+            "--package",
+            "foo",
+            "--backend",
+            "gitea",
+            "--release",
+            "leap-16.0",
+            "--scmsync-base",
+            "http://geectl-gitea-live:3000",
+        ]) {
+            MaintenanceCommand::MaintenanceBranch(args) => {
+                assert_eq!(
+                    args.scmsync_base.as_deref(),
+                    Some("http://geectl-gitea-live:3000")
+                );
+            }
+            MaintenanceCommand::MaintainedInstances(_) => panic!("wrong subcommand"),
+            MaintenanceCommand::Submit(_) => panic!("wrong subcommand"),
+        }
     }
 
     #[test]
