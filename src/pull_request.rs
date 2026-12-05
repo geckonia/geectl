@@ -1711,8 +1711,10 @@ impl<'a> PullRequestClient<'a> {
     /// opens the link. The comment is posted once, on PR opening;
     /// there is no polling, no live update, and no edit. The link
     /// comes from [`crate::obs::package_show_url`], formed by the
-    /// caller before the results read so a non-production host
-    /// fails before any network. Refuses an OBS ref: the build
+    /// caller before the results read: without `--web-base` a
+    /// non-production host fails before any network; with it the
+    /// link is built under the named base instead. Refuses an OBS
+    /// ref: the build
     /// link belongs on the Gitea pull request. Returns the created
     /// comment, or `None` in dry-run.
     pub fn build_comment(
