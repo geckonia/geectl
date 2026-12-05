@@ -669,6 +669,13 @@ pub struct Repository {
 pub struct ProjectMeta {
     /// Project name.
     pub name: String,
+    /// The project kind (`kind` attribute on `<project>`), when the
+    /// meta carries one: `maintenance`, `maintenance_incident`, or
+    /// `maintenance_release`. A canonical meta never carries
+    /// `standard`: the server defaults an absent kind to `standard`
+    /// on write, so `standard` is normalized to absent at
+    /// construction (see `canonicalize`).
+    pub kind: Option<String>,
     /// Title, when the meta carries one.
     pub title: Option<String>,
     /// Description, when the meta carries one.
@@ -686,6 +693,25 @@ pub struct ProjectMeta {
     pub groups: Vec<NamedRole>,
     /// Repositories.
     pub repositories: Vec<Repository>,
+    /// The projects this project maintains (`<maintenance>` with
+    /// `<maintains project="..."/>` children), in document order.
+    pub maintenance: Vec<String>,
+}
+
+impl ProjectMeta {
+    /// Canonical form: kind `standard` is absent. The server omits
+    /// `standard` on read and defaults an absent kind to `standard`
+    /// on write, so a canonical value never holds `Some("standard")`
+    /// — on the current side or the desired side, from any entry
+    /// point. Every construction point (server parse, file parse,
+    /// flag merge) canonicalizes, and the write path canonicalizes
+    /// defensively, so a compare can never see the unnormalized form.
+    pub fn canonicalize(mut self) -> ProjectMeta {
+        if self.kind.as_deref() == Some("standard") {
+            self.kind = None;
+        }
+        self
+    }
 }
 
 /// A package meta (`<package>`).

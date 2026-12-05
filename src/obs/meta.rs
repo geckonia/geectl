@@ -319,6 +319,61 @@ fn validate_repository_entry(repository: &Repository) -> Result<(), GeectlError>
     validate_repository_settings(repository)
 }
 
+/// The project kinds the OBS server accepts (`Project::TYPES`):
+/// `standard`, `maintenance`, `maintenance_incident`, and
+/// `maintenance_release`.
+const PROJECT_KINDS: [&str; 4] = [
+    "standard",
+    "maintenance",
+    "maintenance_incident",
+    "maintenance_release",
+];
+
+/// Validate a project kind a write is about to set: the server
+/// rejects anything outside its kinds, so a misspelling fails here
+/// with the value named instead of a server error after a PUT.
+/// The single forward-compat rule: a kind is validated only when
+/// the write would change it. The write path calls this only behind
+/// the kind comparison, so a write that does not change the kind —
+/// an unrelated field change, or a from-file write carrying the kind
+/// the server already holds — never re-validates it, and a kind the
+/// server gains later round-trips. The `--kind` flag is checked up
+/// front only in dry-run: a dry run never reaches the write, so the
+/// value the flag names is checked as typed there; in live the
+/// on-change check below judges, so a future kind the server already
+/// holds never fails the flag check. A file kind is never checked
+/// at read, for the same reason: the file may carry the kind the
+/// server already
+/// holds. An explicit `standard` never reaches the write-path
+/// call: it is normalized to absent at construction
+/// (`ProjectMeta::canonicalize`). The handler call passes the raw
+/// `--kind` flag, which may name `standard` — a known kind, so it
+/// passes.
+pub(crate) fn validate_project_kind(kind: &str) -> Result<(), GeectlError> {
+    if PROJECT_KINDS.contains(&kind) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid project kind {kind:?}: expected one of {}",
+                PROJECT_KINDS.join(", ")
+            ),
+        ))
+    }
+}
+
+/// Render a `<maintenance>` element for the given maintained
+/// projects, in order.
+fn maintenance_element(maintained: &[String]) -> String {
+    let mut out = String::from("<maintenance>");
+    for project in maintained {
+        out.push_str(&format!("<maintains project=\"{}\"/>", xml_escape(project)));
+    }
+    out.push_str("</maintenance>");
+    out
+}
+
 /// Validate only the repositories that changed against the fetched
 /// list: a write that touches one repository must not fail on
 /// pre-existing values in another — the server accepted those once,
@@ -360,6 +415,34 @@ fn validate_changed_repositories(
         }
     }
     Ok(())
+}
+
+/// Validate every maintained project in a desired maintenance list:
+/// each entry is an OBS project name, like a repository path.
+pub(crate) fn validate_maintenance_entries(maintained: &[String]) -> Result<(), GeectlError> {
+    for project in maintained {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name in maintenance: {project:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate only the maintenance entries a write actually adds:
+/// a write that touches the list must not fail on pre-existing
+/// entries the server already holds — like validate_changed_repositories.
+/// An append, removal, or pure reorder re-validates nothing it
+/// retains; only entries absent from the fetched list are new.
+fn validate_changed_maintenance(current: &[String], new: &[String]) -> Result<(), GeectlError> {
+    let added: Vec<String> = new
+        .iter()
+        .filter(|entry| !current.contains(entry))
+        .cloned()
+        .collect();
+    validate_maintenance_entries(&added)
 }
 
 /// The repository settings a meta write does not model, as named in
@@ -652,8 +735,9 @@ fn is_bare_section(line: &str, section: &str) -> bool {
 impl<'a> ObsClient<'a> {
     /// Write the project meta of `project` (`PUT
     /// /source/<project>/_meta` with the meta edited in place):
-    /// title, description, URL, scmsync, devel, persons, groups, and
-    /// repositories. The fetched document is edited in place, so
+    /// kind, title, description, URL, scmsync, devel, persons,
+    /// groups, repositories, and maintenance. The fetched document
+    /// is edited in place, so
     /// settings outside the typed meta (lock, publish, build flags)
     /// survive untouched; nothing is PUT when nothing changed. Only
     /// the fields that differ are touched, so an unchanged write
@@ -671,6 +755,8 @@ impl<'a> ObsClient<'a> {
     /// so it validates no repositories: an unrelated repository
     /// cannot block an unrelated change in either mode, and the
     /// live write remains the arbiter for repository validity.
+    /// Same rule for maintenance: the live write validates only
+    /// added entries, and a dry run validates none.
     ///
     /// An agent writes project meta to correct a project's title or
     /// description, point it at its git source, or change who
@@ -723,6 +809,10 @@ impl<'a> ObsClient<'a> {
         body: &str,
         meta: &ProjectMeta,
     ) -> Result<(), GeectlError> {
+        // Canonical form, defensively: every construction point
+        // already canonicalizes, but the compare below must never see
+        // an unnormalized kind from any caller.
+        let meta = meta.clone().canonicalize();
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let current = parse_project_meta(body)?;
         let mut doc = XmlDoc::parse(body)?;
@@ -744,12 +834,53 @@ impl<'a> ObsClient<'a> {
             set_text_element(&mut doc, "scmsync", &meta.scmsync)?;
         }
         if current.devel != meta.devel {
+            // A changed devel project is a name too: validated before
+            // the PUT, like a changed maintenance entry.
+            if let Some(devel) = &meta.devel {
+                if !valid_obs_name(devel) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid OBS project name: {devel:?}"),
+                    ));
+                }
+            }
             match &meta.devel {
                 Some(devel) => doc.replace_or_insert_element(
                     "devel",
                     &format!("<devel project=\"{}\"/>", xml_escape(devel)),
                 )?,
                 None => doc.remove_elements("devel"),
+            }
+        }
+        // Both sides are canonical — kind "standard" is absent
+        // (see ProjectMeta::canonicalize) — so the compare sees the
+        // stored form on both sides: an explicit "standard" from the
+        // server never reads as a change, and a desired "standard"
+        // never issues a removal PUT. The kind is validated only
+        // behind this comparison: a kind the server already holds is
+        // never re-validated, so a kind the server gains later cannot
+        // block an unrelated write.
+        if current.kind != meta.kind {
+            match &meta.kind {
+                Some(kind) => {
+                    validate_project_kind(kind)?;
+                    doc.set_root_attr("kind", kind);
+                }
+                None => doc.remove_root_attr("kind"),
+            }
+        }
+        if current.maintenance != meta.maintenance {
+            // Added maintenance entries are names: validated like
+            // changed repositories, before the PUT — a pre-existing
+            // entry the server already holds is never re-validated.
+            validate_changed_maintenance(&current.maintenance, &meta.maintenance)?;
+            if meta.maintenance.is_empty() {
+                doc.remove_elements("maintenance");
+            } else {
+                doc.replace_or_insert_element(
+                    "maintenance",
+                    &maintenance_element(&meta.maintenance),
+                )?;
             }
         }
         if current.persons != meta.persons || current.groups != meta.groups {
@@ -1720,6 +1851,368 @@ mod tests {
         assert!(rendered.contains("<person userid=\"alice\" role=\"maintainer\"/>"));
     }
 
+    #[test]
+    fn set_project_meta_from_file_with_maintenance_adds_it() {
+        // Issue #967: a from-file meta carrying <maintenance/> and a
+        // kind="maintenance" root attribute must reach the server —
+        // today the typed parse drops both, so the write is a no-op.
+        const FILE_META: &str = "<project name=\"home:scarabeus_iv\" kind=\"maintenance\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build><maintenance><maintains project=\"openSUSE:Factory\"/></maintenance></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let meta = parse_project_meta(FILE_META).unwrap();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        let rendered = &puts[0].1;
+        assert!(
+            rendered
+                .contains("<maintenance><maintains project=\"openSUSE:Factory\"/></maintenance>"),
+            "the PUT must carry the maintenance element from the file: {rendered}"
+        );
+        assert!(
+            rendered.contains("kind=\"maintenance\""),
+            "the PUT must carry the kind attribute from the file: {rendered}"
+        );
+    }
+
+    #[test]
+    fn set_project_meta_with_a_kind_change_puts_the_kind() {
+        // Issue #967: marking a project a maintenance project is a
+        // kind change on the same meta PUT — the kind attribute is
+        // written when it changes, like the title.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.kind = Some("maintenance".to_string());
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0].1.contains("kind=\"maintenance\""),
+            "the PUT must carry the changed kind: {}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn set_project_meta_with_an_invalid_kind_fails_before_the_put() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.kind = Some("bogus-kind".to_string());
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("bogus-kind"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_with_an_explicit_standard_kind_puts_nothing() {
+        // The server omits kind="standard" on read, so an explicit
+        // `standard` never converges: it is normalized to absent
+        // before compare+write, and a write carrying it PUTs nothing.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.kind = Some("standard".to_string());
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_with_standard_kind_removes_a_maintenance_kind_once() {
+        // An explicit `standard` against a server kind of
+        // `maintenance` removes the attribute with exactly one PUT,
+        // and a second run then converges: the normalized kind
+        // matches the absent one.
+        const WITH_MAINTENANCE_KIND: &str = "<project name=\"home:scarabeus_iv\" kind=\"maintenance\"><title>Old title</title></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                WITH_MAINTENANCE_KIND,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(WITH_MAINTENANCE_KIND).unwrap();
+        meta.kind = Some("standard".to_string());
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            !puts[0].1.contains("kind="),
+            "the PUT must remove the kind attribute: {}",
+            puts[0].1
+        );
+        // Second run, against the document the PUT left behind:
+        // the kind is absent now, so the same write PUTs nothing.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            &puts[0].1,
+        );
+        let client = project_client(&http);
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_with_an_explicit_standard_kind_on_the_server_converges() {
+        // MEDIUM (1): the server may render an explicit kind="standard"
+        // (it omits it today, but a render that keeps it must not make
+        // every unrelated write issue a spurious removal PUT). Both
+        // sides are canonical — "standard" is absent — so the kind
+        // never reads as changed and the write converges.
+        const WITH_EXPLICIT_STANDARD: &str = "<project name=\"home:scarabeus_iv\" kind=\"standard\"><title>Old title</title></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                WITH_EXPLICIT_STANDARD,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(WITH_EXPLICIT_STANDARD).unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            puts[0].1.contains("kind=\"standard\""),
+            "the PUT must keep the explicit standard kind, not remove it: {}",
+            puts[0].1
+        );
+        // Second run, same server document, nothing changed: no PUT.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            WITH_EXPLICIT_STANDARD,
+        );
+        let client = project_client(&http);
+        let meta = parse_project_meta(WITH_EXPLICIT_STANDARD).unwrap();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn parse_project_meta_normalizes_an_explicit_standard_kind_to_absent() {
+        // Canonical form: kind "standard" is absent — the server omits
+        // it on read and defaults an absent kind to standard on write
+        // — so a parsed "standard" reads as no kind, on either side
+        // of a compare.
+        let meta = parse_project_meta(
+            "<project name=\"home:scarabeus_iv\" kind=\"standard\"><title>Old title</title></project>",
+        )
+        .unwrap();
+        assert_eq!(meta.kind, None);
+    }
+
+    #[test]
+    fn set_project_meta_with_an_invalid_maintenance_entry_fails_before_the_put() {
+        // MEDIUM (2): a changed maintenance entry is a name like any
+        // repository path — `foo/bar` or a padded entry must fail
+        // before the PUT, not server-side after it.
+        for entry in ["foo/bar", " openSUSE:Factory "] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            );
+            let client = project_client(&http);
+            let mut meta = parse_project_meta(PROJECT_META).unwrap();
+            meta.maintenance = vec![entry.to_string()];
+            let err = client
+                .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.context.contains(entry.trim()), "{}", err.context);
+            assert!(http.put_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn set_project_meta_with_a_reordered_maintenance_list_does_not_revalidate_retained_entries() {
+        // A pure reorder retains every entry, so no entry is this
+        // write's to judge: a pre-existing entry the server already
+        // holds that the current name check would reject must not
+        // block the write.
+        const WITH_LEGACY_ENTRY: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><maintenance><maintains project=\"openSUSE:Factory\"/><maintains project=\"legacy/project\"/></maintenance></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                WITH_LEGACY_ENTRY,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(WITH_LEGACY_ENTRY).unwrap();
+        meta.maintenance.reverse();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert_eq!(http.put_calls().len(), 1);
+    }
+
+    #[test]
+    fn set_project_meta_with_a_retained_invalid_maintenance_entry_puts_nothing() {
+        // A from-file write byte-identical to the server state is a
+        // no-op even when a retained entry would fail the name
+        // check: no entry is added, so nothing is this write's to
+        // judge.
+        const WITH_LEGACY_ENTRY: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><maintenance><maintains project=\"openSUSE:Factory\"/><maintains project=\"legacy/project\"/></maintenance></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            WITH_LEGACY_ENTRY,
+        );
+        let client = project_client(&http);
+        let meta = parse_project_meta(WITH_LEGACY_ENTRY).unwrap();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_with_a_retained_invalid_devel_puts_nothing() {
+        // Same rule for devel: a retained value the server already
+        // holds is never re-validated — a write that changes
+        // nothing puts nothing.
+        const WITH_LEGACY_DEVEL: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><devel project=\"legacy/project\"/></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            WITH_LEGACY_DEVEL,
+        );
+        let client = project_client(&http);
+        let meta = parse_project_meta(WITH_LEGACY_DEVEL).unwrap();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_with_an_invalid_devel_fails_before_the_put() {
+        // A changed devel project is a name too: validated like a
+        // changed maintenance entry, before the PUT.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.devel = Some("foo/bar".to_string());
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("foo/bar"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_with_maintenance_cleared_removes_the_element() {
+        const WITH_MAINTENANCE: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><maintenance><maintains project=\"openSUSE:Factory\"/></maintenance></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                WITH_MAINTENANCE,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(WITH_MAINTENANCE).unwrap();
+        assert_eq!(meta.maintenance, vec!["openSUSE:Factory".to_string()]);
+        meta.maintenance = Vec::new();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(
+            !puts[0].1.contains("<maintenance>"),
+            "the PUT must drop the cleared maintenance element: {}",
+            puts[0].1
+        );
+    }
+
+    #[test]
+    fn set_project_meta_leaves_an_unchanged_kind_alone() {
+        // A kind the server already holds is never re-validated:
+        // the write compares against the fetched meta, and a kind
+        // that did not change is not this write's to judge — so a
+        // kind the server gains later cannot block an unrelated
+        // write, and a no-change write puts nothing at all.
+        const WITH_KIND: &str = "<project name=\"home:scarabeus_iv\" kind=\"future-kind\"><title>Old title</title></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            WITH_KIND,
+        );
+        let client = project_client(&http);
+        let meta = parse_project_meta(WITH_KIND).unwrap();
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn validate_project_kind_accepts_the_server_kinds_only() {
+        for kind in [
+            "standard",
+            "maintenance",
+            "maintenance_incident",
+            "maintenance_release",
+        ] {
+            assert!(validate_project_kind(kind).is_ok(), "{kind}");
+        }
+        let err = validate_project_kind("bogus-kind").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("bogus-kind"), "{}", err.context);
+    }
+
     const PROJECT_META_WITH_FULL_REPOSITORY: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><repository name=\"openSUSE_Tumbleweed\" rebuild=\"local\" block=\"never\" linkedbuild=\"all\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/><download arch=\"x86_64\" url=\"https://example.com\" repotype=\"rpmmd\"><archfilter>x86_64</archfilter><master url=\"https://master.example.com\" sslfingerprint=\"AB:CD\"/><pubkey>key-material</pubkey></download><download arch=\"aarch64\" url=\"https://other.example.com\" repotype=\"rpmmd\"/><releasetarget project=\"openSUSE:Leap:15.6\" repository=\"standard\" trigger=\"manual\"/><releasetarget project=\"openSUSE:Leap:15.5\" repository=\"ports\"/><hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository></project>";
 
     const PROJECT_META_WITH_BASE_REPOSITORY: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><base project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository></project>";
@@ -2108,6 +2601,33 @@ mod tests {
         let err = parse_project_meta(META).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.context.contains("hidden <title>"), "{}", err.context);
+    }
+
+    #[test]
+    fn parse_project_meta_rejects_a_maintenance_hidden_in_a_comment() {
+        // The project parser reads maintenance with a descendant
+        // scan, so a maintenance hidden in a comment still read as
+        // real; the gate rejects it instead, like a hidden <devel>.
+        const META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><!-- <maintenance><maintains project=\"openSUSE:Factory\"/></maintenance> --></project>";
+        let err = parse_project_meta(META).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("hidden <maintenance>"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn parse_project_meta_rejects_a_maintenance_hidden_in_an_unmodeled_child() {
+        const META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><lock><maintenance><maintains project=\"openSUSE:Factory\"/></maintenance></lock></project>";
+        let err = parse_project_meta(META).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("hidden <maintenance>"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]

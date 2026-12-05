@@ -1459,6 +1459,7 @@ pub(crate) fn xml_reject_stray_text(
             ("description", ModeledChildKind::Text),
             ("url", ModeledChildKind::Text),
             ("scmsync", ModeledChildKind::Text),
+            ("maintenance", ModeledChildKind::Structured),
         ],
         "package" => &[
             ("devel", ModeledChildKind::AttributeOnly),
@@ -1475,6 +1476,10 @@ pub(crate) fn xml_reject_stray_text(
             ("disable", ModeledChildKind::AttributeOnly),
             ("enable", ModeledChildKind::AttributeOnly),
         ],
+        // A <maintains> holds no text: the readers take its
+        // project attribute only, so text inside it would vanish —
+        // modeled attribute-only like <path> and <devel>.
+        "maintenance" => &[("maintains", ModeledChildKind::AttributeOnly)],
         _ => &[],
     };
     // The offset of a modeled tag's open marker in `span`, if one

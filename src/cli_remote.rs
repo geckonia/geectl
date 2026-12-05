@@ -102,15 +102,15 @@ use crate::obs::common::{
 };
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
-    parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
-    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
-    CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
-    DeleteProjectOptions, DevelGuardBypass, DownloadMaster, DryRun, ExpandedLink, FilePatch,
-    FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner, PackageDiff, PackageDiffStatus,
-    PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions,
-    ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec,
-    RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest, StagingProject, StagingReadOptions,
-    TokenEntry, TokenOperation, FACTORY_PROJECT,
+    parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_project_kind,
+    validate_role, AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome,
+    AggregateOptions, BuildFlag, CreatePackageOptions, CreateTokenOptions, CreatedToken,
+    DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DownloadMaster, DryRun,
+    ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
+    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
+    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
+    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
+    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use crate::url::normalize_authority;
@@ -251,9 +251,10 @@ pub enum RemoteCommand {
     /// field with `--from-file`: fields the file omits are cleared.
     ///
     /// `--from-file FILE` writes the given meta file as the whole
-    /// meta instead: the file's title, description, URL, scmsync,
-    /// devel project, persons, groups, and repositories replace
-    /// what the server holds, and fields the file omits are cleared.
+    /// meta instead: the file's kind, title, description, URL,
+    /// scmsync, devel project, persons, groups, repositories, and
+    /// maintenance replace what the server holds, and fields the
+    /// file omits are cleared.
     /// The file is the typed JSON `remote project-meta` emits (an
     /// OBS XML `<project>` document stays accepted as a legacy
     /// format). The file's project name must match the project.
@@ -291,7 +292,7 @@ pub enum RemoteCommand {
         /// project-meta` emits (an OBS XML `<project>` document
         /// stays accepted as a legacy format) whose name matches
         /// the project. Conflicts with every field and person flag.
-        #[arg(long, conflicts_with_all = ["title", "description", "url", "scmsync", "devel_project", "add_person", "remove_person"])]
+        #[arg(long, conflicts_with_all = ["title", "description", "url", "scmsync", "devel_project", "kind", "add_person", "remove_person"])]
         from_file: Option<PathBuf>,
         /// The new title.
         #[arg(long, conflicts_with = "from_file")]
@@ -308,6 +309,13 @@ pub enum RemoteCommand {
         /// The new devel project.
         #[arg(long, conflicts_with = "from_file")]
         devel_project: Option<String>,
+        /// The new project kind: `standard`, `maintenance`,
+        /// `maintenance_incident`, or `maintenance_release`. Marks
+        /// the project a maintenance project (or a maintenance
+        /// release target) — the kind the OBS server's maintenance
+        /// check reads.
+        #[arg(long, conflicts_with = "from_file")]
+        kind: Option<String>,
         /// Grant a role to a person: `LOGIN:ROLE`, repeatable.
         #[arg(long, conflicts_with = "from_file")]
         add_person: Vec<String>,
@@ -1597,10 +1605,36 @@ pub fn run_remote(
             url,
             scmsync,
             devel_project,
+            kind,
             add_person,
             remove_person,
             from_file,
         } => {
+            // Fail fast on a misspelling in dry-run only: a dry run
+            // never reaches the write, so the value the flag names is
+            // checked here as typed, like the person roles. In live,
+            // the on-change check in the write path judges: the write
+            // validates the kind only when it would change it, so a
+            // future kind the server already holds must not fail the
+            // flag check while the write alone would no-op.
+            if !live {
+                if let Some(kind) = &kind {
+                    validate_project_kind(kind)?;
+                }
+                // Same fail-fast rule for --devel-project: the write
+                // validates the devel project only when it would
+                // change it, so a legacy value the server already
+                // holds must not fail the flag check while the write
+                // alone would no-op.
+                if let Some(devel) = &devel_project {
+                    if !valid_obs_name(devel) {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!("invalid OBS project name: {devel:?}"),
+                        ));
+                    }
+                }
+            }
             if let Some(path) = from_file {
                 let meta = read_project_meta_file(&path)?;
                 let fields = vec![format!("from-file: {}", path.display())];
@@ -1624,6 +1658,7 @@ pub fn run_remote(
                 url,
                 scmsync,
                 devel_project,
+                kind,
                 add_person: parse_person_roles(&add_person)?,
                 remove_person: {
                     validate_person_logins(&remove_person)?;
@@ -3411,6 +3446,7 @@ fn delete_file_result(
 fn empty_project_meta(project: &str) -> ProjectMeta {
     ProjectMeta {
         name: project.to_string(),
+        kind: None,
         title: None,
         description: None,
         url: None,
@@ -3419,6 +3455,7 @@ fn empty_project_meta(project: &str) -> ProjectMeta {
         persons: vec![],
         groups: vec![],
         repositories: vec![],
+        maintenance: vec![],
     }
 }
 
@@ -3460,7 +3497,7 @@ fn meta_parse_detail(context: &str) -> &str {
 /// naming the file.
 pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, GeectlError> {
     let text = read_local_file_text(path)?;
-    if text.trim_start().starts_with('{') {
+    let meta = if text.trim_start().starts_with('{') {
         // A package document names its project: the typed parse
         // would reject it on the unknown "project" field, which reads
         // as a malformed project file — name the kind mismatch.
@@ -3475,32 +3512,45 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
                 ));
             }
         }
-        return project_meta_from_json(&text).map_err(|err| {
+        project_meta_from_json(&text).map_err(|err| {
             GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("cannot parse meta file {}: {}", path.display(), err.context),
             )
-        });
-    }
-    let meta = parse_project_meta(&text).map_err(|err| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "cannot parse meta file {}: {}",
-                path.display(),
-                meta_parse_detail(&err.context),
-            ),
-        )
-    })?;
-    // The parse reads roles leniently, as for a server response:
-    // a role-less element is skipped there, so the file check runs
-    // here, on the file text, and names the file.
-    validate_meta_file_roles(&text).map_err(|err| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("cannot parse meta file {}: {}", path.display(), err.context),
-        )
-    })?;
+        })?
+    } else {
+        let meta = parse_project_meta(&text).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot parse meta file {}: {}",
+                    path.display(),
+                    meta_parse_detail(&err.context),
+                ),
+            )
+        })?;
+        // The parse reads roles leniently, as for a server response:
+        // a role-less element is skipped there, so the file check runs
+        // here, on the file text, and names the file.
+        validate_meta_file_roles(&text).map_err(|err| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("cannot parse meta file {}: {}", path.display(), err.context),
+            )
+        })?;
+        meta
+    };
+    // The kind is deliberately NOT validated here: a kind the
+    // server gains later round-trips through a file and is judged
+    // only when the write would change it. Same rule for
+    // maintenance and devel: the file is the desired state, and
+    // the write judges only what changes against the fetched
+    // meta — a retained value the server already holds is never
+    // this write's to judge, so a from-file write byte-identical
+    // to the server state must not fail at read on a legacy
+    // retained entry. A dry run performs no fetch and cannot tell
+    // an added entry from a retained one, so it validates neither:
+    // the live write remains the arbiter, like repositories.
     Ok(meta)
 }
 
@@ -3952,6 +4002,7 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
         obj,
         &[
             "name",
+            "kind",
             "title",
             "description",
             "url",
@@ -3960,11 +4011,13 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
             "persons",
             "groups",
             "repositories",
+            "maintenance",
         ],
         what,
     )?;
-    Ok(ProjectMeta {
+    let meta = ProjectMeta {
         name: json_required_string(obj, "name", what)?,
+        kind: json_optional_non_blank_string(obj, "kind", what)?,
         title: json_optional_string(obj, "title", what)?,
         description: json_optional_string(obj, "description", what)?,
         url: json_optional_non_blank_string(obj, "url", what)?,
@@ -3973,7 +4026,15 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
         persons: json_named_roles(obj, "persons", "person")?,
         groups: json_named_roles(obj, "groups", "group")?,
         repositories: json_repositories(obj)?,
-    })
+        maintenance: json_string_list(obj, "maintenance", what)?,
+    };
+    // The kind is NOT validated here: a kind the server gains later
+    // must round-trip through a file, so the file kind is judged only
+    // when the write would change it — the single forward-compat
+    // rule, enforced behind the kind comparison in the write path.
+    // (The --kind flag is validated up front only in dry-run: a dry
+    // run never reaches the write.)
+    Ok(meta.canonicalize())
 }
 
 fn json_build_flag(value: &Value) -> Result<BuildFlag, GeectlError> {
@@ -4073,6 +4134,8 @@ struct ProjectMetaFlags {
     url: Option<String>,
     scmsync: Option<String>,
     devel_project: Option<String>,
+    /// The project kind from `--kind`.
+    kind: Option<String>,
     /// Grants from `--add-person`, parsed.
     add_person: Vec<RoleGrant>,
     /// Logins from `--remove-person`.
@@ -4088,6 +4151,7 @@ impl ProjectMetaFlags {
             || self.url.is_some()
             || self.scmsync.is_some()
             || self.devel_project.is_some()
+            || self.kind.is_some()
     }
 
     /// True when any person flag is set.
@@ -4151,7 +4215,13 @@ fn merge_project_meta(current: &ProjectMeta, flags: &ProjectMetaFlags) -> Projec
     if let Some(devel) = &flags.devel_project {
         merged.devel = Some(devel.clone());
     }
-    merged
+    if let Some(kind) = &flags.kind {
+        merged.kind = Some(kind.clone());
+    }
+    // Canonical form: a flag of --kind standard means "no kind" —
+    // the server stores nothing — so the merge normalizes it away
+    // and the result payload never echoes "standard".
+    merged.canonicalize()
 }
 
 /// Merge the given package-meta flags onto the current meta: a flag
@@ -4227,6 +4297,9 @@ fn project_meta_fields(flags: &ProjectMetaFlags) -> Result<Vec<String>, GeectlEr
     if let Some(devel) = &flags.devel_project {
         fields.push(format!("devel-project: {devel}"));
     }
+    if let Some(kind) = &flags.kind {
+        fields.push(format!("kind: {kind}"));
+    }
     for grant in &flags.add_person {
         fields.push(format!(
             "add-person: {}:{}",
@@ -4240,7 +4313,7 @@ fn project_meta_fields(flags: &ProjectMetaFlags) -> Result<Vec<String>, GeectlEr
     if fields.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "set-project-meta needs at least one of --from-file, --title, --description, --url, --scmsync, --devel-project, --add-person, --remove-person",
+            "set-project-meta needs at least one of --from-file, --title, --description, --url, --scmsync, --devel-project, --kind, --add-person, --remove-person",
         ));
     }
     Ok(fields)
@@ -4320,7 +4393,10 @@ fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<()
 /// written; the text states the write, or the dry-run plan. In
 /// dry-run the payload drops null and empty-array keys; the
 /// flags-only shape holds because the dry-run merge starts from
-/// the empty meta.
+/// the empty meta. An explicit `--kind` is the exception: the
+/// dry-run payload retains the kind key when the flag was passed,
+/// so it matches the live payload (`standard` reads as null in
+/// both).
 fn set_project_meta_result(
     meta: &ProjectMeta,
     fields: &[String],
@@ -4337,7 +4413,17 @@ fn set_project_meta_result(
         format!("set project meta of {} ({})", meta.name, fields.join("; "))
     };
     let payload = if dry_run {
-        dry_run_meta_payload(project_meta_json(meta))
+        let mut payload = dry_run_meta_payload(project_meta_json(meta));
+        // An explicit --kind survives the null-drop above: the flag
+        // was passed, so the payload carries the kind even when it
+        // reads as null (an explicit `standard`), like the live
+        // payload — a dry run must not hide a field the user set.
+        if fields.iter().any(|field| field.starts_with("kind: ")) {
+            if let Value::Object(map) = &mut payload {
+                map.entry("kind").or_insert(Value::Null);
+            }
+        }
+        payload
     } else {
         project_meta_json(meta)
     };
@@ -5834,6 +5920,7 @@ fn staging_project_json(project: &StagingProject) -> Value {
 fn project_meta_json(meta: &ProjectMeta) -> Value {
     json!({
         "name": meta.name,
+        "kind": meta.kind,
         "title": meta.title,
         "description": meta.description,
         "url": meta.url,
@@ -5846,6 +5933,7 @@ fn project_meta_json(meta: &ProjectMeta) -> Value {
             .iter()
             .map(repository_json)
             .collect::<Vec<_>>(),
+        "maintenance": meta.maintenance,
     })
 }
 
@@ -6136,8 +6224,14 @@ fn render_project_meta(meta: &ProjectMeta) -> String {
     if let Some(devel) = &meta.devel {
         lines.push(format!("devel: {devel}"));
     }
+    if let Some(kind) = &meta.kind {
+        lines.push(format!("kind: {kind}"));
+    }
     lines.extend(render_named_roles("person", &meta.persons));
     lines.extend(render_named_roles("group", &meta.groups));
+    if !meta.maintenance.is_empty() {
+        lines.push(format!("maintenance: {}", meta.maintenance.join(", ")));
+    }
     for repository in &meta.repositories {
         let arch = if repository.arch.is_empty() {
             "-".to_string()
@@ -9396,12 +9490,43 @@ mod tests {
                 url: Some(url),
                 scmsync: None,
                 devel_project: None,
+                kind: None,
                 add_person,
                 remove_person,
                 from_file: None,
             } if project == "home:alice"
                 && title == "Alice"
                 && url == "https://example.org"
+                && add_person.is_empty()
+                && remove_person.is_empty()
+        ));
+    }
+
+    #[test]
+    fn set_project_meta_parses_kind_flag() {
+        let parsed = parse(&[
+            "geectl",
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--kind",
+            "maintenance",
+        ]);
+        assert!(matches!(
+            parsed,
+            RemoteCommand::SetProjectMeta {
+                project,
+                title: None,
+                description: None,
+                url: None,
+                scmsync: None,
+                devel_project: None,
+                kind: Some(kind),
+                add_person,
+                remove_person,
+                from_file: None,
+            } if project == "home:alice"
+                && kind == "maintenance"
                 && add_person.is_empty()
                 && remove_person.is_empty()
         ));
@@ -9703,6 +9828,7 @@ mod tests {
             url: None,
             scmsync: Some("https://github.com/openSUSE/factory.git".to_string()),
             devel_project: None,
+            kind: None,
             add_person: vec![],
             remove_person: vec![],
         };
@@ -9720,6 +9846,26 @@ mod tests {
         assert_eq!(merged.devel, None);
         assert_eq!(merged.persons, current.persons);
         assert_eq!(merged.repositories, current.repositories);
+    }
+
+    #[test]
+    fn merge_project_meta_normalizes_a_standard_kind_to_absent() {
+        // LOW: --kind standard means "no kind" — the server stores
+        // nothing — so the merge normalizes it away and the result
+        // payload never echoes "standard".
+        let current = sample_project_meta();
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel_project: None,
+            kind: Some("standard".to_string()),
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let merged = merge_project_meta(&current, &flags);
+        assert_eq!(merged.kind, None);
     }
 
     #[test]
@@ -9807,6 +9953,7 @@ mod tests {
             url: None,
             scmsync: None,
             devel_project: None,
+            kind: None,
             add_person: vec![],
             remove_person: vec![],
         };
@@ -9858,6 +10005,7 @@ mod tests {
             url: None,
             scmsync: None,
             devel_project: None,
+            kind: None,
             add_person: vec![RoleGrant::person("alice", "maintainer")],
             remove_person: vec!["bob".to_string()],
         };
@@ -10079,6 +10227,63 @@ mod tests {
                 path.display()
             )
         );
+    }
+
+    #[test]
+    fn read_project_meta_file_carries_an_unknown_json_kind() {
+        // MEDIUM (3): a kind the server gains later must round-trip
+        // through a file — the file kind is validated only when the
+        // write would change it, like the flag path, never at read.
+        let path = write_temp_meta_file(r#"{"name": "home:alice", "kind": "future-kind"}"#);
+        let meta = read_project_meta_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(meta.kind.as_deref(), Some("future-kind"));
+    }
+
+    #[test]
+    fn read_project_meta_file_carries_an_unknown_xml_kind() {
+        // Same rule, XML form: an unknown kind is carried, not
+        // rejected — the live write check judges it on change.
+        let path = write_temp_meta_file(
+            "<project name=\"home:alice\" kind=\"future-kind\"><title>Alice</title></project>",
+        );
+        let meta = read_project_meta_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(meta.kind.as_deref(), Some("future-kind"));
+    }
+
+    #[test]
+    fn read_project_meta_file_carries_an_invalid_maintenance_entry() {
+        // The file is the desired state, so a retained entry the
+        // server already holds is never the read's to judge: the
+        // live write validates only added entries, and a dry run
+        // performs no fetch — the read carries the entry through.
+        for text in [
+            r#"{"name": "home:alice", "maintenance": ["foo/bar"]}"#,
+            "<project name=\"home:alice\"><title>Alice</title><maintenance><maintains project=\"foo/bar\"/></maintenance></project>",
+        ] {
+            let path = write_temp_meta_file(text);
+            let meta = read_project_meta_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(meta.maintenance, vec!["foo/bar".to_string()]);
+        }
+    }
+
+    #[test]
+    fn read_project_meta_file_carries_an_invalid_devel() {
+        // Same rule as maintenance: the file is the desired state,
+        // so a retained devel the server already holds is never the
+        // read's to judge — the live write validates only a changed
+        // devel, and a dry run performs no fetch.
+        for text in [
+            r#"{"name": "home:alice", "devel": "foo/bar"}"#,
+            "<project name=\"home:alice\"><title>Alice</title><devel project=\"foo/bar\"/></project>",
+        ] {
+            let path = write_temp_meta_file(text);
+            let meta = read_project_meta_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(meta.devel.as_deref(), Some("foo/bar"));
+        }
     }
 
     #[test]
@@ -10926,6 +11131,7 @@ mod tests {
     fn full_project_meta() -> ProjectMeta {
         ProjectMeta {
             name: "home:alice".to_string(),
+            kind: Some("maintenance".to_string()),
             title: Some("Alice".to_string()),
             description: Some("Home project".to_string()),
             url: Some("https://example.org".to_string()),
@@ -10968,6 +11174,7 @@ mod tests {
                 }],
                 hostsystem: vec![("openSUSE:Factory".to_string(), "standard".to_string())],
             }],
+            maintenance: vec!["openSUSE:Factory".to_string()],
         }
     }
 
@@ -11000,9 +11207,10 @@ mod tests {
     #[test]
     fn read_project_meta_file_parses_the_typed_json() {
         let path = write_temp_meta_file(
-            r#"{"name": "home:alice", "title": "Alice",
+            r#"{"name": "home:alice", "kind": "maintenance", "title": "Alice",
             "description": "Home project", "url": "https://example.org",
             "scmsync": null, "devel": "openSUSE:Factory",
+            "maintenance": ["openSUSE:Factory"],
             "persons": [{"name": "alice", "role": "maintainer", "email": null}],
             "groups": [{"name": "factory", "role": "reviewer", "email": null}],
             "repositories": [{"name": "standard",
@@ -11036,6 +11244,24 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(err.context.contains("must not be blank"), "{}", err.context);
         }
+    }
+
+    #[test]
+    fn project_meta_from_json_carries_an_unknown_kind() {
+        // MEDIUM (3): an unknown kind is carried, not rejected — the
+        // live write check judges it when the write would change it,
+        // so a kind the server gains later round-trips through a file.
+        let meta =
+            project_meta_from_json(r#"{"name": "home:alice", "kind": "bogus-kind"}"#).unwrap();
+        assert_eq!(meta.kind.as_deref(), Some("bogus-kind"));
+    }
+
+    #[test]
+    fn project_meta_from_json_normalizes_standard_kind_to_absent() {
+        // LOW: kind "standard" is absent in canonical form, so the
+        // JSON parse normalizes it away like the XML parse.
+        let meta = project_meta_from_json(r#"{"name": "home:alice", "kind": "standard"}"#).unwrap();
+        assert_eq!(meta.kind, None);
     }
 
     #[test]
@@ -11535,6 +11761,24 @@ mod tests {
             text,
             "project: openSUSE:Factory\ndry_run: true\ndry-run: would set project meta of openSUSE:Factory (title: Factory)"
         );
+    }
+
+    #[test]
+    fn set_project_meta_result_retains_kind_in_the_dry_run_payload_when_the_flag_was_passed() {
+        // LOW: an explicit --kind standard reads as null, and the
+        // dry-run payload must carry it like the live payload —
+        // the null-drop must not hide a field the user set.
+        let meta = sample_project_meta();
+        assert_eq!(meta.kind, None);
+        let fields = vec!["kind: standard".to_string()];
+        let (payload, _) = set_project_meta_result(&meta, &fields, true, None);
+        assert_eq!(payload["kind"], serde_json::Value::Null);
+        let (payload, _) = set_project_meta_result(&meta, &fields, false, None);
+        assert_eq!(payload["kind"], serde_json::Value::Null);
+        // Without the flag, the dry-run payload still drops the key.
+        let fields = vec!["title: Factory".to_string()];
+        let (payload, _) = set_project_meta_result(&meta, &fields, true, None);
+        assert!(payload.get("kind").is_none());
     }
 
     #[test]
@@ -12819,6 +13063,7 @@ mod tests {
     fn sample_project_meta() -> ProjectMeta {
         ProjectMeta {
             name: "openSUSE:Factory".to_string(),
+            kind: None,
             title: Some("Factory".to_string()),
             description: Some("The rolling distribution".to_string()),
             url: Some("https://www.opensuse.org".to_string()),
@@ -12842,6 +13087,7 @@ mod tests {
                 release_targets: vec![],
                 hostsystem: vec![],
             }],
+            maintenance: vec![],
         }
     }
 
@@ -12857,6 +13103,23 @@ mod tests {
         assert!(text.contains("person alice (maintainer)"));
         assert!(text.contains("repository standard: arch x86_64, aarch64"));
         assert!(text.contains("paths openSUSE:Factory/standard"));
+    }
+
+    #[test]
+    fn project_meta_renders_kind_and_maintenance() {
+        // Issue #967: the kind and the maintained projects are
+        // visible in the text render, so `remote meta` shows a
+        // maintenance project as one.
+        let meta = full_project_meta();
+        let payload = project_meta_json(&meta);
+        assert_eq!(payload["kind"], "maintenance");
+        assert_eq!(payload["maintenance"][0], "openSUSE:Factory");
+        let text = render_project_meta(&meta);
+        assert!(text.contains("kind: maintenance"), "text: {text}");
+        assert!(
+            text.contains("maintenance: openSUSE:Factory"),
+            "text: {text}"
+        );
     }
 
     #[test]

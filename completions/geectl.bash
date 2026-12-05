@@ -12751,7 +12751,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__remote__subcmd__set__subcmd__project__subcmd__meta)
-            opts="-h --from-file --title --description --url --scmsync --devel-project --add-person --remove-person --format --debug --debug-body --live --instance --help"
+            opts="-h --from-file --title --description --url --scmsync --devel-project --kind --add-person --remove-person --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -12778,6 +12778,10 @@ _geectl() {
                     return 0
                     ;;
                 --devel-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --kind)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

@@ -4,11 +4,11 @@
 .SH NAME
 geectl\-remote\-set\-project\-meta \- Set a project\*(Aqs meta, field by field or whole from a file. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with `\-\-from\-file`: fields the file omits are cleared
 .SH SYNOPSIS
-\fBgeectl remote set\-project\-meta\fR [\fB\-\-from\-file\fR] [\fB\-\-title\fR] [\fB\-\-description\fR] [\fB\-\-url\fR] [\fB\-\-scmsync\fR] [\fB\-\-devel\-project\fR] [\fB\-\-add\-person\fR] [\fB\-\-remove\-person\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> 
+\fBgeectl remote set\-project\-meta\fR [\fB\-\-from\-file\fR] [\fB\-\-title\fR] [\fB\-\-description\fR] [\fB\-\-url\fR] [\fB\-\-scmsync\fR] [\fB\-\-devel\-project\fR] [\fB\-\-kind\fR] [\fB\-\-add\-person\fR] [\fB\-\-remove\-person\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> 
 .SH DESCRIPTION
 Set a project\*(Aqs meta, field by field or whole from a file. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with `\-\-from\-file`: fields the file omits are cleared.
 .PP
-`\-\-from\-file FILE` writes the given meta file as the whole meta instead: the file\*(Aqs title, description, URL, scmsync, devel project, persons, groups, and repositories replace what the server holds, and fields the file omits are cleared. The file is the typed JSON `remote project\-meta` emits (an OBS XML `<project>` document stays accepted as a legacy format). The file\*(Aqs project name must match the project. Settings outside the typed meta (locks, publish and build flags) survive, as in the field\-wise write. `\-\-from\-file` conflicts with every field and person flag.
+`\-\-from\-file FILE` writes the given meta file as the whole meta instead: the file\*(Aqs kind, title, description, URL, scmsync, devel project, persons, groups, repositories, and maintenance replace what the server holds, and fields the file omits are cleared. The file is the typed JSON `remote project\-meta` emits (an OBS XML `<project>` document stays accepted as a legacy format). The file\*(Aqs project name must match the project. Settings outside the typed meta (locks, publish and build flags) survive, as in the field\-wise write. `\-\-from\-file` conflicts with every field and person flag.
 .PP
 `\-\-add\-person LOGIN:ROLE` grants a role to a person; `\-\-remove\-person LOGIN` removes every role that login holds. Removal applies before addition, so the pair moves a person to a new role — except a maintainer grant to someone who is not being removed, which applies first so a handover in one call keeps a maintainer. Roles: maintainer, bugowner, reviewer, reader, downloader.
 .PP
@@ -32,6 +32,9 @@ The new scmsync URL
 .TP
 \fB\-\-devel\-project\fR \fI<DEVEL_PROJECT>\fR
 The new devel project
+.TP
+\fB\-\-kind\fR \fI<KIND>\fR
+The new project kind: `standard`, `maintenance`, `maintenance_incident`, or `maintenance_release`. Marks the project a maintenance project (or a maintenance release target) — the kind the OBS server\*(Aqs maintenance check reads
 .TP
 \fB\-\-add\-person\fR \fI<ADD_PERSON>\fR
 Grant a role to a person: `LOGIN:ROLE`, repeatable
