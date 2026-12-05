@@ -4557,7 +4557,10 @@ fn e2e_flow_remote_convert_to_gitea_accepts_newer_synced_head() {
 /// `set_package_meta` overwrites the first, so the final scmsync
 /// names exactly one repo. Without the post-poll confirm both
 /// report success for different repos; with it, the convert whose
-/// repo is not the wired one fails, so exactly one wins.
+/// repo is not the wired one fails, so exactly one wins in
+/// practice: a loser whose poll tick and confirm both complete
+/// before the winner's wire lands still succeeds, but the window
+/// is the inter-wire gap against the poll interval and the sync lag.
 #[test]
 fn e2e_flow_remote_convert_to_gitea_concurrent_converts_exactly_one_wins() {
     let Some(obs_base) = live_url() else {
