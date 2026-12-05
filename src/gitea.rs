@@ -3514,8 +3514,9 @@ impl<'a> GiteaClient<'a> {
     /// /api/v1/repos/{owner}/{repo}/branches/{branch}`): the
     /// cleanup for a cut that landed at the wrong head. The
     /// caller re-reads the branch first and calls this only
-    /// while it still sits at the created head — the delete
-    /// itself never re-reads. Crate-private: it exists only
+    /// when the re-read still found it at the created head —
+    /// the delete itself never re-reads, and the check holds
+    /// at check time only. Crate-private: it exists only
     /// as this cleanup helper, so it takes no `DryRun`; the
     /// caller already passed its dry-run gate. A branch
     /// already gone is already gone, never an error — the
@@ -3561,8 +3562,12 @@ impl<'a> GiteaClient<'a> {
     /// for. The pin is enforced by that check: the create names
     /// the source branch, and a source that moves between the
     /// read and the POST is caught by the mismatch — the cut
-    /// branch is removed only while a re-read still finds it at
-    /// the created head, and the call fails. In dry-run
+    /// branch is removed only when a re-read still finds it at
+    /// the created head, and the call fails. The re-read is a
+    /// check, not a guard: a push landing between the re-read
+    /// and the delete is still deleted — the check and the
+    /// delete are not atomic, and the branch-delete API has no
+    /// conditional delete. In dry-run
     /// the create is recorded in the plan and nothing is created
     /// — no server read runs, like `repo_create_from_template`.
     pub fn branch_create(
@@ -3697,14 +3702,16 @@ impl<'a> GiteaClient<'a> {
         if !created.commit.id.eq_ignore_ascii_case(&source_head) {
             // The source moved between the read and the POST:
             // the server cut the branch at another head. The
-            // cut branch is removed only while a re-read still
-            // finds it at the created head: between the create
-            // response and the delete another actor can push to
-            // the just-created branch, and deleting then would
-            // remove that work. A branch that moved is left in
-            // place, and a re-read that fails fails closed
-            // without deleting — the mismatch is reported with
-            // the outcome either way, never swallowed.
+            // cut branch is removed only when a re-read still
+            // finds it at the created head — the check holds at
+            // check time only: a push landing between the
+            // re-read and the delete is still deleted, because
+            // the check and the delete are not atomic and the
+            // branch-delete API has no conditional delete. A
+            // branch that moved is left in place, and a re-read
+            // that fails fails closed without deleting — the
+            // mismatch is reported with the outcome either way,
+            // never swallowed.
             return Err(match self.branch_get(owner, repo, branch) {
                 Ok(current)
                     if current
