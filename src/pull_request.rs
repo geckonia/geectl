@@ -26,6 +26,7 @@ use crate::obs::{
     SrPayload, VerdictOutcome, VerdictScope,
 };
 use crate::obs_name::valid_obs_name;
+use crate::text::has_visible_content;
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs,
     unverifiable_without_token, Backend, GitTargetVerification, GiteaAuth, WorkingCopy,
@@ -1931,7 +1932,7 @@ impl<'a> PullRequestClient<'a> {
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let reason = comment.unwrap_or_default();
-                if reason.trim().is_empty() {
+                if !has_visible_content(reason) {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
                         "a review needs a reason; an empty comment asks for a review that says nothing",
@@ -7980,9 +7981,16 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn request_review_obs_empty_reason_is_refused() {
-        // Missing, empty, and whitespace-only reasons are all
-        // refused: a reason that says nothing is not a reason.
-        for comment in [None, Some(""), Some(" ")] {
+        // Missing, empty, whitespace-only, and zero-width-only
+        // reasons are all refused: a reason that says nothing is
+        // not a reason.
+        for comment in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("\u{200b}"),
+            Some("\u{feff}"),
+        ] {
             let http = FakeHttp::new();
             let obs = obs_client(&http);
             let err = act_client(Some(&obs), None)
@@ -7996,6 +8004,36 @@ please fix this</comment></comments>"#,
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(http.post_calls().is_empty());
         }
+    }
+
+    #[test]
+    fn request_review_obs_accepts_a_padded_reason_and_sends_it_verbatim() {
+        // A padded legitimate reason is accepted through the OBS arm,
+        // and it reaches the server verbatim: the OBS arm hands the
+        // reason to add_review, which posts it as the body unchanged.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &request_xml_with_reviews(""),
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=addreview&by_user=bob",
+                r#"<status code="ok" />"#,
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .request_review(
+                &obs_ref(),
+                &["bob".to_string()],
+                Some("  looks good  "),
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.requested, vec!["bob"]);
+        let calls = http.post_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "  looks good  ");
     }
 
     #[test]

@@ -213,9 +213,64 @@ pub(crate) fn decode_mixed_utf8(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether `text` says anything: at least one character that is
+/// neither whitespace, a control character, nor a zero-width /
+/// format character (U+00AD, U+061C, U+180E, U+200B-U+200F,
+/// U+202A-U+202E, U+2060-U+2064, U+2066-U+206F, U+FFF9-U+FFFB,
+/// U+E0001, U+E0020-U+E007F, U+FEFF). `str::trim` strips Unicode
+/// whitespace only, so a reason made of zero-width characters
+/// passes an emptiness check while saying nothing; the review
+/// guards use this instead.
+pub(crate) fn has_visible_content(text: &str) -> bool {
+    text.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}'
+                    | '\u{feff}'
+            )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_content_refuses_empty_and_whitespace_only() {
+        assert!(!has_visible_content(""));
+        assert!(!has_visible_content(" "));
+        assert!(!has_visible_content("  \n\t "));
+    }
+
+    #[test]
+    fn visible_content_refuses_zero_width_only() {
+        assert!(!has_visible_content("\u{200b}"));
+        assert!(!has_visible_content("\u{feff}"));
+        assert!(!has_visible_content("\u{200b}\u{200c}\u{200d} \u{feff}"));
+        assert!(!has_visible_content("\u{2060}"));
+        assert!(!has_visible_content("\u{2061}"));
+        assert!(!has_visible_content("\u{206a}"));
+        assert!(!has_visible_content("\u{fff9}"));
+        assert!(!has_visible_content("\u{e0020}"));
+    }
+
+    #[test]
+    fn visible_content_accepts_text_with_visible_characters() {
+        assert!(has_visible_content("looks good"));
+        assert!(has_visible_content("  looks good  "));
+        assert!(has_visible_content("\u{200b}ok"));
+    }
 
     #[test]
     fn mixed_utf8_passes_valid_utf8_through_unchanged() {
