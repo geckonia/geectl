@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-convert-to-gitea 1  "geectl-remote-convert-to-gitea 0.3.3" 
+.TH geectl-remote-convert-to-gitea 1  "geectl-remote-convert-to-gitea 0.3.4" 
 .SH NAME
 geectl\-remote\-convert\-to\-gitea \- Convert an existing OBS package to a git\-backed (Gitea) package: create the Gitea repo, push the package\*(Aqs source to it, and wire the package to sync from it (scmsync), so the package becomes git\-backed. The OBS source stays the sync target (OBS keeps the files, synced from Gitea) — a conversion to git\-backed, not a move off OBS. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the conversion. Refuses when the package is already git\-backed or linked
 .SH SYNOPSIS
@@ -42,4 +42,4 @@ The project the package lives in
 <\fIPACKAGE\fR>
 The package to convert
 .SH VERSION
-v0.3.3
+v0.3.4
