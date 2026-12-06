@@ -1695,18 +1695,11 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
         }
         found
     };
-    // The `kind` attribute on the `<project>` root: the server
-    // reads it on write (`Project::UpdateFromXmlCommand` sets the
-    // project kind from it, defaulting an absent kind to
-    // `standard`), and renders it back on read for a non-standard
-    // project — so the typed meta carries it, like `scmsync`.
-    // A blank value reads as absent, like the other optional
-    // attributes. An explicit `standard` reads as absent too: the
-    // returned meta is canonicalized below, so a server render that
-    // keeps it never reads as a change against a desired `standard`.
-    // The kind is deliberately NOT validated here: a kind the server
-    // gains later must round-trip, and is judged only when a write
-    // would change it.
+    // The `kind` attribute on the `<project>` root, carried like
+    // `scmsync`: the server sets the kind from it on write and
+    // renders it back for a non-standard project. Blank or
+    // `standard` reads as absent (canonicalized below); never
+    // validated here, so a kind the server gains later round-trips.
     let kind = tag_attr(&open_tag, "kind")
         .map(|value| xml_unescape(&value))
         .filter(|value| !xml_attr_blank(value));

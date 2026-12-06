@@ -1610,22 +1610,15 @@ pub fn run_remote(
             remove_person,
             from_file,
         } => {
-            // Fail fast on a misspelling in dry-run only: a dry run
-            // never reaches the write, so the value the flag names is
-            // checked here as typed, like the person roles. In live,
-            // the on-change check in the write path judges: the write
-            // validates the kind only when it would change it, so a
-            // future kind the server already holds must not fail the
-            // flag check while the write alone would no-op.
+            // Dry-run only: a dry run never reaches the write, so the
+            // flag value is checked as typed; in live the write path
+            // judges only a kind it would change.
             if !live {
                 if let Some(kind) = &kind {
                     validate_project_kind(kind)?;
                 }
-                // Same fail-fast rule for --devel-project: the write
-                // validates the devel project only when it would
-                // change it, so a legacy value the server already
-                // holds must not fail the flag check while the write
-                // alone would no-op.
+                // Same dry-run-only rule for --devel-project: the
+                // write path judges only a devel it would change.
                 if let Some(devel) = &devel_project {
                     if !valid_obs_name(devel) {
                         return Err(GeectlError::new(
@@ -3540,17 +3533,11 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
         })?;
         meta
     };
-    // The kind is deliberately NOT validated here: a kind the
-    // server gains later round-trips through a file and is judged
-    // only when the write would change it. Same rule for
-    // maintenance and devel: the file is the desired state, and
-    // the write judges only what changes against the fetched
-    // meta — a retained value the server already holds is never
-    // this write's to judge, so a from-file write byte-identical
-    // to the server state must not fail at read on a legacy
-    // retained entry. A dry run performs no fetch and cannot tell
-    // an added entry from a retained one, so it validates neither:
-    // the live write remains the arbiter, like repositories.
+    // Kind, maintenance and devel are not validated at read: the
+    // file is the desired state and the write judges only what
+    // changes against the fetched meta, so a kind the server gains
+    // later round-trips and a retained value never fails a
+    // byte-identical write.
     Ok(meta)
 }
 
@@ -4028,12 +4015,8 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
         repositories: json_repositories(obj)?,
         maintenance: json_string_list(obj, "maintenance", what)?,
     };
-    // The kind is NOT validated here: a kind the server gains later
-    // must round-trip through a file, so the file kind is judged only
-    // when the write would change it — the single forward-compat
-    // rule, enforced behind the kind comparison in the write path.
-    // (The --kind flag is validated up front only in dry-run: a dry
-    // run never reaches the write.)
+    // The kind is not validated here: only a kind the write would
+    // change is judged, behind the comparison in the write path.
     Ok(meta.canonicalize())
 }
 
@@ -9850,7 +9833,7 @@ mod tests {
 
     #[test]
     fn merge_project_meta_normalizes_a_standard_kind_to_absent() {
-        // LOW: --kind standard means "no kind" — the server stores
+        // --kind standard means "no kind" — the server stores
         // nothing — so the merge normalizes it away and the result
         // payload never echoes "standard".
         let current = sample_project_meta();
@@ -10231,9 +10214,7 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_carries_an_unknown_json_kind() {
-        // MEDIUM (3): a kind the server gains later must round-trip
-        // through a file — the file kind is validated only when the
-        // write would change it, like the flag path, never at read.
+        // A kind the server gains later round-trips through a file: never validated at read.
         let path = write_temp_meta_file(r#"{"name": "home:alice", "kind": "future-kind"}"#);
         let meta = read_project_meta_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -10242,8 +10223,7 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_carries_an_unknown_xml_kind() {
-        // Same rule, XML form: an unknown kind is carried, not
-        // rejected — the live write check judges it on change.
+        // Same rule, XML form: an unknown kind is carried, not rejected.
         let path = write_temp_meta_file(
             "<project name=\"home:alice\" kind=\"future-kind\"><title>Alice</title></project>",
         );
@@ -10254,10 +10234,7 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_carries_an_invalid_maintenance_entry() {
-        // The file is the desired state, so a retained entry the
-        // server already holds is never the read's to judge: the
-        // live write validates only added entries, and a dry run
-        // performs no fetch — the read carries the entry through.
+        // The file is the desired state: a retained entry is never the read's to judge.
         for text in [
             r#"{"name": "home:alice", "maintenance": ["foo/bar"]}"#,
             "<project name=\"home:alice\"><title>Alice</title><maintenance><maintains project=\"foo/bar\"/></maintenance></project>",
@@ -10271,10 +10248,7 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_carries_an_invalid_devel() {
-        // Same rule as maintenance: the file is the desired state,
-        // so a retained devel the server already holds is never the
-        // read's to judge — the live write validates only a changed
-        // devel, and a dry run performs no fetch.
+        // Same rule as maintenance, for devel: a retained value is never the read's to judge.
         for text in [
             r#"{"name": "home:alice", "devel": "foo/bar"}"#,
             "<project name=\"home:alice\"><title>Alice</title><devel project=\"foo/bar\"/></project>",
@@ -11248,9 +11222,7 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_carries_an_unknown_kind() {
-        // MEDIUM (3): an unknown kind is carried, not rejected — the
-        // live write check judges it when the write would change it,
-        // so a kind the server gains later round-trips through a file.
+        // An unknown kind is carried, not rejected: judged only when the write would change it.
         let meta =
             project_meta_from_json(r#"{"name": "home:alice", "kind": "bogus-kind"}"#).unwrap();
         assert_eq!(meta.kind.as_deref(), Some("bogus-kind"));
@@ -11258,7 +11230,7 @@ mod tests {
 
     #[test]
     fn project_meta_from_json_normalizes_standard_kind_to_absent() {
-        // LOW: kind "standard" is absent in canonical form, so the
+        // Kind "standard" is absent in canonical form, so the
         // JSON parse normalizes it away like the XML parse.
         let meta = project_meta_from_json(r#"{"name": "home:alice", "kind": "standard"}"#).unwrap();
         assert_eq!(meta.kind, None);
@@ -11765,7 +11737,7 @@ mod tests {
 
     #[test]
     fn set_project_meta_result_retains_kind_in_the_dry_run_payload_when_the_flag_was_passed() {
-        // LOW: an explicit --kind standard reads as null, and the
+        // An explicit --kind standard reads as null, and the
         // dry-run payload must carry it like the live payload —
         // the null-drop must not hide a field the user set.
         let meta = sample_project_meta();
