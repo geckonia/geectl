@@ -597,11 +597,35 @@ impl<'a> ObsClient<'a> {
         if let Some(target) = &options.target_project {
             refuse_maintained_product_target(target, "maintenance-branch")?;
         }
-        let what = match &options.target_project {
-            Some(target) => format!("branch maintained package {package} to {target}"),
-            None => format!("branch maintained package {package}"),
+        let defaults = MaintenanceBranchOptions::new();
+        let attribute = if options.attribute != defaults.attribute {
+            format!(" (attribute {})", options.attribute)
+        } else {
+            String::new()
         };
-        if !dry_run.allow(&what) {
+        let update_project_attribute =
+            if options.update_project_attribute != defaults.update_project_attribute {
+                format!(
+                    " (update-project-attribute {})",
+                    options.update_project_attribute
+                )
+            } else {
+                String::new()
+            };
+        let what = match &options.target_project {
+            Some(target) => format!(
+                "branch maintained package {package} to {target}{attribute}{update_project_attribute}"
+            ),
+            None => format!(
+                "branch maintained package {package}{attribute}{update_project_attribute}"
+            ),
+        };
+        // The plan names the check live performs and dry-run does
+        // not: the branch POST fails when the package is not
+        // maintained under the attribute.
+        if !dry_run.allow(&format!(
+            "{what} (unverified: dry-run does not check the package is maintained under the attribute)"
+        )) {
             return Ok(None);
         }
         let url = build_url(
@@ -683,7 +707,9 @@ impl<'a> ObsClient<'a> {
             validate_search_term(attribute)?;
         }
         let what = match project {
-            Some(project) => format!("create maintenance incident in {project}"),
+            Some(project) => format!(
+                "create maintenance incident in {project} (unverified: dry-run does not check the project exists)"
+            ),
             None => match attribute {
                 Some(attribute) => format!(
                     "create maintenance incident in the maintenance project (attribute {attribute}; unverified: dry-run does not search for it)"
@@ -1268,7 +1294,28 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: branch maintained package foo".to_string()]
+            vec!["[dry-run] would: branch maintained package foo (unverified: dry-run does not check the package is maintained under the attribute)".to_string()]
+        );
+    }
+
+    #[test]
+    fn maintenance_branch_dry_run_names_a_non_default_attribute() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let options = MaintenanceBranchOptions::new()
+            .with_attribute("OBS:Custom")
+            .unwrap();
+        assert_eq!(
+            client.maintenance_branch("foo", &options, &dry).unwrap(),
+            None
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: branch maintained package foo (attribute OBS:Custom) (unverified: dry-run does not check the package is maintained under the attribute)".to_string()
+            ]
         );
     }
 
@@ -1635,7 +1682,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create maintenance incident in openSUSE:Maintenance"]
+            vec!["[dry-run] would: create maintenance incident in openSUSE:Maintenance (unverified: dry-run does not check the project exists)"]
         );
         // Unnamed with an attribute override in dry-run: no search
         // runs, and the plan names the attribute it would search by.

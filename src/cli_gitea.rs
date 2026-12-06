@@ -1694,7 +1694,7 @@ fn pool_create(
         .transpose()?;
     if dry_run.enabled() {
         dry_run.note(&format!(
-            "would: create Gitea repository {org}/{} from template {template} (with git content)",
+            "would: create Gitea repository {org}/{} from template {template} (with git content) (unverified: dry-run does not check the template exists or the name is free)",
             args.package
         ));
         dry_run.note(&format!(
@@ -2748,7 +2748,7 @@ mod tests {
         assert_eq!(plan.len(), 3);
         assert_eq!(
             plan[0].as_str().unwrap(),
-            "[dry-run] would: create Gitea repository pool/new-package from template pool/new_package (with git content)"
+            "[dry-run] would: create Gitea repository pool/new-package from template pool/new_package (with git content) (unverified: dry-run does not check the template exists or the name is free)"
         );
         assert_eq!(
             plan[1].as_str().unwrap(),
