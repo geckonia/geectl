@@ -5,10 +5,12 @@ use super::maintenance::{
 use super::parse_directory;
 use super::parse_directory_rev;
 use super::parse_linkinfo;
+use super::parse_package_meta;
 use super::parse_package_names;
 use super::parse_revision;
 use super::parse_status_invoked;
 use super::parse_status_ok;
+use super::prjconf::rpmcrab_stanza_present;
 use super::single_element_text;
 use super::status_data;
 use super::BranchOptions;
@@ -540,10 +542,34 @@ impl<'a> ObsClient<'a> {
             .as_deref()
             .unwrap_or("the server default branch project");
         let target_package = options.target_package.as_deref().unwrap_or(package);
+        // Detection (dry-run only): with an explicit target the
+        // dry run reads the target's prjconf and says whether the
+        // stanza is already there — a stanza the live inject would
+        // skip plans as already present instead of a write. A
+        // target that does not exist yet answers NotFound, so the
+        // stanza is absent. With no explicit target the server
+        // creates a fresh branch project, so there is no prjconf
+        // to read and the stanza is absent by construction. The
+        // option list already names "(with rpmcrab)", so this
+        // suffix only adds the detection qualifier.
+        let rpmcrab = if !options.with_rpmcrab || !dry_run.enabled() {
+            ""
+        } else {
+            match &options.target_project {
+                Some(target) => match self.project_config(target) {
+                    Ok(config) if rpmcrab_stanza_present(&config) => " (stanza already present)",
+                    Ok(_) => "",
+                    Err(err) if err.kind() == ErrorKind::NotFound => "",
+                    Err(err) => return Err(err),
+                },
+                None => "",
+            }
+        };
         if !dry_run.allow(&format!(
-            "branch package {project}/{package} to {target_project}/{target_package}{}{}",
+            "branch package {project}/{package} to {target_project}/{target_package}{}{}{}",
             branch_option_suffix(options),
             plan_bypass_suffix(bypass),
+            rpmcrab,
         )) {
             return Ok(None);
         }
@@ -1391,9 +1417,42 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a change the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
-        // The dry-run guard: in dry-run the change is recorded in the
-        // plan and nothing is changed — not even the credentials check
-        // runs.
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a change it cannot verify.
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot set a devel project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        // Detection: a dry run reads the current meta and plans the
+        // change only when the devel differs — setting the devel
+        // that is already there (or unsetting one that is not)
+        // plans as a skip instead, so the plan says what the dry
+        // run in fact does. A missing devel package attribute
+        // means the package keeps its own name, like the parse.
+        if dry_run.enabled() {
+            let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
+            let body = self.http.get_with(&url, &self.credentials)?;
+            let current = parse_package_meta(&body)?;
+            let desired = devel_project.map(|devel| {
+                (
+                    devel.to_string(),
+                    devel_package.unwrap_or(package).to_string(),
+                )
+            });
+            if current.devel == desired {
+                let state = match devel_project {
+                    Some(devel) => format!("already {devel}"),
+                    None => "already unset".to_string(),
+                };
+                dry_run.note(&format!(
+                    "would skip: devel project of {project}/{package} {state}"
+                ));
+                return Ok(());
+            }
+        }
         let action = match devel_project {
             Some(devel) => match devel_package {
                 Some(pkg) => format!("set devel project of {project}/{package} to {devel}/{pkg}"),
@@ -1404,12 +1463,6 @@ impl<'a> ObsClient<'a> {
         let action = format!("{action}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&action) {
             return Ok(());
-        }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot set a devel project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
         }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let meta = self.http.get_with(&url, &self.credentials)?;
@@ -3230,6 +3283,44 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_dry_run_with_rpmcrab_names_a_stanza_already_present() {
+        // With an explicit target the dry run reads the target's
+        // prjconf: a stanza the live inject would skip plans as
+        // already present instead of a write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/_config",
+            RPMCRAB_STANZA,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let options = BranchOptions {
+            with_rpmcrab: true,
+            target_project: Some("home:scarabeus_iv:branches:test:factory".to_string()),
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: branch package test:factory/test-pkgA to home:scarabeus_iv:branches:test:factory/test-pkgA (with rpmcrab) (stanza already present)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
     }
 
@@ -8326,7 +8417,11 @@ mod tests {
 
     #[test]
     fn set_devel_project_dry_run_records_plan_and_changes_nothing() {
-        let http = FakeHttp::new();
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(client
@@ -8346,7 +8441,37 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_dry_run_skips_a_devel_already_set() {
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                None,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would skip: devel project of test:factory/test-pkgA already test:devel"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 

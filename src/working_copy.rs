@@ -11228,6 +11228,14 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &listing_rev1(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                "Name: foo\n",
+            )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
@@ -13867,15 +13875,20 @@ mod tests {
 
     #[test]
     fn commit_obs_meta_sync_failure_does_not_fail_the_commit() {
-        // No sync stubs: the directory listing has no canned
-        // response, so the sync fails — but the commit already
-        // landed, so the commit still succeeds and reports the
-        // failure instead of erroring.
+        // The sync's first read — the authenticated directory
+        // listing — is forced to fail, so the sync fails — but the
+        // commit already landed, so the commit still succeeds and
+        // reports the failure instead of erroring.
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
-        let http = checkout_http().with_post(
-            validate_url,
-            &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
-        );
+        let http = checkout_http()
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo",
+                ErrorKind::NetworkError,
+            )
+            .with_post(
+                validate_url,
+                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         write_file(&wc.root, "foo.spec", "Name: bar\n");
@@ -13966,12 +13979,8 @@ mod tests {
         )
         .unwrap();
         assert!(report.is_none());
-        assert!(
-            dry.plan()
-                .iter()
-                .any(|line| line
-                    == "[dry-run] would: update package meta of home:alice/foo from spec")
-        );
+        assert!(dry.plan().iter().any(|line| line
+            == "[dry-run] would skip: package meta of home:alice/foo already matches the spec"));
         let _ = dir;
     }
 
@@ -16745,12 +16754,21 @@ mod tests {
     /// The `_meta` for a git-backed package whose scmsync URL is
     /// the origin's HTTP URL, on branch `main`.
     fn git_checkout_http(origin_url: &str) -> FakeHttp {
-        FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/home:alice/foo/_meta",
-            &format!(
-                "<package name=\"foo\" project=\"home:alice\"><scmsync>{origin_url}#main</scmsync></package>",
-            ),
-        )
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &format!(
+                    "<package name=\"foo\" project=\"home:alice\"><scmsync>{origin_url}#main</scmsync></package>",
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &listing_rev1(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                "Name: foo\n",
+            )
     }
 
     /// The Gitea auth for tests: a token against the default

@@ -1326,6 +1326,16 @@ fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
         RemoteCommand::ProjectDiff {
             annotate_requests, ..
         } => !*annotate_requests,
+        // The meta mutations read the current meta in dry-run to
+        // say whether the write would happen, so their credentials
+        // are kept even in dry-run: without them the read fails as
+        // a configuration error, like the live path. The other
+        // mutations plan without reading, so theirs stay discarded.
+        RemoteCommand::RepoDisable { .. }
+        | RemoteCommand::RepoEnable { .. }
+        | RemoteCommand::SetProjectMeta { .. }
+        | RemoteCommand::SetPackageMeta { .. }
+        | RemoteCommand::UpdatePackageMetaFromSpec { .. } => false,
         _ if remote_is_mutation(command) => !live,
         _ => false,
     }
@@ -1375,8 +1385,9 @@ fn project_meta_for_read(client: &ObsClient, project: &str) -> Result<ProjectMet
 ///
 /// Credentials resolve once (see `auth::resolve_for_call`); the
 /// command decides only whether the resolved credentials are used
-/// — public reads and dry-run mutations plan without them (see
-/// `remote_credentials_discarded`).
+/// — public reads and dry-run mutations plan without them, except
+/// the meta mutations, whose dry runs read the current meta and
+/// keep their credentials (see `remote_credentials_discarded`).
 pub fn run_remote(
     command: RemoteCommand,
     debug: &Debug,
@@ -1669,15 +1680,24 @@ pub fn run_remote(
             let fields = project_meta_fields(&flags)?;
             validate_person_roles(&flags.add_person, &format!("project {project}"))?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            if live {
+            // The merge starts from the current meta, in dry-run
+            // too: a dry run that merges from an empty meta plans
+            // the wrong write, and the removals plan from the wrong
+            // list. The read needs credentials, like the live
+            // path's read — without them the plan fails as a
+            // configuration error, like the live path. A call with
+            // no fields and no person changes plans nothing and
+            // reads nothing.
+            let needs_current = flags.has_fields() || flags.has_person_changes();
+            if needs_current {
                 require_set_meta_credentials(&client, "project meta")?;
             }
-            let current = if live {
+            let current = if needs_current {
                 client.project_meta_authenticated(&project)?
             } else {
                 empty_project_meta(&project)
             };
-            let removals = if live {
+            let removals = if needs_current {
                 plan_project_removals(&project, &current, &flags.remove_person, &flags.add_person)?
             } else {
                 Vec::new()
@@ -1691,6 +1711,17 @@ pub fn run_remote(
                 if live {
                     client.project_meta_authenticated(&project)?
                 } else {
+                    // The dry-run result mirrors the live re-read:
+                    // the planned removals leave the displayed meta
+                    // and the planned grants join it, so the result
+                    // shows the meta as the dry run would leave it.
+                    for (login, roles) in &removals {
+                        for role in roles {
+                            merged
+                                .persons
+                                .retain(|entry| !(entry.name == *login && entry.role == *role));
+                        }
+                    }
                     apply_person_adds(&mut merged.persons, &flags.add_person);
                     merged
                 }
@@ -1759,15 +1790,24 @@ pub fn run_remote(
             let fields = package_meta_fields(&flags)?;
             validate_person_roles(&flags.add_person, &format!("package {project}/{package}"))?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            if live {
+            // The merge starts from the current meta, in dry-run
+            // too: a dry run that merges from an empty meta plans
+            // the wrong write, and the removals plan from the wrong
+            // list. The read needs credentials, like the live
+            // path's read — without them the plan fails as a
+            // configuration error, like the live path. A call with
+            // no fields and no person changes plans nothing and
+            // reads nothing.
+            let needs_current = flags.has_fields() || flags.has_person_changes();
+            if needs_current {
                 require_set_meta_credentials(&client, "package meta")?;
             }
-            let current = if live {
+            let current = if needs_current {
                 client.package_meta_authenticated(&project, &package)?
             } else {
                 empty_package_meta(&project, &package)
             };
-            let removals = if live {
+            let removals = if needs_current {
                 plan_package_removals(&project, &package, &current, &flags.remove_person)?
             } else {
                 Vec::new()
@@ -1783,6 +1823,17 @@ pub fn run_remote(
                 if live {
                     client.package_meta_authenticated(&project, &package)?
                 } else {
+                    // The dry-run result mirrors the live re-read:
+                    // the planned removals leave the displayed meta
+                    // and the planned grants join it, so the result
+                    // shows the meta as the dry run would leave it.
+                    for (login, roles) in &removals {
+                        for role in roles {
+                            merged
+                                .persons
+                                .retain(|entry| !(entry.name == *login && entry.role == *role));
+                        }
+                    }
                     apply_person_adds(&mut merged.persons, &flags.add_person);
                     merged
                 }
@@ -5231,9 +5282,10 @@ fn plan_package_removals(
 /// maintainer (the plan already counted it). Removals run from
 /// the pre-validated plan, one library removal per role
 /// (force-confirmed: the flag names the person to remove). In
-/// dry-run a removal records a whole-person plan entry — the roles
-/// are unread there, and the entry says so — while an addition
-/// records its own per-role entry through the library call.
+/// dry-run a removal records a per-role plan entry from the same
+/// pre-validated plan — the roles are read from the current meta,
+/// like the live path — while an addition records its own per-role
+/// entry through the library call.
 fn apply_project_person_changes(
     client: &ObsClient<'_>,
     project: &str,
@@ -5258,10 +5310,12 @@ fn apply_project_person_changes(
         client.role_add_project(project, grant, dry_run)?;
     }
     if dry_run.enabled() {
-        for login in &flags.remove_person {
-            dry_run.note(&format!(
-                "would: remove person {login} from project {project} (unverified: dry-run does not read the live meta)"
-            ));
+        for (login, roles) in removals {
+            for role in roles {
+                dry_run.note(&format!(
+                    "would: remove {role} role for person {login} from project {project}"
+                ));
+            }
         }
     } else {
         for (login, roles) in removals {
@@ -5304,10 +5358,12 @@ fn apply_package_person_changes(
         refuse_devel_project_target(client, project, package, "set-package-meta", bypass)?;
     }
     if dry_run.enabled() {
-        for login in &flags.remove_person {
-            dry_run.note(&format!(
-                "would: remove person {login} from package {project}/{package} (unverified: dry-run does not read the live meta)"
-            ));
+        for (login, roles) in removals {
+            for role in roles {
+                dry_run.note(&format!(
+                    "would: remove {role} role for person {login} from package {project}/{package}"
+                ));
+            }
         }
     } else {
         for (login, roles) in removals {

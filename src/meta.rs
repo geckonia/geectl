@@ -275,20 +275,15 @@ impl<'a> MetaClient<'a> {
         match target {
             MetaTarget::ObsProject { project } => {
                 let obs = self.obs.ok_or_else(|| missing_obs_arm(target))?;
-                let current = if dry_run.enabled() {
-                    empty_project_meta(project)
-                } else {
-                    // The live read needs credentials: without
-                    // them the unauthenticated GET 404s on a hidden
-                    // target, so the write would report NotFound
-                    // instead of the missing-credentials error.
-                    // The same fail-fast guard `set_project_meta`
-                    // applies before its own read.
-                    if !obs.has_auth() {
-                        return Err(missing_obs_arm(target));
-                    }
-                    obs.project_meta_authenticated(project)?
-                };
+                // The merge starts from the current meta, in dry-run
+                // too: a dry run that merges from an empty meta
+                // plans the wrong write. The read needs credentials,
+                // like the live path's read — without them the plan
+                // fails as a configuration error, like the live path.
+                if !obs.has_auth() {
+                    return Err(missing_obs_arm(target));
+                }
+                let current = obs.project_meta_authenticated(project)?;
                 let merged = merge_project_meta(&current, fields);
                 obs.set_project_meta(project, &merged, dry_run)?;
                 Ok(SetMeta {
@@ -300,20 +295,15 @@ impl<'a> MetaClient<'a> {
             }
             MetaTarget::ObsPackage { project, package } => {
                 let obs = self.obs.ok_or_else(|| missing_obs_arm(target))?;
-                let current = if dry_run.enabled() {
-                    empty_package_meta(project, package)
-                } else {
-                    // The live read needs credentials: without
-                    // them the unauthenticated GET 404s on a hidden
-                    // target, so the write would report NotFound
-                    // instead of the missing-credentials error.
-                    // The same fail-fast guard `set_package_meta`
-                    // applies before its own read.
-                    if !obs.has_auth() {
-                        return Err(missing_obs_arm(target));
-                    }
-                    obs.package_meta_authenticated(project, package)?
-                };
+                // The merge starts from the current meta, in dry-run
+                // too: a dry run that merges from an empty meta
+                // plans the wrong write. The read needs credentials,
+                // like the live path's read — without them the plan
+                // fails as a configuration error, like the live path.
+                if !obs.has_auth() {
+                    return Err(missing_obs_arm(target));
+                }
+                let current = obs.package_meta_authenticated(project, package)?;
                 let merged = merge_package_meta(&current, fields);
                 obs.set_package_meta(project, package, &merged, dry_run, bypass)?;
                 Ok(SetMeta {
@@ -431,43 +421,6 @@ fn missing_gitea_arm() -> GeectlError {
         ErrorKind::ConfigError,
         "cannot set meta on a Gitea repository without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
     )
-}
-
-/// An empty project meta: the dry-run merge base, like the
-/// `remote` leaves' — the flags are the whole meta in dry-run,
-/// since the current values are unread.
-fn empty_project_meta(project: &str) -> ProjectMeta {
-    ProjectMeta {
-        name: project.to_string(),
-        kind: None,
-        title: None,
-        description: None,
-        url: None,
-        scmsync: None,
-        devel: None,
-        persons: Vec::new(),
-        groups: Vec::new(),
-        repositories: Vec::new(),
-        maintenance: Vec::new(),
-    }
-}
-
-/// An empty package meta: the dry-run merge base, like the
-/// `remote` leaves'.
-fn empty_package_meta(project: &str, package: &str) -> PackageMeta {
-    PackageMeta {
-        name: package.to_string(),
-        project: project.to_string(),
-        title: None,
-        description: None,
-        url: None,
-        scmsync: None,
-        releasename: None,
-        devel: None,
-        persons: Vec::new(),
-        groups: Vec::new(),
-        build: Vec::new(),
-    }
 }
 
 /// Merge the fields onto the current project meta: a field
@@ -1039,15 +992,16 @@ mod tests {
     }
 
     #[test]
-    fn obs_project_arm_dry_run_plans_without_credentials() {
-        // The guard runs on the live read only: a dry-run merge
-        // starts from the empty meta, so the plan prints without
-        // credentials, like the `remote` leaves.
+    fn obs_project_arm_dry_run_without_credentials_fails() {
+        // The merge starts from the current meta, in dry-run too:
+        // without credentials the plan fails as a configuration
+        // error, like the live path — a dry run that cannot read
+        // cannot say what it would do.
         let http = FakeHttp::new();
         let obs = obs_client_without_credentials(&http);
         let client = MetaClient::new(Some(&obs), None);
         let dry_run = DryRun::new(true);
-        let set = client
+        let err = client
             .set_meta(
                 &MetaTarget::ObsProject {
                     project: "home:scarabeus_iv".to_string(),
@@ -1056,18 +1010,18 @@ mod tests {
                 &dry_run,
                 DevelGuardBypass::Enforce,
             )
-            .unwrap();
-        assert_eq!(set.description.as_deref(), Some("New description"));
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(http.get_calls().is_empty());
-        assert_eq!(
-            dry_run.plan(),
-            vec!["[dry-run] would: set project meta of home:scarabeus_iv".to_string()]
-        );
+        assert!(dry_run.plan().is_empty());
     }
 
     #[test]
     fn obs_arm_dry_run_plans_and_writes_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let obs = obs_client(&http);
         let client = MetaClient::new(Some(&obs), None);
         let dry_run = DryRun::new(true);
@@ -1083,12 +1037,47 @@ mod tests {
             .unwrap();
         assert_eq!(set.description.as_deref(), Some("New description"));
         assert_eq!(set.url, None);
-        assert!(http.get_calls().is_empty());
+        // The merge read and the detection read are separate
+        // snapshots for separate decisions, so the meta is read
+        // twice; the live write re-reads anyway.
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: set project meta of home:scarabeus_iv".to_string()]
         );
+    }
+
+    fn empty_project_meta(project: &str) -> ProjectMeta {
+        ProjectMeta {
+            name: project.to_string(),
+            kind: None,
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel: None,
+            persons: Vec::new(),
+            groups: Vec::new(),
+            repositories: Vec::new(),
+            maintenance: Vec::new(),
+        }
+    }
+
+    fn empty_package_meta(project: &str, package: &str) -> PackageMeta {
+        PackageMeta {
+            name: package.to_string(),
+            project: project.to_string(),
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: None,
+            persons: Vec::new(),
+            groups: Vec::new(),
+            build: Vec::new(),
+        }
     }
 
     fn whole_project_meta() -> WholeMeta {
@@ -1107,7 +1096,10 @@ mod tests {
 
     #[test]
     fn set_whole_meta_project_dry_run_plans_and_writes_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let obs = obs_client(&http);
         let client = MetaClient::new(Some(&obs), None);
         let dry_run = DryRun::new(true);
@@ -1124,7 +1116,7 @@ mod tests {
         assert_eq!(set.backend, MetaBackend::Obs);
         assert_eq!(set.description.as_deref(), Some("Whole description"));
         assert_eq!(set.url.as_deref(), Some("https://example.com/whole"));
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry_run.plan(),
@@ -1134,7 +1126,10 @@ mod tests {
 
     #[test]
     fn set_whole_meta_package_dry_run_plans_and_writes_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
         let obs = obs_client(&http);
         let client = MetaClient::new(Some(&obs), None);
         let dry_run = DryRun::new(true);
@@ -1151,7 +1146,7 @@ mod tests {
             .unwrap();
         assert_eq!(set.backend, MetaBackend::Obs);
         assert_eq!(set.description.as_deref(), Some("Whole description"));
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry_run.plan(),
@@ -1258,7 +1253,10 @@ mod tests {
 
     #[test]
     fn obs_package_arm_dry_run_plans_and_writes_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
         let obs = obs_client(&http);
         let client = MetaClient::new(Some(&obs), None);
         let dry_run = DryRun::new(true);
@@ -1273,9 +1271,14 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap();
-        assert_eq!(set.description, None);
+        // The merge keeps the current description: the dry-run
+        // merge starts from the current meta, not an empty one.
+        assert_eq!(set.description.as_deref(), Some("Old description"));
         assert_eq!(set.url.as_deref(), Some("https://example.com/new"));
-        assert!(http.get_calls().is_empty());
+        // The merge read and the detection read are separate
+        // snapshots for separate decisions, so the meta is read
+        // twice; the live write re-reads anyway.
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry_run.plan(),
