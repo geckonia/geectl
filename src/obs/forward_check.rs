@@ -63,7 +63,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::parse_link;
-use super::DirectoryListing;
 use super::ObsClient;
 use super::RequestAction;
 use super::RequestSearch;
@@ -706,46 +705,6 @@ pub(crate) fn valid_ymd_date(value: &str) -> bool {
     time::Date::from_calendar_date(year, month, day as u8).is_ok()
 }
 
-/// Merge a branch link three ways against its `baserev`: a file
-/// the branch changed or added against the target at `baserev`
-/// is the branch's; a file the branch removed is absent; every
-/// other file is the target's (at the link's `rev` when pinned).
-fn merge_branch_files(
-    local: &BTreeMap<String, Option<String>>,
-    base: &BTreeMap<String, Option<String>>,
-    target: &BTreeMap<String, Option<String>>,
-) -> BTreeMap<String, Option<String>> {
-    let mut names: BTreeSet<&String> = BTreeSet::new();
-    names.extend(local.keys());
-    names.extend(base.keys());
-    names.extend(target.keys());
-    let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for name in names {
-        match (local.get(name), base.get(name)) {
-            (Some(local_md5), Some(base_md5)) if local_md5 != base_md5 => {
-                merged.insert(name.clone(), local_md5.clone());
-            }
-            (Some(local_md5), None) => {
-                merged.insert(name.clone(), local_md5.clone());
-            }
-            (Some(_), Some(_)) => {
-                if let Some(target_md5) = target.get(name) {
-                    merged.insert(name.clone(), target_md5.clone());
-                }
-            }
-            (None, None) => {
-                if let Some(target_md5) = target.get(name) {
-                    merged.insert(name.clone(), target_md5.clone());
-                }
-            }
-            // The branch removed the file: absent, whatever the
-            // target holds.
-            (None, Some(_)) => {}
-        }
-    }
-    merged
-}
-
 /// Parse JSON with comments and trailing commas — `workflow.config`
 /// as autogits reads it — then parse the cleaned text. A comment
 /// runs to the newline (`//`) or the closing `*/` (`/* */`); an
@@ -1308,7 +1267,34 @@ impl<'a> Checker<'a> {
             }
             Err(err) => return Err(err),
         };
-        let files = self.expand_tree_files(project, package, rev, &listing, 0)?;
+        // The starting package's own files, merged against its
+        // link target through the shared expander: the listing is
+        // already read (the probe above keeps a missing starting
+        // package as None), and the starting `_link` parses
+        // through the one parser. Any error from the merge is
+        // the server's data, never the caller's input, so it
+        // reads as ServerError at this boundary.
+        let files: BTreeMap<String, Option<String>> = listing
+            .entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.md5.clone()))
+            .collect();
+        // The parse stays raw: an unreadable `_link` already
+        // names itself with the right kind, and re-wrapping it
+        // would print the kind and the prefix twice.
+        let link = if files.contains_key("_link") {
+            let tag_text = self.obs.cat(project, package, "_link", rev.cloned())?;
+            Some(parse_link(&tag_text, project, package)?)
+        } else {
+            None
+        };
+        let files = self
+            .obs
+            .expand_link_merged(files, link, project, package, 0)
+            .map_err(|mut err| {
+                err.kind = ErrorKind::ServerError;
+                err.with_status_opt(None)
+            })?;
         // The listing's srcmd5 is the revision it shows — the
         // latest revision's, for the unpinned listing — the same
         // value the log read returned.
@@ -1316,123 +1302,6 @@ impl<'a> Checker<'a> {
             srcmd5: listing.srcmd5,
             files: files.into_iter().collect(),
         }))
-    }
-
-    /// The expanded files of the package whose listing is `listing`,
-    /// read at `rev`: the package's own files merged against its
-    /// link target's expanded tree — three-way against the baserev's
-    /// expanded tree for a branch link — or overlaid on it for a
-    /// plain link. The target and the base are expanded through
-    /// their own `_link` chains, and the merge always uses this
-    /// package's own files as local, never the merged tree from an
-    /// earlier hop. `depth` counts the link levels followed to
-    /// reach this package; deeper than five, the links likely form
-    /// a cycle.
-    fn expand_tree_files(
-        &self,
-        project: &str,
-        package: &str,
-        rev: Option<&RevisionSpec>,
-        listing: &DirectoryListing,
-        depth: usize,
-    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
-        let own: BTreeMap<String, Option<String>> = listing
-            .entries
-            .iter()
-            .filter(|entry| entry.name != "_link")
-            .map(|entry| (entry.name.clone(), entry.md5.clone()))
-            .collect();
-        if !listing.entries.iter().any(|entry| entry.name == "_link") {
-            return Ok(own);
-        }
-        if depth >= 5 {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("link chain deeper than 5 in {project}/{package}"),
-            )
-            .with_remediation("check the _link files for a cycle"));
-        }
-        let tag_text = self.link_tag(project, package, rev)?;
-        let link = parse_link(&tag_text, project, package).map_err(|err| {
-            GeectlError::new(
-                ErrorKind::ServerError,
-                format!("unreadable _link in {project}/{package}: {err}"),
-            )
-        })?;
-        let target = self.expand_target(
-            &link.project,
-            &link.package,
-            link.rev.as_ref(),
-            depth + 1,
-            "target listing",
-            "rev",
-        )?;
-        if link.branch {
-            if let Some(baserev) = link.baserev {
-                let base = self.expand_target(
-                    &link.project,
-                    &link.package,
-                    Some(&baserev),
-                    depth + 1,
-                    "base listing",
-                    "baserev",
-                )?;
-                Ok(merge_branch_files(&own, &base, &target))
-            } else {
-                // A `<branch/>` link with no `baserev` has no
-                // base to merge against: the old overlay.
-                let mut merged = target;
-                merged.extend(own);
-                Ok(merged)
-            }
-        } else {
-            let mut merged = target;
-            merged.extend(own);
-            Ok(merged)
-        }
-    }
-
-    /// The expanded files of a link target at a revision: a target
-    /// the expansion resolved to but cannot read — deleted package,
-    /// pruned pinned rev, any read failure — is an unreadable link
-    /// (ServerError, so the CLI reads the package UNKNOWN), never
-    /// "absent" the way an unreadable starting package is. `what`/`at`
-    /// name the read in the error (`target listing`/`rev`,
-    /// `base listing`/`baserev`); a pinned read names its pin.
-    fn expand_target(
-        &self,
-        project: &str,
-        package: &str,
-        rev: Option<&RevisionSpec>,
-        depth: usize,
-        what: &str,
-        at: &str,
-    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
-        let listing = match self.obs.list_files(project, package, rev, false) {
-            Ok(listing) => listing,
-            Err(err) => {
-                let pinned = rev.map(|rev| format!(" at {at} {rev}")).unwrap_or_default();
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!("cannot read the {what} of {project}/{package}{pinned}: {err}"),
-                ));
-            }
-        };
-        self.expand_tree_files(project, package, rev, &listing, depth)
-    }
-
-    /// The `_link` element of a package, as text, at the revision
-    /// the listing was read at: a pinned link's next hop is the
-    /// target's `_link` at the pin, never the latest. A 404
-    /// propagates: the file is listed, so a missing read is hidden
-    /// or a race, never "no link".
-    fn link_tag(
-        &self,
-        project: &str,
-        package: &str,
-        rev: Option<&RevisionSpec>,
-    ) -> Result<String, GeectlError> {
-        self.obs.cat(project, package, "_link", rev.cloned())
     }
 
     /// Does a forward of source revision `rev` hold the devel
@@ -3405,6 +3274,45 @@ mod tests {
     }
 
     #[test]
+    fn expanded_tree_rekindled_error_carries_no_stale_status() {
+        // A target listing that fails with a 404 re-kinds to
+        // ServerError at the expansion boundary — and the re-kind
+        // clears the HTTP status: a ServerError carrying status
+        // 404 contradicts its kind.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get_error_status(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                ErrorKind::NotFound,
+                404,
+            );
+        let client = obs_client(&http);
+        let checker = Checker {
+            obs: &client,
+            gitea: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+        };
+        let err = match checker.expanded_tree(PROJECT, PACKAGE, None) {
+            Ok(_) => panic!("a failing target listing must fail the expansion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(err.status(), None, "{err}");
+    }
+
+    #[test]
     fn forward_check_branch_link_without_baserev_keeps_the_overlay() {
         // No `baserev` means no base to merge against: the old
         // overlay stands — a file the branch removed stays, and
@@ -3717,47 +3625,6 @@ mod tests {
         // multiplication clamps, the subtraction clamps, and
         // the date is the epoch.
         assert_eq!(ymd_days_ago(u64::MAX), "1970-01-01");
-    }
-
-    #[test]
-    fn merge_branch_files_is_three_way() {
-        let md5 = |n: u32| Some(format!("{n:032}"));
-        let local: BTreeMap<String, Option<String>> = [
-            ("changed.spec".to_string(), md5(2)),
-            ("stable.spec".to_string(), md5(3)),
-            ("added.spec".to_string(), md5(4)),
-            ("gone.spec".to_string(), md5(9)),
-        ]
-        .into_iter()
-        .collect();
-        let base: BTreeMap<String, Option<String>> = [
-            ("changed.spec".to_string(), md5(1)),
-            ("removed.spec".to_string(), md5(5)),
-            ("stable.spec".to_string(), md5(3)),
-            ("gone.spec".to_string(), md5(9)),
-        ]
-        .into_iter()
-        .collect();
-        let target: BTreeMap<String, Option<String>> = [
-            ("changed.spec".to_string(), md5(6)),
-            ("removed.spec".to_string(), md5(5)),
-            ("stable.spec".to_string(), md5(7)),
-            ("target-added.spec".to_string(), md5(8)),
-        ]
-        .into_iter()
-        .collect();
-        let merged = merge_branch_files(&local, &base, &target);
-        // The branch's change and addition win; a file the branch
-        // removed is absent even though the target still holds it;
-        // an untouched file is the target's newer copy; a file the
-        // target added since baserev is the target's.
-        assert_eq!(merged.get("changed.spec"), Some(&md5(2)));
-        assert_eq!(merged.get("added.spec"), Some(&md5(4)));
-        assert_eq!(merged.get("removed.spec"), None);
-        assert_eq!(merged.get("stable.spec"), Some(&md5(7)));
-        assert_eq!(merged.get("target-added.spec"), Some(&md5(8)));
-        // Unchanged by the branch and gone from the target: absent.
-        assert_eq!(merged.get("gone.spec"), None);
     }
 
     #[test]

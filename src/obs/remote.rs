@@ -5829,16 +5829,8 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// The merged file listing of a package from its already-read
-    /// `(listing, link)`: the package's own files, three-way merged
-    /// against the link target's expanded listing (and the baserev's
-    /// expanded listing for a branch link), or overlaid on it for a
-    /// plain link. A plain link pins its target at its baserev when
-    /// it carries one, else at its rev, else at the target's latest,
-    /// so a plain link with a baserev never three-way merges. `depth` counts the link levels followed to
-    /// reach this package; deeper than five, the links likely form a
-    /// cycle.
-    fn expand_link_merged(
+    /// Shared with forward-check: its expansion calls this directly, so one merge serves both.
+    pub(crate) fn expand_link_merged(
         &self,
         listing: BTreeMap<String, Option<String>>,
         link: Option<LinkRef>,
@@ -5864,9 +5856,15 @@ impl<'a> ObsClient<'a> {
             )
             .with_remediation("check the _link files for a cycle"));
         }
-        let target_rev = link_ref.target_rev();
-        let target =
-            self.expand_link_at(&link_ref.project, &link_ref.package, target_rev, depth + 1)?;
+        let (target_rev, target_at) = link_ref.target_rev();
+        let target = self.expand_link_at(
+            &link_ref.project,
+            &link_ref.package,
+            target_rev,
+            depth + 1,
+            "target listing",
+            target_at,
+        )?;
         let own: BTreeMap<String, Option<String>> = listing
             .into_iter()
             .filter(|(name, _)| name.as_str() != "_link")
@@ -5878,27 +5876,10 @@ impl<'a> ObsClient<'a> {
                     &link_ref.package,
                     Some(baserev),
                     depth + 1,
+                    "base listing",
+                    "baserev",
                 )?;
-                // A file the branch changed, added or removed
-                // against the target at baserev is the branch's:
-                // drop it from the target's current listing first,
-                // then add the branch's version back. A removed
-                // file is not in `own`, so it stays dropped.
-                let mut merged = target;
-                let mut names: BTreeSet<&String> = BTreeSet::new();
-                names.extend(base.keys());
-                names.extend(own.keys());
-                for name in names {
-                    if own.get(name) != base.get(name) {
-                        merged.remove(name);
-                    }
-                }
-                for (name, md5) in &own {
-                    if Some(md5) != base.get(name) {
-                        merged.insert(name.clone(), md5.clone());
-                    }
-                }
-                Ok(merged)
+                Ok(Self::merge_branch_files(&own, &base, &target))
             } else {
                 // A branch link without a baserev has no base to
                 // merge against: the package's own files overlay
@@ -5916,17 +5897,24 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// The expanded file listing of a package at a revision:
-    /// read its `(listing, link)` and merge it.
+    /// A nested read failure keeps its kind: a dangling link still reads as
+    /// NotFound, so the changelog probe keeps working.
     fn expand_link_at(
         &self,
         project: &str,
         package: &str,
         rev: Option<&RevisionSpec>,
         depth: usize,
+        what: &str,
+        at: &str,
     ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
-        let (listing, link) = self.raw_link_files(project, package, rev)?;
-        self.expand_link_merged(listing, link, project, package, depth)
+        let files = self.listed_files(project, package, rev).map_err(|err| {
+            let pinned = rev.map(|rev| format!(" at {at} {rev}")).unwrap_or_default();
+            let context = format!("cannot read the {what} of {project}/{package}{pinned}: {err}");
+            err.with_context(context)
+        })?;
+        let link = self.read_link_ref(project, package, rev, &files)?;
+        self.expand_link_merged(files, link, project, package, depth)
     }
 
     /// (files, link) of a package at a revision: the files as
@@ -5940,18 +5928,78 @@ impl<'a> ObsClient<'a> {
         package: &str,
         rev: Option<&RevisionSpec>,
     ) -> Result<RawLinkFiles, GeectlError> {
+        let files = self.listed_files(project, package, rev)?;
+        let link = self.read_link_ref(project, package, rev, &files)?;
+        Ok((files, link))
+    }
+
+    /// The `{name: md5}` files of a package at a revision, from
+    /// its directory listing.
+    fn listed_files(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
         let listing = self.list_files(project, package, rev, false)?;
         let mut files = BTreeMap::new();
         for entry in listing.entries {
             files.insert(entry.name, entry.md5);
         }
-        let link = if files.contains_key("_link") {
+        Ok(files)
+    }
+
+    /// The file is listed, so a missing read is hidden or a race, never "no link".
+    fn read_link_ref(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+        files: &BTreeMap<String, Option<String>>,
+    ) -> Result<Option<LinkRef>, GeectlError> {
+        if files.contains_key("_link") {
             let text = self.cat(project, package, "_link", rev.cloned())?;
-            Some(parse_link(&text, project, package)?)
+            Ok(Some(parse_link(&text, project, package)?))
         } else {
-            None
-        };
-        Ok((files, link))
+            Ok(None)
+        }
+    }
+
+    /// Merge a branch link three ways against its `baserev`, as OBS does.
+    pub(crate) fn merge_branch_files(
+        local: &BTreeMap<String, Option<String>>,
+        base: &BTreeMap<String, Option<String>>,
+        target: &BTreeMap<String, Option<String>>,
+    ) -> BTreeMap<String, Option<String>> {
+        let mut names: BTreeSet<&String> = BTreeSet::new();
+        names.extend(local.keys());
+        names.extend(base.keys());
+        names.extend(target.keys());
+        let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for name in names {
+            match (local.get(name), base.get(name)) {
+                (Some(local_md5), Some(base_md5)) if local_md5 != base_md5 => {
+                    merged.insert(name.clone(), local_md5.clone());
+                }
+                (Some(local_md5), None) => {
+                    merged.insert(name.clone(), local_md5.clone());
+                }
+                (Some(_), Some(_)) => {
+                    if let Some(target_md5) = target.get(name) {
+                        merged.insert(name.clone(), target_md5.clone());
+                    }
+                }
+                (None, None) => {
+                    if let Some(target_md5) = target.get(name) {
+                        merged.insert(name.clone(), target_md5.clone());
+                    }
+                }
+                // The branch removed the file: absent, whatever the
+                // target holds.
+                (None, Some(_)) => {}
+            }
+        }
+        merged
     }
 
     /// Whether `name` is an internal scmsync file: the server's
@@ -19925,4 +19973,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn merge_branch_files_is_three_way() {
+        let md5 = |n: u32| Some(format!("{n:032}"));
+        let local: BTreeMap<String, Option<String>> = [
+            ("changed.spec".to_string(), md5(2)),
+            ("stable.spec".to_string(), md5(3)),
+            ("added.spec".to_string(), md5(4)),
+            ("gone.spec".to_string(), md5(9)),
+        ]
+        .into_iter()
+        .collect();
+        let base: BTreeMap<String, Option<String>> = [
+            ("changed.spec".to_string(), md5(1)),
+            ("removed.spec".to_string(), md5(5)),
+            ("stable.spec".to_string(), md5(3)),
+            ("gone.spec".to_string(), md5(9)),
+        ]
+        .into_iter()
+        .collect();
+        let target: BTreeMap<String, Option<String>> = [
+            ("changed.spec".to_string(), md5(6)),
+            ("removed.spec".to_string(), md5(5)),
+            ("stable.spec".to_string(), md5(7)),
+            ("target-added.spec".to_string(), md5(8)),
+        ]
+        .into_iter()
+        .collect();
+        let merged = ObsClient::merge_branch_files(&local, &base, &target);
+        // The branch's change and addition win; a file the branch
+        // removed is absent even though the target still holds it;
+        // an untouched file is the target's newer copy; a file the
+        // target added since baserev is the target's.
+        assert_eq!(merged.get("changed.spec"), Some(&md5(2)));
+        assert_eq!(merged.get("added.spec"), Some(&md5(4)));
+        assert_eq!(merged.get("removed.spec"), None);
+        assert_eq!(merged.get("stable.spec"), Some(&md5(7)));
+        assert_eq!(merged.get("target-added.spec"), Some(&md5(8)));
+        // Unchanged by the branch and gone from the target: absent.
+        assert_eq!(merged.get("gone.spec"), None);
+    }
 }
