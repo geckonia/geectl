@@ -4607,11 +4607,17 @@ impl<'a> GiteaClient<'a> {
     /// server default style — Gitea requires `Do`, an empty body
     /// answers 422. `message` becomes the merge commit message.
     /// The server answers 200 with an empty body on success, so
-    /// there is no merged record to return. No mergeability
-    /// pre-check: the flag is advisory, so the server's answer
-    /// decides. DryRun-guarded like
-    /// `pr_review`: the guard runs before the POST, and the result
-    /// is `None` in dry-run.
+    /// there is no merged record to return. The mergeability
+    /// pre-check reads the PR first: an already-merged PR is
+    /// refused as `AlreadyExists`, and a closed-but-unmerged PR,
+    /// a draft PR, or one the server reports as not mergeable is
+    /// refused as `InvalidInput` with the remedy in the
+    /// remediation field — instead of a 405/422 from the POST,
+    /// which would map to `InvalidInput` with no remedy at all. A
+    /// mergeability the server has not computed (`None`) still
+    /// lets the server decide. DryRun-guarded like `pr_review`:
+    /// the guard runs before the POST, and the result is `None`
+    /// in dry-run — and no pre-check read runs in dry-run either.
     pub fn pr_merge(
         &self,
         owner: &str,
@@ -4633,6 +4639,53 @@ impl<'a> GiteaClient<'a> {
         };
         if !dry_run.allow(&plan) {
             return Ok(None);
+        }
+        // The mergeability pre-check: the server's merge refusal
+        // for an unmergeable PR (405/422) would map to InvalidInput
+        // with no remedy, so the read refuses first, naming the PR
+        // and the remedy — like `branch_create`'s pre-checks. An
+        // already-merged PR is AlreadyExists (exit 10, matchable
+        // like the 409 mapping); a closed, draft, or unmergeable
+        // PR is InvalidInput with the remedy in the remediation
+        // field. A draft takes the same bare 405 from the POST —
+        // Gitea refuses draft merges — so the pre-check refuses
+        // it first, before the mergeable arm: a draft is the
+        // blocker, not a conflict.
+        // A closed PR is refused too: with no mergeability
+        // computed it would fall through to the POST and take the
+        // same 405 as a bare InvalidInput. An uncomputed
+        // mergeability (`None`) on an open PR still lets the
+        // server decide.
+        let pr = self.pr_get(owner, repo, number)?;
+        if pr.merged {
+            return Err(GeectlError::new(
+                ErrorKind::AlreadyExists,
+                format!("pull request {owner}/{repo}#{number} is already merged"),
+            )
+            .with_remediation("the pull request is already merged; nothing further to do"));
+        }
+        if pr.state == "closed" {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("pull request {owner}/{repo}#{number} is closed without being merged"),
+            )
+            .with_remediation("reopen it before merging"));
+        }
+        if pr.draft {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("pull request {owner}/{repo}#{number} is a draft"),
+            )
+            .with_remediation("mark the pull request ready for review before merging"));
+        }
+        if pr.mergeable == Some(false) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("pull request {owner}/{repo}#{number} is not mergeable"),
+            )
+            .with_remediation(
+                "resolve the conflict or satisfy the required checks and reviews, then retry",
+            ));
         }
         let request = MergePullRequestRequest {
             do_: method.map(|method| method.as_str()).unwrap_or("merge"),
@@ -4854,9 +4907,15 @@ impl<'a> GiteaClient<'a> {
     /// Past `MAX_LIST_PAGES` full pages the call reads one more
     /// page to prove the list is longer: an empty page 11 means
     /// the list is exactly at the bound and is returned, a
-    /// non-empty one fails with `InvalidInput` naming `scope` and
-    /// the per-call-site `remedy` — what the caller can do about
-    /// it — instead of silently truncating or reading unboundedly.
+    /// non-empty one fails as `SearchTooBroad` naming `scope` and
+    /// the bound, with the per-call-site `remedy` — what the
+    /// caller can do about it — in the remediation field, instead
+    /// of silently truncating or reading unboundedly. The kind is
+    /// the bound, not the input: the caller did not supply a bad
+    /// value, the list is just long. The remedy is the error's
+    /// remediation field, so the rendered `remediation:` line
+    /// never falls back to the kind's generic "narrow the search"
+    /// — a list with no narrower filter must not promise one.
     /// The remedy is per call site because not every list can be
     /// narrowed: the token owner's own repos can (list one user or
     /// org instead), a single user, a single org, and a repo's
@@ -4886,13 +4945,14 @@ impl<'a> GiteaClient<'a> {
             return Ok(items);
         }
         Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::SearchTooBroad,
             format!(
-                "the list of {scope} has more than {} entries ({} pages of {LIST_PAGE_SIZE}); {remedy}",
+                "the list of {scope} has more than {} entries ({} pages of {LIST_PAGE_SIZE})",
                 MAX_LIST_PAGES * LIST_PAGE_SIZE,
                 MAX_LIST_PAGES
             ),
-        ))
+        )
+        .with_remediation(remedy))
     }
 
     /// Read every page of a paged endpoint (`page`/`limit` query)
@@ -8171,19 +8231,19 @@ mod tests {
             &repo_list_json(&[repo_json("pool", "repo-500", None)]),
         );
         let err = client(&http).repo_list(None, Some("pool")).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("organization pool"),
             "the bound error must name the organization; got {err}"
         );
         assert!(
-            err.to_string()
-                .contains("the list is bounded at 500 entries"),
-            "an org list has no narrower filter, so the error must say the list is bounded; got {err}"
-        );
-        assert!(
             !err.to_string().contains("narrow"),
             "the error must not promise a narrower scope that does not exist; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "the list is bounded at 500 entries",
+            "the remediation field must carry the bound, not the kind generic; got {err}"
         );
     }
 
@@ -8206,10 +8266,10 @@ mod tests {
             &repo_list_json(&[repo_json("geectl", "repo-500", None)]),
         );
         let err = client(&http).repo_list(None, None).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string()
-                .contains("list a single user or organization instead"),
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
+        assert_eq!(
+            err.remediation(),
+            "list a single user or organization instead",
             "the own-form bound error must name the narrower form; got {err}"
         );
     }
@@ -9650,6 +9710,25 @@ mod tests {
         assert_eq!(http.get_calls().len(), 101);
     }
 
+    #[test]
+    fn read_paged_past_the_bound_fails_search_too_broad() {
+        // A list past the bound is too broad a read, not a bad input: the caller did not supply a bad value, the list is just long.
+        let err = GiteaClient::read_paged("repos", "list one user instead", |_page| {
+            Ok(vec![0u8; LIST_PAGE_SIZE as usize])
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
+        assert!(
+            err.to_string().contains("more than 500 entries"),
+            "the bound error must name the bound; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "list one user instead",
+            "the per-site remedy is the remediation field, not the kind generic; got {err}"
+        );
+    }
+
     /// A user-search JSON body, shaped like Gitea 1.24.7 answers
     /// for `GET /api/v1/users/search`: the `ok` flag plus the
     /// `data` page of user objects. The unknown field proves it
@@ -9817,13 +9896,14 @@ mod tests {
             &user_search_json(&[user_json("user-500", "", "")]),
         );
         let err = client(&http).user_search("user").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("users matching \"user\""),
             "the bound error must name the query; got {err}"
         );
-        assert!(
-            err.to_string().contains("narrow the search query"),
+        assert_eq!(
+            err.remediation(),
+            "narrow the search query",
             "a search can be narrowed, so the error must name the remedy; got {err}"
         );
     }
@@ -9973,13 +10053,14 @@ mod tests {
             &repo_search_json(&[repo_json("openSUSE", "repo-500", None)]),
         );
         let err = client(&http).repo_search("repo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("repositories matching \"repo\""),
             "the bound error must name the query; got {err}"
         );
-        assert!(
-            err.to_string().contains("narrow the search query"),
+        assert_eq!(
+            err.remediation(),
+            "narrow the search query",
             "a search can be narrowed, so the error must name the remedy; got {err}"
         );
     }
@@ -10758,10 +10839,15 @@ mod tests {
 
     #[test]
     fn pr_merge_posts_the_method_and_message() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         let merged = client(&http)
             .pr_merge(
                 "openSUSE",
@@ -10784,10 +10870,15 @@ mod tests {
 
     #[test]
     fn pr_merge_without_a_method_sends_merge() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         client(&http)
             .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
             .unwrap();
@@ -10796,10 +10887,15 @@ mod tests {
 
     #[test]
     fn pr_merge_empty_message_omits_the_field() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         client(&http)
             .pr_merge(
                 "openSUSE",
@@ -10815,10 +10911,15 @@ mod tests {
 
     #[test]
     fn pr_merge_dry_run_posts_nothing() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         let dry = DryRun::new(true);
         let merged = client(&http)
             .pr_merge(
@@ -10832,11 +10933,139 @@ mod tests {
             .unwrap();
         assert!(merged.is_none());
         assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
         assert_eq!(dry.plan().len(), 1);
         assert_eq!(
             dry.plan()[0],
             "[dry-run] would: merge pull request openSUSE/geectl#122 with squash"
         );
+    }
+
+    #[test]
+    fn pr_merge_refuses_an_unmergeable_pr() {
+        // The pre-check reads the PR first: a PR the server reports as not mergeable is refused naming it, and the POST never runs.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": false, "merged": false, "mergeable": false, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("an unmergeable PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not mergeable"), "got {err}");
+        assert_eq!(
+            err.remediation(),
+            "resolve the conflict or satisfy the required checks and reviews, then retry",
+            "got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_refuses_an_already_merged_pr() {
+        // An already-merged PR is refused naming it, and the POST never runs.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "closed", true),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("an already-merged PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(err.kind().exit_code(), 10);
+        assert!(err.to_string().contains("already merged"), "got {err}");
+        assert_eq!(
+            err.remediation(),
+            "the pull request is already merged; nothing further to do",
+            "got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_refuses_a_closed_pr() {
+        // A closed-but-unmerged PR is refused naming it and the reopen remedy, and the POST never runs: with no mergeability computed it would otherwise fall through to the POST and take the server 405 as a bare InvalidInput.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "closed", "draft": false, "merged": false, "mergeable": null, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a closed PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("is closed without being merged"),
+            "got {err}"
+        );
+        assert_eq!(err.remediation(), "reopen it before merging", "got {err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_refuses_a_draft_pr() {
+        // A draft PR is refused naming it and the ready remedy, and the POST never runs: Gitea answers a draft merge with a bare 405. The draft arm runs before the mergeable arm: a draft with mergeable false is refused as a draft, not as unmergeable.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": true, "merged": false, "mergeable": false, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a draft PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("is a draft"), "got {err}");
+        assert!(
+            !err.to_string().contains("not mergeable"),
+            "the draft arm runs before the mergeable arm; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "mark the pull request ready for review before merging",
+            "got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_proceeds_when_mergeability_is_uncomputed() {
+        // A mergeability the server has not computed (`None`) still lets the server decide: the POST runs.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": false, "merged": false, "mergeable": null, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": null}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
@@ -11101,19 +11330,19 @@ mod tests {
             )]),
         );
         let err = client(&http).branch_list("pool", "systemd").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("pool/systemd"),
             "the bound error must name the repo; got {err}"
         );
         assert!(
-            err.to_string()
-                .contains("the list is bounded at 500 entries"),
-            "a branch list has no narrower filter, so the error must say the list is bounded; got {err}"
-        );
-        assert!(
             !err.to_string().contains("narrow"),
             "the error must not promise a narrower scope that does not exist; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "the list is bounded at 500 entries",
+            "the remediation field must carry the bound, not the kind generic; got {err}"
         );
     }
 

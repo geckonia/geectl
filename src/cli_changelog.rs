@@ -806,11 +806,12 @@ fn fetch_target_with_client(
         depth += 1;
         if depth > 5 {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::ServerError,
                 format!(
                     "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
                 ),
-            ));
+            )
+            .with_remediation("check the _link files for a cycle"));
         }
         let link_text = client.cat(
             &current_project,
@@ -2641,6 +2642,87 @@ mod tests {
                 .map(|(name, md5)| (name.to_string(), md5.map(str::to_string)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn fetch_target_refuses_a_link_chain_deeper_than_five_as_a_server_error() {
+        // A link chain deeper than five levels is a server-side
+        // cycle, not a caller error: every depth arm answers
+        // ServerError with the cycle remedy. The first expansion
+        // sees a two-level chain (foo -> l2, l2 plain) and
+        // succeeds, so the error below is the walk's own guard,
+        // not the expansion's: l2's listing answers plain the
+        // first time and linked from then on.
+        let listing = |pkg: &str, target: Option<&str>| -> String {
+            match target {
+                Some(t) => format!(
+                    "<directory name=\"{pkg}\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"{t}\"/></directory>"
+                ),
+                None => format!(
+                    "<directory name=\"{pkg}\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                ),
+            }
+        };
+        let link = |target: &str| -> String {
+            format!("<link project=\"home:alice\" package=\"{target}\"/>")
+        };
+        let mut http = FakeHttp::new();
+        for (pkg, target) in [
+            ("foo", Some("l2")),
+            ("l2", Some("l3")),
+            ("l3", Some("l4")),
+            ("l4", Some("l5")),
+            ("l5", Some("l6")),
+            ("l6", Some("l7")),
+            ("l7", None),
+        ] {
+            if pkg == "l2" {
+                // The expansion's read of l2 answers plain; the
+                // walk's read answers linked. The sequence runs
+                // out after the first GET and the canned listing
+                // below answers from then on.
+                http = http.with_get_sequence(
+                    "https://api.opensuse.org/public/source/home:alice/l2",
+                    &[&listing("l2", None)],
+                );
+            }
+            http = http.with_get(
+                &format!("https://api.opensuse.org/public/source/home:alice/{pkg}"),
+                &listing(pkg, target),
+            );
+            if let Some(t) = target {
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/public/source/home:alice/{pkg}/_link"),
+                    &link(t),
+                );
+            }
+        }
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ServerError);
+        assert_eq!(
+            err.remediation(),
+            "check the _link files for a cycle",
+            "got {}",
+            err.context
+        );
+        // The walk is the layer that refused: it listed l6 (the
+        // sixth link level) but stopped before reading l6/_link.
+        // The first expansion reads that _link when it refuses
+        // instead, so a fetch of it would pin the other layer.
+        let calls = http.get_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/l6"),
+            "walk never listed l6: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(url, _)| url
+                == "https://api.opensuse.org/public/source/home:alice/l6/_link"),
+            "l6/_link was read, so the expansion refused first: {calls:?}"
+        );
     }
 
     #[test]
