@@ -429,7 +429,7 @@ pub(crate) fn clean_text(text: &str, width: Option<usize>) -> String {
 /// The spelling key devel-of.sh compares package names by:
 /// lowercase, a `python3`/`python3XX` flavour prefix read as
 /// `python`, runs of `-`, `_` and `.` collapsed to one `-`.
-fn spelling_key(name: &str) -> String {
+pub(crate) fn spelling_key(name: &str) -> String {
     let lower = name.to_lowercase();
     let stripped = strip_python3_prefix(&lower);
     let mut out = String::with_capacity(stripped.len());

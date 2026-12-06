@@ -170,7 +170,7 @@ directory's `.env` only.
 - `geectl pull-request` — Read and act on pull requests: OBS submit requests and Gitea pull requests as one surface.
 - `geectl person` — Search for a person: the OBS projects naming the login and the Gitea users matching the keyword, as one operation.
 - `geectl meta` — Set the meta of an OBS project, an OBS package, or a Gitea repository as one operation: the target selects the backend.
-- `geectl changelog` — Validate and generate `.changes` entries in a package directory, pre-file, and print the resolved entry author.
+- `geectl changelog` — Validate and generate `.changes` entries in a package directory, pre-file, resolve the target the comparison runs against, and print the resolved entry author.
 - `geectl prjconf` — OBS only. Read, validate and clean a project's prjconf.
 - `geectl version` — Print version information as the result payload.
 - `geectl config` — Inspect or initialise the config file.
@@ -417,9 +417,10 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 
 ## `changelog` — `.changes` validation and generation
 
-- `geectl changelog validate [DIR]` — Validate the `.changes` entries in a package directory against the sixteen rules; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --target-git-ref <TARGET_GIT_REF>, --target-dir <TARGET_DIR>, --entries <ENTRIES>, --git-ref <GIT_REF>; --submission scopes the report to the entries the submission adds over the target, so frozen history never refuses
+- `geectl changelog validate [DIR]` — Validate the `.changes` entries in a package directory against the sixteen rules; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --target-git-ref <TARGET_GIT_REF>, --target-dir <TARGET_DIR>, --entries <ENTRIES>, --git-ref <GIT_REF>; --submission scopes the report to the entries the submission adds over the target, so frozen history never refuses; the target flags take the values `changelog resolve-target` prints for the same directory when the target is not named explicitly
 - `geectl changelog generate [DIR]` — Generate a skeleton `.changes` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball; the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account, then git, and the command refuses when none yields an identity; `--write` prepends the entry into the package's `.changes` file, and the global `--live` counts as `--write`; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --author <AUTHOR>, --message <MESSAGE>, --write
 - `geectl changelog identity [DIR]` — Print the resolved `.changes` entry author in `Name <email>` form, the same value a bare `changelog generate` would write; refuses when no level of the identity chain yields an identity
+- `geectl changelog resolve-target [DIR]` — Print the `.changes` target for a package directory, resolved from context (explicit target, `.osc` link or committed copy, OBS target, working-copy upstream or first commit, plain-git upstream); exits 2 when none resolves; the JSON output carries validate's target keys (`target_project`, `target_package`, `target_git_ref`, `target_dir`), so the caller passes them straight back as `changelog validate` flags
 
 ## Working copy — git working copy
 
@@ -527,6 +528,8 @@ geectl meta set --repo pool/systemd --description "New description" --url https:
 # .changes validation and generation (local, pre-file)
 geectl changelog validate ~/work/foo
 geectl changelog validate ~/work/foo --target-project openSUSE:Factory --target-package foo
+# Resolve the target from context when it is not named explicitly:
+geectl changelog resolve-target ~/work/foo
 geectl changelog generate ~/work/foo --author 'Jane Packager <jane@example.com>'
 ```
 

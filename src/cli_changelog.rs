@@ -9,7 +9,8 @@
 //! emits the diff-derived skeleton entry as a draft for a human to
 //! complete. Neither command files anything. `commit` runs the
 //! changelog gate on the staged `.changes` entries, before anything
-//! is filed.
+//! is filed. `resolve-target` prints the target the comparison runs
+//! against, resolved from context.
 //!
 //! Coordinate header (design rule 1): `validate` text opens with
 //! `dir: <dir>` (plus `target: <project>/<package>` when given).
@@ -23,13 +24,13 @@ use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::generate::{generate, message_bullets, prepend_entry, version_is_new};
 use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
 use crate::changelog::spec::parse_spec;
-use crate::changelog::target::{resolve_target, Target};
+use crate::changelog::target::{resolve_changelog_target, resolve_target, Target};
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
     has_version_delta, scope_to_submission, validate, PackageSnapshot, ValidateOptions,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
-use crate::debug::Debug;
+use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
@@ -42,7 +43,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The `changelog` command group: `.changes` validation and generation.
+/// The `changelog` command group: `.changes` validation, generation,
+/// and target resolution.
 #[derive(Debug, Subcommand)]
 pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
@@ -169,6 +171,39 @@ pub enum ChangelogCommand {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
+    /// Resolve the `.changes` target for a package directory: the
+    /// baseline a comparison runs against. An explicit target wins;
+    /// otherwise the target resolves from context — a branched
+    /// `.osc` checkout's link origin or committed copy, the OBS
+    /// target of a geectl working copy (its link origin for
+    /// maintenance work, else its devel project in
+    /// `openSUSE:Factory`), a geectl working copy's upstream
+    /// (git-backed) or first commit, or a plain git checkout's
+    /// upstream. Prints the target and
+    /// exits 2 when none resolves: fail closed, never
+    /// targetless-green (an inconsistent working copy exits 27).
+    /// The resolved target feeds `validate`'s target flags.
+    ResolveTarget {
+        /// The package directory (default: the current directory).
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// The target project to compare against.
+        #[arg(long)]
+        target_project: Option<String>,
+        /// The target package to compare against.
+        #[arg(long)]
+        target_package: Option<String>,
+        /// The git ref to compare against instead of an OBS target.
+        /// Refused together with --target-project/--target-package
+        /// and --target-dir.
+        #[arg(long)]
+        target_git_ref: Option<String>,
+        /// A directory holding the target's files instead of an OBS
+        /// target. Refused together with
+        /// --target-project/--target-package and --target-git-ref.
+        #[arg(long)]
+        target_dir: Option<PathBuf>,
+    },
 }
 
 pub fn run_changelog(
@@ -234,6 +269,21 @@ pub fn run_changelog(
             )
         }
         ChangelogCommand::Identity { dir } => run_identity(&dir, debug, instance),
+        ChangelogCommand::ResolveTarget {
+            dir,
+            target_project,
+            target_package,
+            target_git_ref,
+            target_dir,
+        } => run_resolve_target(
+            &dir,
+            target_project,
+            target_package,
+            target_git_ref,
+            target_dir,
+            debug,
+            instance,
+        ),
     }
 }
 
@@ -1014,14 +1064,12 @@ fn run_validate(
     };
     let skipped = report.skipped.clone();
     let target_text = match &target {
-        Some(Target::Obs((project, package))) => format!(" target: {project}/{package}"),
-        Some(Target::GitRef(git_ref)) => format!(" target ref: {git_ref}"),
-        Some(Target::Dir(path)) => format!(" target dir: {}", path.display()),
+        Some(target) => format!(" {}", target_text_line(target)),
         None => String::new(),
     };
     let ref_text = git_ref
         .as_ref()
-        .map(|git_ref| format!(" ref: {git_ref}"))
+        .map(|git_ref| format!(" ref: {}", strip_terminal_controls(git_ref)))
         .unwrap_or_default();
     if report.passed() {
         let payload = json!({
@@ -1050,7 +1098,10 @@ fn run_validate(
             })).collect::<Vec<_>>(),
             "verdict": "pass",
         });
-        let mut text = format!("dir: {}{ref_text}{target_text}", dir.display());
+        let mut text = format!(
+            "dir: {}{ref_text}{target_text}",
+            strip_terminal_controls(&dir.display().to_string())
+        );
         for skip in &skipped {
             text.push_str(&format!("\nskipped {}: {}", skip.rule.id(), skip.reason));
         }
@@ -1513,6 +1564,85 @@ fn identity_output(
         "author": author,
     });
     Ok((payload, author))
+}
+
+/// Resolve the `.changes` target for `dir` and shape the output:
+/// the JSON carries the target in `validate`'s own keys, so the
+/// caller passes them straight back as arguments; the text is the
+/// coordinate-header form (`target: <project>/<package>`,
+/// `target ref: <ref>`, `target dir: <path>`).
+fn run_resolve_target(
+    dir: &Path,
+    target_project: Option<String>,
+    target_package: Option<String>,
+    target_git_ref: Option<String>,
+    target_dir: Option<PathBuf>,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    // An explicitly named target needs no OBS at all: resolve it
+    // before building the HTTP client, so an unknown --instance
+    // cannot fail a call that never touches OBS (the client is built
+    // only after the cheap exits, like `lookup_releases`). A
+    // malformed config still fails the call at startup unless the
+    // format comes from --format: the format is resolved before
+    // dispatch and reads the config file when no --format flag is
+    // given (see `resolve_format`).
+    let explicit = resolve_target(target_project, target_package, target_git_ref, target_dir)?;
+    if let Some(target) = &explicit {
+        return Ok(resolve_target_output(dir, target));
+    }
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let (base, _instances) = crate::cli_remote::obs_endpoint(instance)?;
+    let client =
+        ObsClient::with_base_and_credentials(&http, &base, crate::auth::Credentials::None)?
+            .with_debug(debug.clone());
+    let target = resolve_changelog_target(&client, dir, explicit)?;
+    Ok(resolve_target_output(dir, &target))
+}
+
+/// Shape the resolved target for output: the JSON carries the target
+/// in `validate`'s own keys, so the caller passes them straight back
+/// as arguments; the text is the coordinate-header form.
+fn resolve_target_output(dir: &Path, target: &Target) -> (Value, String) {
+    let payload = json!({
+        "dir": dir.display().to_string(),
+        "target_project": match target {
+            Target::Obs((project, _)) => Some(project.as_str()),
+            _ => None,
+        },
+        "target_package": match target {
+            Target::Obs((_, package)) => Some(package.as_str()),
+            _ => None,
+        },
+        "target_git_ref": match target {
+            Target::GitRef(git_ref) => Some(git_ref.as_str()),
+            _ => None,
+        },
+        "target_dir": match target {
+            Target::Dir(path) => Some(path.display().to_string()),
+            _ => None,
+        },
+    });
+    (payload, target_text_line(target))
+}
+
+/// The resolved target as a text line (`target: <project>/<package>`,
+/// `target ref: <ref>`, `target dir: <path>`): every arm strips
+/// terminal controls, since JSON escapes and text does not.
+fn target_text_line(target: &Target) -> String {
+    match target {
+        Target::Obs((project, package)) => format!(
+            "target: {}/{}",
+            strip_terminal_controls(project),
+            strip_terminal_controls(package)
+        ),
+        Target::GitRef(git_ref) => format!("target ref: {}", strip_terminal_controls(git_ref)),
+        Target::Dir(path) => format!(
+            "target dir: {}",
+            strip_terminal_controls(&path.display().to_string())
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
