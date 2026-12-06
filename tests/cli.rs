@@ -9070,12 +9070,21 @@ fn serve_gitea_merge_forward() -> (
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_in_thread = std::sync::Arc::clone(&seen);
     let pr_json = r#"{"number":7,"title":"Update systemd to 257","body":"Update systemd to 257","state":"closed","draft":false,"merged":true,"user":{"login":"scarabeus_iv"},"labels":[],"head":{"label":"scarabeus_iv:systemd-257","ref":"systemd-257","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"scarabeus_iv/systemd"}},"base":{"label":"factory","ref":"factory","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"full_name":"pool/systemd"}}}"#;
+    // The pre-merge read: the same PR open and mergeable, for the merge pre-check (and the forward preflight) before the merge POST lands.
+    // The replaces below rewrite every occurrence, so each target must occur exactly once in the closed JSON — a second occurrence would silently corrupt the fixture.
+    assert_eq!(pr_json.matches("\"state\":\"closed\"").count(), 1);
+    assert_eq!(pr_json.matches("\"merged\":true").count(), 1);
+    let pr_open_json = pr_json
+        .replace("\"state\":\"closed\"", "\"state\":\"open\"")
+        .replace("\"merged\":true", "\"merged\":false,\"mergeable\":true");
     let repo_json = format!(
         r#"{{"owner":{{"login":"pool"}},"name":"systemd","full_name":"pool/systemd","default_branch":"factory","private":false,"clone_url":"http://{addr}/pool/systemd.git","ssh_url":"git@{addr}:pool/systemd.git"}}"#
     );
     let head_repo_json = format!(
         r#"{{"owner":{{"login":"scarabeus_iv"}},"name":"systemd","full_name":"scarabeus_iv/systemd","default_branch":"main","private":false,"clone_url":"http://{addr}/scarabeus_iv/systemd.git","ssh_url":"git@{addr}:scarabeus_iv/systemd.git"}}"#
     );
+    let merged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let merged_in_thread = std::sync::Arc::clone(&merged);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else {
@@ -9091,11 +9100,16 @@ fn serve_gitea_merge_forward() -> (
             let method = parts.next().unwrap_or("");
             let target = parts.next().unwrap_or("");
             let (status, body) = if method == "POST" && target.contains("/pulls/7/merge") {
+                merged_in_thread.store(true, std::sync::atomic::Ordering::SeqCst);
                 (200, "{}".to_string())
             } else if target.contains("/pulls/7/reviews") {
                 (200, "[]".to_string())
             } else if target.contains("/pulls/7") {
-                (200, pr_json.to_string())
+                if merged_in_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    (200, pr_json.to_string())
+                } else {
+                    (200, pr_open_json.to_string())
+                }
             } else if target == "/api/v1/repos/pool/systemd" {
                 (200, repo_json.clone())
             } else if target == "/api/v1/repos/scarabeus_iv/systemd" {
@@ -9743,6 +9757,9 @@ fn pull_request_merge_gitea_live_forwards_after_merge() {
             "obs requests: {obs_seen:?}"
         );
     }
+    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
+    let (obs_addr, _obs_seen) = serve_obs_gitea_merge_forward(gitea_addr);
     let out = geectl_isolated(&dir)
         .args([
             "--live",
@@ -10005,6 +10022,10 @@ fn pull_request_merge_gitea_live_cleanup_deletes_the_branch_home() {
             "obs requests: {obs_seen:?}"
         );
     }
+    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
+    let (obs_addr, _obs_seen) =
+        serve_obs_gitea_merge_cleanup(gitea_addr, GITEA_MERGE_CLEANUP_MARKER, 200);
     let out = gitea_merge_cleanup_env(&dir, gitea_addr, obs_addr)
         .args([
             "--live",
@@ -10058,6 +10079,13 @@ fn pull_request_merge_gitea_live_cleanup_skips_on_marker_mismatch() {
             "a delete ran on a mismatched marker: {obs_seen:?}"
         );
     }
+    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
+    let (obs_addr, _obs_seen) = serve_obs_gitea_merge_cleanup(
+        gitea_addr,
+        "geectl-branch: fork=scarabeus_iv/other#other-branch source=pool/other target=home:alice:branches:pool/other",
+        200,
+    );
     let out = gitea_merge_cleanup_env(&dir, gitea_addr, obs_addr)
         .args([
             "--live",
@@ -10163,6 +10191,10 @@ fn pull_request_merge_gitea_live_cleanup_failure_does_not_fail_the_merge() {
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0]["package"]["outcome"], "failed");
     assert_eq!(outcomes[0]["project"]["outcome"], "skipped");
+    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
+    let (obs_addr, _obs_seen) =
+        serve_obs_gitea_merge_cleanup(gitea_addr, GITEA_MERGE_CLEANUP_MARKER, 500);
     let out = gitea_merge_cleanup_env(&dir, gitea_addr, obs_addr)
         .args([
             "--live",
@@ -10472,6 +10504,9 @@ fn pull_request_merge_gitea_live_no_package_forwards_nothing() {
             "a forward was filed with no package synced: {obs_seen:?}"
         );
     }
+    // The merge pre-check refuses an already-merged PR, so the text run needs fresh servers with the PR open again.
+    let (gitea_addr, _gitea_seen) = serve_gitea_merge_forward();
+    let (obs_addr, _obs_seen) = serve_obs_gitea_merge_forward_outcomes(gitea_addr, false, false);
     let out = geectl_isolated(&dir)
         .args([
             "--live",

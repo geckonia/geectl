@@ -8191,9 +8191,12 @@ please fix this</comment></comments>"#,
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
                 "",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", true),
+                &[
+                    &pr_json_with_state("open", false),
+                    &pr_json_with_state("closed", true),
+                ],
             );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
@@ -8273,9 +8276,12 @@ please fix this</comment></comments>"#,
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
                 "",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", true),
+                &[
+                    &pr_json_with_state("open", false),
+                    &pr_json_with_state("closed", true),
+                ],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
@@ -8306,6 +8312,7 @@ please fix this</comment></comments>"#,
                 .map(|(url, _)| url.as_str())
                 .collect::<Vec<_>>(),
             vec![
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
             ]
@@ -8787,16 +8794,28 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn merge_gitea_post_error_propagates() {
-        let http = FakeHttp::new().with_post_error(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            ErrorKind::ServerError,
-        );
+        let http = FakeHttp::new()
+            .with_post_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                ErrorKind::ServerError,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json_with_state("open", false),
+            );
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
             .merge(&gitea_ref(), None, None, false, &DryRun::new(false))
             .expect_err("a failing merge POST must fail the merge");
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .map(|(url, _)| url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122"],
+            "the pre-check read runs before the failing POST"
+        );
     }
 
     fn sr_payload() -> SrPayload {
@@ -9951,9 +9970,12 @@ please fix this</comment></comments>"#,
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
                 "",
             )
-            .with_get(
+            .with_get_sequence(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &pr_json_with_state("closed", true),
+                &[
+                    &pr_json_with_state("open", false),
+                    &pr_json_with_state("closed", true),
+                ],
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",

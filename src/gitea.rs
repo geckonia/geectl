@@ -4607,11 +4607,17 @@ impl<'a> GiteaClient<'a> {
     /// server default style — Gitea requires `Do`, an empty body
     /// answers 422. `message` becomes the merge commit message.
     /// The server answers 200 with an empty body on success, so
-    /// there is no merged record to return. No mergeability
-    /// pre-check: the flag is advisory, so the server's answer
-    /// decides. DryRun-guarded like
-    /// `pr_review`: the guard runs before the POST, and the result
-    /// is `None` in dry-run.
+    /// there is no merged record to return. The mergeability
+    /// pre-check reads the PR first: an already-merged PR is
+    /// refused as `AlreadyExists`, and a closed-but-unmerged PR,
+    /// a draft PR, or one the server reports as not mergeable is
+    /// refused as `InvalidInput` with the remedy in the
+    /// remediation field — instead of a 405/422 from the POST,
+    /// which would map to `InvalidInput` with no remedy at all. A
+    /// mergeability the server has not computed (`None`) still
+    /// lets the server decide. DryRun-guarded like `pr_review`:
+    /// the guard runs before the POST, and the result is `None`
+    /// in dry-run — and no pre-check read runs in dry-run either.
     pub fn pr_merge(
         &self,
         owner: &str,
@@ -4633,6 +4639,40 @@ impl<'a> GiteaClient<'a> {
         };
         if !dry_run.allow(&plan) {
             return Ok(None);
+        }
+        // Refuse first: a 405/422 from the POST would map to a remedy-less InvalidInput, so the read names the PR and the remedy.
+        // Draft outranks unmergeable (same bare 405 either way); a closed PR is refused even with mergeability uncomputed.
+        // An uncomputed mergeability (`None`) on an open PR still lets the server decide.
+        let pr = self.pr_get(owner, repo, number)?;
+        if pr.merged {
+            return Err(GeectlError::new(
+                ErrorKind::AlreadyExists,
+                format!("pull request {owner}/{repo}#{number} is already merged"),
+            )
+            .with_remediation("the pull request is already merged; nothing further to do"));
+        }
+        if pr.state == "closed" {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("pull request {owner}/{repo}#{number} is closed without being merged"),
+            )
+            .with_remediation("reopen it before merging"));
+        }
+        if pr.draft {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("pull request {owner}/{repo}#{number} is a draft"),
+            )
+            .with_remediation("mark the pull request ready for review before merging"));
+        }
+        if pr.mergeable == Some(false) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("pull request {owner}/{repo}#{number} is not mergeable"),
+            )
+            .with_remediation(
+                "resolve the conflict or satisfy the required checks and reviews, then retry",
+            ));
         }
         let request = MergePullRequestRequest {
             do_: method.map(|method| method.as_str()).unwrap_or("merge"),
@@ -10774,10 +10814,15 @@ mod tests {
 
     #[test]
     fn pr_merge_posts_the_method_and_message() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         let merged = client(&http)
             .pr_merge(
                 "openSUSE",
@@ -10800,10 +10845,15 @@ mod tests {
 
     #[test]
     fn pr_merge_without_a_method_sends_merge() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         client(&http)
             .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
             .unwrap();
@@ -10812,10 +10862,15 @@ mod tests {
 
     #[test]
     fn pr_merge_empty_message_omits_the_field() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         client(&http)
             .pr_merge(
                 "openSUSE",
@@ -10831,10 +10886,15 @@ mod tests {
 
     #[test]
     fn pr_merge_dry_run_posts_nothing() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
-            "",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
         let dry = DryRun::new(true);
         let merged = client(&http)
             .pr_merge(
@@ -10848,11 +10908,139 @@ mod tests {
             .unwrap();
         assert!(merged.is_none());
         assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
         assert_eq!(dry.plan().len(), 1);
         assert_eq!(
             dry.plan()[0],
             "[dry-run] would: merge pull request openSUSE/geectl#122 with squash"
         );
+    }
+
+    #[test]
+    fn pr_merge_refuses_an_unmergeable_pr() {
+        // The pre-check reads the PR first: a PR the server reports as not mergeable is refused naming it, and the POST never runs.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": false, "merged": false, "mergeable": false, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("an unmergeable PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not mergeable"), "got {err}");
+        assert_eq!(
+            err.remediation(),
+            "resolve the conflict or satisfy the required checks and reviews, then retry",
+            "got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_refuses_an_already_merged_pr() {
+        // An already-merged PR is refused naming it, and the POST never runs.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "closed", true),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("an already-merged PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(err.kind().exit_code(), 10);
+        assert!(err.to_string().contains("already merged"), "got {err}");
+        assert_eq!(
+            err.remediation(),
+            "the pull request is already merged; nothing further to do",
+            "got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_refuses_a_closed_pr() {
+        // A closed-but-unmerged PR is refused naming it and the reopen remedy, and the POST never runs: with no mergeability computed it would otherwise fall through to the POST and take the server 405 as a bare InvalidInput.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "closed", "draft": false, "merged": false, "mergeable": null, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a closed PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("is closed without being merged"),
+            "got {err}"
+        );
+        assert_eq!(err.remediation(), "reopen it before merging", "got {err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_refuses_a_draft_pr() {
+        // A draft PR is refused naming it and the ready remedy, and the POST never runs: Gitea answers a draft merge with a bare 405. The draft arm runs before the mergeable arm: a draft with mergeable false is refused as a draft, not as unmergeable.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": true, "merged": false, "mergeable": false, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let err = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .expect_err("a draft PR must be refused before the POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("is a draft"), "got {err}");
+        assert!(
+            !err.to_string().contains("not mergeable"),
+            "the draft arm runs before the mergeable arm; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "mark the pull request ready for review before merging",
+            "got {err}"
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_merge_proceeds_when_mergeability_is_uncomputed() {
+        // A mergeability the server has not computed (`None`) still lets the server decide: the POST runs.
+        let body = r#"{"number": 122, "title": "change_review_state", "body": null, "state": "open", "draft": false, "merged": false, "mergeable": null, "user": {"login": "scarabeusiv"}, "labels": [], "head": {"label": "change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": null}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                body,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, None, &DryRun::new(false))
+            .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
