@@ -83,6 +83,17 @@ pub(crate) fn truncate_plan_text(text: &str) -> String {
     format!("{shown}{more}")
 }
 
+/// The plan part naming a force confirmation: empty without
+/// force, so a plan that needs no confirmation reads exactly as
+/// before.
+pub(crate) fn force_suffix(force: bool) -> &'static str {
+    if force {
+        " (force)"
+    } else {
+        ""
+    }
+}
+
 /// The plan suffix naming a devel-guard bypass: ` (bypass-devel-guard)`
 /// when the bypass is set, empty otherwise. Appended to a plan line
 /// after any option suffix, so a dry-run plan reads whether the write
@@ -147,7 +158,13 @@ mod tests {
     }
 
     #[test]
-    fn truncate_plan_text_keeps_short_text_and_ellipsises_long_text() {
+    fn force_suffix_names_force_only_when_set() {
+        assert_eq!(force_suffix(true), " (force)");
+        assert_eq!(force_suffix(false), "");
+    }
+
+    #[test]
+    fn truncate_plan_text_keeps_short_text_and_truncates_long_text() {
         assert_eq!(truncate_plan_text("short"), "short");
         let long = "x".repeat(81);
         assert_eq!(truncate_plan_text(&long), format!("{}…", "x".repeat(80)));

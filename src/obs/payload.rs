@@ -3239,7 +3239,7 @@ impl<'a> SrFiling<'a> {
         // must not leave a filed-but-unlinked new request behind.
         let old = validate_request_id(old_id)?;
         let supersede_notes = vec![
-            format!("would: supersede submit request {old} with the new request"),
+            format!("would: supersede submit request {old} with the new request (unverified: dry-run does not check the old request is open for this target)"),
             format!(
                 "would: supersede all other open submit requests from {}/{} to {}/{} with the new request",
                 payload.source_project,
@@ -3541,7 +3541,7 @@ impl<'a> SrFiling<'a> {
             self.check_new_factory_dependencies(payload)?;
         }
         if !self.dry_run.allow(&format!(
-            "file submit request for {} to {}",
+            "file submit request for {} to {} (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)",
             payload.target_package, payload.target_project
         )) {
             // Dry-run: log exactly what would be filed, in full, so
@@ -4783,7 +4783,7 @@ impl<'a> SrFiling<'a> {
             .collect::<Vec<String>>()
             .join(", ");
         if !self.dry_run.allow(&format!(
-            "file maintenance incident request for {sources} to {}",
+            "file maintenance incident request for {sources} to {} (unverified: dry-run does not check the refile target or for an open incident for the same identity)",
             payload.target_project
         )) {
             self.dry_run
@@ -5113,7 +5113,7 @@ impl<'a> SrFiling<'a> {
             .collect::<Vec<String>>()
             .join(", ");
         if !self.dry_run.allow(&format!(
-            "file maintenance release request for {sources} to {}",
+            "file maintenance release request for {sources} to {} (unverified: dry-run does not check for an open release targeting the same package or, for a non-patchinfo source, its prefix family)",
             payload.target_project
         )) {
             self.dry_run
@@ -5246,7 +5246,7 @@ impl<'a> SrFiling<'a> {
         };
         if !self
             .dry_run
-            .allow(&format!("file release request for {sources}"))
+            .allow(&format!("file release request for {sources} (unverified: dry-run does not check for an open release targeting the same source)"))
         {
             self.dry_run
                 .note("--- would-be release request (dry-run) ---");
@@ -5341,7 +5341,7 @@ impl<'a> SrFiling<'a> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
         if !self.dry_run.allow(&format!(
-            "file change devel request for {}/{} to {}/{}",
+            "file change devel request for {}/{} to {}/{} (unverified: dry-run does not check for an open change-devel request for the same target)",
             payload.source_project,
             payload.source_package,
             payload.target_project,
@@ -5407,9 +5407,9 @@ impl<'a> SrFiling<'a> {
             Some(package) => format!("{}/{}", payload.target_project, package),
             None => payload.target_project.clone(),
         };
-        if !self
-            .dry_run
-            .allow(&format!("file add-role request for {target}"))
+        if !self.dry_run.allow(&format!(
+            "file add-role request for {target} (unverified: dry-run does not check for an open add-role request for the same target)"
+        ))
         {
             self.dry_run
                 .note("--- would-be add-role request (dry-run) ---");
@@ -5478,9 +5478,9 @@ impl<'a> SrFiling<'a> {
             }
             DeleteTarget::WholeProject => payload.target_project.clone(),
         };
-        if !self
-            .dry_run
-            .allow(&format!("file delete request for {target}"))
+        if !self.dry_run.allow(&format!(
+            "file delete request for {target} (unverified: dry-run does not check for an open delete request for the same target)"
+        ))
         {
             self.dry_run
                 .note("--- would-be delete request (dry-run) ---");
@@ -5673,7 +5673,7 @@ impl<'a> SrFiling<'a> {
                 ));
             }
             self.dry_run.note(&format!(
-                "would: supersede {kind} request {old} with the new request"
+                "would: supersede {kind} request {old} with the new request (unverified: dry-run does not check the old request is open for this target)"
             ));
             return Ok(None);
         };
@@ -7853,7 +7853,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:languages:python"
+                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv/foo".to_string(),
@@ -8641,7 +8641,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
-                == "[dry-run] would: file submit request for foo to devel:languages:python"),
+                == "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"),
             "plan: {:?}",
             dry.plan()
         );
@@ -8665,7 +8665,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
-                == "[dry-run] would: file submit request for foo to devel:languages:python"),
+                == "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"),
             "plan: {:?}",
             dry.plan()
         );
@@ -8686,7 +8686,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
-                == "[dry-run] would: file submit request for foo to devel:languages:python"),
+                == "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"),
             "plan: {:?}",
             dry.plan()
         );
@@ -10706,7 +10706,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -10939,7 +10939,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -11074,7 +11074,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
-            "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string()
+            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string()
         );
     }
 
@@ -11168,7 +11168,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
-            "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string()
+            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string()
         );
     }
 
@@ -11205,7 +11205,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
-            "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string()
+            "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string()
         );
     }
 
@@ -11315,7 +11315,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -11538,7 +11538,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to openSUSE:Factory".to_string(),
+                "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),
@@ -11547,7 +11547,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
-                "[dry-run] would: supersede submit request 1398492 with the new request".to_string(),
+                "[dry-run] would: supersede submit request 1398492 with the new request (unverified: dry-run does not check the old request is open for this target)".to_string(),
                 "[dry-run] would: supersede all other open submit requests from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
@@ -11918,7 +11918,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -12006,7 +12006,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -12069,7 +12069,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -12231,7 +12231,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:other".to_string(),
+                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv:branches:devel:other/foo".to_string(),
                 "[dry-run] target: devel:other/foo".to_string(),
@@ -12690,7 +12690,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:languages:python"
+                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv/foo".to_string(),
@@ -14387,7 +14387,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file submit request for foo to devel:languages:python"
+                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv/foo".to_string(),
@@ -14398,7 +14398,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
-                "[dry-run] would: supersede submit request 1397357 with the new request"
+                "[dry-run] would: supersede submit request 1397357 with the new request (unverified: dry-run does not check the old request is open for this target)"
                     .to_string(),
                 "[dry-run] would: supersede all other open submit requests from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
@@ -14571,7 +14571,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance"
+                "[dry-run] would: file maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance (unverified: dry-run does not check the refile target or for an open incident for the same identity)"
                     .to_string(),
                 "[dry-run] --- would-be maintenance incident request (dry-run) ---".to_string(),
                 "[dry-run] source: home:alice:branches:OBS_Maintained:foo/foo".to_string(),
@@ -15742,9 +15742,9 @@ mod tests {
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
         assert!(dry.plan().iter().any(|line| line
-            == "[dry-run] would: file maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance"));
+            == "[dry-run] would: file maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance (unverified: dry-run does not check the refile target or for an open incident for the same identity)"));
         assert!(dry.plan().iter().any(|line| line
-            == "[dry-run] would: supersede maintenance incident request 1397357 with the new request"));
+            == "[dry-run] would: supersede maintenance incident request 1397357 with the new request (unverified: dry-run does not check the old request is open for this target)"));
     }
 
     #[test]
@@ -15884,7 +15884,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file maintenance release request for openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update to openSUSE:Leap:15.6:Update"
+                "[dry-run] would: file maintenance release request for openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update to openSUSE:Leap:15.6:Update (unverified: dry-run does not check for an open release targeting the same package or, for a non-patchinfo source, its prefix family)"
                     .to_string(),
                 "[dry-run] --- would-be maintenance release request (dry-run) ---".to_string(),
                 "[dry-run] source: openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update"
@@ -16333,7 +16333,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file release request for home:alice/foo, home:alice/bar"
+                "[dry-run] would: file release request for home:alice/foo, home:alice/bar (unverified: dry-run does not check for an open release targeting the same source)"
                     .to_string(),
                 "[dry-run] --- would-be release request (dry-run) ---".to_string(),
                 "[dry-run] source: home:alice/foo".to_string(),
@@ -16360,7 +16360,7 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
-            "[dry-run] would: file release request for home:alice"
+            "[dry-run] would: file release request for home:alice (unverified: dry-run does not check for an open release targeting the same source)"
         );
         assert!(dry
             .plan()
@@ -16687,7 +16687,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: file add-role request for openSUSE:Factory/foo"
+                "[dry-run] would: file add-role request for openSUSE:Factory/foo (unverified: dry-run does not check for an open add-role request for the same target)"
                     .to_string(),
                 "[dry-run] --- would-be add-role request (dry-run) ---".to_string(),
                 "[dry-run] target: openSUSE:Factory/foo".to_string(),

@@ -27,6 +27,7 @@ use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
+use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::url::build_url;
 use crate::xml::find_attr;
 use crate::xml::xml_escape;
@@ -62,7 +63,7 @@ fn branch_option_suffix(options: &BranchOptions) -> String {
         parts.push(format!("link revision {linkrev}"));
     }
     if let Some(comment) = &options.comment {
-        parts.push(format!("comment {comment}"));
+        parts.push(format!("comment {}", truncate_plan_text(comment)));
     }
     if options.noaccess {
         parts.push("no access".to_string());
@@ -175,7 +176,7 @@ fn copy_option_suffix(options: &CopyOptions) -> String {
         parts.push("expand".to_string());
     }
     if let Some(comment) = &options.comment {
-        parts.push(format!("comment {comment}"));
+        parts.push(format!("comment {}", truncate_plan_text(comment)));
     }
     if options.noservice {
         parts.push("no service".to_string());
@@ -185,6 +186,9 @@ fn copy_option_suffix(options: &CopyOptions) -> String {
     }
     if options.with_vrev {
         parts.push("with vrev".to_string());
+    }
+    if options.force.bypasses() {
+        parts.push("bypass-devel-guard".to_string());
     }
     if parts.is_empty() {
         String::new()
@@ -216,7 +220,7 @@ fn copy_project_option_suffix(options: &CopyProjectOptions) -> String {
         parts.push("resign".to_string());
     }
     if let Some(comment) = &options.comment {
-        parts.push(format!("comment {comment}"));
+        parts.push(format!("comment {}", truncate_plan_text(comment)));
     }
     if options.no_delay {
         parts.push("no delay".to_string());
@@ -537,8 +541,9 @@ impl<'a> ObsClient<'a> {
             .unwrap_or("the server default branch project");
         let target_package = options.target_package.as_deref().unwrap_or(package);
         if !dry_run.allow(&format!(
-            "branch package {project}/{package} to {target_project}/{target_package}{}",
+            "branch package {project}/{package} to {target_project}/{target_package}{}{}",
             branch_option_suffix(options),
+            plan_bypass_suffix(bypass),
         )) {
             return Ok(None);
         }
@@ -1396,6 +1401,7 @@ impl<'a> ObsClient<'a> {
             },
             None => format!("unset devel project of {project}/{package}"),
         };
+        let action = format!("{action}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&action) {
             return Ok(());
         }
@@ -1530,8 +1536,9 @@ impl<'a> ObsClient<'a> {
         // plan and nothing is linked — not even the credentials check
         // runs.
         if !dry_run.allow(&format!(
-            "link package {source_project}/{source_package} to {target_project}/{target_package}{}",
+            "link package {source_project}/{source_package} to {target_project}/{target_package}{}{}",
             link_option_suffix(options),
+            plan_bypass_suffix(bypass),
         )) {
             return Ok(());
         }
@@ -1849,7 +1856,10 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the repair is recorded in
         // the plan and nothing is repaired — not even the
         // credentials check runs.
-        if !dry_run.allow(&format!("repair link {project}/{package}")) {
+        if !dry_run.allow(&format!(
+            "repair link {project}/{package}{}",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -2056,6 +2066,7 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the revision is recorded
         // in the plan and nothing is set — not even the
         // credentials check runs.
+        let plan = format!("{plan}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&plan) {
             return Ok(None);
         }
@@ -2209,6 +2220,7 @@ impl<'a> ObsClient<'a> {
                 unreachable!("pinned revisions are refused above")
             }
         };
+        let plan = format!("{plan}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&plan) {
             return Ok(Vec::new());
         }
@@ -2441,7 +2453,10 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the conversion is recorded
         // in the plan and nothing is converted — not even the
         // credentials check runs.
-        if !dry_run.allow(&format!("convert link {project}/{package} to a branch")) {
+        if !dry_run.allow(&format!(
+            "convert link {project}/{package} to a branch{}",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -2523,7 +2538,8 @@ impl<'a> ObsClient<'a> {
         // the plan and nothing is detached — not even the credentials
         // check runs.
         if !dry_run.allow(&format!(
-            "detach branch {project}/{package} (replace the link with its expanded sources)"
+            "detach branch {project}/{package} (replace the link with its expanded sources){}",
+            plan_bypass_suffix(bypass)
         )) {
             return Ok(None);
         }
@@ -3133,6 +3149,50 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_dry_run_with_bypass_names_the_bypass() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let options = BranchOptions {
+            revision: Some("42".to_string()),
+            linkrev: Some("7".to_string()),
+            comment: Some("backport".to_string()),
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry_run,
+                DevelGuardBypass::Bypass,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: branch package test:factory/test-pkgA to the server default branch project/test-pkgA (revision 42, link revision 7, comment backport) (bypass-devel-guard)"
+                    .to_string()
+            ]
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_option_suffix_names_the_bypass_when_set() {
+        assert_eq!(
+            copy_option_suffix(&CopyOptions {
+                force: DevelGuardBypass::Bypass,
+                ..Default::default()
+            }),
+            " (bypass-devel-guard)"
+        );
+        assert_eq!(copy_option_suffix(&CopyOptions::default()), String::new());
     }
 
     #[test]
