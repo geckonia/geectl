@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-remote-repo-enable 1  "geectl-remote-repo-enable 0.3.4" 
 .SH NAME
-geectl\-remote\-repo\-enable \- Re\-enable a repository for one package\*(Aqs builds. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the re\-enable. The repository\-scoped disable for the package is removed, so the package builds in it again. Re\-enabling a repository that is not disabled for the package succeeds and reports no change. The inverse is `repo\-disable`
+geectl\-remote\-repo\-enable \- Re\-enable a repository for one package\*(Aqs builds. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the re\-enable. The repository\-scoped disable for the package is removed, so the package builds in it again. Re\-enabling a repository that is not disabled for the package succeeds and reports no change. A dry run reads the live meta: it plans the re\-enable only when the repository is disabled. The inverse is `repo\-disable`
 .SH SYNOPSIS
 \fBgeectl remote repo\-enable\fR [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fINAME\fR> 
 .SH DESCRIPTION
-Re\-enable a repository for one package\*(Aqs builds. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the re\-enable. The repository\-scoped disable for the package is removed, so the package builds in it again. Re\-enabling a repository that is not disabled for the package succeeds and reports no change. The inverse is `repo\-disable`
+Re\-enable a repository for one package\*(Aqs builds. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the re\-enable. The repository\-scoped disable for the package is removed, so the package builds in it again. Re\-enabling a repository that is not disabled for the package succeeds and reports no change. A dry run reads the live meta: it plans the re\-enable only when the repository is disabled. The inverse is `repo\-disable`
 .SH OPTIONS
 .TP
 \fB\-\-force\fR
