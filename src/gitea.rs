@@ -5224,6 +5224,57 @@ impl<'a> GiteaClient<'a> {
     /// `branch_package` — and the result is `None`. The plan names
     /// what is known without a read; the rest is the server
     /// default.
+    /// The fork clone URL is server data: require it to name the verified fork, since the scmsync URL is built from it; when built verbatim, also reject `?`/`#` and pin the URL to this client's Gitea host.
+    fn validate_fork_clone_url(
+        &self,
+        fork: &GiteaRepository,
+        verbatim: bool,
+    ) -> Result<ScmsyncUrl, GeectlError> {
+        if verbatim && (fork.clone_url.contains('?') || fork.clone_url.contains('#')) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea clone URL for the fork repository: {}",
+                    crate::url::sanitize_url_for_error(&fork.clone_url)
+                ),
+            ));
+        }
+        let parsed = parse_scmsync_url(&fork.clone_url)?;
+        // The wire must name the verified fork: a same-host clone URL naming another owner/repo would wire the OBS package to the wrong repo.
+        if !parsed.owner.eq_ignore_ascii_case(&fork.owner.login)
+            || !parsed.repo.eq_ignore_ascii_case(&fork.name)
+        {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea clone URL for the fork repository: it names {}/{} but the fork is {}/{}",
+                    parsed.owner, parsed.repo, fork.owner.login, fork.name
+                ),
+            ));
+        }
+        if verbatim {
+            let scheme = if self.base.starts_with("https://") {
+                "https"
+            } else {
+                "http"
+            };
+            if !parsed
+                .authority
+                .eq_ignore_ascii_case(&normalize_authority(self.authority(), scheme))
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "the Gitea clone URL {} is on another host; this client is configured for {}",
+                        crate::url::sanitize_url_for_error(&fork.clone_url),
+                        self.base
+                    ),
+                ));
+            }
+        }
+        Ok(parsed)
+    }
+
     pub fn branch(
         &self,
         obs: &ObsClient,
@@ -5401,16 +5452,19 @@ impl<'a> GiteaClient<'a> {
             ));
             Ok(default)
         };
-        let source_branch = match (&options.fork_branch, &parsed.branch) {
+        let source_branch = match (&options.fork_branch, scmsync_ref(&parsed)) {
             (Some(explicit), _) => explicit.clone(),
-            (None, Some(branch)) if looks_like_commit_sha(branch) => {
-                match &parsed.tracking_branch {
-                    Some(tracked) => tracked.clone(),
-                    None => default_branch("the scmsync fragment pins a commit")?,
-                }
+            (None, ScmsyncRef::Branch(branch)) => branch,
+            (
+                None,
+                ScmsyncRef::ShaPin {
+                    tracking: Some(tracked),
+                },
+            ) => tracked,
+            (None, ScmsyncRef::ShaPin { tracking: None }) => {
+                default_branch("the scmsync fragment pins a commit")?
             }
-            (None, Some(branch)) => branch.clone(),
-            (None, None) => default_branch("no branch named in the scmsync URL")?,
+            (None, ScmsyncRef::Unnamed) => default_branch("no branch named in the scmsync URL")?,
         };
         // The resolved branch is validated before it is embedded
         // in the fork's scmsync URL: the explicit fork branch was
@@ -5419,6 +5473,15 @@ impl<'a> GiteaClient<'a> {
         // from the server, untrusted here — a fragment carrying
         // `#` would truncate the scmsync URL the OBS side clones.
         validate_git_branch_name(&source_branch)?;
+        // The test project, computed before the fork: the explicit target, or the server default when the acting OBS username is known; a computed default that is not a valid OBS name is refused here, naming the override.
+        let target_project = match &options.target_project {
+            Some(target) => Some(target.clone()),
+            None => obs
+                .credentials()
+                .username()
+                .map(|user| default_branch_target_project(user, &source_project, "branch"))
+                .transpose()?,
+        };
         let fork_options = ForkRepoOptions {
             new_name: options.new_repo_name.clone(),
             organization: options.organization.clone(),
@@ -5433,29 +5496,13 @@ impl<'a> GiteaClient<'a> {
             }
         };
         // The OBS fork's scmsync is the full URL: the server stores
-        // it verbatim and the sync backend clones it.
-        let fork_scmsync = format!(
-            "{}/{}/{}#{source_branch}",
-            self.base, fork.owner.login, fork.name
-        );
-        // The test project: the explicit target, or the server
-        // default (`home:<user>:branches:<source project>`) when
-        // the acting OBS username is known — a Bearer token carries
-        // no username, so the default cannot be named client-side
-        // and the server's branch path generates it. A missing
-        // target is generated here, as part of the branch, through
-        // the existing project-creation path — never a separate
-        // git-special leaf. A computed default that is not a valid
-        // OBS name (a username the project-name shape refuses) is
-        // left to the server instead of failing the branch.
-        let target_project = match &options.target_project {
-            Some(target) => Some(target.clone()),
-            None => obs
-                .credentials()
-                .username()
-                .map(|user| format!("home:{user}:branches:{source_project}"))
-                .filter(|target| valid_obs_name(target)),
-        };
+        // Built through the one builder (`convert_scmsync_url`), never a raw `format!`: the builder re-parses the URL and validates the branch, and the shared check requires the clone URL to name the verified fork.
+        self.validate_fork_clone_url(&fork, false)?;
+        let clone_url = fork
+            .clone_url
+            .strip_suffix(".git")
+            .unwrap_or(&fork.clone_url);
+        let fork_scmsync = convert_scmsync_url(clone_url, Some(&self.base), &source_branch)?;
         let created_target_project = match &target_project {
             Some(target) => {
                 let (title, description) = if source_package == "_project" {
@@ -5712,6 +5759,23 @@ impl<'a> GiteaClient<'a> {
             return Ok(None);
         }
         let resolved = self.pool_resolve(package, release)?;
+        // The maintenance branch project, computed before the fork: the explicit target, or the default when the acting OBS username is known; a computed default that is not a valid OBS name fails the same way.
+        let target_project = match &options.target_project {
+            Some(target) => target.clone(),
+            None => {
+                let user = obs.credentials().username().ok_or_else(|| {
+                    GeectlError::new(
+                        ErrorKind::ConfigError,
+                        "maintenance-branch needs an OBS username to name the default maintenance branch project (GEECTL_OBS_USERNAME, or --target-project): a Bearer <redacted> carries none",
+                    )
+                })?;
+                default_branch_target_project(
+                    user,
+                    &format!("OBS_Maintained:{package}"),
+                    "maintenance branch",
+                )?
+            }
+        };
         // The resolved branch is the release's codestream branch,
         // verified to exist on the pool repo by the resolution —
         // and the fork carries every branch, so the branch exists
@@ -5730,56 +5794,7 @@ impl<'a> GiteaClient<'a> {
                 ));
             }
         };
-        // The fork clone URL is server data: pin it to this
-        // client's Gitea host and reject `?`/`#` — the scmsync URL
-        // is built from it verbatim when no base is set, so a URL
-        // on another host (or carrying `?`/`#`) would silently wire
-        // the OBS package to it. The parse also refuses a
-        // non-http(s) scheme, so no `ext::` transport reaches git.
-        if fork.clone_url.contains('?') || fork.clone_url.contains('#') {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected Gitea clone URL for the fork repository: {}",
-                    crate::url::sanitize_url_for_error(&fork.clone_url)
-                ),
-            ));
-        }
-        let parsed = parse_scmsync_url(&fork.clone_url)?;
-        // The wire must name the verified fork: a same-host clone
-        // URL naming another owner/repo would wire the OBS package
-        // to the wrong repo while the result names the fork. The
-        // parse strips a trailing `.git`, and the match is
-        // case-insensitive, like `parse_repository`.
-        if !parsed.owner.eq_ignore_ascii_case(&fork.owner.login)
-            || !parsed.repo.eq_ignore_ascii_case(&fork.name)
-        {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected Gitea clone URL for the fork repository: it names {}/{} but the fork is {}/{}",
-                    parsed.owner, parsed.repo, fork.owner.login, fork.name
-                ),
-            ));
-        }
-        let scheme = if self.base.starts_with("https://") {
-            "https"
-        } else {
-            "http"
-        };
-        if !parsed
-            .authority
-            .eq_ignore_ascii_case(&normalize_authority(self.authority(), scheme))
-        {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "the Gitea clone URL {} is on another host; this client is configured for {}",
-                    crate::url::sanitize_url_for_error(&fork.clone_url),
-                    self.base
-                ),
-            ));
-        }
+        self.validate_fork_clone_url(&fork, scmsync_base.is_none())?;
         // The OBS package's scmsync is the full URL: the server
         // stores it verbatim and the sync backend clones it. The
         // established scmsync form names the repo without the clone
@@ -5792,36 +5807,6 @@ impl<'a> GiteaClient<'a> {
             .unwrap_or(&fork.clone_url);
         let fork_scmsync =
             convert_scmsync_url(clone_url, scmsync_base.as_deref(), &resolved.branch)?;
-        // The maintenance branch project: the explicit target, or
-        // the default (`home:<user>:branches:OBS_Maintained:<package>`)
-        // when the acting OBS username is known — a Bearer <redacted> carries
-        // no username, so the default cannot be named client-side
-        // and the call fails naming the override, like
-        // `cleanup-forks` fails without a username. A computed
-        // default that is not a valid OBS name (a username the
-        // project-name shape refuses) fails the same way instead
-        // of branching into a project the server would reject.
-        let target_project = match &options.target_project {
-            Some(target) => target.clone(),
-            None => {
-                let user = obs.credentials().username().ok_or_else(|| {
-                    GeectlError::new(
-                        ErrorKind::ConfigError,
-                        "maintenance-branch needs an OBS username to name the default maintenance branch project (GEECTL_OBS_USERNAME, or --target-project): a Bearer <redacted> carries none",
-                    )
-                })?;
-                let target = format!("home:{user}:branches:OBS_Maintained:{package}");
-                if !valid_obs_name(&target) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "cannot name the default maintenance branch project {target:?}: pass --target-project"
-                        ),
-                    ));
-                }
-                target
-            }
-        };
         let created_target_project = self.ensure_branch_target_project(
             obs,
             &target_project,
@@ -6592,6 +6577,22 @@ pub fn validate_scmsync_base(base: &str) -> Result<String, GeectlError> {
     validate_bare_base(base, "scmsync base URL")
 }
 
+/// The computed default branch target project for a user: `home:{user}:branches:{middle}` — one behaviour for both leaves, refusing a computed default that is not a valid OBS name, naming the override.
+fn default_branch_target_project(
+    user: &str,
+    middle: &str,
+    what: &str,
+) -> Result<String, GeectlError> {
+    let target = format!("home:{user}:branches:{middle}");
+    if !valid_obs_name(&target) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot name the default {what} project {target:?}: pass --target-project"),
+        ));
+    }
+    Ok(target)
+}
+
 /// A Gitea owner, repo, organization, or fork name: non-empty,
 /// ASCII alphanumerics plus `-_.`, never `.` or `..`. The server
 /// validates the rest; this refuses only what is never a name.
@@ -7321,6 +7322,28 @@ pub fn parse_scmsync_url(scmsync: &str) -> Result<ScmsyncUrl, GeectlError> {
         branch,
         tracking_branch,
     })
+}
+
+/// Which branch a parsed scmsync URL tracks: the fragment's branch-or-SHA duality, decided once here instead of by hand at each consumer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScmsyncRef {
+    /// The fragment names a branch: follow it.
+    Branch(String),
+    /// The fragment pins a commit: follow `tracking` when named.
+    ShaPin { tracking: Option<String> },
+    /// No fragment: the sync follows the tracking branch or the repo's default branch.
+    Unnamed,
+}
+
+/// Resolve a parsed scmsync URL to the branch it tracks.
+pub fn scmsync_ref(parsed: &ScmsyncUrl) -> ScmsyncRef {
+    match &parsed.branch {
+        Some(fragment) if looks_like_commit_sha(fragment) => ScmsyncRef::ShaPin {
+            tracking: parsed.tracking_branch.clone(),
+        },
+        Some(fragment) => ScmsyncRef::Branch(fragment.clone()),
+        None => ScmsyncRef::Unnamed,
+    }
 }
 
 #[cfg(test)]
@@ -13789,6 +13812,35 @@ mod tests {
     }
 
     #[test]
+    fn scmsync_ref_resolves_the_fragment_duality() {
+        // A branch fragment names the branch.
+        let parsed = parse_scmsync_url("https://src.opensuse.org/pool/systemd#factory").unwrap();
+        assert_eq!(
+            scmsync_ref(&parsed),
+            ScmsyncRef::Branch("factory".to_string())
+        );
+        // A SHA pin follows the tracking branch when one is named.
+        let sha = "a".repeat(40);
+        let parsed = parse_scmsync_url(&format!(
+            "https://src.opensuse.org/pool/systemd?trackingbranch=slfo-main#{sha}"
+        ))
+        .unwrap();
+        assert_eq!(
+            scmsync_ref(&parsed),
+            ScmsyncRef::ShaPin {
+                tracking: Some("slfo-main".to_string())
+            }
+        );
+        // A bare SHA pin follows nothing named.
+        let parsed =
+            parse_scmsync_url(&format!("https://src.opensuse.org/pool/systemd#{sha}")).unwrap();
+        assert_eq!(scmsync_ref(&parsed), ScmsyncRef::ShaPin { tracking: None });
+        // No fragment names nothing.
+        let parsed = parse_scmsync_url("https://src.opensuse.org/pool/systemd").unwrap();
+        assert_eq!(scmsync_ref(&parsed), ScmsyncRef::Unnamed);
+    }
+
+    #[test]
     fn parse_scmsync_url_never_echoes_userinfo_in_errors() {
         // A malformed userinfo URL must fail without leaking the
         // password: the parse errors name the URL.
@@ -13994,6 +14046,67 @@ mod tests {
         assert!(obs_http.get_calls().is_empty());
         assert!(obs_http.post_calls().is_empty());
         assert!(dry_run.plan().is_empty());
+    }
+
+    #[test]
+    fn branch_refuses_a_fork_clone_url_naming_another_repo() {
+        // The fork's clone URL is server data: a URL naming another owner/repo would wire the OBS package to the wrong repo, so the shared check refuses it before the OBS side is touched.
+        let fork_body = repo_json_branch(
+            "fbui",
+            "descent3",
+            Some(("jengelh", "descent3")),
+            "master",
+            false,
+        )
+        .replace(
+            "https://src.opensuse.org/fbui/descent3.git",
+            "https://src.opensuse.org/someone-else/descent3.git",
+        );
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "jengelh",
+            "descent3",
+            "https://src.opensuse.org/api/v1/repos/fbui/descent3",
+            &fork_body,
+        );
+        let meta = package_meta(
+            "games",
+            "descent3",
+            Some("https://src.opensuse.org/jengelh/descent3#master"),
+            None,
+        );
+        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
+            branch_target_fixture(FakeHttp::new(), "games"),
+            "https://api.opensuse.org/source/games/descent3/_meta",
+            &meta,
+            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
+            &fork_status(
+                "home:fbui:branches:games",
+                "descent3",
+                "games",
+                "descent3",
+            ),
+        ), "games", "");
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "games",
+                "descent3",
+                &ForkOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("it names someone-else/descent3 but the fork is fbui/descent3"),
+            "{err}"
+        );
+        // The OBS side was never touched: the refusal precedes it.
+        assert!(obs_http.post_calls().is_empty());
     }
 
     #[test]
@@ -17596,82 +17709,6 @@ mod tests {
     }
 
     #[test]
-    fn branch_drops_a_default_target_project_with_an_invalid_obs_username() {
-        // The OBS Basic username carries a character the project
-        // name shape refuses, so the computed default
-        // `home:<user>:branches:…` is not a valid OBS name and is
-        // dropped: no target read runs, nothing is created, and the
-        // fork goes out without a target — the server's branch path
-        // generates the project.
-        let fork_body = repo_json_branch(
-            "fbui",
-            "descent3",
-            Some(("jengelh", "descent3")),
-            "master",
-            false,
-        );
-        let gitea_http = fork_fixture(
-            FakeHttp::new().with_get(
-                "https://src.opensuse.org/api/v1/user",
-                r#"{"login": "fbui"}"#,
-            ),
-            "jengelh",
-            "descent3",
-            "https://src.opensuse.org/api/v1/repos/fbui/descent3",
-            &fork_body,
-        );
-        let meta = package_meta(
-            "games",
-            "descent3",
-            Some("https://src.opensuse.org/jengelh/descent3#master"),
-            None,
-        );
-        let obs_http = branch_source_repos_fixture(obs_fork_fixture(
-            FakeHttp::new(),
-            "https://api.opensuse.org/source/games/descent3/_meta",
-            &meta,
-            "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
-            &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
-        ), "games", "");
-        let obs = ObsClient::with_credentials(
-            &obs_http,
-            Credentials::Basic {
-                username: "bad user".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
-        let result = client(&gitea_http)
-            .branch(
-                &obs,
-                "games",
-                "descent3",
-                &ForkOptions::default(),
-                &DryRun::new(false),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.target_project, "home:fbui:branches:games");
-        // The OBS reads are the package meta and, after the fork,
-        // the source project's repository list: no existence read
-        // for a default the client could not name.
-        assert_eq!(
-            obs_http.get_calls(),
-            vec![
-                (
-                    "https://api.opensuse.org/source/games/descent3/_meta".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/public/source/games/_meta".to_string(),
-                    false
-                ),
-            ]
-        );
-        assert!(obs_http.put_calls().is_empty());
-    }
-
-    #[test]
     fn branch_fails_loudly_when_the_target_project_read_fails() {
         // A target read that fails for a reason other than "not
         // found" is an error, never a creation and never a fork:
@@ -18769,6 +18806,159 @@ mod tests {
             result.scmsync,
             "https://src.opensuse.org/fbui/gsl#slfo-main".to_string()
         );
+    }
+
+    #[test]
+    fn default_branch_target_project_names_the_default() {
+        assert_eq!(
+            default_branch_target_project("fbui", "science", "branch").unwrap(),
+            "home:fbui:branches:science"
+        );
+        assert_eq!(
+            default_branch_target_project("fbui", "OBS_Maintained:gsl", "maintenance branch")
+                .unwrap(),
+            "home:fbui:branches:OBS_Maintained:gsl"
+        );
+    }
+
+    #[test]
+    fn default_branch_target_project_refuses_an_invalid_default() {
+        let err = default_branch_target_project("bad user", "science", "branch").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("cannot name the default branch project"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("pass --target-project"), "{err}");
+    }
+
+    #[test]
+    fn branch_refuses_a_fork_clone_url_with_userinfo() {
+        // The fork's clone URL carries a credential: the one builder refuses it instead of wiring it into the scmsync URL.
+        let fork_body = repo_json("fbui", "gsl", Some(("adamm", "gsl"))).replace(
+            "https://src.opensuse.org/fbui/gsl.git",
+            "https://user:pass@src.opensuse.org/fbui/gsl.git",
+        );
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "adamm",
+            "gsl",
+            "https://src.opensuse.org/api/v1/repos/fbui/gsl",
+            &fork_body,
+        );
+        let meta = package_meta(
+            "science",
+            "gsl",
+            Some("https://src.opensuse.org/adamm/gsl.git#factory"),
+            None,
+        );
+        let obs_http =
+            FakeHttp::new().with_get("https://api.opensuse.org/source/science/gsl/_meta", &meta);
+        let options = ForkOptions {
+            fork_branch: Some("slfo-main".to_string()),
+            ..ForkOptions::default()
+        };
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "science",
+                "gsl",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("userinfo"), "{err}");
+        assert!(!err.to_string().contains("user:pass"), "{err}");
+    }
+
+    #[test]
+    fn branch_refuses_an_invalid_computed_target_project() {
+        // The OBS username cannot name a project: the computed default is refused naming the override, not left to the server.
+        let fork_body = repo_json("fbui", "gsl", Some(("adamm", "gsl")));
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "adamm",
+            "gsl",
+            "https://src.opensuse.org/api/v1/repos/fbui/gsl",
+            &fork_body,
+        );
+        let meta = package_meta(
+            "science",
+            "gsl",
+            Some("https://src.opensuse.org/adamm/gsl.git#factory"),
+            None,
+        );
+        let obs_http =
+            FakeHttp::new().with_get("https://api.opensuse.org/source/science/gsl/_meta", &meta);
+        let obs = ObsClient::with_credentials(
+            &obs_http,
+            crate::auth::Credentials::Basic {
+                username: "bad user".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let options = ForkOptions {
+            fork_branch: Some("slfo-main".to_string()),
+            ..ForkOptions::default()
+        };
+        let err = client(&gitea_http)
+            .branch(&obs, "science", "gsl", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("cannot name the default branch project"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("pass --target-project"), "{err}");
+        // No fork was created: the refusal runs before the fork.
+        assert!(gitea_http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_branch_refuses_an_invalid_computed_target_project() {
+        // The OBS username cannot name a project: the computed default is refused naming the override — before the fork, so no fork is created.
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let gitea_http = maintenance_branch_gitea_fixture_with_clone_url(
+            FakeHttp::new(),
+            sha,
+            "https://src.opensuse.org/fbui/foo.git",
+        );
+        let obs_http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(
+            &obs_http,
+            crate::auth::Credentials::Basic {
+                username: "bad user".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let options = GiteaMaintenanceBranchOptions {
+            target_project: None,
+            scmsync_base: None,
+        };
+        let err = client(&gitea_http)
+            .maintenance_branch(&obs, "foo", "leap-16.0", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("cannot name the default maintenance branch project"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("pass --target-project"), "{err}");
+        // No fork was created: the refusal runs before the fork.
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.get_calls().is_empty());
     }
 
     #[test]
