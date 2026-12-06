@@ -5685,13 +5685,17 @@ impl<'a> ObsClient<'a> {
                 .filter(|(name, _)| name.as_str() != "_link")
                 .collect());
         };
+        // One kind for depth-exceeded, like the forward-check
+        // arm: the chain comes from the server's packages, not
+        // from the caller's input.
         if depth >= 5 {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::ServerError,
                 format!(
                     "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
                 ),
-            ));
+            )
+            .with_remediation("check the _link files for a cycle"));
         }
         let target = self.expand_link_at(
             &link_ref.project,
@@ -18541,9 +18545,17 @@ mod tests {
             );
         let client = ObsClient::new(&http);
         let err = client.expand_link("home:alice", "foo", None).unwrap_err();
+        // One kind for depth-exceeded, like the forward-check arm: the chain comes from the server's packages, not the caller's input.
+        assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
             err.context.contains("deeper than 5 levels"),
             "err: {}",
+            err.context
+        );
+        assert_eq!(
+            err.remediation(),
+            "check the _link files for a cycle",
+            "retrying never resolves a cyclic _link chain; got {}",
             err.context
         );
     }

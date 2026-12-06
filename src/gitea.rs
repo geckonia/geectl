@@ -4851,12 +4851,10 @@ impl<'a> GiteaClient<'a> {
     /// into one typed list, fetching each page through
     /// `fetch_page`. A page shorter than the page size ends the
     /// list; a page of exactly the page size fetches the next one.
-    /// Past `MAX_LIST_PAGES` full pages the call reads one more
-    /// page to prove the list is longer: an empty page 11 means
-    /// the list is exactly at the bound and is returned, a
-    /// non-empty one fails with `InvalidInput` naming `scope` and
-    /// the per-call-site `remedy` — what the caller can do about
-    /// it — instead of silently truncating or reading unboundedly.
+    /// Past `MAX_LIST_PAGES` full pages the call reads one more page to prove the list is longer: an
+    /// empty page 11 means exactly at the bound and is returned, a non-empty one fails as `SearchTooBroad`
+    /// with the per-call-site `remedy` in the remediation field. The kind is the bound, not the input —
+    /// the list is just long — so a list with no narrower filter must not promise one.
     /// The remedy is per call site because not every list can be
     /// narrowed: the token owner's own repos can (list one user or
     /// org instead), a single user, a single org, and a repo's
@@ -4875,24 +4873,21 @@ impl<'a> GiteaClient<'a> {
                 return Ok(items);
             }
         }
-        // Ten full pages: the list is at least at the bound. One
-        // more read decides — an empty page 11 proves exactly 500
-        // entries, which is at the bound and is returned; anything
-        // on it proves more than 500, and only then does the call
-        // fail. Without this read a list of exactly 500 would fail
-        // on an unproven "more than 500 entries".
+        // One more read proves the bound: an empty page 11 means exactly at it (returned),
+        // anything on it means past it (failed).
         let page_items = fetch_page(MAX_LIST_PAGES + 1)?;
         if page_items.is_empty() {
             return Ok(items);
         }
         Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::SearchTooBroad,
             format!(
-                "the list of {scope} has more than {} entries ({} pages of {LIST_PAGE_SIZE}); {remedy}",
+                "the list of {scope} has more than {} entries ({} pages of {LIST_PAGE_SIZE})",
                 MAX_LIST_PAGES * LIST_PAGE_SIZE,
                 MAX_LIST_PAGES
             ),
-        ))
+        )
+        .with_remediation(remedy))
     }
 
     /// Read every page of a paged endpoint (`page`/`limit` query)
@@ -8171,19 +8166,19 @@ mod tests {
             &repo_list_json(&[repo_json("pool", "repo-500", None)]),
         );
         let err = client(&http).repo_list(None, Some("pool")).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("organization pool"),
             "the bound error must name the organization; got {err}"
         );
         assert!(
-            err.to_string()
-                .contains("the list is bounded at 500 entries"),
-            "an org list has no narrower filter, so the error must say the list is bounded; got {err}"
-        );
-        assert!(
             !err.to_string().contains("narrow"),
             "the error must not promise a narrower scope that does not exist; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "the list is bounded at 500 entries",
+            "the remediation field must carry the bound, not the kind generic; got {err}"
         );
     }
 
@@ -8206,10 +8201,10 @@ mod tests {
             &repo_list_json(&[repo_json("geectl", "repo-500", None)]),
         );
         let err = client(&http).repo_list(None, None).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string()
-                .contains("list a single user or organization instead"),
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
+        assert_eq!(
+            err.remediation(),
+            "list a single user or organization instead",
             "the own-form bound error must name the narrower form; got {err}"
         );
     }
@@ -9650,6 +9645,25 @@ mod tests {
         assert_eq!(http.get_calls().len(), 101);
     }
 
+    #[test]
+    fn read_paged_past_the_bound_fails_search_too_broad() {
+        // A list past the bound is too broad a read, not a bad input: the caller did not supply a bad value, the list is just long.
+        let err = GiteaClient::read_paged("repos", "list one user instead", |_page| {
+            Ok(vec![0u8; LIST_PAGE_SIZE as usize])
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
+        assert!(
+            err.to_string().contains("more than 500 entries"),
+            "the bound error must name the bound; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "list one user instead",
+            "the per-site remedy is the remediation field, not the kind generic; got {err}"
+        );
+    }
+
     /// A user-search JSON body, shaped like Gitea 1.24.7 answers
     /// for `GET /api/v1/users/search`: the `ok` flag plus the
     /// `data` page of user objects. The unknown field proves it
@@ -9817,13 +9831,14 @@ mod tests {
             &user_search_json(&[user_json("user-500", "", "")]),
         );
         let err = client(&http).user_search("user").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("users matching \"user\""),
             "the bound error must name the query; got {err}"
         );
-        assert!(
-            err.to_string().contains("narrow the search query"),
+        assert_eq!(
+            err.remediation(),
+            "narrow the search query",
             "a search can be narrowed, so the error must name the remedy; got {err}"
         );
     }
@@ -9973,13 +9988,14 @@ mod tests {
             &repo_search_json(&[repo_json("openSUSE", "repo-500", None)]),
         );
         let err = client(&http).repo_search("repo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("repositories matching \"repo\""),
             "the bound error must name the query; got {err}"
         );
-        assert!(
-            err.to_string().contains("narrow the search query"),
+        assert_eq!(
+            err.remediation(),
+            "narrow the search query",
             "a search can be narrowed, so the error must name the remedy; got {err}"
         );
     }
@@ -11101,19 +11117,19 @@ mod tests {
             )]),
         );
         let err = client(&http).branch_list("pool", "systemd").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::SearchTooBroad);
         assert!(
             err.to_string().contains("pool/systemd"),
             "the bound error must name the repo; got {err}"
         );
         assert!(
-            err.to_string()
-                .contains("the list is bounded at 500 entries"),
-            "a branch list has no narrower filter, so the error must say the list is bounded; got {err}"
-        );
-        assert!(
             !err.to_string().contains("narrow"),
             "the error must not promise a narrower scope that does not exist; got {err}"
+        );
+        assert_eq!(
+            err.remediation(),
+            "the list is bounded at 500 entries",
+            "the remediation field must carry the bound, not the kind generic; got {err}"
         );
     }
 
