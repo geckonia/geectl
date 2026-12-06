@@ -2248,6 +2248,9 @@ mod tests {
     const PATCHINFO_CREATE_URL: &str = "https://api.opensuse.org/source/openSUSE:Maintenance:1234?cmd=createpatchinfo&name=patchinfo";
     /// The create POST forcing a re-create of the existing one.
     const PATCHINFO_CREATE_FORCE_URL: &str = "https://api.opensuse.org/source/openSUSE:Maintenance:1234?cmd=createpatchinfo&name=patchinfo&force=1";
+    /// The force re-create POST when the existing patchinfo
+    /// package is named `_patchinfo`.
+    const PATCHINFO_CREATE_FORCE_UNDERSCORE_URL: &str = "https://api.opensuse.org/source/openSUSE:Maintenance:1234?cmd=createpatchinfo&name=_patchinfo&force=1";
     /// The update POST for the patchinfo package.
     const PATCHINFO_UPDATE_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Maintenance:1234/patchinfo?cmd=updatepatchinfo";
@@ -2330,6 +2333,32 @@ mod tests {
         assert_eq!(
             http.post_calls(),
             vec![(PATCHINFO_CREATE_FORCE_URL.to_string(), String::new(), true)]
+        );
+    }
+
+    #[test]
+    fn patchinfo_create_with_force_recreates_the_existing_underscore_one() {
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                PATCHINFO_LIST_URL,
+                &[
+                    &directory_of(&["_patchinfo", "foo"]),
+                    &directory_of(&["_patchinfo", "foo"]),
+                ],
+            )
+            .with_post(PATCHINFO_CREATE_FORCE_UNDERSCORE_URL, PATCHINFO_OK);
+        let client = patchinfo_client(&http);
+        let created = client
+            .patchinfo_create(PATCHINFO_PROJECT, true, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(created, Some("_patchinfo".to_string()));
+        assert_eq!(
+            http.post_calls(),
+            vec![(
+                PATCHINFO_CREATE_FORCE_UNDERSCORE_URL.to_string(),
+                String::new(),
+                true
+            )]
         );
     }
 
