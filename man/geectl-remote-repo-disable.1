@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-repo-disable 1  "geectl-remote-repo-disable 0.3.3" 
+.TH geectl-remote-repo-disable 1  "geectl-remote-repo-disable 0.3.4" 
 .SH NAME
 geectl\-remote\-repo\-disable \- Disable a repository for one package\*(Aqs builds. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the disable. The repository stays in the project and every other package is unaffected: only the named package stops building in it. The repository must be one of the project\*(Aqs repositories. Disabling a repository that is already disabled for the package succeeds and reports no change. The inverse is `repo\-enable`
 .SH SYNOPSIS
@@ -24,4 +24,4 @@ The package to disable the repository for
 <\fINAME\fR>
 The repository name
 .SH VERSION
-v0.3.3
+v0.3.4
