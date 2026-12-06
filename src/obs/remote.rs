@@ -75,6 +75,7 @@ use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
+use crate::xml::xml_content_blank;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
@@ -1313,8 +1314,12 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             let error = element_text(inner_si, "error");
             // An <error> element that never closes is a malformed
             // listing, not a failure without text: element_text
-            // returns None for both a self-closing <error/> and an
-            // unclosed one, so tell them apart. A self-closing tag
+            // returns None for a self-closing <error/>, an unclosed
+            // one, and a blank paired one, so tell them apart. This
+            // read stays on element_text: single_element_text cannot
+            // tell a self-closing <error/> (no error) from a blank
+            // paired one (malformed), and a blank error must never
+            // read as no error. A self-closing tag
             // (with or without a space before the slash) carries no
             // text and is fine; a paired tag that never closes is
             // not. The first <error> wins, as in element_text, so a
@@ -1380,6 +1385,23 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
 /// `<srcmd5>` that is not exactly 32 hex digits, is a malformed
 /// history. The entries come back in server order (oldest first); the
 /// parser preserves it.
+/// True when `block` carries a paired `<name>` element whose text is
+/// blank: present-but-blank, not absent. A self-closing `<name/>`
+/// carries no text and reads as absent, like an absent element.
+fn has_blank_element(block: &str, name: &str) -> bool {
+    xml_elements(block, name)
+        .map(|elements| {
+            elements.iter().any(|element| {
+                let (tag, inner) = xml_split_element(element, name);
+                // The blank check runs on the unescaped value, like
+                // `single_element_text`: `&#32;` is blank, not a
+                // value.
+                !tag.trim_end().ends_with('/') && xml_content_blank(&xml_unescape(inner))
+            })
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError> {
     let body = body.trim();
     // A malformed history response still fails closed, but the error
@@ -1468,27 +1490,40 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
             return Err(malformed());
         };
         let block = &inner[..close];
-        let time = match element_text(block, "time") {
+        // A blank `<time>` is malformed, not absent: the field is
+        // typed (a unix timestamp), so a present-but-blank value is
+        // a broken server response, not a missing one.
+        let time = match single_element_text(block, "time", "revision", "OBS history response")? {
             Some(value) => Some(value.trim().parse::<u64>().map_err(|_| malformed())?),
+            None if has_blank_element(block, "time") => return Err(malformed()),
             None => None,
         };
         // The srcmd5 is a checksum, not free text: a value that is
         // not exactly 32 hex digits is malformed, not a history
         // entry to record. It may be absent.
-        let srcmd5 = match element_text(block, "srcmd5") {
+        let srcmd5 = match single_element_text(block, "srcmd5", "revision", "OBS history response")?
+        {
             Some(value) if is_md5(&value) => Some(value),
             Some(_) => return Err(malformed()),
+            // A blank `<srcmd5>` is malformed like a non-hex one,
+            // not absent: the field is typed (a checksum).
+            None if has_blank_element(block, "srcmd5") => return Err(malformed()),
             None => None,
         };
         entries.push(HistoryEntry {
             rev,
             vrev,
             srcmd5,
-            version: element_text(block, "version"),
+            version: single_element_text(block, "version", "revision", "OBS history response")?,
             time,
-            user: element_text(block, "user"),
-            comment: element_text(block, "comment"),
-            request_id: element_text(block, "requestid"),
+            user: single_element_text(block, "user", "revision", "OBS history response")?,
+            comment: single_element_text(block, "comment", "revision", "OBS history response")?,
+            request_id: single_element_text(
+                block,
+                "requestid",
+                "revision",
+                "OBS history response",
+            )?,
         });
         rest = &inner[close + "</revision>".len()..];
     }
@@ -1911,10 +1946,15 @@ pub fn parse_project_meta(body: &str) -> Result<ProjectMeta, GeectlError> {
     Ok(ProjectMeta {
         name: xml_unescape(&name),
         kind,
-        title: element_text(inner, "title"),
-        description: element_text(inner, "description"),
-        url: element_text(inner, "url"),
-        scmsync: element_text(inner, "scmsync"),
+        title: single_element_text(inner, "title", "project", "OBS project meta response")?,
+        description: single_element_text(
+            inner,
+            "description",
+            "project",
+            "OBS project meta response",
+        )?,
+        url: single_element_text(inner, "url", "project", "OBS project meta response")?,
+        scmsync: single_element_text(inner, "scmsync", "project", "OBS project meta response")?,
         devel,
         persons,
         groups,
@@ -1975,11 +2015,21 @@ pub fn parse_package_meta(body: &str) -> Result<PackageMeta, GeectlError> {
     Ok(PackageMeta {
         name: xml_unescape(&name),
         project: xml_unescape(&project),
-        title: element_text(inner, "title"),
-        description: element_text(inner, "description"),
-        url: element_text(inner, "url"),
-        scmsync: element_text(inner, "scmsync"),
-        releasename: element_text(inner, "releasename"),
+        title: single_element_text(inner, "title", "package", "OBS package meta response")?,
+        description: single_element_text(
+            inner,
+            "description",
+            "package",
+            "OBS package meta response",
+        )?,
+        url: single_element_text(inner, "url", "package", "OBS package meta response")?,
+        scmsync: single_element_text(inner, "scmsync", "package", "OBS package meta response")?,
+        releasename: single_element_text(
+            inner,
+            "releasename",
+            "package",
+            "OBS package meta response",
+        )?,
         devel,
         persons,
         groups,
@@ -2228,8 +2278,18 @@ pub(crate) fn parse_package_search(body: &str) -> Option<Vec<PackageMatch>> {
             // title: it is maintainer text, and it reaches the
             // terminal through the search render. The description
             // stays verbatim — it is JSON-only, never rendered.
-            title: element_text(&inner, "title").map(|text| strip_terminal_controls(&text)),
-            description: element_text(&inner, "description"),
+            title: single_element_text(&inner, "title", "package", "OBS package search response")
+                .ok()
+                .flatten()
+                .map(|text| strip_terminal_controls(&text)),
+            description: single_element_text(
+                &inner,
+                "description",
+                "package",
+                "OBS package search response",
+            )
+            .ok()
+            .flatten(),
         });
     }
     // The count says there are matches but none parsed: the server
@@ -2259,8 +2319,18 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
             name: xml_unescape(&name),
             // Same strip as the package search title: maintainer
             // text, reaching the terminal through the search render.
-            title: element_text(&inner, "title").map(|text| strip_terminal_controls(&text)),
-            description: element_text(&inner, "description"),
+            title: single_element_text(&inner, "title", "project", "OBS project search response")
+                .ok()
+                .flatten()
+                .map(|text| strip_terminal_controls(&text)),
+            description: single_element_text(
+                &inner,
+                "description",
+                "project",
+                "OBS project search response",
+            )
+            .ok()
+            .flatten(),
         });
     }
     if matches_count > 0 && matches.is_empty() {
@@ -2406,7 +2476,9 @@ pub(crate) fn parse_owners(body: &str) -> Option<Vec<Owner>> {
 pub(crate) fn parse_person(body: &str) -> Option<Person> {
     let (_, inner) = meta_envelope(body, "person").ok()?;
     let token = |tag: &str| -> Option<String> {
-        element_text(inner, tag)
+        single_element_text(inner, tag, "person", "OBS person response")
+            .ok()
+            .flatten()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
@@ -4331,12 +4403,9 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if rev == 0 {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "invalid revision: 0",
-            ));
-        }
+        // The one revision guard, not a local copy of it: the
+        // wording changes in one place instead of once per leaf.
+        assert_obs_revision(Some(&RevisionSpec::Rev(rev)))?;
         if rev == 1 {
             // Revision 1 has no previous revision, so its patch is
             // empty — but only once the package is known to exist: a
@@ -15178,6 +15247,50 @@ mod tests {
     }
 
     #[test]
+    fn history_rejects_a_blank_time_or_srcmd5() {
+        // A present-but-blank typed field is malformed, not
+        // absent: the blank-to-absent rule covers free text, not
+        // a timestamp or a checksum.
+        assert!(parse_history(
+            "<revisionlist><revision rev=\"1\" vrev=\"1\"><time> </time></revision></revisionlist>"
+        )
+        .is_err());
+        assert!(
+            parse_history("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5> </srcmd5></revision></revisionlist>")
+                .is_err()
+        );
+        // An entity naming whitespace is blank too: the check
+        // runs on the unescaped value.
+        assert!(
+            parse_history("<revisionlist><revision rev=\"1\" vrev=\"1\"><time>&#32;</time></revision></revisionlist>")
+                .is_err()
+        );
+        assert!(
+            parse_history("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>&#32;</srcmd5></revision></revisionlist>")
+                .is_err()
+        );
+        // An absent typed field still reads as absent.
+        assert_eq!(
+            parse_history(
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"></revision></revisionlist>"
+            )
+            .unwrap()[0]
+                .time,
+            None
+        );
+    }
+
+    #[test]
+    fn history_rejects_a_duplicate_time() {
+        let err = parse_history(
+            "<revisionlist><revision rev=\"1\" vrev=\"1\"><time>1</time><time>2</time></revision></revisionlist>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("duplicate <time>"), "{}", err.context);
+    }
+
+    #[test]
     fn history_rejects_non_hex_srcmd5() {
         // The srcmd5 is a checksum, not free text: a non-hex
         // value is a malformed history, never an entry to record.
@@ -19369,6 +19482,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(meta.title.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn project_meta_rejects_a_duplicate_title() {
+        let err =
+            parse_project_meta("<project name=\"p\"><title>a</title><title>b</title></project>")
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("duplicate <title>"), "{}", err.context);
+    }
+
+    #[test]
+    fn package_meta_rejects_a_duplicate_title() {
+        let err = parse_package_meta(
+            "<package name=\"p\" project=\"q\"><title>a</title><title>b</title></package>",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("duplicate <title>"), "{}", err.context);
+    }
+
+    #[test]
+    fn parse_person_rejects_a_duplicate_login() {
+        assert_eq!(
+            parse_person(
+                "<person><login>alice</login><login>bob</login><state>confirmed</state></person>"
+            ),
+            None
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ use super::parse_status_ok;
 use super::remote::is_md5;
 use super::single_element_text;
 use super::valid_obs_filename;
+use super::validate_repository_entry;
 use super::DownloadMaster;
 use super::DryRun;
 use super::ObsClient;
@@ -23,6 +24,7 @@ use crate::xml::find_tag_end;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_child_elements;
+use crate::xml::xml_content_blank;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
@@ -2369,12 +2371,10 @@ fn download_element(download: &RepositoryDownload) -> String {
 /// `--arch` and `--path`. A repository with no path builds against
 /// nothing, so it is not addable through this operation.
 pub(crate) fn validate_repository(repository: &Repository) -> Result<(), GeectlError> {
-    if !valid_obs_name(&repository.name) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid OBS repository name: {:?}", repository.name),
-        ));
-    }
+    // The add path requires architectures and paths, where the
+    // write path stays lenient (a hostsystem-only repository has
+    // neither): the name, architecture, path, and settings checks
+    // are the shared entry validation.
     if repository.arch.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2384,48 +2384,13 @@ pub(crate) fn validate_repository(repository: &Repository) -> Result<(), GeectlE
             ),
         ));
     }
-    let mut seen_arches = Vec::new();
-    for arch in &repository.arch {
-        if !valid_obs_name(arch) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS architecture name: {arch:?}"),
-            ));
-        }
-        let lower = arch.to_lowercase();
-        if seen_arches.contains(&lower) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "duplicate architecture {arch:?} in repository {:?}",
-                    repository.name
-                ),
-            ));
-        }
-        seen_arches.push(lower);
-    }
     if repository.paths.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("invalid OBS repository {:?}: no paths", repository.name),
         ));
     }
-    for (project, repo) in &repository.paths {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        if !valid_obs_name(repo) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS repository name: {repo:?}"),
-            ));
-        }
-    }
-    validate_repository_settings(repository)?;
-    Ok(())
+    validate_repository_entry(repository)
 }
 
 /// Validate the settings of one repository beyond name,
@@ -2569,7 +2534,7 @@ pub(crate) const DOWNLOAD_REPOTYPES: [&str; 7] =
 /// Deliberately not the server's check: the server accepts a bare
 /// `x:` and rejects a legal `svn+ssh:` scheme, while this check
 /// follows the scheme syntax in both directions.
-fn has_url_scheme(url: &str) -> bool {
+pub(crate) fn has_url_scheme(url: &str) -> bool {
     let Some(colon) = url.find(':') else {
         return false;
     };
@@ -2882,9 +2847,14 @@ fn xml_attr_non_blank(element: &str, name: &str) -> Option<String> {
 /// The text between `<name>` and `</name>` in `body` (first
 /// occurrence), trimmed and XML-unescaped. The opening tag may carry
 /// attributes (`<name lang="en">`); a `<namex>` prefix name is
-/// skipped, not read as `<name>`. None when the element is absent or
-/// unterminated. A self-closing `<name/>` carries no text, so it
-/// reads as None.
+/// skipped, not read as `<name>`. None when the element is absent,
+/// unterminated, or blank. A self-closing `<name/>` carries no text,
+/// so it reads as None. Blank is the element-content rule — the four
+/// XML whitespace characters only — and the trim keeps the same four
+/// characters, so a value the blank rule keeps is never trimmed away.
+/// The blank check runs on the unescaped value, like `element_text`:
+/// an entity naming whitespace (`&#32;`) reads as absent, not as a
+/// value.
 fn xml_element_text(body: &str, name: &str) -> Option<String> {
     let open_marker = format!("<{name}");
     let close_marker = format!("</{name}>");
@@ -2907,7 +2877,16 @@ fn xml_element_text(body: &str, name: &str) -> Option<String> {
         let start = offset + pos + open_marker.len() + end + 1;
         let end = body[start..].find(&close_marker)?;
         let end = end + start;
-        return Some(xml_unescape(body[start..end].trim()));
+        let text = &body[start..end];
+        let unescaped = xml_unescape(text);
+        if xml_content_blank(&unescaped) {
+            return None;
+        }
+        return Some(
+            unescaped
+                .trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                .to_string(),
+        );
     }
     None
 }
@@ -6628,6 +6607,26 @@ mod tests {
         assert_eq!(
             xml_attr("code = 'building'", "code"),
             Some("building".to_string())
+        );
+    }
+
+    #[test]
+    fn xml_element_text_reads_a_blank_value_as_absent() {
+        assert_eq!(xml_element_text("<name>  </name>", "name"), None);
+        // An entity naming whitespace reads as absent too: the
+        // blank check runs on the unescaped value.
+        assert_eq!(xml_element_text("<name>&#32;</name>", "name"), None);
+        assert_eq!(
+            xml_element_text("<name>\u{a0}</name>", "name").as_deref(),
+            Some("\u{a0}")
+        );
+        assert_eq!(
+            xml_element_text("<name>&#160;</name>", "name").as_deref(),
+            Some("\u{a0}")
+        );
+        assert_eq!(
+            xml_element_text("<name> hello </name>", "name").as_deref(),
+            Some("hello")
         );
     }
 

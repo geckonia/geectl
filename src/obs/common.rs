@@ -11,6 +11,7 @@ use crate::url::is_bare_authority;
 use crate::url::UrlBuilder;
 use crate::xml::find_tag_end;
 use crate::xml::xml_attr_blank;
+use crate::xml::xml_content_blank;
 use crate::xml::xml_descendant_spans;
 use crate::xml::xml_element_end;
 use crate::xml::xml_unescape;
@@ -1117,7 +1118,14 @@ pub(crate) fn filter_history(
 
 /// The text of the first `<tag>...</tag>` element in `block`, or
 /// None when there is none. The text is XML-unescaped. A
-/// self-closing `<tag/>` carries no text and reads as None.
+/// self-closing `<tag/>` carries no text and reads as None. A
+/// whitespace-only value reads as absent, like a blank attribute
+/// ([`tag_attr`]): one blank rule per field kind, applied
+/// identically in the element-text-based parses and the JSON
+/// optional-string reads. The rule runs on the unescaped value,
+/// and only an all-whitespace value is absent — a value with
+/// real content keeps its surrounding spaces. NBSP is character
+/// data here, not whitespace (see [`xml_content_blank`]).
 pub(crate) fn element_text(block: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let mut rest = block;
@@ -1136,7 +1144,11 @@ pub(crate) fn element_text(block: &str, tag: &str) -> Option<String> {
         let inner = &after_tag[end + 1..];
         let close = format!("</{tag}>");
         let close_pos = inner.find(&close)?;
-        return Some(xml_unescape(&inner[..close_pos]));
+        let text = xml_unescape(&inner[..close_pos]);
+        if xml_content_blank(&text) {
+            return None;
+        }
+        return Some(text);
     }
     None
 }
@@ -1149,7 +1161,8 @@ pub(crate) fn element_text(block: &str, tag: &str) -> Option<String> {
 /// element names the duplicate in the error, and `subject` names
 /// the response being parsed, so a repositories read does not blame
 /// the project meta response. Unlike [`element_text`], an
-/// unterminated `<tag>` is an error, not an absent value.
+/// unterminated `<tag>` is an error, not an absent value. A
+/// whitespace-only value reads as absent, like [`element_text`].
 pub(crate) fn single_element_text(
     block: &str,
     tag: &str,
@@ -1166,7 +1179,8 @@ pub(crate) fn single_element_text(
     Ok(found
         .into_iter()
         .next()
-        .map(|(_, inner)| xml_unescape(&inner)))
+        .map(|(_, inner)| xml_unescape(&inner))
+        .filter(|text| !xml_content_blank(text)))
 }
 
 /// Each `<tag ...>...</tag>` (or self-closing `<tag .../>`) element
@@ -1751,6 +1765,40 @@ mod tests {
         assert_eq!(
             tag_attr("entry name=\"&#32;foo\"", "name").as_deref(),
             Some("&#32;foo")
+        );
+    }
+
+    #[test]
+    fn element_text_reads_a_whitespace_only_value_as_absent() {
+        // A value of only XML whitespace carries nothing: it reads
+        // as absent, like a blank attribute.
+        assert_eq!(element_text("<title> </title>", "title"), None);
+        assert_eq!(element_text("<title>  \t </title>", "title"), None);
+        // Entity-encoded whitespace is whitespace once read.
+        assert_eq!(element_text("<title>&#32;</title>", "title"), None);
+        // A value with real content keeps its surrounding spaces.
+        assert_eq!(
+            element_text("<title> foo </title>", "title").as_deref(),
+            Some(" foo ")
+        );
+        // NBSP is character data in element content, not whitespace.
+        assert_eq!(
+            element_text("<title>\u{a0}</title>", "title").as_deref(),
+            Some("\u{a0}")
+        );
+    }
+
+    #[test]
+    fn single_element_text_reads_a_whitespace_only_value_as_absent() {
+        assert_eq!(
+            single_element_text("<title> </title>", "title", "package", "test").unwrap(),
+            None
+        );
+        assert_eq!(
+            single_element_text("<title> foo </title>", "title", "package", "test")
+                .unwrap()
+                .as_deref(),
+            Some(" foo ")
         );
     }
 
