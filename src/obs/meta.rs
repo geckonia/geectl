@@ -1558,7 +1558,7 @@ impl<'a> ObsClient<'a> {
     /// Remove the role in `grant` from its person and/or group on project
     /// `project` (direct removal: read the project meta, remove the
     /// role, write it back). Force-confirmed: without `force` the
-    /// call refuses — removing access is destructive. A pair that is
+    /// call refuses — removing access is destructive. A dry-run plan needs no force. A pair that is
     /// not present is an error, never a silent no-op. Removing the
     /// last maintainer is refused even with force: grant a maintainer
     /// role to someone else first, or ask an administrator to restore
@@ -1590,16 +1590,17 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("project {project}"))?;
         let grantees = grantee_phrase(grant)?;
+        // The dry-run plan needs no force: the plan is recorded before the confirmation refusal, like the Gitea leaves.
+        if !dry_run.allow(&format!(
+            "remove {role} role for {grantees} from project {project}"
+        )) {
+            return Ok(());
+        }
         if !force {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("refusing to remove {role} role for {grantees} from project {project} without force: removing access is destructive; pass force to confirm"),
             ));
-        }
-        if !dry_run.allow(&format!(
-            "remove {role} role for {grantees} from project {project}"
-        )) {
-            return Ok(());
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -1662,16 +1663,17 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("package {project}/{package}"))?;
         let grantees = grantee_phrase(grant)?;
+        // The dry-run plan needs no force: the plan is recorded before the confirmation refusal, like the Gitea leaves.
+        if !dry_run.allow(&format!(
+            "remove {role} role for {grantees} from package {project}/{package}"
+        )) {
+            return Ok(());
+        }
         if !force {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("refusing to remove {role} role for {grantees} from package {project}/{package} without force: removing access is destructive; pass force to confirm"),
             ));
-        }
-        if !dry_run.allow(&format!(
-            "remove {role} role for {grantees} from package {project}/{package}"
-        )) {
-            return Ok(());
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -5027,21 +5029,23 @@ mod tests {
     }
 
     #[test]
-    fn role_remove_project_dry_run_without_force_errors() {
+    fn role_remove_project_dry_run_without_force_plans() {
         let http = FakeHttp::new();
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        let err = client
+        client
             .role_remove_project(
                 "home:scarabeus_iv",
                 &RoleGrant::person("alice", "maintainer"),
                 false,
                 &dry,
             )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.context.contains("without force"), "{}", err.context);
-        assert!(dry.plan().is_empty());
+            .unwrap();
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: remove maintainer role for person alice from project home:scarabeus_iv"
+                .to_string()]
+        );
         assert!(http.get_calls().is_empty());
     }
 
@@ -5153,11 +5157,11 @@ mod tests {
     }
 
     #[test]
-    fn role_remove_package_dry_run_without_force_errors() {
+    fn role_remove_package_dry_run_without_force_plans() {
         let http = FakeHttp::new();
         let client = project_client(&http);
         let dry = DryRun::new(true);
-        let err = client
+        client
             .role_remove_package(
                 "home:scarabeus_iv",
                 "foo",
@@ -5165,10 +5169,12 @@ mod tests {
                 false,
                 &dry,
             )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.context.contains("without force"), "{}", err.context);
-        assert!(dry.plan().is_empty());
+            .unwrap();
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: remove maintainer role for person alice from package home:scarabeus_iv/foo"
+                .to_string()]
+        );
         assert!(http.get_calls().is_empty());
     }
 
