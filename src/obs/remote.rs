@@ -643,6 +643,64 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
 /// Deeper than five link levels, the links likely form a cycle.
 pub(crate) const MAX_LINK_DEPTH: usize = 5;
 
+/// Without the scmsync internals: their content moves while the sources stay at the same commit.
+pub(crate) fn expanded_files(listing: &DirectoryListing) -> BTreeSet<(String, Option<String>)> {
+    listing
+        .entries
+        .iter()
+        .filter(|entry| !ObsClient::is_scmsync_internal_file(&entry.name))
+        .map(|entry| (entry.name.clone(), entry.md5.clone()))
+        .collect()
+}
+
+/// A missing md5 is not equality: two listings sharing only names may still differ in content.
+pub(crate) fn expanded_files_match(
+    head: &BTreeSet<(String, Option<String>)>,
+    pinned: &BTreeSet<(String, Option<String>)>,
+) -> bool {
+    head == pinned && head.iter().all(|(_, md5)| md5.is_some())
+}
+
+/// A missing md5 proves nothing on its own.
+pub(crate) fn expanded_files_certainly_differ(
+    head: &BTreeSet<(String, Option<String>)>,
+    pinned: &BTreeSet<(String, Option<String>)>,
+) -> bool {
+    let head_by_name: BTreeMap<&str, &Option<String>> = head
+        .iter()
+        .map(|(name, md5)| (name.as_str(), md5))
+        .collect();
+    let pinned_by_name: BTreeMap<&str, &Option<String>> = pinned
+        .iter()
+        .map(|(name, md5)| (name.as_str(), md5))
+        .collect();
+    if head_by_name.keys().collect::<BTreeSet<_>>()
+        != pinned_by_name.keys().collect::<BTreeSet<_>>()
+    {
+        return true;
+    }
+    head_by_name.iter().any(|(name, md5)| {
+        md5.is_some()
+            && pinned_by_name
+                .get(name)
+                .is_some_and(|pinned_md5| pinned_md5.is_some() && pinned_md5 != md5)
+    })
+}
+
+/// A name added or removed is a certain change, not uncertainty.
+pub(crate) fn expanded_files_uncertain(
+    head: &BTreeSet<(String, Option<String>)>,
+    pinned: &BTreeSet<(String, Option<String>)>,
+) -> bool {
+    let head_names: BTreeSet<&str> = head.iter().map(|(name, _)| name.as_str()).collect();
+    let pinned_names: BTreeSet<&str> = pinned.iter().map(|(name, _)| name.as_str()).collect();
+    head_names == pinned_names
+        && head
+            .iter()
+            .chain(pinned.iter())
+            .any(|(_, md5)| md5.is_none())
+}
+
 type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
 
 /// A `_link`'s coordinates; a plain link's baserev pins its target everywhere.
