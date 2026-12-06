@@ -48,6 +48,7 @@ use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::http::HttpClient;
 use crate::obs::maintenance::refuse_maintained_product_target;
+use crate::obs::request::validate_comment_body;
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
 use crate::obs::CreatePackageOptions;
@@ -4245,7 +4246,7 @@ impl<'a> GiteaClient<'a> {
     /// /api/v1/repos/{owner}/{repo}/issues/{number}/comments`) and
     /// return the created comment. DryRun-guarded like
     /// `fork_repo`: the guard runs before the POST, and the result
-    /// is `None` in dry-run.
+    /// is `None` in dry-run. An empty or blank body is refused client-side before the guard: a comment with no text says nothing.
     pub fn pr_comment_add(
         &self,
         owner: &str,
@@ -4257,6 +4258,7 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         validate_pr_number(number)?;
+        validate_comment_body(body)?;
         if !dry_run.allow(&format!("comment on pull request {owner}/{repo}#{number}")) {
             return Ok(None);
         }
@@ -10398,6 +10400,30 @@ mod tests {
     }
 
     #[test]
+    fn pr_comment_add_refuses_an_empty_body() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .pr_comment_add("openSUSE", "geectl", 122, " ", &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("says nothing"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_comment_add_dry_run_refuses_an_empty_body() {
+        let http = FakeHttp::new();
+        let dry = DryRun::new(true);
+        let err = client(&http)
+            .pr_comment_add("openSUSE", "geectl", 122, "", &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("says nothing"), "{}", err.context);
+        assert!(dry.plan().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn pr_review_cancel_request_deletes_with_the_lists() {
         let http = FakeHttp::new().with_delete(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
@@ -10456,10 +10482,23 @@ mod tests {
 
     #[test]
     fn pr_review_request_posts_with_the_lists() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
-            "[]",
-        );
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/orgs/openSUSE/teams?page=1&limit=50",
+            &team_list_json(&[team_json(
+                7,
+                "openSUSE",
+                "probe-team",
+                    "none",
+                    "read",
+                    &["repo.code"],
+                    false,
+                    false,
+                )]),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "[]",
+            );
         let requested = client(&http)
             .pr_review_request(
                 "openSUSE",
