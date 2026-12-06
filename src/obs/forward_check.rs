@@ -1609,7 +1609,9 @@ impl<'a> Checker<'a> {
         // An unparsable `rev` is an unreadable source revision,
         // same as an unreadable base: ServerError, so the CLI
         // reads the package UNKNOWN instead of hard-failing
-        // the batch run.
+        // the batch run. A 40-hex SHA parses, but no OBS source
+        // read accepts one, so it is the same unreadable
+        // listing — never the listing read's InvalidInput.
         let spec = RevisionSpec::parse(rev).map_err(|err| {
             GeectlError::new(
                 ErrorKind::ServerError,
@@ -1619,6 +1621,17 @@ impl<'a> Checker<'a> {
                 ),
             )
         })?;
+        if matches!(spec, RevisionSpec::Sha(_)) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "cannot read the source listing of {}/{} at rev {rev}: {}",
+                    self.project,
+                    self.package,
+                    RevisionSpec::sha_not_obs_revision("pin an OBS revision number or srcmd5")
+                ),
+            ));
+        }
         let tree = self.expanded_tree(self.project, self.package, Some(&spec))?;
         let current = tree.as_ref().is_some_and(|tree| tree.files == devel.files);
         self.rev_trees.insert(rev.to_string(), tree);
@@ -2458,6 +2471,26 @@ mod tests {
         let http = factory_meta_absent(base_http()).with_get(
             &open_forwards_url(),
             &collection(&[open_forward(1003, "bob", "abc")]),
+        );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("source listing"));
+    }
+
+    #[test]
+    fn forward_check_open_forward_sha_rev_is_unknown() {
+        // A 40-hex SHA in a forward request `rev` parses, but no
+        // OBS source read accepts one: the same unreadable source
+        // revision as an unparsable rev — ServerError, so the CLI
+        // reads the package UNKNOWN instead of hard-failing the
+        // batch run on the listing read's InvalidInput.
+        let sha = "b".repeat(40);
+        let http = factory_meta_absent(base_http()).with_get(
+            &open_forwards_url(),
+            &collection(&[open_forward(1004, "bob", &sha)]),
         );
         let client = obs_client(&http);
         let result = client.forward_check(PROJECT, PACKAGE, USER, None);
