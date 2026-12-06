@@ -48,8 +48,8 @@ use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
     parse_directory, parse_directory_rev, parse_link, valid_obs_filename, CommitFileEntry,
-    CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, ObsClient, RevisionSpec,
-    ServiceCode, MAX_LINK_DEPTH,
+    CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, LinkRef, ObsClient,
+    RevisionSpec, ServiceCode, MAX_LINK_DEPTH,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::plan::truncate_plan_text;
@@ -2452,29 +2452,33 @@ fn checkout_file_plan(
             .with_remediation("check the _link files for a cycle"));
         }
         depth += 1;
-        // The `_link` at the pin names the target and its
-        // baserev: the listing's linkinfo names the target too,
-        // and the two must agree — a disagreement means the
-        // server moved under the read.
-        let link_text = client.cat(&cur_project, &cur_package, "_link", Some(cur_pin))?;
-        let link = parse_link(&link_text, &cur_project, &cur_package)?;
+        // A disagreement in either cross-check means the server moved under the read.
+        let Some(link) = client.resolve_link_target(&cur_project, &cur_package, Some(&cur_pin))?
+        else {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the directory listing of {cur_project}/{cur_package} names a link to {target_project}/{target_package}, but the package links nothing: the server moved under the checkout; retry the operation"
+                ),
+            ));
+        };
         if link.project != target_project || link.package != target_package {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the _link of {cur_project}/{cur_package} points at {}/{}, but its directory listing names {target_project}/{target_package}: the server moved under the checkout; retry the operation",
+                    "the directory listing of {cur_project}/{cur_package} names a link to {target_project}/{target_package}, but the _link at the pin points at {}/{}: the server moved under the checkout; retry the operation",
                     link.project, link.package
                 ),
             ));
         }
-        let (target_listing, pin) = match link.baserev {
-            Some(pin) => {
+        let (target_listing, pin) = match link.target_rev() {
+            (Some(pin), _) => {
                 let (listing, _) =
-                    client.directory_listing_rev(&link.project, &link.package, Some(&pin))?;
-                (listing, pin)
+                    client.directory_listing_rev(&link.project, &link.package, Some(pin))?;
+                (listing, pin.clone())
             }
-            None => {
-                // A baserev-less link tracks the target's latest:
+            (None, _) => {
+                // A link with no pin tracks the target's latest:
                 // the listing just read pins the downloads that
                 // follow, so no second read is needed.
                 let (listing, (_, _, target_srcmd5)) =
@@ -5297,14 +5301,9 @@ fn link_diff_section(
             "diff on a linked checkout needs an OBS client for the link target read",
         ));
     };
-    let (link_project, link_package, baserev_pin) = link_target_coords(wc)?;
-    // The target read proper: the listing, at the baserev pin when
-    // the link carries one, else the target's latest (a baserev-less
-    // link has no recorded base; the listing's srcmd5 pins the
-    // downloads that follow). A failure here is the target's, not
-    // the checkout's, so it degrades to a note at the call site
-    // instead of failing the diff.
-    let (mut listing, pin) = match baserev_pin {
+    let (link_project, link_package, target_pin) = link_target_coords(wc)?;
+    // A failure here is the target's, not the checkout's, so it degrades to a note at the call site.
+    let (mut listing, pin) = match target_pin {
         Some(pin) => match client.directory_listing_rev(&link_project, &link_package, Some(&pin)) {
             Ok((listing, _)) => (listing, pin),
             Err(err) => return Ok(LinkSection::TargetUnreadable(err)),
@@ -5377,18 +5376,23 @@ enum LinkSection {
     TargetUnreadable(GeectlError),
 }
 
-/// The link target coordinates from the staged `_link`: the target
-/// project and package, and the pinned revision when the link
-/// carries a baserev. A local read and parse only — no server
-/// contact — so a failure here is a working-copy failure, not a
-/// link-target read failure.
+/// A failure here is `InvalidInput`: the staged file is local content, not a server `_link`.
+fn parse_staged_link(wc: &WorkingCopy) -> Result<LinkRef, GeectlError> {
+    let link_content = index_content(wc, "_link")?;
+    let link_text = String::from_utf8_lossy(&link_content);
+    parse_link(&link_text, &wc.project, &wc.package).map_err(|mut err| {
+        err.kind = ErrorKind::InvalidInput;
+        err.with_status_opt(None)
+    })
+}
+
+/// The staged link's target coordinates at the shared target_rev pin; a local read only, so a failure here is a working-copy failure.
 fn link_target_coords(
     wc: &WorkingCopy,
 ) -> Result<(String, String, Option<RevisionSpec>), GeectlError> {
-    let link_content = index_content(wc, "_link")?;
-    let link_text = String::from_utf8_lossy(&link_content);
-    let link = parse_link(&link_text, &wc.project, &wc.package)?;
-    Ok((link.project, link.package, link.baserev))
+    let link = parse_staged_link(wc)?;
+    let pin = link.target_rev().0.cloned();
+    Ok((link.project, link.package, pin))
 }
 
 /// The staged link tree: the target tree overlaid with the staged
@@ -7131,14 +7135,7 @@ fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
 /// holding it already is the branch of the link target, so a
 /// commit to it commits to the branch, not to another project.
 fn link_is_branch(wc: &WorkingCopy) -> Result<bool, GeectlError> {
-    let link_content = index_content(wc, "_link")?;
-    let link_text = String::from_utf8_lossy(&link_content);
-    let doc = XmlDoc::parse(&link_text)?;
-    let Some(patches) = doc.child("patches") else {
-        return Ok(false);
-    };
-    let patches = XmlDoc::parse(&patches)?;
-    Ok(patches.child_names().contains(&"branch"))
+    Ok(parse_staged_link(wc)?.branch)
 }
 
 /// Refuse a git-backed checkout carrying a `_link` in its index:
@@ -9684,9 +9681,7 @@ fn update_git(
 /// The link a linked package points at: the target project and
 /// package, and the baserev the link pins.
 fn read_link(wc: &WorkingCopy) -> Result<(String, String, String), GeectlError> {
-    let link_content = index_content(wc, "_link")?;
-    let link_text = String::from_utf8_lossy(&link_content);
-    let link = parse_link(&link_text, &wc.project, &wc.package)?;
+    let link = parse_staged_link(wc)?;
     let old_baserev = link.baserev.map(|pin| pin.to_string()).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
@@ -9701,9 +9696,7 @@ fn read_link(wc: &WorkingCopy) -> Result<(String, String, String), GeectlError> 
 /// `keeplink`) has none, and the commit-time check only needs
 /// the target.
 fn read_link_target(wc: &WorkingCopy) -> Result<(String, String), GeectlError> {
-    let link_content = index_content(wc, "_link")?;
-    let link_text = String::from_utf8_lossy(&link_content);
-    let link = parse_link(&link_text, &wc.project, &wc.package)?;
+    let link = parse_staged_link(wc)?;
     Ok((link.project, link.package))
 }
 
@@ -11579,6 +11572,38 @@ mod tests {
     }
 
     #[test]
+    fn parse_staged_link_reports_a_broken_link_as_invalid_input() {
+        // A broken staged `_link` is a working-copy failure, never a server failure.
+        let dir = TempDirGuard::new("staged-link-broken");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        write_file(
+            &dir.path,
+            "_link",
+            "<package name=\"foo\" project=\"home:alice\"/>",
+        );
+        git_ok(&dir.path, &["add", "_link"]);
+        let wc = open(&dir.path).unwrap();
+        let err = parse_staged_link(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("unreadable _link"), "got {err}");
+        // A well-formed staged link still parses.
+        let dir = TempDirGuard::new("staged-link-good");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        write_file(
+            &dir.path,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>",
+        );
+        git_ok(&dir.path, &["add", "_link"]);
+        let wc = open(&dir.path).unwrap();
+        let link = parse_staged_link(&wc).unwrap();
+        assert_eq!(link.project, "home:alice");
+        assert_eq!(link.package, "bar");
+    }
+
+    #[test]
     fn open_accepts_a_recorded_checkout() {
         let dir = TempDirGuard::new("recorded");
         init_repo(&dir.path);
@@ -11967,6 +11992,53 @@ mod tests {
             )
     }
 
+    fn rev_only_link_diff_http() -> FakeHttp {
+        let foo_rev1 = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+            <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+            <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
+            </directory>"
+        );
+        let bar_at_rev9 = format!(
+            "<directory name=\"bar\" rev=\"9\" srcmd5=\"{TARGET_SRCMD5}\" vrev=\"9\">\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
+            </directory>"
+        );
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                &foo_rev1,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                b"<link project=\"home:alice\" package=\"bar\"/>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                b"link notes\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar?rev=9",
+                &bar_at_rev9,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=9",
+                b"Name: bar\n",
+            )
+    }
+
     fn no_srcmd5_link_diff_http() -> FakeHttp {
         let foo_rev1 = format!(
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
@@ -12196,10 +12268,7 @@ mod tests {
 
     #[test]
     fn checkout_unrevisioned_expands_a_link_against_the_targets_latest() {
-        // An unrevisioned checkout expands the link the way a
-        // revisioned one does: the target's latest files land in
-        // the tree, and the base stays the link package's own
-        // revision and srcmd5.
+        // An unrevisioned checkout expands against the target's latest, keeping the link's own base.
         let foo_latest = format!(
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
             <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
@@ -12227,6 +12296,10 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/public/source/home:alice/foo",
+                &foo_latest,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
                 &foo_latest,
             )
             .with_get(
@@ -12280,12 +12353,7 @@ mod tests {
 
     #[test]
     fn checkout_refuses_when_the_held_listing_and_the_link_disagree() {
-        // The walk's held listing names one target and the `_link`
-        // at the pin names another: the server moved under the
-        // read (or answers inconsistently), so the checkout fails
-        // closed instead of silently following the fresh target.
-        // The listing at the pin is served separately from the
-        // unrevisioned one, so the two reads disagree.
+        // The held listing and the `_link` at the pin disagree, so the checkout must fail closed.
         let foo_latest = format!(
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
             <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
@@ -12641,6 +12709,30 @@ mod tests {
         );
         assert!(out.contains("diff --git a/notes.txt"), "diff: {out}");
         assert!(out.contains("link notes"), "diff: {out}");
+    }
+
+    #[test]
+    fn diff_on_a_rev_only_link_reads_the_target_at_the_pinned_rev() {
+        let http = rev_only_link_diff_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (_dir, wc) = link_diff_checkout(&http);
+        // Stage a link that pins its target at rev 9 with no
+        // baserev: the diff must read the target there, not latest.
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\" rev=\"9\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let (out, note) = diff(&wc, Some(&client)).unwrap();
+        assert!(note.is_none(), "the link read succeeded: {note:?}");
+        assert!(
+            out.contains("Link diff (home:alice/bar at 9):"),
+            "diff: {out}"
+        );
+        assert!(out.contains("diff --git a/notes.txt"), "diff: {out}");
     }
 
     #[test]
@@ -13386,6 +13478,51 @@ mod tests {
             )
     }
 
+    /// A rev-only link's checkout fixture: `foo-link` rev 1 links
+    /// to `foo` with `rev="9"` and no baserev, so the target is
+    /// read at the pinned rev, not its latest.
+    fn rev_only_checkout_http() -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo-link/_meta",
+                "<package name=\"foo-link\" project=\"home:alice\"></package>",
+            )
+            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                &format!(
+                    "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+                    <linkinfo project=\"home:alice\" package=\"foo\" />\
+                    <entry md5=\"b54f3a90a17a2877bee4701b2aebec7c\" mtime=\"1282047302\" name=\"_link\" size=\"50\" />\
+                    <entry md5=\"8151f31f450ddc9a0288454a4732e2a3\" mtime=\"1282047302\" name=\"local.patch\" size=\"11\" />\
+                    </directory>"
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "<link project=\"home:alice\" package=\"foo\" rev=\"9\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=9",
+                "<directory name=\"foo\" rev=\"9\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"9\">\
+                <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047302\" name=\"bar.spec\" size=\"10\" />\
+                </directory>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                b"<link project=\"home:alice\" package=\"foo\" rev=\"9\"/>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo-link/local.patch?rev=1",
+                b"--- patch\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=9",
+                b"Name: bar\n",
+            )
+    }
+
     /// A self-link's checkout fixture: `foo-link` rev 1 links to
     /// itself, so the walk never reaches a non-link listing.
     fn cyclic_checkout_http() -> FakeHttp {
@@ -13542,6 +13679,25 @@ mod tests {
         assert_eq!(read_file(&wc.root, "bar.spec"), "Name: bar\n");
         assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
         assert!(http
+            .get_calls()
+            .iter()
+            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_rev_resolves_a_rev_only_link_at_the_pinned_rev() {
+        let http = rev_only_checkout_http();
+        let (dir, wc) = checkout_linked(&http, "foo-link", RevisionSpec::Rev(1));
+        assert_eq!(read_file(&wc.root, "bar.spec"), "Name: bar\n");
+        assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("1"));
+        // The target listing at the pinned rev was actually read,
+        // not the target's latest.
+        assert!(http
+            .get_calls()
+            .iter()
+            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo?rev=9"));
+        assert!(!http
             .get_calls()
             .iter()
             .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo"));

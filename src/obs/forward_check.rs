@@ -1211,9 +1211,14 @@ impl<'a> Checker<'a> {
         if devel_project == self.project {
             return Ok(None);
         }
-        match self.obs.link_target(&devel_project, &devel_package) {
-            Ok(Some((link_project, link_package)))
-                if link_project == self.project && link_package == self.package =>
+        // A listing and a `_link` that disagree fail closed instead of a possibly wrong verdict.
+        // Coordinates only: an unparsable pin must not fail a hint that never reads the pin.
+        match self
+            .obs
+            .resolve_link_target_coords(&devel_project, &devel_package)
+        {
+            Ok(Some((target_project, target_package)))
+                if target_project == self.project && target_package == self.package =>
             {
                 Ok(None)
             }
@@ -1268,21 +1273,13 @@ impl<'a> Checker<'a> {
             }
             Err(err) => return Err(err),
         };
-        // The starting package's own files, merged against its
-        // link target through the shared expander: the listing is
-        // already read (the probe above keeps a missing starting
-        // package as None), and the starting `_link` parses
-        // through the one parser. Any error from the merge is
-        // the server's data, never the caller's input, so it
-        // reads as ServerError at this boundary.
+        // Any error from the merge is the server's data, never the caller's input, so it reads as ServerError at this boundary.
         let files: BTreeMap<String, Option<String>> = listing
             .entries
             .iter()
             .map(|entry| (entry.name.clone(), entry.md5.clone()))
             .collect();
-        // The parse stays raw: an unreadable `_link` already
-        // names itself with the right kind, and re-wrapping it
-        // would print the kind and the prefix twice.
+        // The parse stays raw: re-wrapping would print the kind and the prefix twice.
         let link = if files.contains_key("_link") {
             let tag_text = self.obs.cat(project, package, "_link", rev.cloned())?;
             Some(parse_link(&tag_text, project, package)?)
@@ -1296,16 +1293,10 @@ impl<'a> Checker<'a> {
                 err.kind = ErrorKind::ServerError;
                 err.with_status_opt(None)
             })?;
-        // The listing's srcmd5 is the revision it shows — the
-        // latest revision's, for the unpinned listing — the same
-        // value the log read returned.
+        // The listing's srcmd5 is the revision it shows, the same value the log read returned.
         Ok(Some(ExpandedTree {
             srcmd5: listing.srcmd5,
-            // The internal scmsync files are the server's
-            // bookkeeping beside a git-backed package's sources,
-            // not package content: they never count toward a
-            // match, the way the staleness comparison filters
-            // them.
+            // Scmsync internals are server bookkeeping, not package content, so they never count toward a match.
             files: files
                 .into_iter()
                 .filter(|(name, _)| !ObsClient::is_scmsync_internal_file(name))
@@ -2329,12 +2320,17 @@ mod tests {
                 None,
             ),
         );
-        let http = http.with_get(
-            &directory_url("devel:other", PACKAGE),
-            &format!(
-                "<directory name=\"devel:other/{PACKAGE}\" rev=\"1\" vrev=\"1\" srcmd5=\"{OTHER_MD5}\"><linkinfo project=\"{PROJECT}\" package=\"{PACKAGE}\" srcmd5=\"{OTHER_MD5}\" xsrcmd5=\"{OTHER_MD5}\"/></directory>"
-            ),
-        );
+        let http = http
+            .with_get(
+                &directory_url("devel:other", PACKAGE),
+                &format!(
+                    "<directory name=\"devel:other/{PACKAGE}\" rev=\"1\" vrev=\"1\" srcmd5=\"{OTHER_MD5}\"><linkinfo project=\"{PROJECT}\" package=\"{PACKAGE}\" srcmd5=\"{OTHER_MD5}\" xsrcmd5=\"{OTHER_MD5}\"/></directory>"
+                ),
+            )
+            .with_get(
+                &format!("{BASE}/public/source/devel:other/{PACKAGE}/_link"),
+                &format!("<link project=\"{PROJECT}\" package=\"{PACKAGE}\"/>"),
+            );
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::NewInFactory);
     }
