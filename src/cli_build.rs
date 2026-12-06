@@ -54,6 +54,7 @@ use crate::download::{contained_dest, is_safe_download_name};
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
 use crate::local_build::default_cache_dir;
+use crate::obs::build::wipe_binaries_scope_suffix;
 use crate::obs::{
     parse_build_log_url, results_across_instances, summarize_build_log, BinaryFile,
     BuildHistoryEntry, BuildInfo, BuildLogQuery, BuildLogSummary, BuildLogVerdict, BuildResults,
@@ -62,6 +63,7 @@ use crate::obs::{
     WipeBinariesOptions, WipeCode,
 };
 use crate::obs_name::valid_obs_name;
+use crate::plan::mutation_result;
 use crate::rpm;
 use clap::{Args, Subcommand};
 use fs2::FileExt;
@@ -1906,7 +1908,7 @@ fn wipe_binaries_result(
         Some(package) => format!("package {package} in project {project}"),
         None => format!("project {project}"),
     };
-    let suffix = wipe_binaries_options_suffix(options);
+    let suffix = wipe_binaries_scope_suffix(options);
     let result_line = if dry_run {
         format!("dry-run: would wipe binaries in {scope}{suffix}")
     } else {
@@ -1926,49 +1928,6 @@ fn wipe_binaries_result(
         dry_run,
         plan,
     )
-}
-
-/// The option suffix for a wipe-binaries plan/result line: the set
-/// scope selectors, so a dry-run plan reads what the wipe would do.
-fn wipe_binaries_options_suffix(options: &WipeBinariesOptions) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(arch) = &options.arch {
-        parts.push(format!("arch {arch}"));
-    }
-    if let Some(repository) = &options.repository {
-        parts.push(format!("repository {repository}"));
-    }
-    if options.all {
-        parts.push("all".to_string());
-    }
-    if !options.codes.is_empty() {
-        let codes: Vec<&str> = options.codes.iter().map(|code| code.as_str()).collect();
-        parts.push(format!("codes {}", codes.join(", ")));
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", parts.join(", "))
-    }
-}
-
-/// The mutation result: the payload gains `dry_run` (and the plan
-/// when dry-running), and the text opens with the coordinate header,
-/// then `dry_run:`, then the result line and the plan.
-fn mutation_result(
-    mut payload: Value,
-    header: String,
-    result_line: String,
-    dry_run: bool,
-    plan: Option<Vec<String>>,
-) -> (Value, String) {
-    payload["dry_run"] = json!(dry_run);
-    let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
-    if let Some(plan) = plan {
-        payload["plan"] = json!(plan);
-        lines.extend(plan);
-    }
-    (payload, lines.join("\n"))
 }
 
 /// Fail fast on the names a `--all` run would download: every name
@@ -3400,29 +3359,6 @@ mod tests {
             vec!["xx".to_string(), "y".to_string()],
         ]);
         assert_eq!(text, "A   B\nxx  y");
-    }
-
-    #[test]
-    fn mutation_result_carries_dry_run_and_plan_in_order() {
-        let payload = json!({ "project": "P", "package": "k" });
-        let (payload, text) = mutation_result(
-            payload,
-            "project: P package: k repository: standard arch: x86_64".to_string(),
-            "dry-run: would rebuild package P/k (standard/x86_64)".to_string(),
-            true,
-            Some(vec![
-                "[dry-run] would: rebuild package P/k (standard/x86_64)".to_string(),
-            ]),
-        );
-        assert_eq!(payload["dry_run"], true);
-        assert_eq!(
-            payload["plan"][0],
-            "[dry-run] would: rebuild package P/k (standard/x86_64)"
-        );
-        assert_eq!(
-            text,
-            "project: P package: k repository: standard arch: x86_64\ndry_run: true\ndry-run: would rebuild package P/k (standard/x86_64)\n[dry-run] would: rebuild package P/k (standard/x86_64)"
-        );
     }
 
     #[test]
