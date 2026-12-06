@@ -143,6 +143,7 @@ pub use self::build::parse_build_log_url;
 pub(crate) use self::build::repository_element;
 pub use self::build::results_across_instances;
 pub(crate) use self::build::validate_repository_settings;
+pub use self::build::AddRepositoryOutcome;
 pub use self::build::BinaryFile;
 pub use self::build::BuildDep;
 pub use self::build::BuildHistoryEntry;

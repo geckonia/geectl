@@ -103,14 +103,14 @@ use crate::obs::common::{
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_role,
-    AddChannelsOptions, AddContainersOptions, AggregateOptions, BuildFlag, CreatePackageOptions,
-    CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass,
-    DownloadMaster, DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
-    ObsClient, Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person,
-    ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository,
-    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
-    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    FACTORY_PROJECT,
+    AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag,
+    CreatePackageOptions, CreateTokenOptions, CreatedToken, DeletePackageOptions,
+    DeleteProjectOptions, DevelGuardBypass, DownloadMaster, DryRun, ExpandedLink, FilePatch,
+    FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner, PackageDiff, PackageDiffStatus,
+    PackageMatch, PackageMeta, Person, ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions,
+    ReleaseTarget, Repository, RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec,
+    RoleGrant, ScmsyncProjectList, SourceFile, StagedRequest, StagingProject, StagingReadOptions,
+    TokenEntry, TokenOperation, FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use crate::url::normalize_authority;
@@ -2119,13 +2119,13 @@ pub fn run_remote(
                 hostsystem: vec![],
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            let changed =
+            let outcome =
                 client.add_repository(&project, &repository, disable_publish, &dry_run)?;
             let payload = json!({
                 "project": project,
                 "repository": repository_json(&repository),
                 "disable_publish": disable_publish,
-                "changed": changed,
+                "changed": outcome.changed(),
             });
             let result_line = repo_add_result_line(
                 &name,
@@ -2134,7 +2134,7 @@ pub fn run_remote(
                 &repository.paths,
                 disable_publish,
                 dry_run.enabled(),
-                changed,
+                outcome,
             );
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2922,11 +2922,14 @@ pub(crate) fn obs_endpoint(
 /// `disable_publish` is a
 /// boolean, not an identifier: it reads as `(publish disabled)` on
 /// the live line when set, the dry-run plan names it when set, and
-/// the JSON payload carries it. `changed` is the `add_repository`
-/// return: a live add that changed nothing — the repository was
-/// already there with the same definition — reads "already
-/// present" instead of "added"; dry-run always reads "would add"
-/// whatever `changed` says.
+/// the JSON payload carries it. `outcome` is the `add_repository`
+/// return: `Added` reads "added"; `PublishDisabled` — the repository
+/// was already there with the same definition and only the
+/// publish-disable entry was written — reads "already present ...
+/// publish-disable entry written", so the text agrees with the JSON
+/// `changed: true`; `Unchanged` reads "already present" with
+/// `changed: false`; dry-run always reads "would add" whatever
+/// `outcome` says.
 fn repo_add_result_line(
     name: &str,
     project: &str,
@@ -2934,7 +2937,7 @@ fn repo_add_result_line(
     paths: &[(String, String)],
     disable_publish: bool,
     dry_run: bool,
-    changed: bool,
+    outcome: AddRepositoryOutcome,
 ) -> String {
     let mut segments = Vec::new();
     let arch = arch.join(", ");
@@ -2961,8 +2964,10 @@ fn repo_add_result_line(
     };
     if dry_run {
         format!("dry-run: would add repository {name} to project {project}{definition}")
-    } else if changed {
+    } else if matches!(outcome, AddRepositoryOutcome::Added) {
         format!("added repository {name} to project {project}{definition}{suffix}")
+    } else if matches!(outcome, AddRepositoryOutcome::PublishDisabled) {
+        format!("repository {name} already present in project {project} with the same definition{definition}{suffix}; publish-disable entry written")
     } else {
         format!("repository {name} already present in project {project} with the same definition{definition}{suffix}")
     }
@@ -14192,25 +14197,71 @@ mod tests {
         let arch = vec!["x86_64".to_string(), "aarch64".to_string()];
         let paths = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, false, true, false),
+            repo_add_result_line("standard", "P", &arch, &paths, false, true, AddRepositoryOutcome::Unchanged),
             "dry-run: would add repository standard to project P (arch: x86_64, aarch64; paths: openSUSE:Factory/standard)"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, false, false, true),
+            repo_add_result_line("standard", "P", &arch, &paths, false, false, AddRepositoryOutcome::Added),
             "added repository standard to project P (arch: x86_64, aarch64; paths: openSUSE:Factory/standard)"
         );
         // Already present reads as such, never as an add — the
-        // concurrent-success path returns false with the JSON
+        // concurrent-success path returns `Unchanged` with the JSON
         // saying `changed: false`. With publishing disabled the
         // suffix reads the same way as on the added line.
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, false, false, false),
+            repo_add_result_line("standard", "P", &arch, &paths, false, false, AddRepositoryOutcome::Unchanged),
             "repository standard already present in project P with the same definition (arch: x86_64, aarch64; paths: openSUSE:Factory/standard)"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, true, false, false),
+            repo_add_result_line("standard", "P", &arch, &paths, true, false, AddRepositoryOutcome::Unchanged),
             "repository standard already present in project P with the same definition (arch: x86_64, aarch64; paths: openSUSE:Factory/standard) (publish disabled)"
         );
+        // A retry that only wrote the publish-disable entry says so:
+        // the repository was not added, but the entry was written, so
+        // the line differs from the unchanged one and agrees with the
+        // JSON `changed: true`.
+        assert_eq!(
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &paths,
+                true,
+                false,
+                AddRepositoryOutcome::PublishDisabled
+            ),
+            "repository standard already present in project P with the same definition (arch: x86_64, aarch64; paths: openSUSE:Factory/standard) (publish disabled); publish-disable entry written"
+        );
+    }
+
+    #[test]
+    fn repo_add_publish_disabled_line_differs_from_unchanged() {
+        let arch = vec!["x86_64".to_string()];
+        let paths = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
+        let disabled = repo_add_result_line(
+            "standard",
+            "P",
+            &arch,
+            &paths,
+            true,
+            false,
+            AddRepositoryOutcome::PublishDisabled,
+        );
+        let unchanged = repo_add_result_line(
+            "standard",
+            "P",
+            &arch,
+            &paths,
+            true,
+            false,
+            AddRepositoryOutcome::Unchanged,
+        );
+        // The two outcomes share the repository and the publish state
+        // but differ in what changed: only the retry that wrote the
+        // entry says so, matching the JSON `changed` flag.
+        assert_ne!(disabled, unchanged);
+        assert!(disabled.contains("publish-disable entry written"));
+        assert!(!unchanged.contains("written"));
     }
 
     #[test]
@@ -14218,12 +14269,12 @@ mod tests {
         let arch = vec!["x86_64".to_string()];
         let paths = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, true, false, true),
+            repo_add_result_line("standard", "P", &arch, &paths, true, false, AddRepositoryOutcome::Added),
             "added repository standard to project P (arch: x86_64; paths: openSUSE:Factory/standard) (publish disabled)"
         );
         // The dry-run result line carries no suffix: the plan names it.
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &paths, true, true, false),
+            repo_add_result_line("standard", "P", &arch, &paths, true, true, AddRepositoryOutcome::Unchanged),
             "dry-run: would add repository standard to project P (arch: x86_64; paths: openSUSE:Factory/standard)"
         );
     }
@@ -14233,25 +14284,65 @@ mod tests {
         let no_arch: Vec<String> = Vec::new();
         let paths = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
         assert_eq!(
-            repo_add_result_line("standard", "P", &no_arch, &paths, false, false, true),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &no_arch,
+                &paths,
+                false,
+                false,
+                AddRepositoryOutcome::Added
+            ),
             "added repository standard to project P (paths: openSUSE:Factory/standard)"
         );
         let arch = vec!["x86_64".to_string()];
         let no_paths: Vec<(String, String)> = Vec::new();
         assert_eq!(
-            repo_add_result_line("standard", "P", &arch, &no_paths, false, false, true),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &arch,
+                &no_paths,
+                false,
+                false,
+                AddRepositoryOutcome::Added
+            ),
             "added repository standard to project P (arch: x86_64)"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &no_arch, &no_paths, false, false, true),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &no_arch,
+                &no_paths,
+                false,
+                false,
+                AddRepositoryOutcome::Added
+            ),
             "added repository standard to project P"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &no_arch, &no_paths, true, false, true),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &no_arch,
+                &no_paths,
+                true,
+                false,
+                AddRepositoryOutcome::Added
+            ),
             "added repository standard to project P (publish disabled)"
         );
         assert_eq!(
-            repo_add_result_line("standard", "P", &no_arch, &no_paths, false, false, false),
+            repo_add_result_line(
+                "standard",
+                "P",
+                &no_arch,
+                &no_paths,
+                false,
+                false,
+                AddRepositoryOutcome::Unchanged
+            ),
             "repository standard already present in project P with the same definition"
         );
     }

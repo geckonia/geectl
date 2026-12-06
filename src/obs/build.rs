@@ -29,6 +29,7 @@ use crate::xml::xml_reject_stray_text;
 use crate::xml::xml_unescape;
 use crate::xml::XmlDoc;
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -3013,6 +3014,30 @@ fn wipe_binaries_scope_suffix(options: &WipeBinariesOptions) -> String {
     }
 }
 
+/// What [`ObsClient::add_repository`] changed: the repository
+/// itself was added, only its publish-disable entry was written
+/// onto a repository already there with the same definition, or
+/// nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRepositoryOutcome {
+    /// The repository was added (publish-disabled too when asked).
+    Added,
+    /// The repository was already there with the same definition;
+    /// only the publish-disable entry was written.
+    PublishDisabled,
+    /// Nothing changed: already there with the same definition (and
+    /// the publish-disable entry already set, when asked), or a
+    /// dry run.
+    Unchanged,
+}
+
+impl AddRepositoryOutcome {
+    /// Whether this call changed the project meta.
+    pub fn changed(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+}
+
 impl<'a> ObsClient<'a> {
     /// Refuse a credentialed build read without OBS Basic
     /// credentials, before any request: every `/build` endpoint
@@ -4645,21 +4670,22 @@ impl<'a> ObsClient<'a> {
     /// disabled. Requires OBS credentials. In dry-run the
     /// addition is recorded in the plan and nothing is written — the
     /// guard runs before the credentials check, like
-    /// [`ObsClient::create_project`]. Returns true when this call
-    /// changed the project meta: the repository was added, or — on
-    /// a re-applied add that finds it already there with the same
-    /// definition — the publish-disable entry was added when one
-    /// was asked for. Returns false when nothing changed: the
-    /// repository was already there with the same definition (a
+    /// [`ObsClient::create_project`]. Returns what this call
+    /// changed: [`AddRepositoryOutcome::Added`] when the repository
+    /// was added, [`AddRepositoryOutcome::PublishDisabled`] when a
+    /// re-applied add found it already there with the same
+    /// definition and only the publish-disable entry was added, and
+    /// [`AddRepositoryOutcome::Unchanged`] when nothing changed —
+    /// the repository was already there with the same definition (a
     /// concurrent same-name add that lands mid-edit counts as
-    /// success), and dry-run always returns false.
+    /// success) — and dry-run always returns `Unchanged`.
     pub fn add_repository(
         &self,
         project: &str,
         repository: &Repository,
         disable_publish: bool,
         dry_run: &DryRun,
-    ) -> Result<bool, GeectlError> {
+    ) -> Result<AddRepositoryOutcome, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4675,7 +4701,7 @@ impl<'a> ObsClient<'a> {
         // the plan and nothing is added — not even the credentials
         // check runs.
         if !dry_run.allow(&plan) {
-            return Ok(false);
+            return Ok(AddRepositoryOutcome::Unchanged);
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -4683,9 +4709,18 @@ impl<'a> ObsClient<'a> {
                 format!("cannot add a repository without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
-        self.edit_project_meta(project, |doc, attempt| {
+        // The guard's edit reports only whether the document
+        // changed, so the outcome — the repository added, or only
+        // its publish-disable entry written — rides in a cell the
+        // edit sets on every application; the value read out is
+        // the application the guard actually PUT.
+        let outcome = Cell::new(AddRepositoryOutcome::Unchanged);
+        let changed = self.edit_project_meta(project, |doc, attempt| {
             match add_repository_to_meta(doc, repository, disable_publish) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    outcome.set(AddRepositoryOutcome::Added);
+                    Ok(true)
+                }
                 Err(err) if attempt > 0 && err.kind() == ErrorKind::AlreadyExists => {
                     // A re-applied add that finds the repository
                     // already there: a concurrent same-name add may
@@ -4701,8 +4736,15 @@ impl<'a> ObsClient<'a> {
                     // report whether anything changed.
                     if repository_definition_matches(doc, repository)? {
                         if disable_publish {
-                            set_publish_disabled(doc, &repository.name)
+                            let wrote = set_publish_disabled(doc, &repository.name)?;
+                            outcome.set(if wrote {
+                                AddRepositoryOutcome::PublishDisabled
+                            } else {
+                                AddRepositoryOutcome::Unchanged
+                            });
+                            Ok(wrote)
                         } else {
+                            outcome.set(AddRepositoryOutcome::Unchanged);
                             Ok(false)
                         }
                     } else {
@@ -4717,6 +4759,11 @@ impl<'a> ObsClient<'a> {
                 }
                 Err(err) => Err(err),
             }
+        })?;
+        Ok(if changed {
+            outcome.get()
+        } else {
+            AddRepositoryOutcome::Unchanged
         })
     }
 
@@ -13451,9 +13498,12 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Added
+        );
         // One PUT, to the meta URL, with the credentials, carrying the
         // old repository plus the new one — and nothing else changed.
         let puts = http.put_calls();
@@ -13528,9 +13578,12 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Added
+        );
         let body = &http.put_calls()[0].1;
         // The existing disable entry survives, and the new one joins it
         // in the same <publish> element.
@@ -13551,9 +13604,12 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Added
+        );
         let body = &http.put_calls()[0].1;
         // The existing disable entry survives, and no new one appears.
         assert!(body.contains("<disable repository=\"standard\"/>"));
@@ -13565,9 +13621,12 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        assert!(!client
-            .add_repository("test:factory", &new_repo(), false, &dry_run)
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &dry_run)
+                .unwrap(),
+            AddRepositoryOutcome::Unchanged
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: add repository new-repo to project test:factory".to_string()]
@@ -13576,9 +13635,12 @@ mod tests {
         assert!(http.put_calls().is_empty());
         // With publishing disabled, the plan says so.
         let dry_run = DryRun::new(true);
-        assert!(!client
-            .add_repository("test:factory", &new_repo(), true, &dry_run)
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), true, &dry_run)
+                .unwrap(),
+            AddRepositoryOutcome::Unchanged
+        );
         assert_eq!(
             dry_run.plan(),
             vec![
@@ -13756,9 +13818,12 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Added
+        );
         assert_eq!(http.get_calls().len(), 3);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -13780,9 +13845,12 @@ mod tests {
             &[PROJECT_META, WITH_NEW_REPO],
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(!client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Unchanged
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
@@ -13798,9 +13866,12 @@ mod tests {
             &[PROJECT_META, WITH_NEW_REPO_DISABLED],
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(!client
-            .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Unchanged
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
@@ -13821,9 +13892,12 @@ mod tests {
                 "<status code=\"ok\" />",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), true, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::PublishDisabled
+        );
         assert_eq!(http.get_calls().len(), 3);
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
@@ -13907,9 +13981,12 @@ mod tests {
             &[PROJECT_META, WITH_NEW_REPO_REORDERED],
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(!client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Unchanged
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
@@ -13950,9 +14027,12 @@ mod tests {
             &[PROJECT_META, WITH_NEW_REPO_DUPLICATE_ARCH],
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(!client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap());
+        assert_eq!(
+            client
+                .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
+                .unwrap(),
+            AddRepositoryOutcome::Unchanged
+        );
         assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
     }
