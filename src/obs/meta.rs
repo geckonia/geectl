@@ -21,6 +21,7 @@ use super::RoleGrant;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
+use crate::plan::plan_bypass_suffix;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
 use crate::xml::skip_xml_prolog;
@@ -1120,7 +1121,10 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
-        if !dry_run.allow(&format!("set package meta of {project}/{package}")) {
+        if !dry_run.allow(&format!(
+            "set package meta of {project}/{package}{}",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -1341,7 +1345,8 @@ impl<'a> ObsClient<'a> {
         refuse_devel_project_target(self, project, package, operation, bypass)?;
         let verb = if enable { "enable" } else { "disable" };
         if !dry_run.allow(&format!(
-            "{verb} repository {name} for package {project}/{package}"
+            "{verb} repository {name} for package {project}/{package}{}",
+            plan_bypass_suffix(bypass)
         )) {
             return Ok(false);
         }
@@ -1439,8 +1444,10 @@ impl<'a> ObsClient<'a> {
             "update-package-meta-from-spec",
             bypass,
         )?;
+        let spec_part = spec.map(|spec| format!(" ({spec})")).unwrap_or_default();
         if !dry_run.allow(&format!(
-            "update package meta of {project}/{package} from spec"
+            "update package meta of {project}/{package} from spec{spec_part}{}",
+            plan_bypass_suffix(bypass)
         )) {
             return Ok(());
         }

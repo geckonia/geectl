@@ -32,6 +32,7 @@ use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
+use crate::plan::truncate_plan_text;
 use crate::text::has_visible_content;
 use crate::url::build_url;
 use crate::xml::xml_escape;
@@ -5132,8 +5133,14 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
         let state_name = change_state_target_name(state)?;
+        let force_part = if force { " (; force)" } else { "" };
+        let comment_part = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" (; comment {})", truncate_plan_text(comment))
+        };
         if !dry_run.allow(&format!(
-            "change state of submit request {id} to {state_name}"
+            "change state of submit request {id} to {state_name}{force_part}{comment_part}"
         )) {
             return Ok(());
         }
@@ -5357,8 +5364,9 @@ impl<'a> ObsClient<'a> {
             ));
         }
         if !dry_run.allow(&format!(
-            "add a review by {} to submit request {id}",
-            target.describe()
+            "add a review by {} to submit request {id} (comment {})",
+            target.describe(),
+            truncate_plan_text(comment)
         )) {
             return Ok(());
         }
@@ -5462,8 +5470,13 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         };
+        let comment_part = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" (comment {})", truncate_plan_text(comment))
+        };
         if !dry_run.allow(&format!(
-            "change the state of the review by {} on submit request {id} to {state_name}",
+            "change the state of the review by {} on submit request {id} to {state_name}{comment_part}",
             target.describe()
         )) {
             return Ok(());
@@ -5559,7 +5572,10 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(), GeectlError> {
         let id = validate_request_id(id)?;
         let parent = validate_comment_body_and_parent(body, parent_id)?;
-        if !dry_run.allow(&format!("comment on submit request {id}")) {
+        if !dry_run.allow(&format!(
+            "comment on submit request {id} (comment {})",
+            truncate_plan_text(body)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -11059,7 +11075,24 @@ description</description>
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: change state of submit request 42 to accepted".to_string()]
+            vec!["[dry-run] would: change state of submit request 42 to accepted (; comment looks good)".to_string()]
+        );
+    }
+
+    #[test]
+    fn change_state_dry_run_with_force_names_the_force() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        obs.change_state("42", RequestState::Accepted, "", true, &dry)
+            .expect("dry-run accept records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: change state of submit request 42 to accepted (; force)"
+                    .to_string()
+            ]
         );
     }
 
@@ -11469,7 +11502,10 @@ description</description>
         assert_eq!(http.get_calls().len(), 1);
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: change state of submit request 123 to accepted".to_string()]
+            vec![
+                "[dry-run] would: change state of submit request 123 to accepted (; comment ok)"
+                    .to_string()
+            ]
         );
     }
 
@@ -11704,7 +11740,7 @@ description</description>
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: add a review by user Admin to submit request 42".to_string()]
+            vec!["[dry-run] would: add a review by user Admin to submit request 42 (comment please review)".to_string()]
         );
     }
 
@@ -11846,7 +11882,7 @@ description</description>
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: change the state of the review by user Admin on submit request 42 to accepted".to_string()]
+            vec!["[dry-run] would: change the state of the review by user Admin on submit request 42 to accepted (comment looks good)".to_string()]
         );
     }
 
@@ -12075,7 +12111,10 @@ description</description>
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: comment on submit request 42".to_string()]
+            vec![
+                "[dry-run] would: comment on submit request 42 (comment looks good to me)"
+                    .to_string()
+            ]
         );
     }
 

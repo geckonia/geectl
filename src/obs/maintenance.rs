@@ -597,9 +597,28 @@ impl<'a> ObsClient<'a> {
         if let Some(target) = &options.target_project {
             refuse_maintained_product_target(target, "maintenance-branch")?;
         }
+        let defaults = MaintenanceBranchOptions::new();
+        let attribute = if options.attribute != defaults.attribute {
+            format!(" (attribute {})", options.attribute)
+        } else {
+            String::new()
+        };
+        let update_project_attribute =
+            if options.update_project_attribute != defaults.update_project_attribute {
+                format!(
+                    " (update-project-attribute {})",
+                    options.update_project_attribute
+                )
+            } else {
+                String::new()
+            };
         let what = match &options.target_project {
-            Some(target) => format!("branch maintained package {package} to {target}"),
-            None => format!("branch maintained package {package}"),
+            Some(target) => format!(
+                "branch maintained package {package} to {target}{attribute}{update_project_attribute}"
+            ),
+            None => format!(
+                "branch maintained package {package}{attribute}{update_project_attribute}"
+            ),
         };
         if !dry_run.allow(&what) {
             return Ok(None);
@@ -1269,6 +1288,27 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec!["[dry-run] would: branch maintained package foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn maintenance_branch_dry_run_names_a_non_default_attribute() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let options = MaintenanceBranchOptions::new()
+            .with_attribute("OBS:Custom")
+            .unwrap();
+        assert_eq!(
+            client.maintenance_branch("foo", &options, &dry).unwrap(),
+            None
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: branch maintained package foo (attribute OBS:Custom)".to_string()
+            ]
         );
     }
 

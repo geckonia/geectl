@@ -59,6 +59,7 @@ use crate::obs::Repository;
 use crate::obs::ResultsQuery;
 use crate::obs::ScmHead;
 use crate::obs_name::valid_obs_name;
+use crate::plan::{force_suffix, truncate_plan_text};
 use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
@@ -2312,7 +2313,15 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<String>, GeectlError> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
-        if !dry_run.allow(&format!("delete repository {owner}/{repo}")) {
+        let destroy = if destroy_shipped_history.bypasses() {
+            " (; destroy shipped history)"
+        } else {
+            ""
+        };
+        if !dry_run.allow(&format!(
+            "delete repository {owner}/{repo}{}{destroy}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -2454,7 +2463,19 @@ impl<'a> GiteaClient<'a> {
             Some(org) => format!("{org}/{name}"),
             None => name.to_string(),
         };
-        if !dry_run.allow(&format!("create repository {target}{private}")) {
+        let description = options
+            .description
+            .as_ref()
+            .map(|description| format!(" (description {})", truncate_plan_text(description)))
+            .unwrap_or_default();
+        let default_branch = options
+            .default_branch
+            .as_ref()
+            .map(|branch| format!(" (default branch {branch})"))
+            .unwrap_or_default();
+        if !dry_run.allow(&format!(
+            "create repository {target}{private}{description}{default_branch}"
+        )) {
             return Ok(None);
         }
         let request = RepoCreateRequest {
@@ -2562,8 +2583,14 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(name, "repo")?;
         let target = format!("{owner}/{name}");
+        let private = if options.private { " (private)" } else { "" };
+        let description = options
+            .description
+            .as_ref()
+            .map(|description| format!(" (description {})", truncate_plan_text(description)))
+            .unwrap_or_default();
         if !dry_run.allow(&format!(
-            "create repository {target} from template {template_owner}/{template_repo} (with git content)"
+            "create repository {target} from template {template_owner}/{template_repo} (with git content){private}{description}"
         )) {
             return Ok(None);
         }
@@ -2865,8 +2892,9 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(repo, "repo")?;
         validate_gitea_name(user, "collaborator")?;
         if !dry_run.allow(&format!(
-            "add collaborator {user} to {owner}/{repo} with {} access",
-            permission.as_str()
+            "add collaborator {user} to {owner}/{repo} with {} access{}",
+            permission.as_str(),
+            force_suffix(force)
         )) {
             return Ok(None);
         }
@@ -2927,7 +2955,10 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         validate_gitea_name(user, "collaborator")?;
-        if !dry_run.allow(&format!("remove collaborator {user} from {owner}/{repo}")) {
+        if !dry_run.allow(&format!(
+            "remove collaborator {user} from {owner}/{repo}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3019,7 +3050,10 @@ impl<'a> GiteaClient<'a> {
                 }
             }
         }
-        if !dry_run.allow(&format!("create team {name} in organization {org}")) {
+        if !dry_run.allow(&format!(
+            "create team {name} in organization {org}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         let want_permission = options.permission.unwrap_or(GiteaAccess::Read);
@@ -3186,7 +3220,7 @@ impl<'a> GiteaClient<'a> {
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
         validate_team_id(id)?;
-        if !dry_run.allow(&format!("delete team {id}")) {
+        if !dry_run.allow(&format!("delete team {id}{}", force_suffix(force))) {
             return Ok(None);
         }
         if !force {
@@ -3257,7 +3291,10 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<GiteaOwner>, GeectlError> {
         validate_team_id(id)?;
         validate_gitea_name(user, "member")?;
-        if !dry_run.allow(&format!("add member {user} to team {id}")) {
+        if !dry_run.allow(&format!(
+            "add member {user} to team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3295,7 +3332,10 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<String>, GeectlError> {
         validate_team_id(id)?;
         validate_gitea_name(user, "member")?;
-        if !dry_run.allow(&format!("remove member {user} from team {id}")) {
+        if !dry_run.allow(&format!(
+            "remove member {user} from team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3375,7 +3415,10 @@ impl<'a> GiteaClient<'a> {
         validate_team_id(id)?;
         validate_gitea_name(org, "organization")?;
         validate_gitea_name(repo, "repo")?;
-        if !dry_run.allow(&format!("add repository {org}/{repo} to team {id}")) {
+        if !dry_run.allow(&format!(
+            "add repository {org}/{repo} to team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3416,7 +3459,10 @@ impl<'a> GiteaClient<'a> {
         validate_team_id(id)?;
         validate_gitea_name(org, "organization")?;
         validate_gitea_name(repo, "repo")?;
-        if !dry_run.allow(&format!("remove repository {org}/{repo} from team {id}")) {
+        if !dry_run.allow(&format!(
+            "remove repository {org}/{repo} from team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -4261,7 +4307,10 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(repo, "repo")?;
         validate_pr_number(number)?;
         validate_comment_body(body)?;
-        if !dry_run.allow(&format!("comment on pull request {owner}/{repo}#{number}")) {
+        if !dry_run.allow(&format!(
+            "comment on pull request {owner}/{repo}#{number} (comment {})",
+            truncate_plan_text(body)
+        )) {
             return Ok(None);
         }
         let request = IssueCommentRequest {
@@ -4708,6 +4757,10 @@ impl<'a> GiteaClient<'a> {
                 method.as_str()
             ),
             None => format!("merge pull request {owner}/{repo}#{number}"),
+        };
+        let plan = match message {
+            Some(message) => format!("{plan} (message {})", truncate_plan_text(message)),
+            None => plan,
         };
         if !dry_run.allow(&plan) {
             return Ok(None);
@@ -8591,6 +8644,27 @@ mod tests {
     }
 
     #[test]
+    fn repo_create_dry_run_names_description_and_default_branch() {
+        let http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let options = RepoCreateOptions {
+            description: Some("A test package".to_string()),
+            default_branch: Some("factory".to_string()),
+            ..Default::default()
+        };
+        let result = client(&http)
+            .repo_create("new-package", &options, &dry_run)
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: create repository new-package (description A test package) (default branch factory)"
+                .to_string()]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn repo_create_conflict_is_already_exists() {
         let http = FakeHttp::new().with_post_error(
             "https://src.opensuse.org/api/v1/user/repos",
@@ -11255,7 +11329,7 @@ mod tests {
         assert_eq!(dry.plan().len(), 1);
         assert_eq!(
             dry.plan()[0],
-            "[dry-run] would: merge pull request openSUSE/geectl#122 with squash"
+            "[dry-run] would: merge pull request openSUSE/geectl#122 with squash (message Merging.)"
         );
     }
 
