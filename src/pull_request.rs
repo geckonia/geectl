@@ -7812,10 +7812,16 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn request_review_gitea_asks_users_and_teams() {
-        let http = FakeHttp::new().with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
-            "[]",
-        );
+        // The team resolves against the org team list; the user is asked as named — the server records the request for any user, collaborator or not.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/orgs/openSUSE/teams?page=1&limit=50",
+                r#"[{"id": 7, "name": "probe-team", "description": "", "organization": {"name": "openSUSE"}, "permission": "read", "units": [], "units_map": {}, "includes_all_repositories": false, "can_create_org_repo": false}]"#,
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+                "[]",
+            );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
             .request_review(
