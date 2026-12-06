@@ -20,6 +20,7 @@ pub mod changes;
 pub mod generate;
 pub mod news;
 pub mod spec;
+pub mod target;
 pub mod upstream;
 pub mod validate;
 
