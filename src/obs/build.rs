@@ -23,6 +23,7 @@ use crate::xml::find_tag_end;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_child_elements;
+use crate::xml::xml_content_blank;
 use crate::xml::xml_elements;
 use crate::xml::xml_escape;
 use crate::xml::xml_reject_stray_text;
@@ -2882,9 +2883,7 @@ fn xml_attr_non_blank(element: &str, name: &str) -> Option<String> {
 /// The text between `<name>` and `</name>` in `body` (first
 /// occurrence), trimmed and XML-unescaped. The opening tag may carry
 /// attributes (`<name lang="en">`); a `<namex>` prefix name is
-/// skipped, not read as `<name>`. None when the element is absent or
-/// unterminated. A self-closing `<name/>` carries no text, so it
-/// reads as None.
+/// skipped, not read as `<name>`. None when the element is absent, unterminated, or blank. A self-closing `<name/>` carries no text, so it reads as None. Blank is the element-content rule, checked on the unescaped value, and the trim keeps the same four characters.
 fn xml_element_text(body: &str, name: &str) -> Option<String> {
     let open_marker = format!("<{name}");
     let close_marker = format!("</{name}>");
@@ -2907,7 +2906,16 @@ fn xml_element_text(body: &str, name: &str) -> Option<String> {
         let start = offset + pos + open_marker.len() + end + 1;
         let end = body[start..].find(&close_marker)?;
         let end = end + start;
-        return Some(xml_unescape(body[start..end].trim()));
+        let text = &body[start..end];
+        let unescaped = xml_unescape(text);
+        if xml_content_blank(&unescaped) {
+            return None;
+        }
+        return Some(
+            unescaped
+                .trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                .to_string(),
+        );
     }
     None
 }
@@ -6628,6 +6636,25 @@ mod tests {
         assert_eq!(
             xml_attr("code = 'building'", "code"),
             Some("building".to_string())
+        );
+    }
+
+    #[test]
+    fn xml_element_text_reads_a_blank_value_as_absent() {
+        assert_eq!(xml_element_text("<name>  </name>", "name"), None);
+        // An entity naming whitespace reads as absent too: the blank check runs on the unescaped value.
+        assert_eq!(xml_element_text("<name>&#32;</name>", "name"), None);
+        assert_eq!(
+            xml_element_text("<name>\u{a0}</name>", "name").as_deref(),
+            Some("\u{a0}")
+        );
+        assert_eq!(
+            xml_element_text("<name>&#160;</name>", "name").as_deref(),
+            Some("\u{a0}")
+        );
+        assert_eq!(
+            xml_element_text("<name> hello </name>", "name").as_deref(),
+            Some("hello")
         );
     }
 
