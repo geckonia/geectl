@@ -1,7 +1,7 @@
 use super::find_element_tag;
 use super::prjconf::PrjconfInjectResult;
 use super::tag_attr;
-use crate::debug::Debug;
+use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use clap::ValueEnum;
@@ -151,9 +151,14 @@ impl DryRun {
 
     /// Record (and print) a would-do decision, e.g. a would-skip with
     /// its reason. Does not gate anything; use `allow` for that.
+    /// Terminal controls are stripped from the recorded line: notes
+    /// carry caller-supplied free text (descriptions, changes
+    /// entries, XML dumps) that no caller strips, and the line is
+    /// printed verbatim to the terminal. Newlines survive — the
+    /// would-be request dumps are multi-line by design.
     pub fn note(&self, message: &str) {
         if self.enabled {
-            let line = format!("[dry-run] {message}");
+            let line = format!("[dry-run] {}", strip_terminal_controls(message));
             eprintln!("{line}");
             self.plan.borrow_mut().push(line);
         }
@@ -1755,6 +1760,17 @@ mod tests {
         let live = DryRun::new(false);
         assert!(live.allow("write the queue file"));
         assert!(live.plan().is_empty());
+    }
+
+    #[test]
+    fn dry_run_note_strips_terminal_controls_but_keeps_newlines() {
+        // A note carrying caller-supplied free text must not hand
+        // the terminal a control character: the escape is stripped,
+        // while the newline survives for the multi-line would-be
+        // request dumps.
+        let dry = DryRun::new(true);
+        dry.note("description: a\x1bb\nc");
+        assert_eq!(dry.plan(), vec!["[dry-run] description: ab\nc"]);
     }
 
     #[test]

@@ -38,6 +38,7 @@ use crate::obs::{
     DryRun, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult,
     MaintenanceIncidentPayload, MaintenanceIncidentResult, ObsClient,
 };
+use crate::plan::dry_run_for;
 use crate::pull_request::{MaintenanceTarget, PullRequestBackend, PullRequestClient, Submitted};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -299,14 +300,6 @@ fn branch_options(
         options = options.with_target_project(target)?;
     }
     Ok(options)
-}
-
-/// The dry-run mode for a branch command: live only when the global
-/// `--live` was passed. Dry-run is the default for mutations; live
-/// mode must be asked for explicitly. The debug sink is attached so
-/// the DryRun-guard decision line reaches the `--debug` channel.
-fn dry_run_for(live: bool, debug: &Debug) -> DryRun {
-    DryRun::new(!live).with_debug(debug.clone())
 }
 
 /// An `ObsClient` for the effective OBS base (config file / env /
@@ -1088,7 +1081,7 @@ fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Val
             None => Value::Null,
         },
     });
-    crate::cli_pull_request::add_plan(&mut payload, dry_run);
+    crate::plan::add_plan(&mut payload, dry_run);
     Ok(payload)
 }
 

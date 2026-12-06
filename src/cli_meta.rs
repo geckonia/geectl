@@ -49,6 +49,7 @@ use crate::gitea::{parse_gitea_repo, GiteaClient};
 use crate::http::{Timeout, UreqClient};
 use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient};
+use crate::plan::mutation_result;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -343,27 +344,6 @@ fn meta_header(target: &MetaTarget) -> String {
         }
         MetaTarget::GiteaRepo { owner, repo } => format!("owner: {owner} repo: {repo}"),
     }
-}
-
-/// Combine a mutation payload and its text lines: `dry_run` joins
-/// the payload and goes right after the header line; the plan,
-/// when present, joins the payload and follows the header and
-/// result lines verbatim — the same shape as the `gitea` group's
-/// mutations.
-fn mutation_result(
-    mut payload: Value,
-    header: String,
-    result_line: String,
-    dry_run: bool,
-    plan: Option<Vec<String>>,
-) -> (Value, String) {
-    payload["dry_run"] = json!(dry_run);
-    let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
-    if let Some(plan) = plan {
-        payload["plan"] = json!(plan);
-        lines.extend(plan);
-    }
-    (payload, lines.join("\n"))
 }
 
 #[cfg(test)]
