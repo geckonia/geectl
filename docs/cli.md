@@ -25,7 +25,7 @@ Required coordinates are positionals where the leaf takes them; the build group 
 
 Mutations are dry-run by default: without `--live` only the plan is printed (on stderr as it is recorded, and in the payload as `dry_run: true` with a `plan`). Pass the global `--live` to perform the mutation.
 
-`remote set-project-meta` in dry-run validates no repositories or maintenance entries: it performs no fetch and reads every carried repository as pre-existing; `--live` validates only the repositories and maintenance entries it changes.
+`remote set-project-meta` in dry-run reads the live meta and validates only the repositories and maintenance entries it changes, exactly as `--live` does; without OBS credentials the plan fails as a configuration error.
 
 `request file-delete` deletes a whole project only with `--whole-project`: omitting `--package` and `--repository` without it refuses.
 
@@ -218,8 +218,8 @@ directory's `.env` only.
 - `geectl remote versions <PACKAGE>` — Show the package's version in every still-supported product. A macro `Version:` (such as `%{version}`) is reported literally: the leaf reads the spec text without expanding macros.
 - `geectl remote repo-add --arch <ARCH> --path <PATH> <PROJECT> <NAME>` — Add a repository to a project; key flags: --disable-publish
 - `geectl remote repo-remove <PROJECT> <NAME>` — Remove a repository from a project.
-- `geectl remote repo-disable <PROJECT> <PACKAGE> <NAME>` — Disable a repository for one package's builds; the repository stays in the project and every other package is unaffected; key flags: --force
-- `geectl remote repo-enable <PROJECT> <PACKAGE> <NAME>` — Re-enable a repository for one package's builds; key flags: --force
+- `geectl remote repo-disable <PROJECT> <PACKAGE> <NAME>` — Disable a repository for one package's builds; the repository stays in the project and every other package is unaffected; key flags: --force; dry-run prints `[dry-run] would: disable repository <NAME> for package <PROJECT>/<PACKAGE>`
+- `geectl remote repo-enable <PROJECT> <PACKAGE> <NAME>` — Re-enable a repository for one package's builds; key flags: --force; dry-run prints `[dry-run] would: enable repository <NAME> for package <PROJECT>/<PACKAGE>`
 - `geectl remote upload-file --from <FROM> <PROJECT> <PACKAGE> <FILE>` — Upload a file into a package; key flags: --binary, --force; refuses a maintained-product target, exit 40; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43; dry-run prints `[dry-run] would: upload file <PROJECT>/<PACKAGE>/<FILE> (unverified: dry-run does not check the package exists)`
 - `geectl remote create-project --title <TITLE> --description <DESCRIPTION> <PROJECT>` — Create a project.
 - `geectl remote create-package --title <TITLE> --description <DESCRIPTION> <PROJECT> <PACKAGE>` — Create a package; key flags: --scmsync <SCMSYNC>, --force

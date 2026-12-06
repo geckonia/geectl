@@ -49,20 +49,31 @@ pub(crate) fn add_plan_lines(payload: &mut Value, dry_run: &DryRun, plan: &[Stri
     }
 }
 
-/// The dry-run mode for a mutation: live only when `--live` was
-/// passed. Dry-run is the default for mutations; live mode must be
-/// asked for explicitly.
+/// The result line for a pure-skip plan: the plan's skip line, reworded
+/// (would-do-free slices only).
+pub(crate) fn dry_run_skip_result_line(plan: &Option<Vec<String>>) -> Option<String> {
+    let plan = plan.as_ref()?;
+    if plan.iter().any(|line| line.contains("would: ")) {
+        return None;
+    }
+    let skipped = plan.iter().find(|line| line.contains("would skip: "))?;
+    let skipped = skipped.strip_prefix("[dry-run] ").unwrap_or(skipped);
+    Some(format!("dry-run: {skipped}"))
+}
+
+/// Whether a dry-run plan carries a would-do line (single-operation plans only).
+pub(crate) fn dry_run_would_change(plan: &Option<Vec<String>>) -> bool {
+    plan.as_ref()
+        .is_some_and(|plan| plan.iter().any(|line| line.contains("would: ")))
+}
+
+/// The dry-run mode for a mutation: dry-run unless `--live` was passed.
 pub(crate) fn dry_run_for(live: bool, debug: &Debug) -> DryRun {
     DryRun::new(!live).with_debug(debug.clone())
 }
 
-/// Truncate free text for a one-line plan: strip terminal controls
-/// (visibly marked, like `render_whoami`) and flatten newlines —
-/// and the Unicode line/paragraph separators — to a single line
-/// first — a multi-line value must not split one plan entry into
-/// fake lines — then take the first 80 characters, with an
-/// ellipsis when more follows. The plan is one line, and the full
-/// value rides the payload.
+/// Truncate free text for a one-line plan: flatten to one line,
+/// then take 80 characters with an ellipsis.
 pub(crate) fn truncate_plan_text(text: &str) -> String {
     const PLAN_TEXT_LEN: usize = 80;
     let one_line =

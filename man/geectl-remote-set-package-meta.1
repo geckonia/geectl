@@ -12,7 +12,7 @@ Set a package\*(Aqs meta, field by field or whole from a file. A mutation: dry\-
 .PP
 `\-\-add\-person LOGIN:ROLE` grants a role to a person; `\-\-remove\-person LOGIN` removes every role that login holds. Removal applies before addition, so the pair moves a person to a new role. There is no last\-maintainer refusal on a package: the project maintainers still cover it. Roles: maintainer, bugowner, reviewer, reader, downloader.
 .PP
-The field\-wise write is not atomic: the field write runs first, then each person change is a separate read\-modify\-write, so a failure part\-way leaves the earlier changes applied, with no rollback. The `\-\-from\-file` write is a single `set_package_meta` call instead — one read\-modify\-write, one GET and at most one PUT when live — so a failure leaves either the old meta or the file\*(Aqs meta, never a half\-written mix. Dry\-run does not read the live meta, so a removal is not validated there: a login holding no role only fails with `\-\-live`.
+The field\-wise write is not atomic: the field write runs first, then each person change is a separate read\-modify\-write, so a failure part\-way leaves the earlier changes applied, with no rollback. The `\-\-from\-file` write is a single `set_package_meta` call instead — one read\-modify\-write, one GET and at most one PUT when live — so a failure leaves either the old meta or the file\*(Aqs meta, never a half\-written mix. A dry run reads the live meta, so a removal is validated there too: a login holding no role fails in dry\-run as it does with `\-\-live`.
 .SH OPTIONS
 .TP
 \fB\-\-from\-file\fR \fI<FROM_FILE>\fR
