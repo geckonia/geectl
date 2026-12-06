@@ -52,6 +52,7 @@ use crate::obs::{
     ServiceCode,
 };
 use crate::path_encoding::encode_path_segment;
+use crate::plan::truncate_plan_text;
 use crate::pull_request::{
     PullRequestClient, PullRequestRef, PullRequestStatus, SubmittedProvenance,
 };
@@ -2160,8 +2161,11 @@ pub fn checkout(
             _ => {}
         }
     }
+    let revision = rev
+        .map(|rev| format!(" (revision {rev})"))
+        .unwrap_or_default();
     if !dry_run.allow(&format!(
-        "checkout {project}/{package} into {}",
+        "checkout {project}/{package} into {}{revision}",
         target.display()
     )) {
         // The dry-run plan, per file, after the summary line: the
@@ -7038,9 +7042,34 @@ pub fn commit(
         "commit",
         bypass,
     )?;
+    // One parenthetical for the set options, like the delete
+    // suffixes: each part opening its own "(; ...)" would render a
+    // stray semicolon after a closed paren. The message is a
+    // free-text plan fragment, truncated to one line like the
+    // others: a multi-line message must not split the plan entry.
+    let mut parts: Vec<&str> = Vec::new();
+    match (skips.local, skips.server) {
+        (true, true) => parts.push("no service"),
+        (true, false) => parts.push("no local services"),
+        (false, true) => parts.push("no server services"),
+        (false, false) => {}
+    }
+    if !sync_meta {
+        parts.push("no meta sync");
+    }
+    if bypass.bypasses() {
+        parts.push("bypass-devel-guard");
+    }
+    let options = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    };
     if !dry_run.allow(&format!(
-        "commit working copy {}/{}: {message}",
-        wc.project, wc.package
+        "commit working copy {}/{}: {}{options}",
+        wc.project,
+        wc.package,
+        truncate_plan_text(message)
     )) {
         record_commit_plan(wc, client, sync_meta, dry_run, bypass)?;
         return Ok(None);
@@ -9774,17 +9803,19 @@ fn record_pull_plan(
             format!("the server did not return a source md5 for {link_project}/{link_package}"),
         )
     })?;
-    let ((_, own_srcmd5), own_rev) = wait_for_revision(
-        || {
-            client
-                .directory_rev(&wc.project, &wc.package)
-                .map(|(rev, vrev, srcmd5)| ((vrev, srcmd5), rev))
-        },
-        &wc.project,
-        &wc.package,
-        PULL_REVISION_TIMEOUT,
-        PULL_REVISION_INTERVAL,
-    )?;
+    // One read, like the update plan: a dry-run plan never polls
+    // the server for a revision to appear — the revisions it notes
+    // are as of now.
+    let (own_rev, _, own_srcmd5) = client.directory_rev(&wc.project, &wc.package)?;
+    let own_rev = own_rev.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "the server did not return a revision for {}/{}",
+                wc.project, wc.package
+            ),
+        )
+    })?;
     let own_srcmd5 = own_srcmd5.ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ServerError,
@@ -9798,6 +9829,7 @@ fn record_pull_plan(
         "would pull {}/{}: link baserev {} -> {}",
         wc.project, wc.package, old_baserev, new_baserev
     ));
+    dry_run.note("revisions as of now");
     if new_baserev == old_baserev
         && wc.base.as_obs() == Some((own_rev.as_str(), own_srcmd5.as_str()))
     {
@@ -13447,6 +13479,35 @@ mod tests {
     }
 
     #[test]
+    fn checkout_dry_run_plan_names_the_revision() {
+        let http = linked_checkout_http();
+        let dir = TempDirGuard::new("checkout-link-dry-rev");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo-link",
+            Some(&RevisionSpec::Rev(1)),
+            &dir.path,
+            None,
+            &dry_run,
+        )
+        .unwrap();
+        assert!(wc.is_none());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("checkout home:alice/foo-link into ")
+                    && line.contains(" (revision 1)")),
+            "{:?}",
+            dry_run.plan()
+        );
+        let _ = dir;
+    }
+
+    #[test]
     fn checkout_refuses_a_traversal_listing_name() {
         // A listing entry that escapes the checkout (`../evil`)
         // is refused before anything is downloaded: the file
@@ -13952,6 +14013,66 @@ mod tests {
             .plan()
             .iter()
             .any(|line| line.contains("update package meta of home:alice/foo from spec")));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_dry_run_plan_names_skips_no_meta_sync_and_bypass() {
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            false,
+            None,
+            &dry,
+            DevelGuardBypass::Bypass,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: commit working copy home:alice/foo: test (no service, no meta sync, bypass-devel-guard)"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_dry_run_plan_flattens_multiline_message_to_one_line() {
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let dry = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "subject\n\nbody line",
+            ServiceSkips::all(),
+            false,
+            None,
+            &dry,
+            DevelGuardBypass::Bypass,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: commit working copy home:alice/foo: subject  body line (no service, no meta sync, bypass-devel-guard)"
+        );
         let _ = dir;
     }
 

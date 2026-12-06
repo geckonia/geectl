@@ -118,7 +118,7 @@ use crate::obs::{
     FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
-use crate::plan::mutation_result;
+use crate::plan::{mutation_result, plan_bypass_suffix};
 use crate::url::normalize_authority;
 use crate::working_copy::{
     check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
@@ -2312,6 +2312,7 @@ pub fn run_remote(
                 &package,
                 &file,
                 rev,
+                bypass,
                 dry_run.enabled(),
                 plan,
             ))
@@ -2476,6 +2477,7 @@ pub fn run_remote(
             Ok(delete_link_result(
                 &project,
                 &package,
+                bypass,
                 dry_run.enabled(),
                 plan,
             ))
@@ -2498,6 +2500,7 @@ pub fn run_remote(
                 &project,
                 &package,
                 &file,
+                bypass,
                 dry_run.enabled(),
                 plan,
             ))
@@ -2543,6 +2546,7 @@ pub fn run_remote(
             Ok(undelete_package_result(
                 &project,
                 &package,
+                bypass,
                 dry_run.enabled(),
                 plan,
             ))
@@ -3091,13 +3095,13 @@ fn read_local_file_bytes(path: &PathBuf) -> Result<Vec<u8>, GeectlError> {
     })
 }
 
-/// The `upload-file` result: the payload carries the new revision
-/// (`null` in dry-run); the text carries it too, in the result line.
+/// The `upload-file` result: the payload carries the new revision (`null` in dry-run) and the bypass; the text carries both in the result line, so a `--force` op shows the bypass in the headline, not only the plan.
 fn upload_file_result(
     project: &str,
     package: &str,
     file: &str,
     rev: Option<u64>,
+    bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
@@ -3106,15 +3110,17 @@ fn upload_file_result(
         "package": package,
         "file": file,
         "rev": rev,
+        "bypass_devel_guard": bypass.bypasses(),
     });
+    let suffix = plan_bypass_suffix(bypass);
     let result_line = if dry_run {
-        format!("dry-run: would upload file {file} to project {project} package {package}")
+        format!("dry-run: would upload file {file} to project {project} package {package}{suffix}")
     } else {
         match rev {
             Some(rev) => format!(
-                "uploaded file {file} to project {project} package {package} (revision {rev})"
+                "uploaded file {file} to project {project} package {package} (revision {rev}){suffix}"
             ),
-            None => format!("uploaded file {file} to project {project} package {package}"),
+            None => format!("uploaded file {file} to project {project} package {package}{suffix}"),
         }
     };
     mutation_result(
@@ -3388,22 +3394,24 @@ fn delete_package_result(
     )
 }
 
-/// The `delete-link` result: the payload carries the coordinates;
-/// the text states the deletion, or the dry-run plan.
+/// The `delete-link` result: the payload carries the coordinates and the bypass; the text states the deletion — or the dry-run plan — with the bypass in the result line.
 fn delete_link_result(
     project: &str,
     package: &str,
+    bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
     let payload = json!({
         "project": project,
         "package": package,
+        "bypass_devel_guard": bypass.bypasses(),
     });
+    let suffix = plan_bypass_suffix(bypass);
     let result_line = if dry_run {
-        format!("dry-run: would delete link of package {package} from project {project}")
+        format!("dry-run: would delete link of package {package} from project {project}{suffix}")
     } else {
-        format!("deleted link of package {package} from project {project}")
+        format!("deleted link of package {package} from project {project}{suffix}")
     };
     mutation_result(
         payload,
@@ -3414,12 +3422,12 @@ fn delete_link_result(
     )
 }
 
-/// The `delete-file` result: the payload carries the coordinates;
-/// the text states the deletion, or the dry-run plan.
+/// The `delete-file` result: the payload carries the coordinates and the bypass; the text states the deletion — or the dry-run plan — with the bypass in the result line.
 fn delete_file_result(
     project: &str,
     package: &str,
     file: &str,
+    bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
@@ -3427,11 +3435,15 @@ fn delete_file_result(
         "project": project,
         "package": package,
         "file": file,
+        "bypass_devel_guard": bypass.bypasses(),
     });
+    let suffix = plan_bypass_suffix(bypass);
     let result_line = if dry_run {
-        format!("dry-run: would delete file {file} from package {package} in project {project}")
+        format!(
+            "dry-run: would delete file {file} from package {package} in project {project}{suffix}"
+        )
     } else {
-        format!("deleted file {file} from package {package} in project {project}")
+        format!("deleted file {file} from package {package} in project {project}{suffix}")
     };
     mutation_result(
         payload,
@@ -4546,22 +4558,26 @@ fn delete_project_result(
 }
 
 /// The `undelete-package` result: the payload carries the
-/// coordinates; the text carries them too, in the header and the
-/// result line.
+/// coordinates and the devel-guard bypass; the text carries them
+/// too, in the header and the result line, with the bypass in the
+/// result line — like `delete_package_result`.
 fn undelete_package_result(
     project: &str,
     package: &str,
+    bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
     let payload = json!({
         "project": project,
         "package": package,
+        "bypass_devel_guard": bypass.bypasses(),
     });
+    let suffix = plan_bypass_suffix(bypass);
     let result_line = if dry_run {
-        format!("dry-run: would restore deleted package {package} in project {project}")
+        format!("dry-run: would restore deleted package {package} in project {project}{suffix}")
     } else {
-        format!("restored deleted package {package} in project {project}")
+        format!("restored deleted package {package} in project {project}{suffix}")
     };
     mutation_result(
         payload,
@@ -4642,6 +4658,7 @@ fn aggregate_package_result(
             .collect::<Vec<_>>(),
         "no_sources": options.no_sources,
         "disable_publish": options.disable_publish,
+        "bypass_devel_guard": options.force.bypasses(),
     });
     let suffix = aggregate_option_suffix(options);
     let result_line = if dry_run {
@@ -7455,12 +7472,12 @@ fn convert_to_gitea(
             validate_convert_org_team(org, repo)?;
         }
         dry_run.note(&format!(
-            "would: create Gitea repository {create_target} ({}; default branch {branch})",
+            "would: create Gitea repository {create_target} ({}; default branch {branch}) (unverified: dry-run does not check the name is free)",
             if private { "private" } else { "public" }
         ));
         if let Some(org) = org {
             dry_run.note(&format!(
-                "would: create team {repo}-maintainers in organization {org} with write access to the new repository"
+                "would: create team {repo}-maintainers in organization {org} with write access to the new repository (unverified: dry-run does not check the name is free)"
             ));
             dry_run.note(&format!(
                 "would: copy the maintainers of {project}/{package} into team {repo}-maintainers"
@@ -8709,24 +8726,35 @@ mod tests {
 
     #[test]
     fn upload_file_result_carries_revision_in_both_formats() {
-        let (payload, text) = upload_file_result("P", "K", "vim.spec", Some(7), false, None);
+        let (payload, text) = upload_file_result(
+            "P",
+            "K",
+            "vim.spec",
+            Some(7),
+            DevelGuardBypass::Bypass,
+            false,
+            None,
+        );
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["file"], "vim.spec");
         assert_eq!(payload["rev"], 7);
+        assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(
             text,
-            "project: P package: K file: vim.spec\ndry_run: false\nuploaded file vim.spec to project P package K (revision 7)"
+            "project: P package: K file: vim.spec\ndry_run: false\nuploaded file vim.spec to project P package K (revision 7) (bypass-devel-guard)"
         );
         let (payload, text) = upload_file_result(
             "P",
             "K",
             "vim.spec",
             None,
+            DevelGuardBypass::Enforce,
             true,
             Some(vec!["[dry-run] would: upload file P/K/vim.spec".to_string()]),
         );
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["rev"], Value::Null);
         assert_eq!(payload["dry_run"], true);
         assert_eq!(
@@ -9298,18 +9326,21 @@ mod tests {
         let (payload, text) = delete_link_result(
             "P",
             "K",
+            DevelGuardBypass::Bypass,
             true,
             Some(vec!["[dry-run] would: delete link of P/K".to_string()]),
         );
+        assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["dry_run"], true);
         assert_eq!(payload["plan"][0], "[dry-run] would: delete link of P/K");
         assert_eq!(
             text,
-            "project: P package: K\ndry_run: true\ndry-run: would delete link of package K from project P\n[dry-run] would: delete link of P/K"
+            "project: P package: K\ndry_run: true\ndry-run: would delete link of package K from project P (bypass-devel-guard)\n[dry-run] would: delete link of P/K"
         );
-        let (payload, text) = delete_link_result("P", "K", false, None);
+        let (payload, text) = delete_link_result("P", "K", DevelGuardBypass::Enforce, false, None);
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(
             text,
@@ -9351,9 +9382,11 @@ mod tests {
             "P",
             "K",
             "foo.spec",
+            DevelGuardBypass::Bypass,
             true,
             Some(vec!["[dry-run] would: delete file P/K/foo.spec".to_string()]),
         );
+        assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["file"], "foo.spec");
@@ -9364,9 +9397,11 @@ mod tests {
         );
         assert_eq!(
             text,
-            "project: P package: K file: foo.spec\ndry_run: true\ndry-run: would delete file foo.spec from package K in project P\n[dry-run] would: delete file P/K/foo.spec"
+            "project: P package: K file: foo.spec\ndry_run: true\ndry-run: would delete file foo.spec from package K in project P (bypass-devel-guard)\n[dry-run] would: delete file P/K/foo.spec"
         );
-        let (payload, text) = delete_file_result("P", "K", "foo.spec", false, None);
+        let (payload, text) =
+            delete_file_result("P", "K", "foo.spec", DevelGuardBypass::Enforce, false, None);
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(
             text,
@@ -12199,7 +12234,9 @@ mod tests {
 
     #[test]
     fn undelete_package_result_carries_coordinates_in_both_formats() {
-        let (payload, text) = undelete_package_result("P", "K", false, None);
+        let (payload, text) =
+            undelete_package_result("P", "K", DevelGuardBypass::Enforce, false, None);
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["project"], "P");
         assert_eq!(payload["package"], "K");
         assert_eq!(payload["dry_run"], false);
@@ -12210,11 +12247,13 @@ mod tests {
         let (payload, text) = undelete_package_result(
             "P",
             "K",
+            DevelGuardBypass::Bypass,
             true,
             Some(vec![
                 "[dry-run] would: restore deleted package P/K".to_string()
             ]),
         );
+        assert_eq!(payload["bypass_devel_guard"], true);
         assert_eq!(payload["dry_run"], true);
         assert_eq!(
             payload["plan"][0],
@@ -12222,7 +12261,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "project: P package: K\ndry_run: true\ndry-run: would restore deleted package K in project P\n[dry-run] would: restore deleted package P/K"
+            "project: P package: K\ndry_run: true\ndry-run: would restore deleted package K in project P (bypass-devel-guard)\n[dry-run] would: restore deleted package P/K"
         );
     }
 
@@ -12361,6 +12400,7 @@ mod tests {
         assert_eq!(payload["repository_map"][1]["target"], "ports");
         assert_eq!(payload["no_sources"], true);
         assert_eq!(payload["disable_publish"], true);
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(
             text,
@@ -12374,20 +12414,38 @@ mod tests {
             &AggregateOptions::default(),
             true,
             Some(vec![
-                "[dry-run] would: aggregate package SP/SK into TP/TK".to_string()
+                "[dry-run] would: aggregate package SP/SK into TP/TK (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)".to_string()
             ]),
         );
         assert_eq!(payload["repository_map"], json!([]));
         assert_eq!(payload["no_sources"], false);
         assert_eq!(payload["disable_publish"], false);
+        assert_eq!(payload["bypass_devel_guard"], false);
         assert_eq!(payload["dry_run"], true);
         assert_eq!(
             payload["plan"][0],
-            "[dry-run] would: aggregate package SP/SK into TP/TK"
+            "[dry-run] would: aggregate package SP/SK into TP/TK (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)"
         );
         assert_eq!(
             text,
-            "source: SP/SK target: TP/TK\ndry_run: true\ndry-run: would aggregate package SP/SK into TP/TK\n[dry-run] would: aggregate package SP/SK into TP/TK"
+            "source: SP/SK target: TP/TK\ndry_run: true\ndry-run: would aggregate package SP/SK into TP/TK\n[dry-run] would: aggregate package SP/SK into TP/TK (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)"
+        );
+        let (payload, text) = aggregate_package_result(
+            "SP",
+            "SK",
+            "TP",
+            "TK",
+            &AggregateOptions {
+                force: DevelGuardBypass::Bypass,
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+        assert_eq!(payload["bypass_devel_guard"], true);
+        assert_eq!(
+            text,
+            "source: SP/SK target: TP/TK\ndry_run: false\naggregated package SP/SK into TP/TK (bypass-devel-guard)"
         );
     }
 
@@ -15109,7 +15167,7 @@ mod tests {
         assert_eq!(plan.len(), 5);
         assert_eq!(
             plan[0].as_str().unwrap(),
-            "[dry-run] would: create Gitea repository foo under the token owner's account (public; default branch main)"
+            "[dry-run] would: create Gitea repository foo under the token owner's account (public; default branch main) (unverified: dry-run does not check the name is free)"
         );
         assert_eq!(
             plan[1].as_str().unwrap(),
@@ -15161,11 +15219,11 @@ mod tests {
         assert_eq!(plan.len(), 7);
         assert_eq!(
             plan[0].as_str().unwrap(),
-            "[dry-run] would: create Gitea repository pool/foo (public; default branch main)"
+            "[dry-run] would: create Gitea repository pool/foo (public; default branch main) (unverified: dry-run does not check the name is free)"
         );
         assert_eq!(
             plan[1].as_str().unwrap(),
-            "[dry-run] would: create team foo-maintainers in organization pool with write access to the new repository"
+            "[dry-run] would: create team foo-maintainers in organization pool with write access to the new repository (unverified: dry-run does not check the name is free)"
         );
         assert_eq!(
             plan[2].as_str().unwrap(),

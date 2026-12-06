@@ -527,12 +527,12 @@ impl ObsClient<'_> {
     /// mistyped service, fails instead of reporting a clean plan;
     /// the check reads the stored file through the authenticated
     /// endpoints when the client has credentials.
-    /// Dry-run defers every error the check returns — transport,
-    /// access, and parse failures alike: the read cannot tell a
-    /// hidden package from a missing one, and the plan is
-    /// best-effort. Live still fails on the read error, and a
-    /// stored `_service` that cannot be parsed fails live with
-    /// [`ErrorKind::ServerError`] before any POST.
+    /// A read error fails the plan, dry-run and live alike — the
+    /// read cannot tell a hidden package from a missing one, and a
+    /// plan must not promise a trigger the live path refuses. A
+    /// stored `_service` that cannot be parsed fails the plan,
+    /// dry-run and live alike, with [`ErrorKind::ServerError`]
+    /// before any POST.
     ///
     /// The `_project` package is rejected: the server's `runservice`
     /// behaviour on a project's own services is untested.
@@ -575,7 +575,7 @@ impl ObsClient<'_> {
                 "cannot trigger services without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
-        // The `_service` check runs before the dry-run guard, so a missing file or mistyped name fails the plan; an unreadable file defers the check in dry-run and fails live.
+        // The `_service` check runs before the dry-run guard, so a missing file, a mistyped name, or an unreadable file fails the plan, like live.
         // Whether the trigger took the scmsync re-sync path (no
         // `_service` file, git-backed package): the outcome read
         // differs there, so the trigger carries it.
@@ -590,37 +590,24 @@ impl ObsClient<'_> {
                 // refuses: the server has nothing to run. A named
                 // service never takes this path: there are no
                 // services to name on a package without a file.
-                // A read error defers in dry-run (best-effort plan,
-                // like the check below) and fails closed live.
+                // A read error fails closed in dry-run too, like
+                // the `_service` check above and like live: the
+                // plan must not promise a trigger the live path
+                // refuses.
                 let scmsync = if service.is_none() {
-                    match self.package_is_scmsync(project, package) {
-                        Ok(scmsync) => Some(scmsync),
-                        Err(err) if dry_run.enabled() => {
-                            self.debug.emit(&format!(
-                                "trigger_service {project}/{package}: scmsync check unreadable in dry-run, planning without it: {err}"
-                            ));
-                            // Unknown, not scmsync: the dry-run plan
-                            // proceeds without the check, and no trigger
-                            // is built in dry-run, so no path value is
-                            // carried.
-                            None
-                        }
-                        Err(err) => return Err(err),
-                    }
+                    self.package_is_scmsync(project, package)?
                 } else {
                     // A named service never takes this path: there
                     // are no services to name on a package without
                     // a file, so the check is not even read.
-                    Some(false)
+                    false
                 };
-                if let Some(scmsync) = scmsync {
-                    scmsync_path = scmsync;
-                    if !scmsync {
-                        return Err(GeectlError::new(
-                            ErrorKind::NotFound,
-                            format!("package {project}/{package} has no _service file"),
-                        ));
-                    }
+                scmsync_path = scmsync;
+                if !scmsync {
+                    return Err(GeectlError::new(
+                        ErrorKind::NotFound,
+                        format!("package {project}/{package} has no _service file"),
+                    ));
                 }
             }
             Ok(Some(services)) => {
@@ -632,11 +619,6 @@ impl ObsClient<'_> {
                         ));
                     }
                 }
-            }
-            Err(_) if dry_run.enabled() => {
-                self.debug.emit(&format!(
-                    "trigger_service {project}/{package}: _service unreadable in dry-run, planning without the _service check"
-                ));
             }
             Err(err) => return Err(err),
         }
@@ -2044,6 +2026,26 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     }
 
     #[test]
+    fn trigger_dry_run_with_unreadable_scmsync_check_fails_closed() {
+        // The scmsync check reads the package meta: when that read
+        // errors, the dry-run plan fails like live instead of
+        // planning a trigger the live path refuses.
+        let http =
+            fake_with_authed(DIR_NO_SERVICE, None).with_get_error(META_URL, ErrorKind::ServerError);
+        let client = authed_client(&http);
+        let dry_run = DryRun::new(true);
+        assert_eq!(
+            client
+                .trigger_service("openSUSE:Factory", "foo", None, &dry_run,)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ServerError
+        );
+        assert!(dry_run.plan().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn trigger_dry_run_without_service_file_is_not_found_on_the_public_path() {
         // No credentials, so the existence check reads the public
         // `_service`: the listing alone shows there is no file to
@@ -2074,71 +2076,52 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     }
 
     #[test]
-    fn trigger_dry_run_unreadable_service_listing_plans_without_the_check() {
+    fn trigger_dry_run_unreadable_service_listing_fails_the_plan() {
         // The stored file cannot be read (no canned response: the
-        // package is missing or not readable): dry-run plans
-        // without the check instead of failing the plan on a
-        // read it cannot make. Live still fails on the read error.
+        // package is missing or not readable): an unreadable
+        // `_service` fails the plan, like live — a dry-run plan
+        // never promises a trigger the live path would refuse.
         let http = FakeHttp::new();
         let client = authed_client(&http);
         let dry_run = DryRun::new(true);
-        assert_eq!(
-            client
-                .trigger_service("openSUSE:Factory", "foo", None, &dry_run)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            dry_run.plan(),
-            vec!["[dry-run] would: trigger services for openSUSE:Factory/foo".to_string()]
-        );
+        let err = client
+            .trigger_service("openSUSE:Factory", "foo", None, &dry_run)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(dry_run.plan().is_empty());
         assert!(http.post_calls().is_empty());
         let err = client
             .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
-        // The same deferral on the public path: no credentials, so
+        // The same failure on the public path: no credentials, so
         // the existence check reads the public listing, and an
-        // unreadable listing still plans instead of failing.
+        // unreadable listing fails the plan too.
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let dry_run = DryRun::new(true);
-        assert_eq!(
-            client
-                .trigger_service("openSUSE:Factory", "foo", None, &dry_run)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            dry_run.plan(),
-            vec!["[dry-run] would: trigger services for openSUSE:Factory/foo".to_string()]
-        );
+        let err = client
+            .trigger_service("openSUSE:Factory", "foo", None, &dry_run)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(dry_run.plan().is_empty());
         assert!(http.post_calls().is_empty());
     }
 
     #[test]
-    fn trigger_dry_run_with_unreadable_service_file_plans_without_the_check() {
+    fn trigger_dry_run_with_unreadable_service_file_fails_the_plan() {
         // The stored `_service` file cannot be read (no canned
         // response for the file: the listing is readable, the file
-        // is not): dry-run plans without the `_service` check
-        // instead of failing the plan on a read it cannot make.
-        // Live still fails on the read error.
+        // is not): an unreadable `_service` fails the plan, like
+        // live.
         let http = fake_with_authed(DIR_WITH_SERVICE, None);
         let client = authed_client(&http);
         let dry_run = DryRun::new(true);
-        assert_eq!(
-            client
-                .trigger_service("openSUSE:Factory", "foo", Some("download_url"), &dry_run,)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            dry_run.plan(),
-            vec![
-                "[dry-run] would: trigger services for openSUSE:Factory/foo (service download_url)"
-                    .to_string()
-            ]
-        );
+        let err = client
+            .trigger_service("openSUSE:Factory", "foo", Some("download_url"), &dry_run)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(dry_run.plan().is_empty());
         assert!(http.post_calls().is_empty());
         let err = client
             .trigger_service(

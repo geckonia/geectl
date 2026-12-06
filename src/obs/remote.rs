@@ -68,7 +68,7 @@ use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
-use crate::plan::truncate_plan_text;
+use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::text::decode_legacy_text;
 use crate::url::build_url;
 use crate::xml::find_attr;
@@ -119,6 +119,9 @@ pub(crate) fn aggregate_option_suffix(options: &AggregateOptions) -> String {
     }
     if options.disable_publish {
         flags.push("publish disabled".to_string());
+    }
+    if options.force.bypasses() {
+        flags.push("bypass-devel-guard".to_string());
     }
     if !options.repository_map.is_empty() {
         flags.push(format!(
@@ -290,6 +293,24 @@ fn plan_message_suffix(message: Option<&str>) -> String {
         Some(message) => format!(" (message {})", truncate_plan_text(message)),
         None => String::new(),
     }
+}
+
+/// The plan parts naming a creation's title and description,
+/// each truncated to its first 80 characters like the delete
+/// message: the plan is one line, and the full text rides the
+/// payload. An empty title or description adds no part.
+fn create_title_description_suffix(title: &str, description: &str) -> String {
+    let mut suffix = String::new();
+    if !title.is_empty() {
+        suffix.push_str(&format!(" (title: {})", truncate_plan_text(title)));
+    }
+    if !description.is_empty() {
+        suffix.push_str(&format!(
+            " (description: {})",
+            truncate_plan_text(description)
+        ));
+    }
+    suffix
 }
 
 /// The option suffix for a package-creation plan line: the set
@@ -2974,7 +2995,7 @@ impl<'a> ObsClient<'a> {
         // would mutate the server. The plan names the set options:
         // a plan that hides them misstates the delete.
         let plan = format!(
-            "delete package {project}/{package}{}",
+            "delete package {project}/{package}{} (unverified: dry-run does not check for open requests or a devel-package use)",
             delete_package_option_suffix(options, bypass)
         );
         if !dry_run.allow(&plan) {
@@ -3053,7 +3074,10 @@ impl<'a> ObsClient<'a> {
         // the plan and nothing is created — not even the credentials
         // check runs. Without this, a dry-run caller invoking create
         // directly would mutate the server.
-        if !dry_run.allow(&format!("create project {project}")) {
+        if !dry_run.allow(&format!(
+            "create project {project}{}",
+            create_title_description_suffix(title, description)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -3159,7 +3183,10 @@ impl<'a> ObsClient<'a> {
         // the plan and nothing is created — not even the credentials
         // check runs. Without this, a dry-run caller invoking create
         // directly would mutate the server.
-        if !dry_run.allow(&format!("create package {project}/{package}")) {
+        if !dry_run.allow(&format!(
+            "create package {project}/{package}{}",
+            create_title_description_suffix(title, description)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -3245,7 +3272,10 @@ impl<'a> ObsClient<'a> {
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
         // directly would mutate the server.
-        if !dry_run.allow(&format!("upload file {project}/{package}/{filename}")) {
+        if !dry_run.allow(&format!(
+            "upload file {project}/{package}/{filename}{} (unverified: dry-run does not check the package exists)",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(None);
         }
         if !self.has_auth() {
@@ -3310,7 +3340,10 @@ impl<'a> ObsClient<'a> {
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
         // directly would mutate the server.
-        if !dry_run.allow(&format!("upload file {project}/{package}/{filename}")) {
+        if !dry_run.allow(&format!(
+            "upload file {project}/{package}/{filename}{} (unverified: dry-run does not check the package exists)",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(None);
         }
         if !self.has_auth() {
@@ -6221,7 +6254,10 @@ impl<'a> ObsClient<'a> {
         // plan and nothing is deleted — not even the credentials
         // check runs. Without this, a dry-run caller invoking delete
         // directly would mutate the server.
-        if !dry_run.allow(&format!("delete file {project}/{package}/{filename}")) {
+        if !dry_run.allow(&format!(
+            "delete file {project}/{package}/{filename}{} (unverified: dry-run does not check the file exists)",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -6269,7 +6305,10 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a delete the live path would refuse.
         refuse_devel_project_target(self, project, package, "delete-link", bypass)?;
-        if !dry_run.allow(&format!("delete link of {project}/{package}")) {
+        if !dry_run.allow(&format!(
+            "delete link of {project}/{package}{} (unverified: dry-run does not check the link exists)",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -6426,7 +6465,10 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the restore is recorded in
         // the plan and nothing is restored — not even the credentials
         // check runs.
-        if !dry_run.allow(&format!("restore deleted package {project}/{package}")) {
+        if !dry_run.allow(&format!(
+            "restore deleted package {project}/{package}{}",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -6498,38 +6540,22 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Aggregate a package's binaries into another package on OBS:
-    /// PUT an `_aggregate` file naming the source, and when the target
-    /// is new, copy the source package's meta to it first (without the
-    /// source's scmsync — an aggregate only cares about binaries, and
-    /// keeping the scmsync would block creating the `_aggregate`
-    /// file). Requires credentials; without them the call fails loudly
-    /// before any request. In dry-run the aggregate is recorded in the
-    /// plan and nothing is aggregated — the guard runs before the
-    /// credentials check, like `create_package`.
-    ///
-    /// An agent aggregates a package to ship another package's built
-    /// binaries under its own name (for example a -devel package
-    /// aggregating its base package's binaries): the target builds
-    /// nothing itself, it collects the source's binaries at build
-    /// time. The target meta is created from the source meta when the
-    /// target does not exist yet (or only exists through a project
-    /// link); an existing target keeps its own meta. An `_aggregate`
-    /// file that already exists is refused, before anything is
-    /// written — unlike the command-line client, which writes the
-    /// meta first and only then notices.
-    ///
-    /// The repository mapping is not validated here: the server marks
-    /// the aggregate broken at build time when a mapped repository
-    /// does not exist. A source and target that are the same package
-    /// are refused.
-    ///
-    /// `force` on `AggregateOptions` bypasses the opt-in
-    /// devel-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
-    /// without it, an opted-in guard refuses aggregating into the
-    /// package's devel project.
-    ///
-    /// Success is the revision document on the `_aggregate` PUT; any
-    /// other body is a server error, never success.
+    /// PUT an `_aggregate` file naming the source, so the target
+    /// ships the source's built binaries under its own name. When
+    /// the target is new (or only exists through a project link),
+    /// its meta is copied from the source meta without the source's
+    /// scmsync — keeping it would block creating the `_aggregate`
+    /// file; an existing target keeps its own meta. An `_aggregate`
+    /// file that already exists is refused before anything is
+    /// written. The repository mapping is not validated here: the
+    /// server marks the aggregate broken at build time when a
+    /// mapped repository does not exist. A source and target that
+    /// are the same package are refused. `force` bypasses the
+    /// opt-in devel-project write guard. Success is the revision
+    /// document on the `_aggregate` PUT; any other body is a server
+    /// error. Requires credentials. In dry-run the aggregate is
+    /// recorded in the plan and nothing is aggregated — the guard
+    /// runs before the credentials check, like `create_package`.
     pub fn aggregate_package(
         &self,
         source_project: &str,
@@ -6577,11 +6603,10 @@ impl<'a> ObsClient<'a> {
             "aggregate-package",
             options.force,
         )?;
-        // The dry-run guard: in dry-run the aggregate is recorded in
-        // the plan and nothing is aggregated — not even the
-        // credentials check runs.
+        // Dry-run plans before the credentials check, so planning
+        // needs no credentials.
         if !dry_run.allow(&format!(
-            "aggregate package {source_project}/{source_package} into {target_project}/{target_package}{}",
+            "aggregate package {source_project}/{source_package} into {target_project}/{target_package}{} (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)",
             aggregate_option_suffix(options),
         )) {
             return Ok(());
@@ -6721,7 +6746,7 @@ impl<'a> ObsClient<'a> {
         }
         validate_release_options(options)?;
         if !dry_run.allow(&format!(
-            "release package {project}/{package}{}",
+            "release package {project}/{package}{} (unverified: dry-run does not check the package exists)",
             release_option_suffix(options),
         )) {
             return Ok(());
@@ -6765,7 +6790,7 @@ impl<'a> ObsClient<'a> {
         }
         validate_release_options(options)?;
         if !dry_run.allow(&format!(
-            "release project {project}{}",
+            "release project {project}{} (unverified: dry-run does not check the project exists)",
             release_option_suffix(options),
         )) {
             return Ok(());
@@ -7343,8 +7368,9 @@ impl<'a> ObsClient<'a> {
             validate_scmsync(scmsync)?;
         }
         if !dry_run.allow(&format!(
-            "create package {project}/{package}{}",
+            "create package {project}/{package}{}{}",
             create_package_option_suffix(options),
+            create_title_description_suffix(title, description),
         )) {
             return Ok(());
         }
@@ -9226,9 +9252,48 @@ mod tests {
             .is_ok());
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: delete file test:factory/pkg/foo.spec".to_string()]
+            vec!["[dry-run] would: delete file test:factory/pkg/foo.spec (unverified: dry-run does not check the file exists)".to_string()]
         );
         assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn delete_file_dry_run_with_bypass_names_the_bypass() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(client
+            .delete_file(
+                "test:factory",
+                "pkg",
+                "foo.spec",
+                &dry_run,
+                DevelGuardBypass::Bypass
+            )
+            .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: delete file test:factory/pkg/foo.spec (bypass-devel-guard) (unverified: dry-run does not check the file exists)"
+                    .to_string()
+            ]
+        );
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn aggregate_option_suffix_names_the_bypass_when_set() {
+        assert_eq!(
+            aggregate_option_suffix(&AggregateOptions {
+                force: DevelGuardBypass::Bypass,
+                ..Default::default()
+            }),
+            " (bypass-devel-guard)"
+        );
+        assert_eq!(
+            aggregate_option_suffix(&AggregateOptions::default()),
+            String::new()
+        );
     }
 
     #[test]
@@ -9865,7 +9930,7 @@ mod tests {
             .is_ok());
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: aggregate package srcprj/srcpkg into dstprj/srcpkg (no sources, 1 repository mapping)".to_string()]
+            vec!["[dry-run] would: aggregate package srcprj/srcpkg into dstprj/srcpkg (no sources, 1 repository mapping) (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)".to_string()]
         );
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
@@ -10047,7 +10112,7 @@ mod tests {
             .is_ok());
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: release package test:factory/test-pkgA (repository standard, to test:release/distro-1-ga, no delay)".to_string()]
+            vec!["[dry-run] would: release package test:factory/test-pkgA (repository standard, to test:release/distro-1-ga, no delay) (unverified: dry-run does not check the package exists)".to_string()]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -10741,7 +10806,7 @@ mod tests {
             .is_ok());
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: release project test:factory".to_string()]
+            vec!["[dry-run] would: release project test:factory (unverified: dry-run does not check the project exists)".to_string()]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -12079,7 +12144,7 @@ mod tests {
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create project home:alice"]
+            vec!["[dry-run] would: create project home:alice (title: Alice's branch) (description: Live test branch)"]
         );
     }
 
@@ -12254,7 +12319,7 @@ mod tests {
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: create package home:alice/foo"]
+            vec!["[dry-run] would: create package home:alice/foo (title: Foo) (description: Live test package)"]
         );
     }
 
@@ -12969,7 +13034,7 @@ mod tests {
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: upload file home:alice/foo/foo.spec"]
+            vec!["[dry-run] would: upload file home:alice/foo/foo.spec (unverified: dry-run does not check the package exists)"]
         );
     }
 
@@ -13180,7 +13245,7 @@ mod tests {
         assert!(http.delete_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: delete link of test:factory/test-pkgA".to_string()]
+            vec!["[dry-run] would: delete link of test:factory/test-pkgA (unverified: dry-run does not check the link exists)".to_string()]
         );
     }
 
@@ -13703,7 +13768,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![format!(
-                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}…)",
+                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}…) (unverified: dry-run does not check for open requests or a devel-package use)",
                 "x".repeat(80)
             )]
         );
@@ -13757,7 +13822,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![format!(
-                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}…)",
+                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}…) (unverified: dry-run does not check for open requests or a devel-package use)",
                 "x".repeat(80)
             )]
         );
@@ -13777,7 +13842,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![format!(
-                "[dry-run] would: delete package home:scarabeus_iv/foo (message {})",
+                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}) (unverified: dry-run does not check for open requests or a devel-package use)",
                 "x".repeat(80)
             )]
         );
@@ -13799,7 +13864,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![format!(
-                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}…)",
+                "[dry-run] would: delete package home:scarabeus_iv/foo (message {}…) (unverified: dry-run does not check for open requests or a devel-package use)",
                 "x".repeat(80)
             )]
         );
@@ -13902,7 +13967,7 @@ mod tests {
         assert!(http.delete_calls().is_empty());
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: delete package home:scarabeus_iv/foo (force, message cleanup)"]
+            vec!["[dry-run] would: delete package home:scarabeus_iv/foo (force, message cleanup) (unverified: dry-run does not check for open requests or a devel-package use)"]
         );
     }
 

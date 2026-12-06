@@ -7559,7 +7559,7 @@ fn request_accept_dry_run_with_absent_instance_alias_plans() {
     assert_eq!(
         value["plan"],
         serde_json::json!([
-            "[dry-run] would: change state of submit request 42 to accepted",
+            "[dry-run] would: change state of submit request 42 to accepted (unverified: dry-run does not read the request back)",
             "[dry-run] would: forward request 42 after accept"
         ])
     );
@@ -8413,7 +8413,7 @@ fn pull_request_merge_obs_dry_run_without_credentials_plans() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: change state of submit request 123 to accepted"
+        "[dry-run] would: change state of submit request 123 to accepted (unverified: dry-run does not read the request back)"
     );
     assert_eq!(
         value["plan"][1],
@@ -10133,7 +10133,7 @@ fn pull_request_merge_gitea_dry_run_cleanup_plans_the_deletes() {
         .expect("cleanup carries a plan");
     assert!(
         plan.iter().any(|p| p.as_str().unwrap()
-            == "[dry-run] would: delete package home:alice:branches:pool/systemd"),
+            == "[dry-run] would: delete package home:alice:branches:pool/systemd (unverified: dry-run does not check for open requests or a devel-package use)"),
         "cleanup plan: {plan:?}"
     );
     assert!(

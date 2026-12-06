@@ -59,6 +59,7 @@ use crate::obs::Repository;
 use crate::obs::ResultsQuery;
 use crate::obs::ScmHead;
 use crate::obs_name::valid_obs_name;
+use crate::plan::{force_suffix, truncate_plan_text};
 use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
@@ -2141,14 +2142,12 @@ impl<'a> GiteaClient<'a> {
             validate_gitea_name(organization, "organization")?;
         }
         let target_name = options.new_name.as_deref().unwrap_or(repo);
-        // The dry-run guard: in dry-run the fork is recorded in the
-        // plan and nothing is forked — not even the target-owner
-        // read runs. The plan names the target owner only when the
-        // caller gave an organization; otherwise it says the
-        // caller's own account instead of guessing it.
+        // Dry-run plans before any server read; the target owner is
+        // named only when the caller gave an organization, else the
+        // caller's own account.
         let target_owner = options.organization.as_deref().unwrap_or("your account");
         if !dry_run.allow(&format!(
-            "fork repository {owner}/{repo} to {target_owner}/{target_name}"
+            "fork repository {owner}/{repo} to {target_owner}/{target_name} (unverified: dry-run does not check the target name is free or a fork of the source)"
         )) {
             return Ok(None);
         }
@@ -2312,7 +2311,18 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<String>, GeectlError> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
-        if !dry_run.allow(&format!("delete repository {owner}/{repo}")) {
+        // Standalone suffix, like the other plan suffixes: the
+        // force suffix already closed its paren, so a leading
+        // semicolon would render "(force) (; destroy ...)".
+        let destroy = if destroy_shipped_history.bypasses() {
+            " (destroy shipped history)"
+        } else {
+            ""
+        };
+        if !dry_run.allow(&format!(
+            "delete repository {owner}/{repo}{}{destroy} (unverified: dry-run does not check the repository exists or is deletable)",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -2454,7 +2464,19 @@ impl<'a> GiteaClient<'a> {
             Some(org) => format!("{org}/{name}"),
             None => name.to_string(),
         };
-        if !dry_run.allow(&format!("create repository {target}{private}")) {
+        let description = options
+            .description
+            .as_ref()
+            .map(|description| format!(" (description {})", truncate_plan_text(description)))
+            .unwrap_or_default();
+        let default_branch = options
+            .default_branch
+            .as_ref()
+            .map(|branch| format!(" (default branch {branch})"))
+            .unwrap_or_default();
+        if !dry_run.allow(&format!(
+            "create repository {target}{private}{description}{default_branch} (unverified: dry-run does not check the name is free)"
+        )) {
             return Ok(None);
         }
         let request = RepoCreateRequest {
@@ -2562,8 +2584,14 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(name, "repo")?;
         let target = format!("{owner}/{name}");
+        let private = if options.private { " (private)" } else { "" };
+        let description = options
+            .description
+            .as_ref()
+            .map(|description| format!(" (description {})", truncate_plan_text(description)))
+            .unwrap_or_default();
         if !dry_run.allow(&format!(
-            "create repository {target} from template {template_owner}/{template_repo} (with git content)"
+            "create repository {target} from template {template_owner}/{template_repo} (with git content){private}{description} (unverified: dry-run does not check the template exists or the name is free)"
         )) {
             return Ok(None);
         }
@@ -2865,8 +2893,9 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(repo, "repo")?;
         validate_gitea_name(user, "collaborator")?;
         if !dry_run.allow(&format!(
-            "add collaborator {user} to {owner}/{repo} with {} access",
-            permission.as_str()
+            "add collaborator {user} to {owner}/{repo} with {} access{}",
+            permission.as_str(),
+            force_suffix(force)
         )) {
             return Ok(None);
         }
@@ -2927,7 +2956,10 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         validate_gitea_name(user, "collaborator")?;
-        if !dry_run.allow(&format!("remove collaborator {user} from {owner}/{repo}")) {
+        if !dry_run.allow(&format!(
+            "remove collaborator {user} from {owner}/{repo}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3019,10 +3051,34 @@ impl<'a> GiteaClient<'a> {
                 }
             }
         }
-        if !dry_run.allow(&format!("create team {name} in organization {org}")) {
+        let want_permission = options.permission.unwrap_or(GiteaAccess::Read);
+        // Name the force-gated grants in the plan: an admin,
+        // all-repositories, or repository-creation team plans
+        // identically to a default read team otherwise, yet live
+        // refuses the privileged form without force.
+        let grants = {
+            let mut grants = Vec::new();
+            if want_permission == GiteaAccess::Admin {
+                grants.push("admin permission");
+            }
+            if options.includes_all_repositories {
+                grants.push("access to all repositories");
+            }
+            if options.can_create_org_repo {
+                grants.push("repository creation");
+            }
+            if grants.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", grants.join(", "))
+            }
+        };
+        if !dry_run.allow(&format!(
+            "create team {name} in organization {org}{grants}{} (unverified: dry-run does not check the name is free)",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
-        let want_permission = options.permission.unwrap_or(GiteaAccess::Read);
         if !force
             && (want_permission == GiteaAccess::Admin
                 || options.includes_all_repositories
@@ -3186,7 +3242,10 @@ impl<'a> GiteaClient<'a> {
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
         validate_team_id(id)?;
-        if !dry_run.allow(&format!("delete team {id}")) {
+        if !dry_run.allow(&format!(
+            "delete team {id}{} (unverified: dry-run does not check the team exists)",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3257,7 +3316,10 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<GiteaOwner>, GeectlError> {
         validate_team_id(id)?;
         validate_gitea_name(user, "member")?;
-        if !dry_run.allow(&format!("add member {user} to team {id}")) {
+        if !dry_run.allow(&format!(
+            "add member {user} to team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3295,7 +3357,10 @@ impl<'a> GiteaClient<'a> {
     ) -> Result<Option<String>, GeectlError> {
         validate_team_id(id)?;
         validate_gitea_name(user, "member")?;
-        if !dry_run.allow(&format!("remove member {user} from team {id}")) {
+        if !dry_run.allow(&format!(
+            "remove member {user} from team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3375,7 +3440,10 @@ impl<'a> GiteaClient<'a> {
         validate_team_id(id)?;
         validate_gitea_name(org, "organization")?;
         validate_gitea_name(repo, "repo")?;
-        if !dry_run.allow(&format!("add repository {org}/{repo} to team {id}")) {
+        if !dry_run.allow(&format!(
+            "add repository {org}/{repo} to team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -3416,7 +3484,10 @@ impl<'a> GiteaClient<'a> {
         validate_team_id(id)?;
         validate_gitea_name(org, "organization")?;
         validate_gitea_name(repo, "repo")?;
-        if !dry_run.allow(&format!("remove repository {org}/{repo} from team {id}")) {
+        if !dry_run.allow(&format!(
+            "remove repository {org}/{repo} from team {id}{}",
+            force_suffix(force)
+        )) {
             return Ok(None);
         }
         if !force {
@@ -4259,7 +4330,10 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(repo, "repo")?;
         validate_pr_number(number)?;
         validate_comment_body(body)?;
-        if !dry_run.allow(&format!("comment on pull request {owner}/{repo}#{number}")) {
+        if !dry_run.allow(&format!(
+            "comment on pull request {owner}/{repo}#{number} (comment {})",
+            truncate_plan_text(body)
+        )) {
             return Ok(None);
         }
         let request = IssueCommentRequest {
@@ -4687,6 +4761,13 @@ impl<'a> GiteaClient<'a> {
                 method.as_str()
             ),
             None => format!("merge pull request {owner}/{repo}#{number}"),
+        };
+        // The plan guards on non-empty, like the live request: an
+        // empty message is filtered from the merge request, so the
+        // plan must not name a message the live path would not send.
+        let plan = match message.filter(|message| !message.is_empty()) {
+            Some(message) => format!("{plan} (message {})", truncate_plan_text(message)),
+            None => plan,
         };
         if !dry_run.allow(&plan) {
             return Ok(None);
@@ -8463,7 +8544,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: create repository new-package".to_string()]
+            vec!["[dry-run] would: create repository new-package (unverified: dry-run does not check the name is free)".to_string()]
         );
         assert!(http.post_calls().is_empty());
         // A private create names the privacy in the plan.
@@ -8478,7 +8559,28 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: create repository new-package (private)".to_string()]
+            vec!["[dry-run] would: create repository new-package (private) (unverified: dry-run does not check the name is free)".to_string()]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_create_dry_run_names_description_and_default_branch() {
+        let http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let options = RepoCreateOptions {
+            description: Some("A test package".to_string()),
+            default_branch: Some("factory".to_string()),
+            ..Default::default()
+        };
+        let result = client(&http)
+            .repo_create("new-package", &options, &dry_run)
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: create repository new-package (description A test package) (default branch factory) (unverified: dry-run does not check the name is free)"
+                .to_string()]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -8637,7 +8739,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: create repository pool/new-package".to_string()]
+            vec!["[dry-run] would: create repository pool/new-package (unverified: dry-run does not check the name is free)".to_string()]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -8800,7 +8902,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: create repository pool/new-package from template pool/new_package (with git content)".to_string()]
+            vec!["[dry-run] would: create repository pool/new-package from template pool/new_package (with git content) (unverified: dry-run does not check the template exists or the name is free)".to_string()]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -11144,7 +11246,32 @@ mod tests {
         assert_eq!(dry.plan().len(), 1);
         assert_eq!(
             dry.plan()[0],
-            "[dry-run] would: merge pull request openSUSE/geectl#122 with squash"
+            "[dry-run] would: merge pull request openSUSE/geectl#122 with squash (message Merging.)"
+        );
+    }
+
+    #[test]
+    fn pr_merge_dry_run_empty_message_plans_no_message() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &pr_json(122, "open", false),
+            )
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/merge",
+                "",
+            );
+        let dry = DryRun::new(true);
+        let merged = client(&http)
+            .pr_merge("openSUSE", "geectl", 122, None, Some(""), &dry)
+            .unwrap();
+        assert!(merged.is_none());
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+        assert_eq!(dry.plan().len(), 1);
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: merge pull request openSUSE/geectl#122"
         );
     }
 
@@ -12883,7 +13010,32 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: delete repository pool/systemd".to_string()]
+            vec!["[dry-run] would: delete repository pool/systemd (unverified: dry-run does not check the repository exists or is deletable)".to_string()]
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn repo_delete_dry_run_names_destroy_suffix_standalone() {
+        let http = FakeHttp::new();
+        let dry_run = DryRun::new(true);
+        let result = client(&http)
+            .repo_delete(
+                "pool",
+                "systemd",
+                true,
+                ShippedHistoryGuardBypass::Bypass,
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: delete repository pool/systemd (force) (destroy shipped history) (unverified: dry-run does not check the repository exists or is deletable)"
+                    .to_string()
+            ]
         );
         assert!(http.get_calls().is_empty());
         assert!(http.delete_calls().is_empty());
@@ -13190,7 +13342,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: fork repository pool/systemd to rpm/systemd".to_string()]
+            vec!["[dry-run] would: fork repository pool/systemd to rpm/systemd (unverified: dry-run does not check the target name is free or a fork of the source)".to_string()]
         );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
@@ -13203,7 +13355,7 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![
-                "[dry-run] would: fork repository pool/systemd to your account/systemd".to_string()
+                "[dry-run] would: fork repository pool/systemd to your account/systemd (unverified: dry-run does not check the target name is free or a fork of the source)".to_string()
             ]
         );
     }
@@ -19793,6 +19945,47 @@ mod tests {
     }
 
     #[test]
+    fn team_create_dry_run_names_force_gated_grants() {
+        let http = FakeHttp::new();
+        let dry = DryRun::new(true);
+        client(&http)
+            .team_create(
+                "pool",
+                "admins",
+                &TeamCreateOptions {
+                    permission: Some(GiteaAccess::Admin),
+                    includes_all_repositories: true,
+                    can_create_org_repo: true,
+                    ..Default::default()
+                },
+                false,
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(dry.plan().len(), 1);
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: create team admins in organization pool (admin permission, access to all repositories, repository creation) (unverified: dry-run does not check the name is free)"
+        );
+        assert!(http.post_calls().is_empty());
+        // A default read team plans with no grants suffix.
+        let dry = DryRun::new(true);
+        client(&http)
+            .team_create(
+                "pool",
+                "reviewers",
+                &TeamCreateOptions::default(),
+                false,
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: create team reviewers in organization pool (unverified: dry-run does not check the name is free)"
+        );
+    }
+
+    #[test]
     fn team_create_duplicate_units_are_deduped() {
         let options = TeamCreateOptions {
             units: Some(vec![
@@ -20070,7 +20263,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: delete team 7".to_string()]
+            vec!["[dry-run] would: delete team 7 (unverified: dry-run does not check the team exists)".to_string()]
         );
         assert!(http.get_calls().is_empty());
         assert!(http.delete_calls().is_empty());

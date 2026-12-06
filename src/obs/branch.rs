@@ -27,6 +27,7 @@ use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
+use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::url::build_url;
 use crate::xml::find_attr;
 use crate::xml::xml_escape;
@@ -62,7 +63,7 @@ fn branch_option_suffix(options: &BranchOptions) -> String {
         parts.push(format!("link revision {linkrev}"));
     }
     if let Some(comment) = &options.comment {
-        parts.push(format!("comment {comment}"));
+        parts.push(format!("comment {}", truncate_plan_text(comment)));
     }
     if options.noaccess {
         parts.push("no access".to_string());
@@ -175,7 +176,7 @@ fn copy_option_suffix(options: &CopyOptions) -> String {
         parts.push("expand".to_string());
     }
     if let Some(comment) = &options.comment {
-        parts.push(format!("comment {comment}"));
+        parts.push(format!("comment {}", truncate_plan_text(comment)));
     }
     if options.noservice {
         parts.push("no service".to_string());
@@ -185,6 +186,9 @@ fn copy_option_suffix(options: &CopyOptions) -> String {
     }
     if options.with_vrev {
         parts.push("with vrev".to_string());
+    }
+    if options.force.bypasses() {
+        parts.push("bypass-devel-guard".to_string());
     }
     if parts.is_empty() {
         String::new()
@@ -216,7 +220,7 @@ fn copy_project_option_suffix(options: &CopyProjectOptions) -> String {
         parts.push("resign".to_string());
     }
     if let Some(comment) = &options.comment {
-        parts.push(format!("comment {comment}"));
+        parts.push(format!("comment {}", truncate_plan_text(comment)));
     }
     if options.no_delay {
         parts.push("no delay".to_string());
@@ -537,8 +541,9 @@ impl<'a> ObsClient<'a> {
             .unwrap_or("the server default branch project");
         let target_package = options.target_package.as_deref().unwrap_or(package);
         if !dry_run.allow(&format!(
-            "branch package {project}/{package} to {target_project}/{target_package}{}",
+            "branch package {project}/{package} to {target_project}/{target_package}{}{}",
             branch_option_suffix(options),
+            plan_bypass_suffix(bypass),
         )) {
             return Ok(None);
         }
@@ -876,61 +881,42 @@ impl<'a> ObsClient<'a> {
     /// bytes from the source and uploaded to the target. The copy is
     /// always expanded: a link package copies as its resolved
     /// files, never as a link — a kept link would point at the
-    /// source instance.
+    /// source instance. The source must be publicly readable: its
+    /// meta, listing, and files are read on the public route, so a
+    /// private source fails closed here.
     ///
     /// The target client is built by the caller with the target
     /// instance's base URL and credentials: in v1 the CLI builds it
     /// with the SAME credentials as the source client, which works
     /// when the same account exists on both instances; a failure on
-    /// the target names the target instance, so the failure points
-    /// at the account, not the copy. Per-instance target
+    /// the target names the target instance. Per-instance target
     /// credentials are a config-model change, not part of this
     /// operation.
     ///
     /// Server-side copy options have no meaning here and are refused
-    /// with the reason instead of silently dropped: `keep_link` (a
-    /// kept link would point at the source instance), `comment`
-    /// (there is no commit operation to record it on — a
-    /// single-revision commit is a follow-up), `noservice`,
-    /// `dont_update_source`, and `with_vrev` (server-side copy
-    /// parameters). `expand` is accepted and ignored: the copy is
-    /// always expanded. `revision` pins the source revision copied.
-    ///
-    /// A scmsync-managed source copies like any other: the copy is
-    /// a one-shot snapshot of the source's expanded files, and the
-    /// target carries no scmsync marker, so it is never refreshed
-    /// from git — which is true of every cross-instance copy, the
-    /// transfer being client-side, one-shot, and always expanded.
-    /// The source must be publicly readable: its meta, listing,
-    /// and files are read on the public route, so a private source
-    /// fails closed here.
+    /// with the reason instead of silently dropped: `keep_link`,
+    /// `comment`, `noservice`, `dont_update_source`, and `with_vrev`.
+    /// `expand` is accepted and ignored: the copy is always
+    /// expanded. `revision` pins the source revision copied.
     ///
     /// Files already identical on the target (same name and md5)
     /// are skipped without a download, so a retry after a partial
     /// copy is cheap — but a failure mid-copy still leaves a
     /// partial target behind, exactly like osc: the caller re-runs
-    /// the copy to finish it. `_service:` files (service-generated
-    /// output) are never copied; the `_service` definition itself
-    /// is, so the target's services regenerate them. A `_link` file
-    /// is never copied: the expanded listing carries the resolved
-    /// files instead, and a link file on the target would point at
-    /// the source instance. If the expanded listing carries a
-    /// `_link` entry and nothing else copyable, expansion yielded
-    /// nothing to copy and the copy is refused before the target
-    /// package is created.
+    /// the copy to finish it. `_service:` files are never copied;
+    /// the `_service` definition itself is, so the target's
+    /// services regenerate them. A `_link` file is never copied. If
+    /// the expanded listing carries a `_link` entry and nothing else
+    /// copyable, expansion yielded nothing to copy and the copy is
+    /// refused before the target package is created.
     ///
     /// Downloads are pinned to the listing's `srcmd5`, so a file
     /// that changes on the source between the listing and the
     /// download cannot slip into the copy. A file over the
-    /// transport's body cap fails with the transport error, like any
-    /// other binary download.
+    /// transport's body cap fails with the transport error.
     ///
     /// Returns the target revision after the copy, and how many
-    /// files were copied and skipped — a one-shot snapshot: the
-    /// target holds the copied files as they were and is never
-    /// refreshed from the source, and an scmsync-managed source
-    /// copies as its expanded files with no scmsync marker carried
-    /// over. The revision is None when
+    /// files were copied and skipped. The revision is None when
     /// nothing was uploaded: in dry-run, or when every file was
     /// already identical on the target. The target package is
     /// created (with the source's title and description) only when
@@ -1016,12 +1002,28 @@ impl<'a> ObsClient<'a> {
                 "with-vrev is a server-side copy option and has no meaning for a client-side copy",
             ));
         }
-        // The dry-run guard runs before any server read: a dry-run
-        // copy needs neither credentials nor a server, like every
-        // other dry-run operation. The plan line names both
-        // instances, so the dry-run reads what the copy would span.
+        // Dry-run plans before any server read of the copy itself:
+        // it needs neither credentials nor a server. The
+        // maintained-product guard above already ran its attribute
+        // read when credentials exist, recording an unverified
+        // marker in the plan when it failed.
+        // The plan names the pinned revision and the devel-guard
+        // bypass, like the same-instance copy: both change what
+        // live copies and where it may write.
+        let mut suffix_parts: Vec<String> = Vec::new();
+        if let Some(revision) = &options.revision {
+            suffix_parts.push(format!("revision {revision}"));
+        }
+        if options.force.bypasses() {
+            suffix_parts.push("bypass-devel-guard".to_string());
+        }
+        let suffix = if suffix_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", suffix_parts.join(", "))
+        };
         if !dry_run.allow(&format!(
-            "copy package {source_project}/{source_package} to {target_project}/{target_package} on {}",
+            "copy package {source_project}/{source_package} to {target_project}/{target_package} on {}{suffix}",
             target.base,
         )) {
             return Ok(CrossInstanceCopyResult {
@@ -1396,6 +1398,7 @@ impl<'a> ObsClient<'a> {
             },
             None => format!("unset devel project of {project}/{package}"),
         };
+        let action = format!("{action}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&action) {
             return Ok(());
         }
@@ -1530,8 +1533,9 @@ impl<'a> ObsClient<'a> {
         // plan and nothing is linked — not even the credentials check
         // runs.
         if !dry_run.allow(&format!(
-            "link package {source_project}/{source_package} to {target_project}/{target_package}{}",
+            "link package {source_project}/{source_package} to {target_project}/{target_package}{}{}",
             link_option_suffix(options),
+            plan_bypass_suffix(bypass),
         )) {
             return Ok(());
         }
@@ -1849,7 +1853,10 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the repair is recorded in
         // the plan and nothing is repaired — not even the
         // credentials check runs.
-        if !dry_run.allow(&format!("repair link {project}/{package}")) {
+        if !dry_run.allow(&format!(
+            "repair link {project}/{package}{}",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -2056,6 +2063,7 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the revision is recorded
         // in the plan and nothing is set — not even the
         // credentials check runs.
+        let plan = format!("{plan}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&plan) {
             return Ok(None);
         }
@@ -2209,6 +2217,7 @@ impl<'a> ObsClient<'a> {
                 unreachable!("pinned revisions are refused above")
             }
         };
+        let plan = format!("{plan}{}", plan_bypass_suffix(bypass));
         if !dry_run.allow(&plan) {
             return Ok(Vec::new());
         }
@@ -2441,7 +2450,10 @@ impl<'a> ObsClient<'a> {
         // The dry-run guard: in dry-run the conversion is recorded
         // in the plan and nothing is converted — not even the
         // credentials check runs.
-        if !dry_run.allow(&format!("convert link {project}/{package} to a branch")) {
+        if !dry_run.allow(&format!(
+            "convert link {project}/{package} to a branch{}",
+            plan_bypass_suffix(bypass)
+        )) {
             return Ok(());
         }
         if !self.has_auth() {
@@ -2523,7 +2535,8 @@ impl<'a> ObsClient<'a> {
         // the plan and nothing is detached — not even the credentials
         // check runs.
         if !dry_run.allow(&format!(
-            "detach branch {project}/{package} (replace the link with its expanded sources)"
+            "detach branch {project}/{package} (replace the link with its expanded sources){}",
+            plan_bypass_suffix(bypass)
         )) {
             return Ok(None);
         }
@@ -3133,6 +3146,50 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_dry_run_with_bypass_names_the_bypass() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let options = BranchOptions {
+            revision: Some("42".to_string()),
+            linkrev: Some("7".to_string()),
+            comment: Some("backport".to_string()),
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry_run,
+                DevelGuardBypass::Bypass,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: branch package test:factory/test-pkgA to the server default branch project/test-pkgA (revision 42, link revision 7, comment backport) (bypass-devel-guard)"
+                    .to_string()
+            ]
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_option_suffix_names_the_bypass_when_set() {
+        assert_eq!(
+            copy_option_suffix(&CopyOptions {
+                force: DevelGuardBypass::Bypass,
+                ..Default::default()
+            }),
+            " (bypass-devel-guard)"
+        );
+        assert_eq!(copy_option_suffix(&CopyOptions::default()), String::new());
     }
 
     #[test]
@@ -4484,6 +4541,44 @@ mod tests {
         assert!(http.get_bytes_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn copy_package_to_instance_dry_run_names_revision_and_bypass() {
+        let http = FakeHttp::new().with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let (source, target) = cross_instance_clients(&http);
+        let dry_run = DryRun::new(true);
+        let options = CopyOptions {
+            revision: Some("abc123".to_string()),
+            force: DevelGuardBypass::Bypass,
+            ..Default::default()
+        };
+        let result = source
+            .copy_package_to_instance(
+                &target,
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &options,
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            CrossInstanceCopyResult {
+                revision: None,
+                copied_files: 0,
+                skipped_files: 0,
+            }
+        );
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would: copy package test:factory/test-pkgA to test:target/test-pkgA on https://api.example.org (revision abc123, bypass-devel-guard)".to_string()]
+        );
     }
 
     #[test]
