@@ -4378,12 +4378,8 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        if rev == 0 {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "invalid revision: 0",
-            ));
-        }
+        // The one revision guard, not a local copy of it: the wording changes in one place instead of once per leaf.
+        assert_obs_revision(Some(&RevisionSpec::Rev(rev)))?;
         if rev == 1 {
             // Revision 1 has no previous revision, so its patch is
             // empty — but only once the package is known to exist: a
