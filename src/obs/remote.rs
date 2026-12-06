@@ -637,9 +637,12 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
     Ok(None)
 }
 
-/// (files, link) of a package at a revision: the files as
-/// `{name: md5}`, and the `_link` coordinates when the listing
-/// carries one.
+/// The link-chain depth cap: `depth` counts the links followed
+/// so far, and every expansion site refuses with `>=` against this
+/// value — a chain of five links expands, the sixth is refused as a
+/// likely cycle.
+pub(crate) const MAX_LINK_DEPTH: usize = 5;
+
 type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
 
 /// A `_link`'s coordinates; a plain link's baserev pins its target everywhere.
@@ -5847,11 +5850,11 @@ impl<'a> ObsClient<'a> {
         // One kind for depth-exceeded, like the forward-check
         // arm: the chain comes from the server's packages, not
         // from the caller's input.
-        if depth >= 5 {
+        if depth >= MAX_LINK_DEPTH {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
+                    "the link chain for {project}/{package} is deeper than {MAX_LINK_DEPTH} levels: the links likely form a cycle; check the _link files"
                 ),
             )
             .with_remediation("check the _link files for a cycle"));
