@@ -62,6 +62,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::parse_link;
 use super::DirectoryListing;
 use super::ObsClient;
 use super::RequestAction;
@@ -703,146 +704,6 @@ pub(crate) fn valid_ymd_date(value: &str) -> bool {
         return false;
     };
     time::Date::from_calendar_date(year, month, day as u8).is_ok()
-}
-
-/// The `<link project=".." package=".." rev=".." baserev=".."/>`
-/// element of a `_link` file: (project, package, rev, baserev).
-/// A missing or empty project or package reads as the linking
-/// package's own — OBS's rule, hop by hop — never a partial
-/// target. `None` when the file holds no `<link>` element, or
-/// the element names neither a project nor a package: a bare
-/// `<link/>` is unreadable, never a self-link that burns the
-/// chain depth.
-fn parse_link_tag(
-    text: &str,
-    default_project: &str,
-    default_package: &str,
-) -> Option<(String, String, Option<String>, Option<String>)> {
-    let mut rest = text;
-    // `<linkage …>` is not a link tag: the script's `<link\b`
-    // requires a word boundary here, the same check
-    // `parse_directory` uses for element names. A file that
-    // holds one before the real `<link>` still resolves.
-    while let Some(start) = rest.find("<link") {
-        let after = &rest[start + "<link".len()..];
-        match after.chars().next() {
-            Some(next) if !next.is_whitespace() && next != '/' && next != '>' => {
-                rest = after;
-            }
-            _ => {
-                let end = after.find('>')?;
-                let tag = &after[..end];
-                let project_attr = link_attr(tag, "project").filter(|project| !project.is_empty());
-                let package_attr = link_attr(tag, "package").filter(|package| !package.is_empty());
-                if project_attr.is_none() && package_attr.is_none() {
-                    return None;
-                }
-                let project = project_attr.unwrap_or_else(|| default_project.to_string());
-                let package = package_attr.unwrap_or_else(|| default_package.to_string());
-                let rev = link_attr(tag, "rev").filter(|rev| !rev.is_empty());
-                let baserev = link_attr(tag, "baserev").filter(|rev| !rev.is_empty());
-                return Some((project, package, rev, baserev));
-            }
-        }
-    }
-    None
-}
-
-/// Parse a link `rev` or `baserev` the way the expansion needs
-/// it: an unparsable value is an unreadable listing, and a 40-hex
-/// SHA parses but no OBS source read accepts one, so it is the
-/// same unreadable listing — never a hard-failing InvalidInput
-/// from the listing read. `listing`/`at` name the read in the
-/// error (`target listing`/`rev`, `base listing`/`baserev`).
-fn parse_link_revision(
-    rev: &str,
-    target_project: &str,
-    target_package: &str,
-    listing: &str,
-    at: &str,
-) -> Result<RevisionSpec, GeectlError> {
-    let spec = RevisionSpec::parse(rev).map_err(|err| {
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!("cannot read the {listing} of {target_project}/{target_package} at {at} {rev}: {err}"),
-        )
-    })?;
-    if matches!(spec, RevisionSpec::Sha(_)) {
-        return Err(GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "cannot read the {listing} of {target_project}/{target_package} at {at} {rev}: {}",
-                RevisionSpec::sha_not_obs_revision("pin an OBS revision number or srcmd5")
-            ),
-        ));
-    }
-    Ok(spec)
-}
-
-/// One `name="value"` attribute of a `<link>` element: the value
-/// at a word boundary, so `project=` inside another attribute
-/// name never matches.
-fn link_attr(tag: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let mut from = 0;
-    while let Some(idx) = tag[from..].find(&needle) {
-        let at = from + idx;
-        let boundary = at == 0
-            || !(tag.as_bytes()[at - 1].is_ascii_alphanumeric() || tag.as_bytes()[at - 1] == b'_');
-        if boundary {
-            let rest = &tag[at + needle.len()..];
-            let end = rest.find('"')?;
-            return Some(rest[..end].to_string());
-        }
-        from = at + 1;
-    }
-    None
-}
-
-/// The offset of a `<name` element start — the `<` plus the
-/// name at a word boundary — or `None`.
-fn find_element_start(text: &str, name: &str) -> Option<usize> {
-    let needle = format!("<{name}");
-    let mut rest = text;
-    let mut offset = 0;
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
-        match after.chars().next() {
-            Some(next) if !next.is_whitespace() && next != '/' && next != '>' => {
-                rest = after;
-                offset += at + needle.len();
-            }
-            _ => return Some(offset + at),
-        }
-    }
-    None
-}
-
-/// Whether a `_link` file carries a `<branch/>` patch element:
-/// what a branch leaves. The scan stays inside the first
-/// `<patches>` element, so a stray `<branch` token outside it
-/// never triggers the merge by mistake. (A comment faking a
-/// whole `<patches>` block would still read as a branch — no
-/// realistic `_link` carries one.) The word boundary keeps
-/// `<branching>` — or any longer element name — from reading
-/// as a branch.
-fn has_branch_patch(text: &str) -> bool {
-    let Some(start) = find_element_start(text, "patches") else {
-        return false;
-    };
-    let rest = &text[start..];
-    let end = rest.find("</patches>").unwrap_or(rest.len());
-    let mut span = &rest[..end];
-    while let Some(at) = span.find("<branch") {
-        let after = &span[at + "<branch".len()..];
-        match after.chars().next() {
-            Some(next) if !next.is_whitespace() && next != '/' && next != '>' => {
-                span = after;
-            }
-            _ => return true,
-        }
-    }
-    false
 }
 
 /// Merge a branch link three ways against its `baserev`: a file
@@ -1492,45 +1353,26 @@ impl<'a> Checker<'a> {
             .with_remediation("check the _link files for a cycle"));
         }
         let tag_text = self.link_tag(project, package, rev)?;
-        let Some((target_project, target_package, target_rev, target_baserev)) =
-            parse_link_tag(&tag_text, project, package)
-        else {
-            return Err(GeectlError::new(
+        let link = parse_link(&tag_text, project, package).map_err(|err| {
+            GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unreadable _link in {project}/{package}"),
-            ));
-        };
-        let rev_spec = match target_rev.as_deref() {
-            Some(rev) => Some(parse_link_revision(
-                rev,
-                &target_project,
-                &target_package,
-                "target listing",
-                "rev",
-            )?),
-            None => None,
-        };
+                format!("unreadable _link in {project}/{package}: {err}"),
+            )
+        })?;
         let target = self.expand_target(
-            &target_project,
-            &target_package,
-            rev_spec.as_ref(),
+            &link.project,
+            &link.package,
+            link.rev.as_ref(),
             depth + 1,
             "target listing",
             "rev",
         )?;
-        if has_branch_patch(&tag_text) {
-            if let Some(baserev) = target_baserev {
-                let base_spec = parse_link_revision(
-                    &baserev,
-                    &target_project,
-                    &target_package,
-                    "base listing",
-                    "baserev",
-                )?;
+        if link.branch {
+            if let Some(baserev) = link.baserev {
                 let base = self.expand_target(
-                    &target_project,
-                    &target_package,
-                    Some(&base_spec),
+                    &link.project,
+                    &link.package,
+                    Some(&baserev),
                     depth + 1,
                     "base listing",
                     "baserev",
@@ -3187,7 +3029,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.to_string().contains("base listing"));
+        assert!(err.to_string().contains("the _link baserev"));
     }
 
     #[test]
@@ -3210,7 +3052,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.to_string().contains("target listing"));
+        assert!(err.to_string().contains("the _link rev"));
     }
 
     #[test]
@@ -3235,7 +3077,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.to_string().contains("target listing"));
+        assert!(err.to_string().contains("the _link rev"));
     }
 
     #[test]
@@ -3875,83 +3717,6 @@ mod tests {
         // multiplication clamps, the subtraction clamps, and
         // the date is the epoch.
         assert_eq!(ymd_days_ago(u64::MAX), "1970-01-01");
-    }
-
-    #[test]
-    fn parse_link_tag_reads_project_package_rev_and_baserev() {
-        assert_eq!(
-            parse_link_tag(
-                "<link project=\"a:b\" package=\"foo\" rev=\"123\" baserev=\"12\"/>",
-                "own:proj",
-                "own-pkg"
-            ),
-            Some((
-                "a:b".to_string(),
-                "foo".to_string(),
-                Some("123".to_string()),
-                Some("12".to_string())
-            ))
-        );
-        assert_eq!(
-            parse_link_tag(
-                "<?xml version=\"1.0\"?>\n<link package=\"foo\" project=\"a:b\"/>",
-                "own:proj",
-                "own-pkg"
-            ),
-            Some(("a:b".to_string(), "foo".to_string(), None, None))
-        );
-        assert_eq!(parse_link_tag("<package/>", "own:proj", "own-pkg"), None);
-        // A missing or empty attribute reads as the linking
-        // package's own project/package, never a partial target.
-        assert_eq!(
-            parse_link_tag("<link package=\"foo\"/>", "own:proj", "own-pkg"),
-            Some(("own:proj".to_string(), "foo".to_string(), None, None))
-        );
-        assert_eq!(
-            parse_link_tag("<link project=\"a:b\"/>", "own:proj", "own-pkg"),
-            Some(("a:b".to_string(), "own-pkg".to_string(), None, None))
-        );
-        assert_eq!(
-            parse_link_tag(
-                "<link project=\"\" package=\"foo\"/>",
-                "own:proj",
-                "own-pkg"
-            ),
-            Some(("own:proj".to_string(), "foo".to_string(), None, None))
-        );
-        assert_eq!(parse_link_tag("<link/>", "own:proj", "own-pkg"), None);
-        assert_eq!(
-            parse_link_tag("<link rev=\"123\"/>", "own:proj", "own-pkg"),
-            None
-        );
-        // A `<linkage>` element before the real `<link>` still
-        // resolves, and a lone `<linkage>` is not a link.
-        assert_eq!(
-            parse_link_tag(
-                "<linkage foo=\"bar\"/><link project=\"a:b\" package=\"foo\"/>",
-                "own:proj",
-                "own-pkg"
-            ),
-            Some(("a:b".to_string(), "foo".to_string(), None, None))
-        );
-        assert_eq!(
-            parse_link_tag("<linkage foo=\"bar\"/>", "own:proj", "own-pkg"),
-            None
-        );
-    }
-
-    #[test]
-    fn branch_patch_detection_needs_the_element() {
-        assert!(has_branch_patch(
-            "<link project=\"a:b\" package=\"foo\" baserev=\"1\"><patches><branch/></patches></link>"
-        ));
-        assert!(!has_branch_patch("<link project=\"a:b\" package=\"foo\"/>"));
-        assert!(!has_branch_patch(
-            "<link project=\"a:b\" package=\"foo\"><patches><branching/></patches></link>"
-        ));
-        assert!(!has_branch_patch(
-            "<!-- <branch/> --><link project=\"a:b\" package=\"foo\"><patches><other/></patches></link>"
-        ));
     }
 
     #[test]

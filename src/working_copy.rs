@@ -47,7 +47,7 @@ use crate::gitea::{
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
-    parse_directory, parse_directory_rev, valid_obs_filename, CommitFileEntry,
+    parse_directory, parse_directory_rev, parse_link, valid_obs_filename, CommitFileEntry,
     CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, ObsClient, RevisionSpec,
     ServiceCode,
 };
@@ -2475,21 +2475,20 @@ fn checkout_file_plan(
         // and the two must agree — a disagreement means the
         // server moved under the read.
         let link_text = client.cat(&cur_project, &cur_package, "_link", Some(cur_pin))?;
-        let doc = XmlDoc::parse(&link_text)?;
-        let (link_project, link_package) = link_target(&doc, &cur_project, &cur_package)?;
-        if link_project != target_project || link_package != target_package {
+        let link = parse_link(&link_text, &cur_project, &cur_package)?;
+        if link.project != target_project || link.package != target_package {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the _link of {cur_project}/{cur_package} points at {link_project}/{link_package}, but its directory listing names {target_project}/{target_package}: the server moved under the checkout; retry the operation"
+                    "the _link of {cur_project}/{cur_package} points at {}/{}, but its directory listing names {target_project}/{target_package}: the server moved under the checkout; retry the operation",
+                    link.project, link.package
                 ),
             ));
         }
-        let (target_listing, pin) = match doc.root_attr("baserev") {
-            Some(baserev) => {
-                let pin = parse_link_baserev(&baserev)?;
+        let (target_listing, pin) = match link.baserev {
+            Some(pin) => {
                 let (listing, _) =
-                    client.directory_listing_rev(&link_project, &link_package, Some(&pin))?;
+                    client.directory_listing_rev(&link.project, &link.package, Some(&pin))?;
                 (listing, pin)
             }
             None => {
@@ -2497,19 +2496,20 @@ fn checkout_file_plan(
                 // the listing just read pins the downloads that
                 // follow, so no second read is needed.
                 let (listing, (_, _, target_srcmd5)) =
-                    client.directory_listing_rev(&link_project, &link_package, None)?;
+                    client.directory_listing_rev(&link.project, &link.package, None)?;
                 let target_srcmd5 = target_srcmd5.ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::ServerError,
                         format!(
-                            "the server did not return a source md5 for {link_project}/{link_package}"
+                            "the server did not return a source md5 for {}/{}",
+                            link.project, link.package
                         ),
                     )
                 })?;
                 (listing, RevisionSpec::parse(&target_srcmd5)?)
             }
         };
-        levels.push((link_project, link_package, target_listing, pin));
+        levels.push((link.project, link.package, target_listing, pin));
     }
     // The download list: the deepest content first, each link
     // level's own files over it, the outermost level last. A
@@ -5395,19 +5395,6 @@ enum LinkSection {
     TargetUnreadable(GeectlError),
 }
 
-/// Parse a `_link` baserev: an OBS revision number or srcmd5. A
-/// git SHA fails here, naming the link, instead of reaching the
-/// server read with a misleading error (in `diff` it degrades
-/// to a note).
-fn parse_link_baserev(baserev: &str) -> Result<RevisionSpec, GeectlError> {
-    match RevisionSpec::parse(baserev)? {
-        RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(&format!(
-            "the _link baserev {baserev:?} must be an OBS revision number or srcmd5"
-        ))),
-        pin => Ok(pin),
-    }
-}
-
 /// The link target coordinates from the staged `_link`: the target
 /// project and package, and the pinned revision when the link
 /// carries a baserev. A local read and parse only — no server
@@ -5418,13 +5405,8 @@ fn link_target_coords(
 ) -> Result<(String, String, Option<RevisionSpec>), GeectlError> {
     let link_content = index_content(wc, "_link")?;
     let link_text = String::from_utf8_lossy(&link_content);
-    let doc = XmlDoc::parse(&link_text)?;
-    let (link_project, link_package) = link_target(&doc, &wc.project, &wc.package)?;
-    let pin = match doc.root_attr("baserev") {
-        Some(baserev) => Some(parse_link_baserev(&baserev)?),
-        None => None,
-    };
-    Ok((link_project, link_package, pin))
+    let link = parse_link(&link_text, &wc.project, &wc.package)?;
+    Ok((link.project, link.package, link.baserev))
 }
 
 /// The staged link tree: the target tree overlaid with the staged
@@ -9722,15 +9704,14 @@ fn update_git(
 fn read_link(wc: &WorkingCopy) -> Result<(String, String, String), GeectlError> {
     let link_content = index_content(wc, "_link")?;
     let link_text = String::from_utf8_lossy(&link_content);
-    let doc = XmlDoc::parse(&link_text)?;
-    let (link_project, link_package) = link_target(&doc, &wc.project, &wc.package)?;
-    let old_baserev = doc.root_attr("baserev").ok_or_else(|| {
+    let link = parse_link(&link_text, &wc.project, &wc.package)?;
+    let old_baserev = link.baserev.map(|pin| pin.to_string()).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
             "the link has no baserev: pull needs a pinned link revision",
         )
     })?;
-    Ok((link_project, link_package, old_baserev))
+    Ok((link.project, link.package, old_baserev))
 }
 
 /// The link target: the project and package a `_link` points at.
@@ -9740,29 +9721,8 @@ fn read_link(wc: &WorkingCopy) -> Result<(String, String, String), GeectlError> 
 fn read_link_target(wc: &WorkingCopy) -> Result<(String, String), GeectlError> {
     let link_content = index_content(wc, "_link")?;
     let link_text = String::from_utf8_lossy(&link_content);
-    let doc = XmlDoc::parse(&link_text)?;
-    link_target(&doc, &wc.project, &wc.package)
-}
-
-/// The project and package a parsed `_link` document points at.
-/// A link with no `project` attribute points at a package in the
-/// link's own project, and a link with no `package` attribute
-/// points at the same-named package, so the caller passes both as
-/// the defaults.
-fn link_target(
-    doc: &XmlDoc,
-    default_project: &str,
-    default_package: &str,
-) -> Result<(String, String), GeectlError> {
-    let link_project = match doc.root_attr("project") {
-        Some(project) => project,
-        None => default_project.to_string(),
-    };
-    let link_package = match doc.root_attr("package") {
-        Some(package) => package,
-        None => default_package.to_string(),
-    };
-    Ok((link_project, link_package))
+    let link = parse_link(&link_text, &wc.project, &wc.package)?;
+    Ok((link.project, link.package))
 }
 
 /// How long pull waits for a directory read to return a revision:
@@ -13415,7 +13375,10 @@ mod tests {
             &DryRun::new(false),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // The _link comes from the server's packages, so a bad
+        // value in it is the server's data, not the caller's
+        // mistake: ServerError, never InvalidInput.
+        assert_eq!(err.kind(), ErrorKind::ServerError);
         let message = err.to_string();
         assert!(message.contains("_link baserev"), "{message}");
         assert!(message.contains("git SHA"), "{message}");
@@ -14343,36 +14306,41 @@ mod tests {
     }
 
     #[test]
-    fn link_target_defaults_a_missing_project_to_the_links_own() {
-        let doc = XmlDoc::parse("<link package=\"foo\"/>").unwrap();
+    fn parse_link_defaults_a_missing_project_to_the_links_own() {
+        let link = parse_link("<link package=\"foo\"/>", "home:alice", "foo").unwrap();
         assert_eq!(
-            link_target(&doc, "home:alice", "foo").unwrap(),
+            (link.project, link.package),
             ("home:alice".to_string(), "foo".to_string())
         );
-        let doc = XmlDoc::parse("<link project=\"home:bob\" package=\"foo\"/>").unwrap();
+        let link = parse_link(
+            "<link project=\"home:bob\" package=\"foo\"/>",
+            "home:alice",
+            "foo",
+        )
+        .unwrap();
         assert_eq!(
-            link_target(&doc, "home:alice", "foo").unwrap(),
+            (link.project, link.package),
             ("home:bob".to_string(), "foo".to_string())
         );
-        let doc = XmlDoc::parse("<link project=\"home:bob\"/>").unwrap();
+        let link = parse_link("<link project=\"home:bob\"/>", "home:alice", "foo").unwrap();
         assert_eq!(
-            link_target(&doc, "home:alice", "foo").unwrap(),
+            (link.project, link.package),
             ("home:bob".to_string(), "foo".to_string())
         );
     }
 
     #[test]
-    fn link_target_defaults_a_missing_package_to_the_links_own() {
-        let doc = XmlDoc::parse("<link project=\"home:alice\"/>").unwrap();
+    fn parse_link_defaults_a_missing_package_to_the_links_own() {
+        let link = parse_link("<link project=\"home:alice\"/>", "home:alice", "foo").unwrap();
         assert_eq!(
-            link_target(&doc, "home:alice", "foo").unwrap(),
+            (link.project, link.package),
             ("home:alice".to_string(), "foo".to_string())
         );
-        let doc = XmlDoc::parse("<link/>").unwrap();
-        assert_eq!(
-            link_target(&doc, "home:alice", "foo").unwrap(),
-            ("home:alice".to_string(), "foo".to_string())
-        );
+        // A link naming neither a project nor a package is
+        // unreadable, never a self-link.
+        let err = parse_link("<link/>", "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("unreadable _link"), "{}", err.context);
     }
 
     #[test]

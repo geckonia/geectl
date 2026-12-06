@@ -247,6 +247,7 @@ pub use self::prjconf::PrjconfSkipped;
 pub use self::prjconf::PrjconfValidation;
 pub(crate) use self::remote::parse_directory;
 pub(crate) use self::remote::parse_directory_rev;
+pub(crate) use self::remote::parse_link;
 pub(crate) use self::remote::parse_linkinfo;
 pub use self::remote::parse_package_meta;
 pub(crate) use self::remote::parse_package_names;
