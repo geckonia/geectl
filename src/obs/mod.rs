@@ -258,6 +258,7 @@ pub(crate) use self::remote::parse_package_names;
 pub use self::remote::parse_project_meta;
 pub(crate) use self::remote::parse_revision;
 pub(crate) use self::remote::validate_search_term;
+pub(crate) use self::remote::LinkRef;
 pub(crate) use self::remote::MAX_LINK_DEPTH;
 pub use self::request::parse_comments;
 pub use self::request::parse_request;

@@ -764,23 +764,8 @@ fn fetch_target_with_client(
         }
         Err(err) => return Err(err),
     };
-    // The chain, link package first: the first expansion already
-    // merged every level's files, so the walk only needs each
-    // level's listing — its link target and its files' md5s — one
-    // directory read per level, never a fresh expansion. Each
-    // level is listed at the revision the link pointing at it
-    // pins: the link package at latest, its target at the `_link`'s
-    // pin — a plain link pins at its baserev, a branch link at its
-    // rev — and so on down the chain — the merged listing is the
-    // pin's files, so a level listed at latest would carry md5s
-    // the merged listing never names and its `.spec`/`.changes`
-    // would fall through to None. The `_link` is read at the same
-    // revision as its level's listing, so the chain follows the
-    // link definition at the revision asked for, as expand_link
-    // does. A level that fails mid-walk existed moments ago inside
-    // the first expansion: a delete race, never a new package —
-    // fail closed instead of returning the merged files as no
-    // target; a `_link` that cannot be read fails the same way.
+    // Each level is listed at its link's target_rev pin: a level listed at latest would carry md5s the merged listing never names.
+    // A level failing mid-walk existed moments ago inside the first expansion: a delete race, never a new package — fail closed.
     let mut levels = Vec::new();
     let mut current_project = project.to_string();
     let mut current_package = package.to_string();
@@ -3332,12 +3317,7 @@ mod tests {
 
     #[test]
     fn fetch_target_reads_a_baserev_pinned_plain_link_at_the_baserev() {
-        // A plain link carrying both a rev and a baserev: the
-        // expansion pins the target at the baserev, so the walk
-        // lists and reads the target at the baserev too — the
-        // target at the rev carries md5s the merged listing never
-        // names, so a walk at the rev would skip the .spec/.changes
-        // as on no level of the chain.
+        // A plain link carrying both pins reads at the baserev: the target at the rev carries md5s the merged listing never names.
         const BASEREV_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" rev=\"cccccccccccccccccccccccccccccccc\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>";
         const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
         const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
