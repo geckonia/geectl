@@ -23,6 +23,7 @@ use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::generate::{generate, message_bullets, prepend_entry, version_is_new};
 use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
 use crate::changelog::spec::parse_spec;
+use crate::changelog::target::{resolve_target, Target};
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
     has_version_delta, scope_to_submission, validate, PackageSnapshot, ValidateOptions,
@@ -516,42 +517,6 @@ fn git_ref_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
         format!("git {subcommand} failed: {detail}")
     };
     GeectlError::new(ErrorKind::InvalidInput, message)
-}
-
-/// Where the target snapshot comes from: an OBS project/package,
-/// a git ref in the checkout, or a directory holding the target's
-/// files. Exactly one source; the three spell the same comparison
-/// against three baselines the skill's `changes-patches.sh` knew
-/// as `--target`, `--git-base` and `--base`.
-#[derive(Debug, Clone)]
-enum Target {
-    Obs((String, String)),
-    GitRef(String),
-    Dir(PathBuf),
-}
-
-fn resolve_target(
-    target_project: Option<String>,
-    target_package: Option<String>,
-    target_git_ref: Option<String>,
-    target_dir: Option<PathBuf>,
-) -> Result<Option<Target>, GeectlError> {
-    match (target_project, target_package, target_git_ref, target_dir) {
-        (Some(project), Some(package), None, None) => {
-            Ok(Some(Target::Obs((project, package))))
-        }
-        (None, None, Some(git_ref), None) => Ok(Some(Target::GitRef(git_ref))),
-        (None, None, None, Some(dir)) => Ok(Some(Target::Dir(dir))),
-        (None, None, None, None) => Ok(None),
-        (Some(_), None, _, _) | (None, Some(_), _, _) => Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--target-project and --target-package go together: pass both or neither",
-        )),
-        _ => Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--target-project/--target-package, --target-git-ref and --target-dir are three ways to name the target: pass exactly one",
-        )),
-    }
 }
 
 /// Read the target snapshot from a directory: the `.spec` and
