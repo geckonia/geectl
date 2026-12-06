@@ -2481,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_open_forward_sha_rev_is_unknown() {
+    fn forward_check_open_forward_sha_rev_is_server_error() {
         // A 40-hex SHA in a forward request `rev` parses, but no
         // OBS source read accepts one: the same unreadable source
         // revision as an unparsable rev — ServerError, so the CLI
@@ -3129,7 +3129,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_branch_link_unreadable_base_is_unknown() {
+    fn forward_check_branch_link_unreadable_base_is_server_error() {
         // The base listing fails: the expansion fails closed —
         // the library reports the failure, and the CLI reads
         // that as UNKNOWN, never a guess at the merged tree.
@@ -3161,7 +3161,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_branch_link_unparsable_baserev_is_unknown() {
+    fn forward_check_branch_link_unparsable_baserev_is_server_error() {
         // A `baserev` no revision parses from is an unreadable
         // base, same as a failed base read: the library reports
         // it, and the CLI reads that as UNKNOWN — it never
@@ -3190,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_link_unparsable_rev_is_unknown() {
+    fn forward_check_link_unparsable_rev_is_server_error() {
         // A `rev` no revision parses from is an unreadable
         // link target, same as an unreadable base: the library
         // reports it, and the CLI reads that as UNKNOWN — it
@@ -3213,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_link_sha_rev_is_unknown() {
+    fn forward_check_link_sha_rev_is_server_error() {
         // A 40-hex SHA in `_link rev` parses, but no OBS source
         // read accepts one: the same unreadable target as an
         // unparsable rev — ServerError, so the CLI reads the
@@ -3298,7 +3298,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_link_missing_target_is_unknown() {
+    fn forward_check_link_missing_target_is_server_error() {
         // The link resolves to a package that is gone — a deleted
         // package, a pruned pinned rev — the linking package reads
         // UNKNOWN, never "absent" the way a missing starting
@@ -3512,7 +3512,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_tree_sixth_link_is_unknown() {
+    fn expanded_tree_sixth_link_is_server_error() {
         // The sixth hop errors ServerError, so the CLI reads the
         // package UNKNOWN instead of following a cycle forever.
         let mut http = FakeHttp::new().with_get(
