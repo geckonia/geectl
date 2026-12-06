@@ -806,11 +806,12 @@ fn fetch_target_with_client(
         depth += 1;
         if depth > 5 {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::ServerError,
                 format!(
                     "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
                 ),
-            ));
+            )
+            .with_remediation("check the _link files for a cycle"));
         }
         let link_text = client.cat(
             &current_project,
@@ -2641,6 +2642,76 @@ mod tests {
                 .map(|(name, md5)| (name.to_string(), md5.map(str::to_string)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn fetch_target_refuses_a_link_chain_deeper_than_five_as_a_server_error() {
+        // A chain past five is a server-side cycle, not a caller error; the first expansion succeeds
+        // on a two-level chain, so the error below is the walk's own guard, not the expansion's.
+        let listing = |pkg: &str, target: Option<&str>| -> String {
+            match target {
+                Some(t) => format!(
+                    "<directory name=\"{pkg}\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"{t}\"/></directory>"
+                ),
+                None => format!(
+                    "<directory name=\"{pkg}\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                ),
+            }
+        };
+        let link = |target: &str| -> String {
+            format!("<link project=\"home:alice\" package=\"{target}\"/>")
+        };
+        let mut http = FakeHttp::new();
+        for (pkg, target) in [
+            ("foo", Some("l2")),
+            ("l2", Some("l3")),
+            ("l3", Some("l4")),
+            ("l4", Some("l5")),
+            ("l5", Some("l6")),
+            ("l6", Some("l7")),
+            ("l7", None),
+        ] {
+            if pkg == "l2" {
+                // l2's expansion read answers plain, its walk read answers linked; the sequence covers only the first GET.
+                http = http.with_get_sequence(
+                    "https://api.opensuse.org/public/source/home:alice/l2",
+                    &[&listing("l2", None)],
+                );
+            }
+            http = http.with_get(
+                &format!("https://api.opensuse.org/public/source/home:alice/{pkg}"),
+                &listing(pkg, target),
+            );
+            if let Some(t) = target {
+                http = http.with_get(
+                    &format!("https://api.opensuse.org/public/source/home:alice/{pkg}/_link"),
+                    &link(t),
+                );
+            }
+        }
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ServerError);
+        assert_eq!(
+            err.remediation(),
+            "check the _link files for a cycle",
+            "got {}",
+            err.context
+        );
+        // The walk refused: it listed l6 but never read l6/_link (the expansion reads it when it refuses instead).
+        let calls = http.get_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/l6"),
+            "walk never listed l6: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(url, _)| url
+                == "https://api.opensuse.org/public/source/home:alice/l6/_link"),
+            "l6/_link was read, so the expansion refused first: {calls:?}"
+        );
     }
 
     #[test]

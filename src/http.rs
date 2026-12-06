@@ -2147,10 +2147,22 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             ErrorKind::NotFound,
             format!("{safe_url} returned 404{suffix}"),
         )),
-        401 | 403 | 407 => StatusAction::Return(GeectlError::new(
+        401 | 407 => StatusAction::Return(GeectlError::new(
             ErrorKind::AuthFailed,
             format!("{safe_url} returned {code}{suffix}"),
         )),
+        // 403 is a permission denial, not bad credentials (an absent or invalid token answers 401):
+        // the remediation names the permission ask, never the credentials. The specific ask stays with
+        // the call sites that know it (`write_permission_denied`).
+        403 => StatusAction::Return(
+            GeectlError::new(
+                ErrorKind::AuthFailed,
+                format!("{safe_url} returned {code}{suffix}"),
+            )
+            .with_remediation(
+                "permission denied: ask the owner to grant permission for this operation",
+            ),
+        ),
         // 409 maps to AlreadyExists, not InvalidInput, so a
         // caller can match the conflict specifically — the fork
         // race re-reads its target only on AlreadyExists.
@@ -2218,8 +2230,19 @@ const SEARCH_RESULT_LIMIT_CODE: &str = "code=\"search_results_exceed_configured_
 /// The longest `<summary>` kept in an error: a diagnosis, not the body.
 const STATUS_SUMMARY_MAX_CHARS: usize = 1024;
 
-/// The `<summary>` text of an OBS `<status>` error body, if the body parses as one: the root must be a `<status>` element with a `code` attribute and a direct `<summary>` child, and the text is XML-unescaped, stripped of terminal controls, collapsed to one line, and capped.
+/// The server's own diagnosis from an error body: the `<summary>`
+/// text of an OBS `<status>` document, or the `message` field of a
+/// Gitea JSON error body (`{"message": "..."}`) — whichever parses.
+/// The text is stripped of terminal controls, collapsed to one line,
+/// and capped: a diagnosis, not the body.
 fn status_summary(body: &str) -> Option<String> {
+    obs_status_summary(body)
+        .or_else(|| json_error_message(body))
+        .and_then(|raw| clean_summary(&raw))
+}
+
+/// The `<summary>` text of an OBS `<status>` error body, if the body parses as one: the root must be a `<status>` element with a `code` attribute and a direct `<summary>` child, and the text is XML-unescaped.
+fn obs_status_summary(body: &str) -> Option<String> {
     let doc = XmlDoc::parse(body).ok()?;
     if doc.root_name() != "status" {
         return None;
@@ -2237,7 +2260,18 @@ fn status_summary(body: &str) -> Option<String> {
     if inner.contains('<') {
         return None;
     }
-    let summary = strip_terminal_controls(&xml_unescape(inner));
+    Some(xml_unescape(inner))
+}
+
+/// The `message` field of a Gitea JSON error body, if the body parses as a JSON object carrying one as a string. Any other shape — not JSON, not an object, no string `message` — is not a diagnosis.
+fn json_error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("message")?.as_str().map(str::to_string)
+}
+
+/// Clean a server diagnosis for the error message: strip terminal controls, collapse to one line, cap it. An empty result is no diagnosis.
+fn clean_summary(raw: &str) -> Option<String> {
+    let summary = strip_terminal_controls(raw);
     let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
     let summary: String = summary.chars().take(STATUS_SUMMARY_MAX_CHARS).collect();
     if summary.is_empty() {
@@ -2251,7 +2285,7 @@ fn status_summary(body: &str) -> Option<String> {
 /// retry decision. A 403 whose body carries the search result-limit
 /// code is a result-limit refusal, not an auth failure: the caller
 /// narrows the search instead of checking credentials. Any other
-/// status maps as [`status_action`] maps it, with the body's `<summary>` appended when the body parses as an OBS `<status>` document (see [`status_summary`]) — so the error names the cause the server gave, not just the URL and status. A 403 without the marker still maps as an auth failure, summary or not: the marker is the only body-driven mapping change, and the limit refusal keeps its code-only message.
+/// status maps as [`status_action`] maps it, with the body's diagnosis appended when the body carries one (see [`status_summary`]) — so the error names the cause the server gave, not just the URL and status. A 403 without the marker still maps as an auth failure, summary or not: the marker is the only body-driven mapping change, and the limit refusal keeps its code-only message.
 fn status_action_with_body(code: u16, safe_url: &str, body: &str) -> StatusAction {
     if code == 403 && body.contains(SEARCH_RESULT_LIMIT_CODE) {
         return StatusAction::Return(
@@ -3580,6 +3614,69 @@ mod tests {
         let summary = status_summary(&body).expect("a summary is present");
         assert_eq!(summary.chars().count(), STATUS_SUMMARY_MAX_CHARS);
         assert!(summary.chars().all(|c| c == 'x'));
+    }
+
+    #[test]
+    fn status_summary_reads_a_gitea_json_message() {
+        // A Gitea JSON error body carries the diagnosis in `message`, not in an OBS <status> document.
+        assert_eq!(
+            status_summary(r#"{"message": "Validation failed", "documentation_url": "https://example.invalid"}"#)
+                .as_deref(),
+            Some("Validation failed")
+        );
+        // No string `message` is no diagnosis: empty, non-string, non-object, not JSON.
+        assert_eq!(status_summary(r#"{"message": ""}"#), None);
+        assert_eq!(status_summary(r#"{"message": 422}"#), None);
+        assert_eq!(status_summary("[1, 2]"), None);
+        assert_eq!(status_summary("not json"), None);
+    }
+
+    #[test]
+    fn non_2xx_error_names_the_gitea_json_message() {
+        // A Gitea 422 whose body names the cause reads with the cause, not just the code.
+        match status_action_with_body(422, "u", r#"{"message": "Validation failed"}"#) {
+            StatusAction::Return(err) => {
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                assert_eq!(err.context, "u returned 422: Validation failed");
+            }
+            StatusAction::Retry(_) => panic!("a 422 must return, not retry"),
+        }
+    }
+
+    #[test]
+    fn status_403_carries_the_permission_remediation() {
+        // A 403 is a permission denial, not bad credentials: the remediation names the permission ask.
+        match status_action(403, "u", None) {
+            StatusAction::Return(err) => {
+                assert_eq!(err.kind(), ErrorKind::AuthFailed);
+                assert_eq!(err.status(), Some(403));
+                let remediation = err.remediation();
+                assert!(remediation.contains("permission"), "got {remediation}");
+                assert!(!remediation.contains("credentials"), "got {remediation}");
+            }
+            StatusAction::Retry(_) => panic!("a 403 must return, not retry"),
+        }
+        // A 401 keeps the kind's credentials remediation.
+        match status_action(401, "u", None) {
+            StatusAction::Return(err) => {
+                assert_eq!(err.kind(), ErrorKind::AuthFailed);
+                assert_eq!(err.remediation(), ErrorKind::AuthFailed.remediation());
+            }
+            StatusAction::Retry(_) => panic!("a 401 must return, not retry"),
+        }
+    }
+
+    #[test]
+    fn status_403_with_a_json_summary_names_the_cause_and_the_permission() {
+        // The summary rides in the context; the remediation stays the permission ask.
+        match status_action_with_body(403, "u", r#"{"message": "Forbidden"}"#) {
+            StatusAction::Return(err) => {
+                assert_eq!(err.kind(), ErrorKind::AuthFailed);
+                assert_eq!(err.context, "u returned 403: Forbidden");
+                assert!(err.remediation().contains("permission"));
+            }
+            StatusAction::Retry(_) => panic!("a 403 must return, not retry"),
+        }
     }
 
     #[test]
