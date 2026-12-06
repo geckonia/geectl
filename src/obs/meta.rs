@@ -332,23 +332,12 @@ const PROJECT_KINDS: [&str; 4] = [
 /// Validate a project kind a write is about to set: the server
 /// rejects anything outside its kinds, so a misspelling fails here
 /// with the value named instead of a server error after a PUT.
-/// The single forward-compat rule: a kind is validated only when
-/// the write would change it. The write path calls this only behind
-/// the kind comparison, so a write that does not change the kind —
-/// an unrelated field change, or a from-file write carrying the kind
-/// the server already holds — never re-validates it, and a kind the
-/// server gains later round-trips. The `--kind` flag is checked up
-/// front only in dry-run: a dry run never reaches the write, so the
-/// value the flag names is checked as typed there; in live the
-/// on-change check below judges, so a future kind the server already
-/// holds never fails the flag check. A file kind is never checked
-/// at read, for the same reason: the file may carry the kind the
-/// server already
-/// holds. An explicit `standard` never reaches the write-path
-/// call: it is normalized to absent at construction
-/// (`ProjectMeta::canonicalize`). The handler call passes the raw
-/// `--kind` flag, which may name `standard` — a known kind, so it
-/// passes.
+/// Called only behind the kind comparison in the write path: a
+/// kind is validated only when the write would change it, so a
+/// kind the server gains later round-trips. The `--kind` flag is
+/// checked up front only in dry-run; a file kind is never checked
+/// at read. An explicit `standard` is normalized to absent at
+/// construction (`ProjectMeta::canonicalize`).
 pub(crate) fn validate_project_kind(kind: &str) -> Result<(), GeectlError> {
     if PROJECT_KINDS.contains(&kind) {
         Ok(())
@@ -431,11 +420,8 @@ pub(crate) fn validate_maintenance_entries(maintained: &[String]) -> Result<(), 
     Ok(())
 }
 
-/// Validate only the maintenance entries a write actually adds:
-/// a write that touches the list must not fail on pre-existing
-/// entries the server already holds — like validate_changed_repositories.
-/// An append, removal, or pure reorder re-validates nothing it
-/// retains; only entries absent from the fetched list are new.
+/// Validate only the maintenance entries a write adds: entries
+/// the server already holds are never re-validated.
 fn validate_changed_maintenance(current: &[String], new: &[String]) -> Result<(), GeectlError> {
     let added: Vec<String> = new
         .iter()
@@ -852,14 +838,9 @@ impl<'a> ObsClient<'a> {
                 None => doc.remove_elements("devel"),
             }
         }
-        // Both sides are canonical — kind "standard" is absent
-        // (see ProjectMeta::canonicalize) — so the compare sees the
-        // stored form on both sides: an explicit "standard" from the
-        // server never reads as a change, and a desired "standard"
-        // never issues a removal PUT. The kind is validated only
-        // behind this comparison: a kind the server already holds is
-        // never re-validated, so a kind the server gains later cannot
-        // block an unrelated write.
+        // Both sides are canonical ("standard" is absent), so the
+        // compare sees the stored form; the kind is validated only
+        // behind this comparison, so a held kind is never re-validated.
         if current.kind != meta.kind {
             match &meta.kind {
                 Some(kind) => {
@@ -870,9 +851,7 @@ impl<'a> ObsClient<'a> {
             }
         }
         if current.maintenance != meta.maintenance {
-            // Added maintenance entries are names: validated like
-            // changed repositories, before the PUT — a pre-existing
-            // entry the server already holds is never re-validated.
+            // Added entries only: a pre-existing entry is never re-validated.
             validate_changed_maintenance(&current.maintenance, &meta.maintenance)?;
             if meta.maintenance.is_empty() {
                 doc.remove_elements("maintenance");
@@ -1853,9 +1832,8 @@ mod tests {
 
     #[test]
     fn set_project_meta_from_file_with_maintenance_adds_it() {
-        // Issue #967: a from-file meta carrying <maintenance/> and a
-        // kind="maintenance" root attribute must reach the server —
-        // today the typed parse drops both, so the write is a no-op.
+        // Issue #967: a from-file meta carrying <maintenance/> and
+        // kind="maintenance" must reach the server.
         const FILE_META: &str = "<project name=\"home:scarabeus_iv\" kind=\"maintenance\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build><maintenance><maintains project=\"openSUSE:Factory\"/></maintenance></project>";
         let http = FakeHttp::new()
             .with_get(
@@ -1993,11 +1971,8 @@ mod tests {
 
     #[test]
     fn set_project_meta_with_an_explicit_standard_kind_on_the_server_converges() {
-        // MEDIUM (1): the server may render an explicit kind="standard"
-        // (it omits it today, but a render that keeps it must not make
-        // every unrelated write issue a spurious removal PUT). Both
-        // sides are canonical — "standard" is absent — so the kind
-        // never reads as changed and the write converges.
+        // An explicit kind="standard" never reads as changed: both
+        // sides are canonical, so the write converges.
         const WITH_EXPLICIT_STANDARD: &str = "<project name=\"home:scarabeus_iv\" kind=\"standard\"><title>Old title</title></project>";
         let http = FakeHttp::new()
             .with_get(
@@ -2049,9 +2024,7 @@ mod tests {
 
     #[test]
     fn set_project_meta_with_an_invalid_maintenance_entry_fails_before_the_put() {
-        // MEDIUM (2): a changed maintenance entry is a name like any
-        // repository path — `foo/bar` or a padded entry must fail
-        // before the PUT, not server-side after it.
+        // A changed maintenance entry is a name: an invalid one fails before the PUT.
         for entry in ["foo/bar", " openSUSE:Factory "] {
             let http = FakeHttp::new().with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
@@ -2071,10 +2044,7 @@ mod tests {
 
     #[test]
     fn set_project_meta_with_a_reordered_maintenance_list_does_not_revalidate_retained_entries() {
-        // A pure reorder retains every entry, so no entry is this
-        // write's to judge: a pre-existing entry the server already
-        // holds that the current name check would reject must not
-        // block the write.
+        // A pure reorder adds nothing, so no entry is this write's to judge.
         const WITH_LEGACY_ENTRY: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><maintenance><maintains project=\"openSUSE:Factory\"/><maintains project=\"legacy/project\"/></maintenance></project>";
         let http = FakeHttp::new()
             .with_get(
@@ -2096,10 +2066,7 @@ mod tests {
 
     #[test]
     fn set_project_meta_with_a_retained_invalid_maintenance_entry_puts_nothing() {
-        // A from-file write byte-identical to the server state is a
-        // no-op even when a retained entry would fail the name
-        // check: no entry is added, so nothing is this write's to
-        // judge.
+        // A byte-identical from-file write is a no-op: no entry is added, so nothing is judged.
         const WITH_LEGACY_ENTRY: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><maintenance><maintains project=\"openSUSE:Factory\"/><maintains project=\"legacy/project\"/></maintenance></project>";
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
@@ -2115,9 +2082,7 @@ mod tests {
 
     #[test]
     fn set_project_meta_with_a_retained_invalid_devel_puts_nothing() {
-        // Same rule for devel: a retained value the server already
-        // holds is never re-validated — a write that changes
-        // nothing puts nothing.
+        // Same rule for devel: a retained value is never re-validated.
         const WITH_LEGACY_DEVEL: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><devel project=\"legacy/project\"/></project>";
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
@@ -2133,8 +2098,7 @@ mod tests {
 
     #[test]
     fn set_project_meta_with_an_invalid_devel_fails_before_the_put() {
-        // A changed devel project is a name too: validated like a
-        // changed maintenance entry, before the PUT.
+        // A changed devel is validated before the PUT, like a changed maintenance entry.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
             PROJECT_META,
@@ -2180,11 +2144,8 @@ mod tests {
 
     #[test]
     fn set_project_meta_leaves_an_unchanged_kind_alone() {
-        // A kind the server already holds is never re-validated:
-        // the write compares against the fetched meta, and a kind
-        // that did not change is not this write's to judge — so a
-        // kind the server gains later cannot block an unrelated
-        // write, and a no-change write puts nothing at all.
+        // An unchanged kind is never re-validated, so a kind the
+        // server gains later cannot block an unrelated write.
         const WITH_KIND: &str = "<project name=\"home:scarabeus_iv\" kind=\"future-kind\"><title>Old title</title></project>";
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
