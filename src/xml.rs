@@ -311,6 +311,55 @@ fn char_len_at(s: &str, pos: usize) -> usize {
     s[pos..].chars().next().map_or(1, |c| c.len_utf8())
 }
 
+/// The root element's span of `text`, with XML misc (whitespace, comments,
+/// processing instructions) around it skipped — the strict parser rejects
+/// anything but a prolog before the root. Unplaceable input returns
+/// unchanged; the skipped misc is dropped, so only read-only callers
+/// may use this.
+pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
+    fn skip_misc(mut rest: &str) -> Option<&str> {
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix("<!--") {
+                let end = after.find("-->")?;
+                rest = &after[end + 3..];
+            } else if let Some(after) = rest.strip_prefix("<?") {
+                let end = after.find("?>")?;
+                rest = &after[end + 2..];
+            } else {
+                return Some(rest);
+            }
+        }
+    }
+    let Some(rest) = skip_misc(text) else {
+        return text;
+    };
+    if !rest.starts_with('<') || rest[1..].starts_with(['/', '!', '?']) {
+        return text;
+    }
+    let Some((root_name, _)) = parse_name(rest, 1) else {
+        return text;
+    };
+    let Some((tag_end, self_closing)) = scan_tag(rest, 0) else {
+        return text;
+    };
+    let root_end = if self_closing {
+        tag_end
+    } else {
+        let Some(end) = xml_element_end(rest, 0, &root_name) else {
+            return text;
+        };
+        end
+    };
+    let Some(tail) = skip_misc(&rest[root_end..]) else {
+        return text;
+    };
+    if !tail.is_empty() {
+        return text;
+    }
+    &rest[..root_end]
+}
+
 impl XmlDoc {
     /// Parse `xml` into a document. An optional `<?xml ...?>` prolog
     /// is skipped; anything else malformed (an unclosed tag, a
@@ -2014,6 +2063,26 @@ mod tests {
         assert!(doc
             .replace_or_insert_element("build", "<?xml version=\"1.0\"?><build><disable/></build>")
             .is_err());
+    }
+
+    #[test]
+    fn strip_xml_misc_around_root_skips_comments_and_pis() {
+        assert_eq!(
+            strip_xml_misc_around_root("<!-- c --><link a=\"b\"/><!-- d -->"),
+            "<link a=\"b\"/>"
+        );
+        assert_eq!(
+            strip_xml_misc_around_root("<?xml version=\"1.0\"?><link a=\"b\"/>"),
+            "<link a=\"b\"/>"
+        );
+        // Unplaceable input returns unchanged: no root element, an
+        // unterminated comment, junk after the root.
+        assert_eq!(strip_xml_misc_around_root("no xml here"), "no xml here");
+        assert_eq!(
+            strip_xml_misc_around_root("<!-- unterminated <link/>"),
+            "<!-- unterminated <link/>"
+        );
+        assert_eq!(strip_xml_misc_around_root("<link/> junk"), "<link/> junk");
     }
 
     #[test]
