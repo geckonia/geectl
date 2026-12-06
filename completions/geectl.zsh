@@ -4271,6 +4271,22 @@ _arguments "${_arguments_options[@]}" : \
 '::dir -- The package directory (default\: the current directory). The git level reads identity from here:_files' \
 && ret=0
 ;;
+(resolve-target)
+_arguments "${_arguments_options[@]}" : \
+'--target-project=[The target project to compare against]:TARGET_PROJECT:_default' \
+'--target-package=[The target package to compare against]:TARGET_PACKAGE:_default' \
+'--target-git-ref=[The git ref to compare against instead of an OBS target. Refused together with --target-project/--target-package and --target-dir]:TARGET_GIT_REF:_default' \
+'--target-dir=[A directory holding the target'\''s files instead of an OBS target. Refused together with --target-project/--target-package and --target-git-ref]:TARGET_DIR:_files' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::dir -- The package directory (default\: the current directory):_files' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__changelog__subcmd__help_commands" \
@@ -4292,6 +4308,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (identity)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(resolve-target)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5552,6 +5572,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(resolve-target)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -6152,6 +6176,7 @@ _geectl__subcmd__changelog_commands() {
 'validate:Validate the \`.changes\` entries in a package directory against the sixteen rules. Local-only by default; with \`--target-project\`/\`--target-package\` the target-relative rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest-vs-target, ChangesFileFormat older entries, UpstreamReleases release coverage) run against the target'\''s current files. \`--target-git-ref\` compares against a git ref instead, and \`--target-dir\` against a directory holding the target'\''s files; exactly one target source. UpstreamReleases fetches the upstream release list for the local spec'\''s forge or registry, only when a spec'\''s Version moved up to a non-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. EntryAuthorMatchesSubmitter compares the newest entry'\''s author with the resolved submitter identity (the \`changelog identity\` chain); with no identity resolved the rule is skipped with a reason. SpecChangeCoverage checks spec-only changes are covered by the new entries (target only); EntryClaimsMatchDiff checks the new entries'\'' claims against the diff (target only). Exits non-zero naming the failing rule' \
 'generate:Generate a skeleton \`.changes\` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft\: what the diff cannot supply arrives as explicit \`TODO\` slots for a human to fill. \`--write\` prepends the draft into the package'\''s \`.changes\` file, and refuses an incomplete draft (EntryNeedsDetail needs-detail)' \
 'identity:Print the resolved \`.changes\` entry author in \`Name <email>\` form — the same value a bare \`changelog generate\` would write. The author resolves through the identity chain (#405)\: config \`\[identity\]\`, then \`VC_REALNAME\` / \`VC_MAILADDR\`, then the OBS account, then git identity; the command refuses when none yields an identity' \
+'resolve-target:Resolve the \`.changes\` target for a package directory\: the baseline a comparison runs against. An explicit target wins; otherwise the target resolves from context — a branched \`.osc\` checkout'\''s link origin or committed copy, the OBS target of a geectl working copy (its link origin for maintenance work, else its devel project in \`openSUSE\:Factory\`), a geectl working copy'\''s upstream (git-backed) or first commit, or a plain git checkout'\''s upstream. Prints the target and exits 2 when none resolves\: fail closed, never targetless-green (an inconsistent working copy exits 27). The resolved target feeds \`validate\`'\''s target flags' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl changelog commands' commands "$@"
@@ -6167,6 +6192,7 @@ _geectl__subcmd__changelog__subcmd__help_commands() {
 'validate:Validate the \`.changes\` entries in a package directory against the sixteen rules. Local-only by default; with \`--target-project\`/\`--target-package\` the target-relative rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest-vs-target, ChangesFileFormat older entries, UpstreamReleases release coverage) run against the target'\''s current files. \`--target-git-ref\` compares against a git ref instead, and \`--target-dir\` against a directory holding the target'\''s files; exactly one target source. UpstreamReleases fetches the upstream release list for the local spec'\''s forge or registry, only when a spec'\''s Version moved up to a non-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. EntryAuthorMatchesSubmitter compares the newest entry'\''s author with the resolved submitter identity (the \`changelog identity\` chain); with no identity resolved the rule is skipped with a reason. SpecChangeCoverage checks spec-only changes are covered by the new entries (target only); EntryClaimsMatchDiff checks the new entries'\'' claims against the diff (target only). Exits non-zero naming the failing rule' \
 'generate:Generate a skeleton \`.changes\` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft\: what the diff cannot supply arrives as explicit \`TODO\` slots for a human to fill. \`--write\` prepends the draft into the package'\''s \`.changes\` file, and refuses an incomplete draft (EntryNeedsDetail needs-detail)' \
 'identity:Print the resolved \`.changes\` entry author in \`Name <email>\` form — the same value a bare \`changelog generate\` would write. The author resolves through the identity chain (#405)\: config \`\[identity\]\`, then \`VC_REALNAME\` / \`VC_MAILADDR\`, then the OBS account, then git identity; the command refuses when none yields an identity' \
+'resolve-target:Resolve the \`.changes\` target for a package directory\: the baseline a comparison runs against. An explicit target wins; otherwise the target resolves from context — a branched \`.osc\` checkout'\''s link origin or committed copy, the OBS target of a geectl working copy (its link origin for maintenance work, else its devel project in \`openSUSE\:Factory\`), a geectl working copy'\''s upstream (git-backed) or first commit, or a plain git checkout'\''s upstream. Prints the target and exits 2 when none resolves\: fail closed, never targetless-green (an inconsistent working copy exits 27). The resolved target feeds \`validate\`'\''s target flags' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl changelog help commands' commands "$@"
@@ -6186,6 +6212,11 @@ _geectl__subcmd__changelog__subcmd__help__subcmd__identity_commands() {
     local commands; commands=()
     _describe -t commands 'geectl changelog help identity commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__changelog__subcmd__help__subcmd__resolve-target_commands] )) ||
+_geectl__subcmd__changelog__subcmd__help__subcmd__resolve-target_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl changelog help resolve-target commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__changelog__subcmd__help__subcmd__validate_commands] )) ||
 _geectl__subcmd__changelog__subcmd__help__subcmd__validate_commands() {
     local commands; commands=()
@@ -6195,6 +6226,11 @@ _geectl__subcmd__changelog__subcmd__help__subcmd__validate_commands() {
 _geectl__subcmd__changelog__subcmd__identity_commands() {
     local commands; commands=()
     _describe -t commands 'geectl changelog identity commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__changelog__subcmd__resolve-target_commands] )) ||
+_geectl__subcmd__changelog__subcmd__resolve-target_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl changelog resolve-target commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__changelog__subcmd__validate_commands] )) ||
 _geectl__subcmd__changelog__subcmd__validate_commands() {
@@ -6876,6 +6912,7 @@ _geectl__subcmd__help__subcmd__changelog_commands() {
 'validate:Validate the \`.changes\` entries in a package directory against the sixteen rules. Local-only by default; with \`--target-project\`/\`--target-package\` the target-relative rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest-vs-target, ChangesFileFormat older entries, UpstreamReleases release coverage) run against the target'\''s current files. \`--target-git-ref\` compares against a git ref instead, and \`--target-dir\` against a directory holding the target'\''s files; exactly one target source. UpstreamReleases fetches the upstream release list for the local spec'\''s forge or registry, only when a spec'\''s Version moved up to a non-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. EntryAuthorMatchesSubmitter compares the newest entry'\''s author with the resolved submitter identity (the \`changelog identity\` chain); with no identity resolved the rule is skipped with a reason. SpecChangeCoverage checks spec-only changes are covered by the new entries (target only); EntryClaimsMatchDiff checks the new entries'\'' claims against the diff (target only). Exits non-zero naming the failing rule' \
 'generate:Generate a skeleton \`.changes\` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft\: what the diff cannot supply arrives as explicit \`TODO\` slots for a human to fill. \`--write\` prepends the draft into the package'\''s \`.changes\` file, and refuses an incomplete draft (EntryNeedsDetail needs-detail)' \
 'identity:Print the resolved \`.changes\` entry author in \`Name <email>\` form — the same value a bare \`changelog generate\` would write. The author resolves through the identity chain (#405)\: config \`\[identity\]\`, then \`VC_REALNAME\` / \`VC_MAILADDR\`, then the OBS account, then git identity; the command refuses when none yields an identity' \
+'resolve-target:Resolve the \`.changes\` target for a package directory\: the baseline a comparison runs against. An explicit target wins; otherwise the target resolves from context — a branched \`.osc\` checkout'\''s link origin or committed copy, the OBS target of a geectl working copy (its link origin for maintenance work, else its devel project in \`openSUSE\:Factory\`), a geectl working copy'\''s upstream (git-backed) or first commit, or a plain git checkout'\''s upstream. Prints the target and exits 2 when none resolves\: fail closed, never targetless-green (an inconsistent working copy exits 27). The resolved target feeds \`validate\`'\''s target flags' \
     )
     _describe -t commands 'geectl help changelog commands' commands "$@"
 }
@@ -6888,6 +6925,11 @@ _geectl__subcmd__help__subcmd__changelog__subcmd__generate_commands() {
 _geectl__subcmd__help__subcmd__changelog__subcmd__identity_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help changelog identity commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__changelog__subcmd__resolve-target_commands] )) ||
+_geectl__subcmd__help__subcmd__changelog__subcmd__resolve-target_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help changelog resolve-target commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__changelog__subcmd__validate_commands] )) ||
 _geectl__subcmd__help__subcmd__changelog__subcmd__validate_commands() {
