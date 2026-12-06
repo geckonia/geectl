@@ -1,4 +1,5 @@
 use super::elements;
+use super::has_url_scheme;
 use super::maintenance::refuse_devel_project_target;
 use super::parse_package_meta;
 use super::parse_project_meta;
@@ -21,8 +22,11 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
 use crate::url::build_url;
+use crate::url::normalize_repo_url;
 use crate::xml::skip_xml_prolog;
 use crate::xml::xml_escape;
+use crate::xml::XmlChild;
+use crate::xml::XmlChildren;
 use crate::xml::XmlDoc;
 
 /// Set the text element `name` in `doc` to `value`, or remove it
@@ -275,7 +279,7 @@ fn remove_role_from_lists(
 /// no architectures or no paths (a hostsystem-only repository has
 /// neither), so this check requires neither. The add path keeps
 /// its own stricter check.
-fn validate_repository_entry(repository: &Repository) -> Result<(), GeectlError> {
+pub(crate) fn validate_repository_entry(repository: &Repository) -> Result<(), GeectlError> {
     if !valid_obs_name(&repository.name) {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -650,6 +654,162 @@ fn refuse_unmodeled_repositories(body: &str) -> Result<(), GeectlError> {
     Ok(())
 }
 
+/// Validate build flags through the one flag validator, shared by the package write path and the flag path: names must be valid OBS names, and a named repository must be one of the project's.
+fn validate_build_flags(
+    flags: &[BuildFlag],
+    project: &str,
+    project_repos: Option<&[Repository]>,
+) -> Result<(), GeectlError> {
+    for flag in flags {
+        if let Some(repository) = &flag.repository {
+            if !valid_obs_name(repository) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS repository name: {repository:?}"),
+                ));
+            }
+        }
+        if let Some(arch) = &flag.arch {
+            if !valid_obs_name(arch) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS architecture name: {arch:?}"),
+                ));
+            }
+        }
+    }
+    let Some(repositories) = project_repos else {
+        return Ok(());
+    };
+    for flag in flags {
+        let Some(repository) = &flag.repository else {
+            continue;
+        };
+        if repositories.iter().any(|entry| &entry.name == repository) {
+            continue;
+        }
+        let mut available: Vec<&str> = repositories
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        available.sort();
+        let available = if available.is_empty() {
+            "the project has no repositories".to_string()
+        } else {
+            format!("available repositories: {}", available.join(", "))
+        };
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("repository {repository:?} is not in project {project}: {available}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a meta URL: it needs a scheme, by the shared URL check — the one URL validator for meta fields.
+pub(crate) fn validate_meta_url(url: &str) -> Result<(), GeectlError> {
+    if has_url_scheme(url) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("URL {url:?} has no scheme"),
+        ))
+    }
+}
+
+/// Validate a meta scmsync URL: it must name a repo URL (scheme, host, path), not the owner/repo shape `parse_scmsync_url` demands — the server stores single-segment paths too.
+pub(crate) fn validate_meta_scmsync(scmsync: &str) -> Result<(), GeectlError> {
+    let sanitized = crate::url::sanitize_url_for_error(scmsync);
+    normalize_repo_url(scmsync).map_err(|err| {
+        let reason = err
+            .context
+            .strip_prefix(&format!("invalid repo URL {sanitized}: "))
+            .unwrap_or(err.context.as_str());
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid scmsync URL {sanitized}: {reason}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Validate a devel project name: a valid OBS project name.
+pub(crate) fn validate_meta_devel_project(project: &str) -> Result<(), GeectlError> {
+    if valid_obs_name(project) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS project name: {project:?}"),
+        ))
+    }
+}
+
+/// Validate a devel package name: a valid OBS package name.
+pub(crate) fn validate_meta_devel_package(package: &str) -> Result<(), GeectlError> {
+    if valid_obs_name(package) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS package name: {package:?}"),
+        ))
+    }
+}
+
+/// The unmodeled content inside a `<build>` block: unknown child elements, comments, and processing instructions — scanned over the whole inner text, since the child walk never descends into a flag.
+fn unmodeled_build_content(inner: &str) -> Result<Vec<String>, GeectlError> {
+    let mut unmodeled = Vec::new();
+    if text_has_unquoted(inner, "<!--") {
+        unmodeled.push("XML comments in <build>".to_string());
+    }
+    if text_has_unquoted(inner, "<?") {
+        unmodeled.push("processing instructions in <build>".to_string());
+    }
+    for child in XmlChildren::new(inner) {
+        let child = match child {
+            Ok(child) => child,
+            Err(_) => {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS response: malformed package meta",
+                ));
+            }
+        };
+        match child {
+            XmlChild::Element { name, .. } if name != "disable" && name != "enable" => {
+                unmodeled.push(format!("<{name}>"));
+            }
+            _ => {}
+        }
+    }
+    Ok(unmodeled)
+}
+
+/// Refuse to rewrite a package's build flags while its `<build>` block carries settings this writer does not model: rendering the flags would silently delete them.
+fn refuse_unmodeled_build_content(body: &str) -> Result<(), GeectlError> {
+    let body = skip_xml_prolog(body).map_err(|_| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            "unexpected OBS response: malformed package meta",
+        )
+    })?;
+    for (_open_tag, inner) in elements(body, "build")? {
+        let unmodeled = unmodeled_build_content(&inner)?;
+        if !unmodeled.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "package meta carries build settings this writer does not model ({}); refusing to rewrite its build flags",
+                    unmodeled.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The title, URL, and description read from a spec file.
 struct SpecMeta {
     title: Option<String>,
@@ -814,21 +974,23 @@ impl<'a> ObsClient<'a> {
             set_text_element(&mut doc, "description", &meta.description)?;
         }
         if current.url != meta.url {
+            // A changed URL is validated before the PUT: an unchanged URL is never re-validated.
+            if let Some(url) = &meta.url {
+                validate_meta_url(url)?;
+            }
             set_text_element(&mut doc, "url", &meta.url)?;
         }
         if current.scmsync != meta.scmsync {
+            if let Some(scmsync) = &meta.scmsync {
+                validate_meta_scmsync(scmsync)?;
+            }
             set_text_element(&mut doc, "scmsync", &meta.scmsync)?;
         }
         if current.devel != meta.devel {
             // A changed devel project is a name too: validated before
             // the PUT, like a changed maintenance entry.
             if let Some(devel) = &meta.devel {
-                if !valid_obs_name(devel) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!("invalid OBS project name: {devel:?}"),
-                    ));
-                }
+                validate_meta_devel_project(devel)?;
             }
             match &meta.devel {
                 Some(devel) => doc.replace_or_insert_element(
@@ -978,15 +1140,25 @@ impl<'a> ObsClient<'a> {
             set_text_element(&mut doc, "description", &meta.description)?;
         }
         if current.url != meta.url {
+            if let Some(url) = &meta.url {
+                validate_meta_url(url)?;
+            }
             set_text_element(&mut doc, "url", &meta.url)?;
         }
         if current.scmsync != meta.scmsync {
+            if let Some(scmsync) = &meta.scmsync {
+                validate_meta_scmsync(scmsync)?;
+            }
             set_text_element(&mut doc, "scmsync", &meta.scmsync)?;
         }
         if current.releasename != meta.releasename {
             set_text_element(&mut doc, "releasename", &meta.releasename)?;
         }
         if current.devel != meta.devel {
+            if let Some((devel_project, devel_package)) = &meta.devel {
+                validate_meta_devel_project(devel_project)?;
+                validate_meta_devel_package(devel_package)?;
+            }
             match &meta.devel {
                 Some((devel_project, devel_package)) => {
                     let element = if devel_package == package {
@@ -1007,6 +1179,15 @@ impl<'a> ObsClient<'a> {
             set_roles(&mut doc, &meta.persons, &meta.groups)?;
         }
         if current.build != meta.build {
+            // Validation runs here, on the flags the write actually changes, and the unmodeled-content gate runs here too: a write that leaves the flags alone validates nothing.
+            let changed: Vec<BuildFlag> = meta
+                .build
+                .iter()
+                .filter(|flag| !current.build.contains(flag))
+                .cloned()
+                .collect();
+            validate_build_flags(&changed, project, None)?;
+            refuse_unmodeled_build_content(body)?;
             if meta.build.is_empty() {
                 doc.remove_elements("build");
             } else {
@@ -1148,27 +1329,16 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let (_, project_meta) = self.read_project_meta(project)?;
-        if !project_meta
-            .repositories
-            .iter()
-            .any(|repository| repository.name == name)
-        {
-            let mut available: Vec<&str> = project_meta
-                .repositories
-                .iter()
-                .map(|repository| repository.name.as_str())
-                .collect();
-            available.sort();
-            let available = if available.is_empty() {
-                "the project has no repositories".to_string()
-            } else {
-                format!("available repositories: {}", available.join(", "))
-            };
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("repository {name:?} is not in project {project}: {available}"),
-            ));
-        }
+        // The flag the operation adds is validated through the shared helper — shape and membership — before the package meta is read.
+        validate_build_flags(
+            &[BuildFlag {
+                enabled: enable,
+                repository: Some(name.to_string()),
+                arch: None,
+            }],
+            project,
+            Some(&project_meta.repositories),
+        )?;
         let (body, mut meta) = self.read_package_meta(project, package)?;
         let (build, changed) = if enable {
             enable_build_flag_for(&meta.build, name)
@@ -3406,6 +3576,307 @@ mod tests {
             )
             .is_ok());
         assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_refuses_an_invalid_changed_url() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.url = Some("example.com/no-scheme".to_string());
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("has no scheme"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_accepts_a_single_segment_scmsync() {
+        // The server stores a scmsync URL whose path names one segment: the meta validation must not demand the owner/repo shape.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.scmsync = Some("https://live.example-1/repo.git#main".to_string());
+        client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap();
+        assert_eq!(http.put_calls().len(), 1);
+    }
+
+    #[test]
+    fn set_project_meta_refuses_an_invalid_changed_scmsync() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.scmsync = Some("not a scmsync url".to_string());
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("scmsync"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_refuses_an_invalid_changed_devel_package() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                PACKAGE_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(PACKAGE_META).unwrap();
+        meta.devel = Some((
+            "devel:languages:python".to_string(),
+            "bad package".to_string(),
+        ));
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("invalid OBS package name"),
+            "{}",
+            err.context
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_refuses_an_invalid_changed_build_flag() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                PACKAGE_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(PACKAGE_META).unwrap();
+        meta.build = vec![build_flag(false, Some("bad name"), None)];
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("invalid OBS repository name"),
+            "{}",
+            err.context
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_keeps_a_pre_existing_invalid_build_flag() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"bad name\"/></build></package>",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &with_build,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(&with_build).unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].1.contains("repository=\"bad name\""));
+    }
+
+    #[test]
+    fn set_package_meta_refuses_unmodeled_build_content() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"/><foo/></build></package>",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &with_build,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(&with_build).unwrap();
+        meta.build = vec![build_flag(true, Some("openSUSE_Tumbleweed"), None)];
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("<foo>"), "{}", err.context);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_refuses_a_comment_inside_a_build_flag() {
+        // The child walk never descends into a flag, so a comment inside one is missed unless the gate scans the whole block.
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"><!-- keep this note --></disable></build></package>",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &with_build,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(&with_build).unwrap();
+        meta.build = vec![build_flag(true, Some("openSUSE_Tumbleweed"), None)];
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("XML comments in <build>"),
+            "{}",
+            err.context
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_refuses_a_processing_instruction_inside_a_build_flag() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><enable repository=\"openSUSE_Tumbleweed\"><?pi data?></enable></build></package>",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &with_build,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(&with_build).unwrap();
+        meta.build = vec![build_flag(false, Some("openSUSE_Tumbleweed"), None)];
+        let err = client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("processing instructions in <build>"),
+            "{}",
+            err.context
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_package_meta_keeps_unmodeled_build_content_when_flags_are_unchanged() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"/><foo/></build></package>",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &with_build,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(&with_build).unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].1.contains("<foo/>"));
     }
 
     fn package_repo_http(package_meta: &str) -> FakeHttp {

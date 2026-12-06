@@ -2,6 +2,7 @@ use super::parse_status_ok;
 use super::remote::is_md5;
 use super::single_element_text;
 use super::valid_obs_filename;
+use super::validate_repository_entry;
 use super::DownloadMaster;
 use super::DryRun;
 use super::ObsClient;
@@ -2370,12 +2371,7 @@ fn download_element(download: &RepositoryDownload) -> String {
 /// `--arch` and `--path`. A repository with no path builds against
 /// nothing, so it is not addable through this operation.
 pub(crate) fn validate_repository(repository: &Repository) -> Result<(), GeectlError> {
-    if !valid_obs_name(&repository.name) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid OBS repository name: {:?}", repository.name),
-        ));
-    }
+    // The add path requires architectures and paths, where the write path stays lenient: the name, architecture, path, and settings checks are the shared entry validation.
     if repository.arch.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2385,48 +2381,13 @@ pub(crate) fn validate_repository(repository: &Repository) -> Result<(), GeectlE
             ),
         ));
     }
-    let mut seen_arches = Vec::new();
-    for arch in &repository.arch {
-        if !valid_obs_name(arch) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS architecture name: {arch:?}"),
-            ));
-        }
-        let lower = arch.to_lowercase();
-        if seen_arches.contains(&lower) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "duplicate architecture {arch:?} in repository {:?}",
-                    repository.name
-                ),
-            ));
-        }
-        seen_arches.push(lower);
-    }
     if repository.paths.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("invalid OBS repository {:?}: no paths", repository.name),
         ));
     }
-    for (project, repo) in &repository.paths {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        if !valid_obs_name(repo) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS repository name: {repo:?}"),
-            ));
-        }
-    }
-    validate_repository_settings(repository)?;
-    Ok(())
+    validate_repository_entry(repository)
 }
 
 /// Validate the settings of one repository beyond name,
@@ -2570,7 +2531,7 @@ pub(crate) const DOWNLOAD_REPOTYPES: [&str; 7] =
 /// Deliberately not the server's check: the server accepts a bare
 /// `x:` and rejects a legal `svn+ssh:` scheme, while this check
 /// follows the scheme syntax in both directions.
-fn has_url_scheme(url: &str) -> bool {
+pub(crate) fn has_url_scheme(url: &str) -> bool {
     let Some(colon) = url.find(':') else {
         return false;
     };
