@@ -274,9 +274,13 @@ impl RevisionRange {
                 Ok(None)
             } else {
                 // A SHA is not a range bound: OBS ranges name
-                // revision numbers and md5s only.
+                // revision numbers and md5s only. The SHA refusal
+                // keeps the one SHA wording instead of the generic
+                // range error.
                 match RevisionSpec::parse(part).map_err(|_| invalid())? {
-                    RevisionSpec::Sha(_) => Err(invalid()),
+                    RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(
+                        "a revision range bound must be a revision number or md5",
+                    )),
                     spec => Ok(Some(spec)),
                 }
             }
@@ -1835,8 +1839,14 @@ mod tests {
                 to: Some(RevisionSpec::Md5(hash2.to_string()))
             }
         );
-        // A SHA is not a range bound.
-        assert!(RevisionRange::parse("0123456789abcdef0123456789abcdef01234567").is_err());
+        // A SHA is not a range bound — and the refusal keeps the one SHA wording, not the generic range error.
+        let err = RevisionRange::parse("0123456789abcdef0123456789abcdef01234567")
+            .expect_err("a SHA is not a range bound");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("a git SHA is not an OBS revision"),
+            "got {err}"
+        );
     }
 
     #[test]

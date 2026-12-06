@@ -1488,7 +1488,8 @@ impl<'a> Checker<'a> {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!("link chain deeper than 5 in {project}/{package}"),
-            ));
+            )
+            .with_remediation("check the _link files for a cycle"));
         }
         let tag_text = self.link_tag(project, package, rev)?;
         let Some((target_project, target_package, target_rev, target_baserev)) =
@@ -3554,6 +3555,11 @@ mod tests {
             .expect("sixth hop should error");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("deeper than 5"));
+        assert_eq!(
+            err.remediation(),
+            "check the _link files for a cycle",
+            "retrying never resolves a cyclic _link chain"
+        );
     }
 
     #[test]

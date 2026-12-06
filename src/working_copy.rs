@@ -2458,12 +2458,16 @@ fn checkout_file_plan(
         };
         depth += 1;
         if depth > LINK_CHAIN_DEPTH {
+            // One kind for depth-exceeded, like the changelog
+            // walk and expand_link arms: the chain comes from the
+            // server's packages, not from the caller's input.
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::ServerError,
                 format!(
                     "the link chain for {project}/{package} is deeper than {LINK_CHAIN_DEPTH} levels: the links likely form a cycle; check the _link files"
                 ),
-            ));
+            )
+            .with_remediation("check the _link files for a cycle"));
         }
         // The `_link` at the pin names the target and its
         // baserev: the listing's linkinfo names the target too,
@@ -12188,6 +12192,85 @@ mod tests {
     }
 
     #[test]
+    fn checkout_fails_as_a_server_error_when_the_link_target_listing_carries_an_unparsable_srcmd5()
+    {
+        // The target listing's srcmd5 is server-supplied: an unparsable one fails the checkout as ServerError, not InvalidInput.
+        let bad_bar = "<directory name=\"bar\" rev=\"7\" srcmd5=\"not-a-revision\" vrev=\"7\">\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
+            </directory>";
+        // A revisioned checkout walks the link chain, so the target listing is read; an unrevisioned checkout never enters the loop.
+        // The listing names the link target: without the linkinfo the checkout walks no chain at all.
+        let foo_rev1 = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
+            <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+            <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
+            <linkinfo project=\"home:alice\" package=\"bar\"/>\
+            </directory>";
+        let http = baserev_less_link_diff_http()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                foo_rev1,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "<link project=\"home:alice\" package=\"bar\"/>",
+            )
+            .with_get_sequence(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                &[bad_bar],
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDirGuard::new("link-diff-bad-srcmd5");
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            Some(&RevisionSpec::Rev(1)),
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .expect_err("a target listing with an unparsable srcmd5 must fail the checkout");
+        // The listing parse rejects a non-md5 srcmd5 as a malformed listing before the revision parse runs, so the failure is a ServerError, never InvalidInput.
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("unexpected OBS directory response: not a <directory> document"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn link_diff_degrades_a_malformed_target_srcmd5_to_a_server_error_note() {
+        // The diff re-reads the target listing; a srcmd5 that no longer parses is a malformed listing, so the section degrades to a note carrying a ServerError, never InvalidInput — and the plain halves still stand.
+        let bad_bar = "<directory name=\"bar\" rev=\"7\" srcmd5=\"not-a-revision\" vrev=\"7\">\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
+            </directory>";
+        let http = baserev_less_link_diff_http().with_get_sequence(
+            "https://api.opensuse.org/public/source/home:alice/bar",
+            &[bad_bar],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (_dir, wc) = link_diff_checkout(&http);
+        // Checkout pins the `_link` baserev, which takes the pinned arm; a baserev-less `_link` takes the arm that re-reads the listing.
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "notes.txt", "staged notes\n");
+        git_ok(&wc.root, &["add", "notes.txt"]);
+        let (out, note) = diff(&wc, Some(&client)).unwrap();
+        assert!(out.contains("-link notes\n+staged notes"), "diff: {out}");
+        assert!(!out.contains("Link diff"), "diff: {out}");
+        let note = note.expect("the skipped link section is noted");
+        assert!(note.contains("server_error"), "note: {note}");
+        assert!(!note.contains("invalid_input"), "note: {note}");
+    }
+
+    #[test]
     fn diff_on_a_same_name_link_reads_the_link_target() {
         let http = same_name_link_diff_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13323,7 +13406,12 @@ mod tests {
             &DryRun::new(false),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            err.remediation(),
+            "check the _link files for a cycle",
+            "{err}"
+        );
         let message = err.to_string();
         assert!(message.contains("deeper than"), "{message}");
         assert!(message.contains("cycle"), "{message}");
