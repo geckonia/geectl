@@ -2,6 +2,8 @@ use super::common::map_maintenance_permission_denied;
 use super::find_element_tag;
 use super::parse_status_ok;
 use super::tag_attr;
+use super::valid_attribute_name;
+use super::validate_search_term;
 use super::DevelGuardBypass;
 use super::DryRun;
 use super::MaintainedInstance;
@@ -592,10 +594,14 @@ impl<'a> ObsClient<'a> {
     /// a responsible maintenance team may do. `project` names the
     /// maintenance project; when omitted it is resolved from the
     /// server (`maintenance_project()`, the project carrying the
-    /// `OBS:MaintenanceProject` attribute) — live mode only, since
-    /// dry-run performs no reads at all. A mutation: the project
-    /// name is validated first, then the DryRun guard — in dry-run
-    /// nothing is created and None is returned. No
+    /// `OBS:MaintenanceProject` attribute, or the `attribute`
+    /// override when given and `project` is absent) — live mode
+    /// only, since dry-run performs no reads at all. Combining
+    /// `project` with `attribute` is an error: the attribute only
+    /// resolves the project when none is named. A mutation: the
+    /// project name and the attribute are validated first, then
+    /// the DryRun guard —
+    /// in dry-run nothing is created and None is returned. No
     /// maintained-product refusal: the target IS the maintenance
     /// project — this is the server-mediated incident creation,
     /// not a direct source write (the #977 carve-out pattern).
@@ -603,6 +609,7 @@ impl<'a> ObsClient<'a> {
     pub fn create_maintenance_incident(
         &self,
         project: Option<&str>,
+        attribute: Option<&str>,
         message: Option<&str>,
         noaccess: bool,
         dry_run: &DryRun,
@@ -615,17 +622,41 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        if project.is_some() && attribute.is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "--attribute cannot be combined with --project: --attribute only resolves the maintenance project when --project is absent",
+            ));
+        }
+        if let Some(attribute) = attribute {
+            if !valid_attribute_name(attribute) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS attribute name: {attribute:?} (expected NAMESPACE:NAME)"),
+                ));
+            }
+            // The attribute is interpolated into a single-quoted
+            // XPath literal by maintenance_project (XPath has no
+            // string escape), so a quote or a backslash in it would
+            // break out of the literal.
+            validate_search_term(attribute)?;
+        }
         let what = match project {
             Some(project) => format!("create maintenance incident in {project}"),
-            None => "create maintenance incident in the maintenance project (unverified: dry-run does not search for it)"
-                .to_string(),
+            None => match attribute {
+                Some(attribute) => format!(
+                    "create maintenance incident in the maintenance project (attribute {attribute}; unverified: dry-run does not search for it)"
+                ),
+                None => "create maintenance incident in the maintenance project (unverified: dry-run does not search for it)"
+                    .to_string(),
+            },
         };
         if !dry_run.allow(&what) {
             return Ok(None);
         }
         let target = match project {
             Some(project) => project.to_string(),
-            None => self.maintenance_project()?,
+            None => self.maintenance_project(attribute)?,
         };
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -1198,6 +1229,7 @@ mod tests {
             client
                 .create_maintenance_incident(
                     Some("openSUSE:Maintenance"),
+                    None,
                     Some("maintenance update"),
                     false,
                     &dry
@@ -1230,7 +1262,7 @@ mod tests {
         let dry = DryRun::new(false);
         assert_eq!(
             client
-                .create_maintenance_incident(Some("openSUSE:Maintenance"), None, true, &dry)
+                .create_maintenance_incident(Some("openSUSE:Maintenance"), None, None, true, &dry)
                 .unwrap(),
             Some(MaintenanceIncidentResult {
                 project: "openSUSE:Maintenance".to_string(),
@@ -1258,7 +1290,7 @@ mod tests {
         let dry = DryRun::new(false);
         assert_eq!(
             client
-                .create_maintenance_incident(None, Some("maintenance update"), false, &dry)
+                .create_maintenance_incident(None, None, Some("maintenance update"), false, &dry)
                 .unwrap(),
             Some(MaintenanceIncidentResult {
                 project: "openSUSE:Maintenance".to_string(),
@@ -1271,6 +1303,117 @@ mod tests {
     }
 
     #[test]
+    fn create_incident_uses_the_attribute_override_to_resolve_the_project() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3ACustomMaintenance%27",
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Maintenance?cmd=createmaintenanceincident",
+                CREATE_INCIDENT_OK,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        assert_eq!(
+            client
+                .create_maintenance_incident(
+                    None,
+                    Some("OBS:CustomMaintenance"),
+                    Some("maintenance update"),
+                    false,
+                    &dry
+                )
+                .unwrap(),
+            Some(MaintenanceIncidentResult {
+                project: "openSUSE:Maintenance".to_string(),
+                incident_project: "openSUSE:Maintenance:1234".to_string(),
+            })
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn create_incident_rejects_a_quoted_attribute_without_http() {
+        // The attribute is interpolated into a single-quoted XPath
+        // literal, so a quote or a backslash would break out of it.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        for attribute in ["OBS:Main'tenance", "OBS:Main\\tenance"] {
+            let err = client
+                .create_maintenance_incident(
+                    None,
+                    Some(attribute),
+                    Some("maintenance update"),
+                    false,
+                    &dry,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn create_incident_rejects_project_combined_with_attribute() {
+        // --attribute only resolves the project when --project is
+        // absent; with both given the combination is refused
+        // before any validation of the attribute itself, in
+        // dry-run as well as live.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for dry in [DryRun::new(false), DryRun::new(true)] {
+            let err = client
+                .create_maintenance_incident(
+                    Some("openSUSE:Maintenance"),
+                    Some("OBS:CustomMaintenance"),
+                    Some("maintenance update"),
+                    false,
+                    &dry,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("--attribute"));
+        }
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn create_incident_rejects_an_invalid_attribute_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let err = client
+            .create_maintenance_incident(
+                None,
+                Some("no-colon"),
+                Some("maintenance update"),
+                false,
+                &dry,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        // The attribute is validated before the dry-run guard, so a
+        // bad attribute fails in dry-run too.
+        let dry = DryRun::new(true);
+        assert!(client
+            .create_maintenance_incident(
+                None,
+                Some("no-colon"),
+                Some("maintenance update"),
+                false,
+                &dry,
+            )
+            .is_err());
+    }
+
+    #[test]
     fn create_incident_dry_run_returns_none_and_touches_nothing() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -1279,6 +1422,7 @@ mod tests {
             client
                 .create_maintenance_incident(
                     Some("openSUSE:Maintenance"),
+                    None,
                     Some("maintenance update"),
                     false,
                     &dry
@@ -1292,12 +1436,33 @@ mod tests {
             dry.plan(),
             vec!["[dry-run] would: create maintenance incident in openSUSE:Maintenance"]
         );
+        // Unnamed with an attribute override in dry-run: no search
+        // runs, and the plan names the attribute it would search by.
+        let dry = DryRun::new(true);
+        assert_eq!(
+            client
+                .create_maintenance_incident(
+                    None,
+                    Some("OBS:CustomMaintenance"),
+                    Some("maintenance update"),
+                    false,
+                    &dry
+                )
+                .unwrap(),
+            None
+        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: create maintenance incident in the maintenance project (attribute OBS:CustomMaintenance; unverified: dry-run does not search for it)"]
+        );
         // Unnamed in dry-run: no search runs, and the plan says the
         // target is unverified.
         let dry = DryRun::new(true);
         assert_eq!(
             client
-                .create_maintenance_incident(None, Some("maintenance update"), false, &dry)
+                .create_maintenance_incident(None, None, Some("maintenance update"), false, &dry)
                 .unwrap(),
             None
         );
@@ -1317,6 +1482,7 @@ mod tests {
         let err = client
             .create_maintenance_incident(
                 Some("openSUSE:Maintenance!"),
+                None,
                 Some("maintenance update"),
                 false,
                 &dry,
@@ -1335,6 +1501,7 @@ mod tests {
         let err = client
             .create_maintenance_incident(
                 Some("openSUSE:Maintenance"),
+                None,
                 Some("maintenance update"),
                 false,
                 &dry,
@@ -1355,6 +1522,7 @@ mod tests {
         let err = client
             .create_maintenance_incident(
                 Some("openSUSE:Maintenance"),
+                None,
                 Some("maintenance update"),
                 false,
                 &dry,
@@ -1371,6 +1539,7 @@ mod tests {
         let err = client
             .create_maintenance_incident(
                 Some("openSUSE:Maintenance"),
+                None,
                 Some("maintenance update"),
                 false,
                 &dry,

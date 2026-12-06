@@ -1621,7 +1621,7 @@ pub fn resolve_incident_target(
     let credentials = EnvObsAuth::credentials_for_call(&base, instance, &file_config.instances)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
-    client.maintenance_project()
+    client.maintenance_project(None)
 }
 
 /// Resolve the authenticated OBS login for an `mr` filing's

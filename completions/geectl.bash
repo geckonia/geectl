@@ -8955,13 +8955,17 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__maintenance__subcmd__create__subcmd__incident)
-            opts="-h --project --noaccess --message --format --debug --debug-body --live --instance --help"
+            opts="-h --project --attribute --noaccess --message --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --attribute)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
