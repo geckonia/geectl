@@ -33,6 +33,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::remote::parse_link;
+use crate::obs::remote::MAX_LINK_DEPTH;
 use crate::obs::{DirectoryListing, ObsClient, Person, RevisionSpec};
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -804,16 +805,18 @@ fn fetch_target_with_client(
         if !is_link {
             break;
         }
-        depth += 1;
-        if depth > 5 {
+        // Same boundary as `expand_link_merged`: `depth` counts the
+        // links followed so far, so the sixth link is refused.
+        if depth >= MAX_LINK_DEPTH {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the link chain for {project}/{package} is deeper than 5 levels: the links likely form a cycle; check the _link files"
+                    "the link chain for {project}/{package} is deeper than {MAX_LINK_DEPTH} levels: the links likely form a cycle; check the _link files"
                 ),
             )
             .with_remediation("check the _link files for a cycle"));
         }
+        depth += 1;
         let link_text = client.cat(
             &current_project,
             &current_package,
