@@ -49,7 +49,7 @@ use crate::gitea::{parse_gitea_repo, GiteaClient};
 use crate::http::{Timeout, UreqClient};
 use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient};
-use crate::plan::mutation_result;
+use crate::plan::{dry_run_skip_result_line, mutation_result, plan_bypass_suffix};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -210,7 +210,13 @@ pub fn run_meta(
             } else {
                 None
             };
-            Ok(meta_set_result(&set, &field_list, dry_run.enabled(), plan))
+            Ok(meta_set_result(
+                &set,
+                &field_list,
+                DevelGuardBypass::from_flag(args.force),
+                dry_run.enabled(),
+                plan,
+            ))
         }
     }
 }
@@ -281,22 +287,36 @@ fn with_gitea<T>(
 
 /// The `meta set` result: the payload carries the backend, the
 /// target, and the resulting description and URL; the text states
-/// the write, or the dry-run plan.
+/// the write, or in dry-run the skip when the plan is a pure skip,
+/// else the planned write. The OBS package arm records a devel-guard
+/// bypass in the payload and the result line; the project and Gitea
+/// arms ignore the bypass.
 fn meta_set_result(
     set: &SetMeta,
     fields: &[String],
+    bypass: DevelGuardBypass,
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
+    // The bypass applies only to the OBS package arm: the project
+    // and Gitea arms carry no devel mapping, so they ignore it.
+    let suffix = match &set.target {
+        MetaTarget::ObsPackage { .. } => plan_bypass_suffix(bypass),
+        _ => String::new(),
+    };
     let result_line = if dry_run {
-        format!(
-            "dry-run: would set meta of {} ({})",
-            set.target.describe(),
-            fields.join("; ")
-        )
+        if let Some(skip) = dry_run_skip_result_line(&plan) {
+            skip
+        } else {
+            format!(
+                "dry-run: would set meta of {} ({}){suffix}",
+                set.target.describe(),
+                fields.join("; ")
+            )
+        }
     } else {
         format!(
-            "set meta of {} ({})",
+            "set meta of {} ({}){suffix}",
             set.target.describe(),
             fields.join("; ")
         )
@@ -316,6 +336,7 @@ fn meta_set_result(
             "description": set.description,
             "url": set.url,
             "fields": fields,
+            "bypass_devel_guard": bypass.bypasses(),
         }),
         MetaTarget::GiteaRepo { owner, repo } => json!({
             "backend": set.backend.as_str(),
@@ -580,7 +601,7 @@ mod tests {
             None,
         );
         let fields = vec!["description: New description".to_string()];
-        let (payload, text) = meta_set_result(&set, &fields, true, None);
+        let (payload, text) = meta_set_result(&set, &fields, DevelGuardBypass::Enforce, true, None);
         assert_eq!(payload["backend"], "obs");
         assert_eq!(payload["project"], "home:scarabeus_iv");
         assert_eq!(payload["description"], "New description");
@@ -590,10 +611,32 @@ mod tests {
         assert!(text.contains(
             "dry-run: would set meta of project home:scarabeus_iv (description: New description)"
         ));
-        let (payload, live_text) = meta_set_result(&set, &fields, false, None);
+        let (payload, live_text) =
+            meta_set_result(&set, &fields, DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["dry_run"], false);
         assert!(live_text
             .contains("set meta of project home:scarabeus_iv (description: New description)"));
+    }
+
+    #[test]
+    fn meta_set_result_names_the_skip_when_the_plan_is_a_pure_skip() {
+        let set = sample_set(
+            MetaTarget::ObsProject {
+                project: "home:scarabeus_iv".to_string(),
+            },
+            Some("New description"),
+            None,
+        );
+        let fields = vec!["description: New description".to_string()];
+        let plan = Some(vec![
+            "[dry-run] would skip: project meta of home:scarabeus_iv already matches".to_string(),
+        ]);
+        let (_, text) = meta_set_result(&set, &fields, DevelGuardBypass::Enforce, true, plan);
+        assert!(
+            text.contains("dry-run: would skip: project meta of home:scarabeus_iv already matches"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set meta of"), "text: {text}");
     }
 
     #[test]
@@ -613,6 +656,7 @@ mod tests {
         let (payload, text) = meta_set_result(
             &set,
             &fields,
+            DevelGuardBypass::Enforce,
             true,
             Some(vec![
                 "[dry-run] would: edit repository pool/systemd".to_string()
@@ -634,6 +678,72 @@ mod tests {
     }
 
     #[test]
+    fn meta_set_result_names_the_bypass_on_the_package_arm_only() {
+        let package = sample_set(
+            MetaTarget::ObsPackage {
+                project: "home:scarabeus_iv".to_string(),
+                package: "foo".to_string(),
+            },
+            None,
+            Some("https://example.com/foo"),
+        );
+        let fields = vec!["url: https://example.com/foo".to_string()];
+        let (payload, text) = meta_set_result(
+            &package,
+            &fields,
+            DevelGuardBypass::from_flag(true),
+            false,
+            None,
+        );
+        assert_eq!(payload["bypass_devel_guard"], true);
+        assert!(text.contains(
+            "set meta of package home:scarabeus_iv/foo (url: https://example.com/foo) (bypass-devel-guard)"
+        ));
+        let (payload, dry_text) = meta_set_result(
+            &package,
+            &fields,
+            DevelGuardBypass::from_flag(true),
+            true,
+            None,
+        );
+        assert_eq!(payload["bypass_devel_guard"], true);
+        assert!(dry_text.contains(
+            "dry-run: would set meta of package home:scarabeus_iv/foo (url: https://example.com/foo) (bypass-devel-guard)"
+        ));
+        // A pure skip names no bypass: no write happens.
+        let plan = Some(vec![
+            "[dry-run] would skip: package meta of home:scarabeus_iv/foo already matches"
+                .to_string(),
+        ]);
+        let (_, skip_text) = meta_set_result(
+            &package,
+            &fields,
+            DevelGuardBypass::from_flag(true),
+            true,
+            plan,
+        );
+        assert!(!skip_text.contains("(bypass-devel-guard)"));
+        // The project arm ignores the bypass: no key, no suffix.
+        let project = sample_set(
+            MetaTarget::ObsProject {
+                project: "home:scarabeus_iv".to_string(),
+            },
+            Some("New description"),
+            None,
+        );
+        let project_fields = vec!["description: New description".to_string()];
+        let (payload, text) = meta_set_result(
+            &project,
+            &project_fields,
+            DevelGuardBypass::from_flag(true),
+            false,
+            None,
+        );
+        assert!(payload.get("bypass_devel_guard").is_none());
+        assert!(!text.contains("(bypass-devel-guard)"));
+    }
+
+    #[test]
     fn meta_set_result_carries_package_target() {
         let set = sample_set(
             MetaTarget::ObsPackage {
@@ -644,9 +754,12 @@ mod tests {
             Some("https://example.com/foo"),
         );
         let fields = vec!["url: https://example.com/foo".to_string()];
-        let (payload, text) = meta_set_result(&set, &fields, false, None);
+        let (payload, text) =
+            meta_set_result(&set, &fields, DevelGuardBypass::Enforce, false, None);
         assert_eq!(payload["project"], "home:scarabeus_iv");
         assert_eq!(payload["package"], "foo");
+        assert_eq!(payload["bypass_devel_guard"], false);
+        assert!(!text.contains("(bypass-devel-guard)"));
         assert!(text.contains("project: home:scarabeus_iv package: foo"));
         assert!(text
             .contains("set meta of package home:scarabeus_iv/foo (url: https://example.com/foo)"));

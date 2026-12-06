@@ -3469,8 +3469,11 @@ fn remote_repo_add_dry_run_fails_with_config_error() {
 #[test]
 fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
     // `--devel-package` without `--devel-project` needs a devel
-    // project already set on the package; dry-run never reads the
-    // current meta, so the pair fails before any plan is printed.
+    // project already set on the package, which only the current
+    // meta can say — and the dry-run read needs credentials, so
+    // without them the call fails as a configuration error before
+    // the pair is even checked. (The pair itself is covered by the
+    // lib test `merge_package_meta_devel_package_alone_needs_a_devel_project`.)
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -3483,14 +3486,14 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(9));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "invalid_input");
+    assert_eq!(value["error"]["code"], "config_error");
     assert_eq!(
         value["error"]["context"],
-        "--devel-package needs --devel-project or a devel project already set on the package"
+        "cannot set package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
     );
 }
 
@@ -4445,8 +4448,14 @@ fn remote_set_project_meta_add_person_dry_run_fails_with_config_error() {
 #[test]
 fn remote_set_project_meta_field_and_person_flags_dry_run() {
     // A field flag and a person flag combine: the meta write plans
-    // first, then the role grant.
+    // first, then the role grant. The dry run reads the current
+    // meta, so the mock serves one with an old title and no
+    // persons.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Old title</title></project>",
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "remote",
@@ -4457,6 +4466,9 @@ fn remote_set_project_meta_field_and_person_flags_dry_run() {
             "--add-person",
             "alice:maintainer",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4479,10 +4491,168 @@ fn remote_set_project_meta_field_and_person_flags_dry_run() {
 }
 
 #[test]
+fn remote_set_project_meta_mixed_plan_names_the_set_when_a_person_grant_would_happen() {
+    // The mixed plan: the title already matches, so the meta write
+    // is a skip, but the person grant would happen. The meta-slice
+    // skip is gated on a would-do-free full plan, so the headline
+    // stays a would-set — like the person-only would-do case —
+    // while the plan still carries both lines.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Alice</title></project>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--title",
+            "Alice",
+            "--add-person",
+            "bob:maintainer",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would skip: project meta of home:alice already matches",
+            "[dry-run] would: add maintainer role for person bob on project home:alice"
+        ])
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--title",
+            "Alice",
+            "--add-person",
+            "bob:maintainer",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would set project meta of home:alice (title: Alice; add-person: bob:maintainer)"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("dry-run: would skip: project meta of home:alice already matches"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_set_project_meta_mixed_plan_names_the_set_when_a_person_removal_would_happen() {
+    // The removal variant: the title already matches, so the meta
+    // write is a skip, but the person removal would happen. The
+    // meta-slice skip is gated on a would-do-free full plan, so the
+    // headline stays a would-set while the plan still carries both
+    // lines.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Alice</title><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--title",
+            "Alice",
+            "--remove-person",
+            "bob",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would skip: project meta of home:alice already matches",
+            "[dry-run] would: remove maintainer role for person bob from project home:alice"
+        ])
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--title",
+            "Alice",
+            "--remove-person",
+            "bob",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "dry-run: would set project meta of home:alice (title: Alice; remove-person: bob)"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("dry-run: would skip: project meta of home:alice already matches"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
 fn remote_set_package_meta_person_flags_dry_run_records_removal_before_addition() {
     // Removal applies before addition: the plan lists the removal
-    // first, so the pair moves a person to a new role.
+    // first, so the pair moves a person to a new role. The dry run
+    // reads the current meta, so the mock serves one where bob
+    // holds reviewer; the removal plans per role from that read.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/vim/_meta",
+        "<package name=\"vim\" project=\"home:alice\"><title>Vim</title><person userid=\"bob\" role=\"reviewer\"/></package>",
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "remote",
@@ -4494,6 +4664,9 @@ fn remote_set_package_meta_person_flags_dry_run_records_removal_before_addition(
             "--remove-person",
             "bob",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4509,12 +4682,168 @@ fn remote_set_package_meta_person_flags_dry_run_records_removal_before_addition(
     assert_eq!(
         value["plan"],
         serde_json::json!([
-            "[dry-run] would: remove person bob from package home:alice/vim (unverified: dry-run does not read the live meta)",
+            "[dry-run] would: remove reviewer role for person bob from package home:alice/vim",
             "[dry-run] would: add maintainer role for person alice on package home:alice/vim"
         ])
     );
     assert_eq!(value["persons"][0]["name"], "alice");
     assert_eq!(value["persons"][0]["role"], "maintainer");
+}
+
+#[test]
+fn remote_set_package_meta_mixed_plan_names_the_set_when_a_person_grant_would_happen() {
+    // The mixed plan on the package arm: the title already matches,
+    // so the meta write is a skip, but the person grant would
+    // happen. The meta-slice skip is gated on a would-do-free full
+    // plan, so the headline stays a would-set while the plan still
+    // carries both lines.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/vim/_meta",
+        "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-package-meta",
+            "home:alice",
+            "vim",
+            "--title",
+            "Vim",
+            "--add-person",
+            "bob:maintainer",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would skip: package meta of home:alice/vim already matches",
+            "[dry-run] would: add maintainer role for person bob on package home:alice/vim"
+        ])
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "set-package-meta",
+            "home:alice",
+            "vim",
+            "--title",
+            "Vim",
+            "--add-person",
+            "bob:maintainer",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would set package meta of home:alice/vim (title: Vim; add-person: bob:maintainer)"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("dry-run: would skip: package meta of home:alice/vim already matches"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_set_package_meta_mixed_plan_names_the_set_when_a_person_removal_would_happen() {
+    // The removal variant on the package arm: the title already
+    // matches, so the meta write is a skip, but the person removal
+    // would happen. The meta-slice skip is gated on a would-do-free
+    // full plan, so the headline stays a would-set while the plan
+    // still carries both lines.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/vim/_meta",
+        "<package name=\"vim\" project=\"home:alice\"><title>Vim</title><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-package-meta",
+            "home:alice",
+            "vim",
+            "--title",
+            "Vim",
+            "--remove-person",
+            "bob",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would skip: package meta of home:alice/vim already matches",
+            "[dry-run] would: remove maintainer role for person bob from package home:alice/vim"
+        ])
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "set-package-meta",
+            "home:alice",
+            "vim",
+            "--title",
+            "Vim",
+            "--remove-person",
+            "bob",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "dry-run: would set package meta of home:alice/vim (title: Vim; remove-person: bob)"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("dry-run: would skip: package meta of home:alice/vim already matches"),
+        "stdout: {stdout}"
+    );
 }
 
 #[test]
@@ -4595,8 +4924,13 @@ fn remote_set_project_meta_add_person_with_invalid_login_fails_in_dry_run() {
 fn remote_set_project_meta_handover_dry_run_grants_the_maintainer_first() {
     // A maintainer grant to someone who is not being removed applies
     // before the removal, so a handover in one call keeps a
-    // maintainer; the removal itself is unverified in dry-run.
+    // maintainer; the removal plans per role from the current meta
+    // the dry run reads.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><person userid=\"alice\" role=\"maintainer\"/></project>",
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "remote",
@@ -4607,6 +4941,9 @@ fn remote_set_project_meta_handover_dry_run_grants_the_maintainer_first() {
             "--remove-person",
             "alice",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4621,7 +4958,7 @@ fn remote_set_project_meta_handover_dry_run_grants_the_maintainer_first() {
         value["plan"],
         serde_json::json!([
             "[dry-run] would: add maintainer role for person bob on project home:alice",
-            "[dry-run] would: remove person alice from project home:alice (unverified: dry-run does not read the live meta)"
+            "[dry-run] would: remove maintainer role for person alice from project home:alice"
         ])
     );
     assert_eq!(value["persons"][0]["name"], "bob");
@@ -4632,8 +4969,14 @@ fn remote_set_project_meta_handover_dry_run_grants_the_maintainer_first() {
 fn remote_set_project_meta_same_person_move_dry_run_removes_before_adding() {
     // The same-login move removes first, then adds: the plan lists
     // the removal before the grant, so the person ends on the new
-    // role only.
+    // role only. The dry run reads the current meta, so the mock
+    // serves one where alice holds maintainer — with bob holding it
+    // too, so the move does not strand the project with none.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "remote",
@@ -4644,6 +4987,9 @@ fn remote_set_project_meta_same_person_move_dry_run_removes_before_adding() {
             "--add-person",
             "alice:reviewer",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4657,12 +5003,14 @@ fn remote_set_project_meta_same_person_move_dry_run_removes_before_adding() {
     assert_eq!(
         value["plan"],
         serde_json::json!([
-            "[dry-run] would: remove person alice from project home:alice (unverified: dry-run does not read the live meta)",
+            "[dry-run] would: remove maintainer role for person alice from project home:alice",
             "[dry-run] would: add reviewer role for person alice on project home:alice"
         ])
     );
-    assert_eq!(value["persons"][0]["name"], "alice");
-    assert_eq!(value["persons"][0]["role"], "reviewer");
+    assert_eq!(value["persons"][0]["name"], "bob");
+    assert_eq!(value["persons"][0]["role"], "maintainer");
+    assert_eq!(value["persons"][1]["name"], "alice");
+    assert_eq!(value["persons"][1]["role"], "reviewer");
 }
 
 #[test]
@@ -4726,7 +5074,13 @@ fn remote_set_package_meta_without_any_flag_fails() {
 fn remote_set_project_meta_from_file_dry_run() {
     // The whole-file write plans the file's meta: title,
     // description, URL, devel project, person, and repository.
+    // The dry run reads the current meta, so the mock serves one
+    // the file differs from.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Old title</title><description>Old description</description></project>",
+    )]);
     let file = dir.0.join("meta.xml");
     fs::write(
         &file,
@@ -4750,6 +5104,9 @@ fn remote_set_project_meta_from_file_dry_run() {
             "--from-file",
             file.to_str().unwrap(),
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4782,6 +5139,9 @@ fn remote_set_project_meta_from_file_dry_run() {
             "--from-file",
             file.to_str().unwrap(),
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4804,7 +5164,13 @@ fn remote_set_project_meta_from_file_json_dry_run() {
     // The whole-file write takes the typed JSON `remote
     // project-meta` emits: title, description, URL, devel project,
     // person, and a repository carrying its full settings.
+    // The dry run reads the current meta, so the mock serves one
+    // the file differs from.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Old title</title><description>Old description</description></project>",
+    )]);
     let file = dir.0.join("meta.json");
     fs::write(
         &file,
@@ -4832,6 +5198,9 @@ fn remote_set_project_meta_from_file_json_dry_run() {
             "--from-file",
             file.to_str().unwrap(),
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4865,6 +5234,10 @@ fn remote_set_package_meta_from_file_dry_run() {
     // The whole-file write plans the file's meta: title, URL,
     // release name, devel pair, and person.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/vim/_meta",
+        "<package name=\"vim\" project=\"home:alice\"><title>Old title</title></package>",
+    )]);
     let file = dir.0.join("meta.xml");
     fs::write(
         &file,
@@ -4886,6 +5259,9 @@ fn remote_set_package_meta_from_file_dry_run() {
             "--from-file",
             file.to_str().unwrap(),
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -4914,8 +5290,13 @@ fn remote_set_package_meta_from_file_dry_run() {
 fn remote_set_package_meta_from_file_json_dry_run() {
     // The whole-file write takes the typed JSON `remote
     // package-meta` emits: title, URL, release name, devel pair,
-    // and person.
+    // and person. The dry run reads the current meta, so the
+    // mock serves one the file differs from.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/vim/_meta",
+        "<package name=\"vim\" project=\"home:alice\"><title>Old title</title></package>",
+    )]);
     let file = dir.0.join("meta.json");
     fs::write(
         &file,
@@ -4936,6 +5317,9 @@ fn remote_set_package_meta_from_file_json_dry_run() {
             "--from-file",
             file.to_str().unwrap(),
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
     assert!(
@@ -5295,6 +5679,564 @@ fn remote_update_package_meta_from_spec_live_with_half_set_credentials_fails_wit
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn remote_set_project_meta_title_dry_run_skips_when_already_matching() {
+    // A flag that sets the title to the value the meta already
+    // carries plans as a skip: the result line names the skip,
+    // not a write the plan just said would not happen.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Alice</title></project>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--title",
+            "Alice",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would skip: project meta of home:alice already matches"])
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--title",
+            "Alice",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would skip: project meta of home:alice already matches"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("would set project meta"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_set_package_meta_title_dry_run_skips_when_already_matching() {
+    // Same skip shape on the package arm: a title flag matching
+    // the current title plans as a skip, and the result line says
+    // so instead of asserting the write.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/vim/_meta",
+        "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "set-package-meta",
+            "home:alice",
+            "vim",
+            "--title",
+            "Vim",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would skip: package meta of home:alice/vim already matches"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("would set package meta"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_update_package_meta_from_spec_dry_run_skips_when_already_matching() {
+    // A spec whose title, URL, and description already match the
+    // current meta plans as a skip, and the result line says so
+    // instead of asserting the update.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/vim/vim.spec",
+            "Name: vim\nSummary: Vim editor\nUrl: https://example.org/vim\n%description\nVim edits text.\n",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim editor</title><description>Vim edits text.</description><url>https://example.org/vim</url></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "update-package-meta-from-spec",
+            "home:alice",
+            "vim",
+            "--spec",
+            "vim.spec",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "dry-run: would skip: package meta of home:alice/vim already matches the spec"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("would update package meta"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_repo_disable_dry_run_skips_when_already_disabled() {
+    // A repository the package meta already disables plans as a
+    // skip: the result line names the skip, not a disable the plan
+    // just said would not happen.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title><build><disable repository=\"standard\"/></build></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "repo-disable",
+            "home:alice",
+            "vim",
+            "standard",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "dry-run: would skip: repository standard already disabled for package home:alice/vim"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("dry-run: would disable repository"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_repo_disable_dry_run_plans_when_enabled() {
+    // The other side of the same distinction: a repository the
+    // package builds in still plans the disable.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "repo-disable",
+            "home:alice",
+            "vim",
+            "standard",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would disable repository standard for package home:alice/vim"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_repo_enable_dry_run_skips_when_already_enabled() {
+    // A repository the package builds in by default (no build
+    // flags at all) plans an enable as a skip.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "repo-enable",
+            "home:alice",
+            "vim",
+            "standard",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "dry-run: would skip: repository standard already enabled for package home:alice/vim"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("dry-run: would enable repository"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_repo_enable_dry_run_plans_when_disabled() {
+    // The other side: a repository the package meta disables
+    // still plans the re-enable.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title><build><disable repository=\"standard\"/></build></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "remote",
+            "repo-enable",
+            "home:alice",
+            "vim",
+            "standard",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would enable repository standard for package home:alice/vim"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn remote_repo_disable_dry_run_reports_changed_when_the_flag_would_change() {
+    // In dry-run `changed` means the flag would change: a
+    // repository the package builds in reports true.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args(["remote", "repo-disable", "home:alice", "vim", "standard"])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["changed"], true);
+    assert_eq!(value["bypass_devel_guard"], false);
+}
+
+#[test]
+fn remote_repo_disable_force_names_the_bypass_in_both_formats() {
+    // --force bypasses the opt-in devel-project write guard: the
+    // payload and the dry-run plan name it, like the other
+    // bypass leaves.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "repo-disable",
+            "--force",
+            "home:alice",
+            "vim",
+            "standard",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["changed"], true);
+    assert_eq!(value["bypass_devel_guard"], true);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("(bypass-devel-guard)"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn remote_repo_disable_dry_run_reports_unchanged_when_already_disabled() {
+    // The other side: a repository the package meta already
+    // disables reports false in dry-run, like a skip.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title><build><disable repository=\"standard\"/></build></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args(["remote", "repo-disable", "home:alice", "vim", "standard"])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["changed"], false);
+}
+
+#[test]
+fn remote_repo_enable_dry_run_reports_changed_when_the_flag_would_change() {
+    // Same distinction on the enable arm: a repository the package
+    // meta disables reports true in dry-run.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title><build><disable repository=\"standard\"/></build></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args(["remote", "repo-enable", "home:alice", "vim", "standard"])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["changed"], true);
+}
+
+#[test]
+fn remote_repo_enable_dry_run_reports_unchanged_when_already_enabled() {
+    // The other side: a repository the package builds in by
+    // default reports false in dry-run, like a skip.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/source/home:alice/_meta",
+            "<project name=\"home:alice\"><title>Alice</title><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"standard\"/><arch>x86_64</arch></repository></project>",
+        ),
+        (
+            "/source/home:alice/vim/_meta",
+            "<package name=\"vim\" project=\"home:alice\"><title>Vim</title></package>",
+        ),
+    ]);
+    let out = geectl_isolated(&dir)
+        .args(["remote", "repo-enable", "home:alice", "vim", "standard"])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["changed"], false);
+}
+
+#[test]
+fn meta_set_obs_dry_run_skips_when_already_matching() {
+    // `meta set` goes through the same set-meta detection: a
+    // description the meta already carries plans as a skip, and
+    // the result line names the skip instead of the write.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:foo/_meta",
+        "<project name=\"home:foo\"><title>Foo</title><description>Something</description></project>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "meta",
+            "set",
+            "--project",
+            "home:foo",
+            "--description",
+            "Something",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dry-run: would skip: project meta of home:foo already matches"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("would set meta of"), "stdout: {stdout}");
 }
 
 #[test]
@@ -6511,10 +7453,16 @@ fn copy_project_dry_run() {
 
 #[test]
 fn set_devel_project_dry_run() {
+    // The dry run reads the current meta, so the mock serves a
+    // package without a devel and the credentials are configured.
     let dir = TempDir::new();
-    let value = branch_dry_json(
-        &dir,
-        &[
+    let addr = serve_routes(&[(
+        "/source/test:factory/foo/_meta",
+        "<package name=\"foo\" project=\"test:factory\"><title>Foo</title></package>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "branch",
             "set-devel-project",
             "--project",
             "test:factory",
@@ -6524,31 +7472,114 @@ fn set_devel_project_dry_run() {
             "devel:languages:python",
             "--devel-package",
             "foo",
-        ],
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
     assert_eq!(value["project"], "test:factory");
     assert_eq!(value["package"], "foo");
     assert_eq!(value["devel_project"], "devel:languages:python");
     assert_eq!(value["devel_package"], "foo");
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would: set devel project of test:factory/foo to devel:languages:python/foo"
+        ])
+    );
 }
 
 #[test]
-fn set_devel_project_removal_dry_run() {
-    // Without --devel-project the devel project is removed: the
-    // payload's devel fields are null.
+fn set_devel_project_redundant_package_attribute_dry_run_plans_the_write() {
+    // The server meta carries the redundant package attribute and
+    // the call omits it: the live write would drop the attribute,
+    // so the dry run plans the write instead of skipping as
+    // already set.
     let dir = TempDir::new();
-    let value = branch_dry_json(
-        &dir,
-        &[
+    let addr = serve_routes(&[(
+        "/source/test:factory/foo/_meta",
+        "<package name=\"foo\" project=\"test:factory\"><title>Foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "branch",
             "set-devel-project",
             "--project",
             "test:factory",
             "--package",
             "foo",
-        ],
+            "--devel-project",
+            "devel:languages:python",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!([
+            "[dry-run] would: set devel project of test:factory/foo to devel:languages:python"
+        ])
+    );
+}
+
+#[test]
+fn set_devel_project_removal_dry_run() {
+    // Without --devel-project the devel project is removed: the
+    // payload's devel fields are null. The mock serves a package
+    // that has the devel, so the removal plans instead of
+    // skipping as already unset.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/test:factory/foo/_meta",
+        "<package name=\"foo\" project=\"test:factory\"><title>Foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+    )]);
+    let out = geectl_isolated(&dir)
+        .args([
+            "branch",
+            "set-devel-project",
+            "--project",
+            "test:factory",
+            "--package",
+            "foo",
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
     assert_eq!(value["devel_project"], serde_json::Value::Null);
     assert_eq!(value["devel_package"], serde_json::Value::Null);
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would: unset devel project of test:factory/foo"])
+    );
 }
 
 #[test]
@@ -7104,11 +8135,23 @@ fn service_help_lists_all_subcommands() {
 fn service_trigger_dry_run_reports_plan_without_credentials() {
     // The trigger is a mutation with dry-run as the default: the
     // plan is printed and nothing goes out, with no credentials at
-    // all — the library's dry-run guard runs before its
-    // credentials check — and the JSON payload carries the plan.
+    // all — the public `_service` listing needs none — and the JSON
+    // payload carries the plan. The mock serves that listing and
+    // the file, since the trigger validates them before planning.
     let dir = TempDir::new();
+    let addr = serve_routes(&[
+        (
+            "/public/source/P/K/_service",
+            "<services><service name=\"download_url\" mode=\"manual\"><param name=\"host\">example.com</param></service></services>",
+        ),
+        (
+            "/public/source/P/K",
+            "<directory name=\"K\"><entry name=\"_service\" md5=\"aaa\" size=\"1\" mtime=\"1\"/></directory>",
+        ),
+    ]);
     let out = geectl_isolated(&dir)
         .args(["service", "trigger", "P", "K"])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -7130,6 +8173,7 @@ fn service_trigger_dry_run_reports_plan_without_credentials() {
     // The named form plans the service it is for.
     let out = geectl_isolated(&dir)
         .args(["service", "trigger", "P", "K", "--service", "download_url"])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -7154,9 +8198,21 @@ fn service_trigger_dry_run_reports_plan_without_credentials() {
 fn service_trigger_dry_run_with_absent_instance_alias_plans() {
     // With `--instance` and no variables set for the alias, a
     // dry-run trigger plans with none instead of failing the call
-    // on a credential it would throw away.
+    // on a credential it would throw away. The trigger reads the
+    // public `_service` listing first, so the alias points at the
+    // mock serving it.
     let dir = TempDir::new();
-    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let addr = serve_routes(&[
+        (
+            "/public/source/P/K/_service",
+            "<services><service name=\"download_url\" mode=\"manual\"><param name=\"host\">example.com</param></service></services>",
+        ),
+        (
+            "/public/source/P/K",
+            "<directory name=\"K\"><entry name=\"_service\" md5=\"aaa\" size=\"1\" mtime=\"1\"/></directory>",
+        ),
+    ]);
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
     let out = geectl_isolated(&dir)
         .args(["--instance", "example", "service", "trigger", "P", "K"])
         .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
@@ -7406,7 +8462,7 @@ fn meta_set_help_names_the_target_and_field_flags() {
 }
 
 #[test]
-fn meta_set_obs_dry_run_without_credentials_plans() {
+fn meta_set_obs_dry_run_without_credentials_fails() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -7419,28 +8475,22 @@ fn meta_set_obs_dry_run_without_credentials_plans() {
         ])
         .output()
         .unwrap();
-    // A dry-run write plans without its arm's credentials: the
-    // credentials resolve the same in dry-run and live, and absent
-    // credentials resolve to none.
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // A dry-run write reads the current meta to say whether the
+    // write would happen, so without credentials the plan fails
+    // as a configuration error, like the live path.
+    assert_eq!(out.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: set project meta of home:alice"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
 
 #[test]
-fn meta_set_obs_dry_run_with_flagged_instance_plans() {
-    // The flagged instance plans without credentials too: with
+fn meta_set_obs_dry_run_with_flagged_instance_fails() {
+    // The flagged instance resolves no credentials either: with
     // `[instances] example` configured and no variables anywhere,
-    // the dry-run gate resolves none and the plan prints.
+    // the dry-run read has nothing to read with, so the plan fails
+    // as a configuration error, like the live path.
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
     let out = geectl_isolated(&dir)
@@ -7456,18 +8506,11 @@ fn meta_set_obs_dry_run_with_flagged_instance_plans() {
         ])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["dry_run"], true);
-    assert_eq!(
-        value["plan"][0],
-        "[dry-run] would: set project meta of home:alice"
-    );
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
 }
 
 #[test]
@@ -8114,8 +9157,13 @@ fn meta_set_from_file_dry_run() {
     // typed JSON file: description and URL come from the file, and
     // the plan names the file. The dry-run plan prints without
     // credentials too; the test sets them so the plan exercises
-    // the credentialed path.
+    // the credentialed path. The dry run reads the current meta,
+    // so the mock serves one the file differs from.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Old title</title><description>Old description</description></project>",
+    )]);
     let file = dir.0.join("meta.json");
     fs::write(
         &file,
@@ -8134,6 +9182,7 @@ fn meta_set_from_file_dry_run() {
             "--from-file",
             file.to_str().unwrap(),
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .env("GEECTL_OBS_USERNAME", "alice")
         .env("GEECTL_OBS_PASSWORD", "secret")
         .output()
@@ -10804,7 +11853,7 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
     );
 }
 
@@ -10847,7 +11896,7 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
     );
 }
 
@@ -10956,7 +12005,7 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
     );
 }
 
@@ -13398,8 +14447,14 @@ fn copy_package_to_apiurl_same_instance_refuses() {
 fn meta_set_clear_description_dry_run_plans() {
     // A dry-run OBS clear plans the clear, like any dry-run
     // meta write; the credentials are configured, since a dry-run
-    // write needs its arm's credentials to build its client.
+    // write needs its arm's credentials to build its client. The
+    // mock serves a meta with a description, so the clear plans
+    // instead of skipping as already clear.
     let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:foo/_meta",
+        "<project name=\"home:foo\"><title>Foo</title><description>Something</description></project>",
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "meta",
@@ -13409,6 +14464,7 @@ fn meta_set_clear_description_dry_run_plans() {
             "--clear",
             "description",
         ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .env("GEECTL_OBS_USERNAME", "alice")
         .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
@@ -16971,9 +18027,13 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
 /// resolution in both modes, so the dry run plans (or reaches the
 /// leaf's own failure) and the live run reaches the operation
 /// (which fails closed without credentials, or on the dead URL
-/// with them). A malformed credential value (a NUL byte in the
-/// password) cannot cross execve, so that state is covered by the
-/// lib-level table
+/// with them) — except the `meta` and `service` rows, whose dry
+/// runs read before planning: the meta merge reads the current
+/// meta (a configuration error without credentials, the dead URL
+/// with them) and the trigger validates the `_service` file (the
+/// dead URL in both states). A malformed credential value (a NUL
+/// byte in the password) cannot cross execve, so that state is
+/// covered by the lib-level table
 /// `resolve_for_call_is_mode_independent_across_credential_states`.
 #[test]
 fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
@@ -17117,8 +18177,12 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                 "--description",
                 "D",
             ],
-            dry_absent: Expected::Plan,
-            dry_valid: Expected::Plan,
+            // The dry-run merge reads the current meta first: with
+            // no credentials the read fails as a configuration
+            // error, and with credentials the read hits the dead
+            // URL.
+            dry_absent: Expected::OperationConfigError,
+            dry_valid: Expected::NetworkError,
             live_absent: Expected::OperationConfigError,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
@@ -17135,8 +18199,11 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
         Row {
             group: "service",
             args: &["service", "trigger", "P", "K"],
-            dry_absent: Expected::Plan,
-            dry_valid: Expected::Plan,
+            // The dry-run trigger validates the `_service` file
+            // first, so the read hits the dead URL in both states:
+            // the plan never prints against a dead server.
+            dry_absent: Expected::NetworkError,
+            dry_valid: Expected::NetworkError,
             live_absent: Expected::OperationConfigError,
             live_valid: Expected::NetworkError,
             resolves_obs: true,

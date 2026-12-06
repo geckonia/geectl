@@ -25,7 +25,7 @@ Required coordinates are positionals where the leaf takes them; the build group 
 
 Mutations are dry-run by default: without `--live` only the plan is printed (on stderr as it is recorded, and in the payload as `dry_run: true` with a `plan`). Pass the global `--live` to perform the mutation.
 
-`remote set-project-meta` in dry-run validates no repositories or maintenance entries: it performs no fetch and reads every carried repository as pre-existing; `--live` validates only the repositories and maintenance entries it changes.
+`remote set-project-meta` in dry-run reads the live meta and validates only the repositories and maintenance entries it changes, exactly as `--live` does.
 
 `request file-delete` deletes a whole project only with `--whole-project`: omitting `--package` and `--repository` without it refuses.
 

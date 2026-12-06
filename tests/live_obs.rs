@@ -8528,6 +8528,7 @@ fn live_role_add_and_remove_project_round_trip() {
         .role_add_project(
             &project,
             &RoleGrant::person(&user, "bugowner"),
+            &[],
             &DryRun::new(false),
         )
         .expect("grant the bugowner role on the live instance");
@@ -8577,6 +8578,7 @@ fn live_role_add_and_remove_package_round_trip() {
             &project,
             &package,
             &RoleGrant::person(&user, "reviewer"),
+            &[],
             &DryRun::new(false),
         )
         .expect("grant the reviewer role on the live instance");
@@ -8613,6 +8615,7 @@ fn live_role_add_and_remove_package_round_trip() {
             &project,
             &package,
             &RoleGrant::person(&user, "maintainer"),
+            &[],
             &DryRun::new(false),
         )
         .expect("grant the maintainer role on the live instance");

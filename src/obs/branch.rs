@@ -9,6 +9,7 @@ use super::parse_package_names;
 use super::parse_revision;
 use super::parse_status_invoked;
 use super::parse_status_ok;
+use super::prjconf::rpmcrab_stanza_present;
 use super::single_element_text;
 use super::status_data;
 use super::BranchOptions;
@@ -540,10 +541,36 @@ impl<'a> ObsClient<'a> {
             .as_deref()
             .unwrap_or("the server default branch project");
         let target_package = options.target_package.as_deref().unwrap_or(package);
+        // Detection (dry-run only): with an explicit target the
+        // dry run reads the target's prjconf and says whether the
+        // stanza is already there — a stanza the live inject would
+        // skip plans as already present instead of a write. A
+        // target that does not exist yet answers NotFound, so the
+        // stanza is absent. With no explicit target the server
+        // creates a fresh branch project, so there is no prjconf
+        // to read and the stanza is absent by construction. The
+        // option list already names "(with rpmcrab)", so this
+        // suffix only adds the detection qualifier.
+        let rpmcrab = if !options.with_rpmcrab || !dry_run.enabled() {
+            ""
+        } else {
+            match &options.target_project {
+                Some(target) => match self.project_config(target) {
+                    Ok(config) if rpmcrab_stanza_present(&config) => " (stanza already present)",
+                    // Best effort only: the qualifier says whether
+                    // the stanza is already there, so any read
+                    // failure plans without it instead of failing
+                    // a dry run that needs no qualifier.
+                    Ok(_) | Err(_) => "",
+                },
+                None => "",
+            }
+        };
         if !dry_run.allow(&format!(
-            "branch package {project}/{package} to {target_project}/{target_package}{}{}",
+            "branch package {project}/{package} to {target_project}/{target_package}{}{}{}",
             branch_option_suffix(options),
             plan_bypass_suffix(bypass),
+            rpmcrab,
         )) {
             return Ok(None);
         }
@@ -1391,9 +1418,39 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a change the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
-        // The dry-run guard: in dry-run the change is recorded in the
-        // plan and nothing is changed — not even the credentials check
-        // runs.
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a change it cannot verify.
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot set a devel project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        // Detection: a dry run reads the current meta and runs the
+        // same document edit the live write runs, planning the
+        // change only when the edit changes the document — setting
+        // the devel that is already there (or unsetting one that
+        // is not) plans as a skip instead, so the plan says what
+        // the dry run in fact does. The comparison is the write's
+        // own, so a redundant `package` attribute equal to the
+        // package's own name reads as a change exactly when the
+        // live write would drop it.
+        if dry_run.enabled() {
+            let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
+            let body = self.http.get_with(&url, &self.credentials)?;
+            let (_, changed) = Self::edit_devel_doc(&body, devel_project, devel_package)?;
+            if !changed {
+                let state = match devel_project {
+                    Some(devel) => format!("already {devel}"),
+                    None => "already unset".to_string(),
+                };
+                dry_run.note(&format!(
+                    "would skip: devel project of {project}/{package} {state}"
+                ));
+                return Ok(());
+            }
+        }
         let action = match devel_project {
             Some(devel) => match devel_package {
                 Some(pkg) => format!("set devel project of {project}/{package} to {devel}/{pkg}"),
@@ -1405,15 +1462,43 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&action) {
             return Ok(());
         }
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot set a devel project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
-        }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let meta = self.http.get_with(&url, &self.credentials)?;
-        let mut doc = XmlDoc::parse(&meta)?;
+        let (doc, changed) = Self::edit_devel_doc(&meta, devel_project, devel_package)?;
+        // No change, no PUT: setting the devel that is already there
+        // (or unsetting one that is not) writes nothing.
+        if !changed {
+            return Ok(());
+        }
+        let rendered = doc.render();
+        let body = self.http.put(&url, &rendered, &self.credentials)?;
+        if parse_status_ok(&body) {
+            Ok(())
+        } else {
+            Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS set-devel-project response for package {project}/{package}"
+                ),
+            ))
+        }
+    }
+
+    /// Apply the desired devel to a fetched package meta document
+    /// and say whether anything changed: the pure edit step the
+    /// live write and the dry-run detection share, so the plan's
+    /// would-change answer is the same comparison the write uses.
+    /// The comparison is on the parsed documents, so a prolog in
+    /// the fetched meta does not read as a change, and a redundant
+    /// `package` attribute equal to the package's own name reads
+    /// as a change when the write drops it — or as no change when
+    /// the requested attribute is the same one.
+    fn edit_devel_doc(
+        body: &str,
+        devel_project: Option<&str>,
+        devel_package: Option<&str>,
+    ) -> Result<(XmlDoc, bool), GeectlError> {
+        let mut doc = XmlDoc::parse(body)?;
         // The document as fetched, for the no-change check below:
         // comparing parsed documents (not rendered text) means a
         // prolog in the fetched meta, or a reorder from an edit that
@@ -1433,25 +1518,8 @@ impl<'a> ObsClient<'a> {
             }
             None => doc.remove_elements("devel"),
         }
-        let rendered = doc.render();
-        // No change, no PUT: setting the devel that is already there
-        // (or unsetting one that is not) writes nothing. The
-        // comparison is on the parsed documents, so a prolog in the
-        // fetched meta does not read as a change.
-        if doc == before {
-            return Ok(());
-        }
-        let body = self.http.put(&url, &rendered, &self.credentials)?;
-        if parse_status_ok(&body) {
-            Ok(())
-        } else {
-            Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected OBS set-devel-project response for package {project}/{package}"
-                ),
-            ))
-        }
+        let changed = doc != before;
+        Ok((doc, changed))
     }
 
     /// Link package `source_package` in project `source_project`
@@ -3225,6 +3293,44 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_dry_run_with_rpmcrab_names_a_stanza_already_present() {
+        // With an explicit target the dry run reads the target's
+        // prjconf: a stanza the live inject would skip plans as
+        // already present instead of a write.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:test:factory/_config",
+            RPMCRAB_STANZA,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let options = BranchOptions {
+            with_rpmcrab: true,
+            target_project: Some("home:scarabeus_iv:branches:test:factory".to_string()),
+            ..BranchOptions::default()
+        };
+        let result = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &options,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: branch package test:factory/test-pkgA to home:scarabeus_iv:branches:test:factory/test-pkgA (with rpmcrab) (stanza already present)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
     }
 
@@ -8319,7 +8425,11 @@ mod tests {
 
     #[test]
     fn set_devel_project_dry_run_records_plan_and_changes_nothing() {
-        let http = FakeHttp::new();
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert!(client
@@ -8339,7 +8449,227 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_dry_run_skips_a_devel_already_set() {
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                None,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would skip: devel project of test:factory/test-pkgA already test:devel"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_redundant_package_attribute_writes_live() {
+        // The server meta carries the redundant package attribute
+        // (equal to the package's own name) and the call omits it:
+        // the write drops the attribute, so the live path PUTs a
+        // normalization-only write.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].1.contains("<devel project=\"test:devel\"/>"));
+        assert!(!puts[0].1.contains("package="));
+        assert!(puts[0].2);
+    }
+
+    #[test]
+    fn set_devel_project_redundant_package_attribute_dry_run_plans_the_write() {
+        // Same setup in dry-run: the plan is a would-do, not a
+        // skip — the live path would write, so the plan must say so.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                None,
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: set devel project of test:factory/test-pkgA to test:devel"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_explicit_own_package_attribute_writes_live() {
+        // The mirror case: the server meta omits the package
+        // attribute and the call names the package's own name —
+        // the write adds the redundant attribute, so the live path
+        // PUTs.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                meta,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                Some("test-pkgA"),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0]
+            .1
+            .contains("<devel project=\"test:devel\" package=\"test-pkgA\"/>"));
+        assert!(puts[0].2);
+    }
+
+    #[test]
+    fn set_devel_project_explicit_own_package_attribute_dry_run_plans_the_write() {
+        // Same mirror case in dry-run: the plan is a would-do, not
+        // a skip — the live path would write, so the plan must say so.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                Some("test-pkgA"),
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: set devel project of test:factory/test-pkgA to test:devel/test-pkgA"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_redundant_attribute_on_both_sides_is_no_change_live() {
+        // The attribute is redundant on both sides: the requested
+        // element is the one already there, so the live path writes
+        // nothing.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                Some("test-pkgA"),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn set_devel_project_redundant_attribute_on_both_sides_dry_run_skips() {
+        // Same setup in dry-run: the skip holds when the live path
+        // would also skip.
+        let meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\" package=\"test-pkgA\"/></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        assert!(client
+            .set_devel_project(
+                "test:factory",
+                "test-pkgA",
+                Some("test:devel"),
+                Some("test-pkgA"),
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would skip: devel project of test:factory/test-pkgA already test:devel"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 

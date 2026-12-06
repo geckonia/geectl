@@ -896,14 +896,11 @@ impl<'a> ObsClient<'a> {
     /// dry-run the write is recorded in the plan and nothing is
     /// written — the guard runs before the credentials check, like
     /// `create_package`. Repository validation runs on what will
-    /// actually be written: the live path validates only the
-    /// repositories it changes. A dry run performs no fetch and
-    /// cannot tell a changed repository from a pre-existing one,
-    /// so it validates no repositories: an unrelated repository
-    /// cannot block an unrelated change in either mode, and the
-    /// live write remains the arbiter for repository validity.
-    /// Same rule for maintenance: the live write validates only
-    /// added entries, and a dry run validates none.
+    /// actually be written: a dry run reads the current meta and
+    /// validates only the repositories it changes, exactly as the
+    /// live write does, so an unrelated repository cannot block an
+    /// unrelated change in either mode. Same rule for maintenance:
+    /// both modes validate only added entries.
     ///
     /// An agent writes project meta to correct a project's title or
     /// description, point it at its git source, or change who
@@ -927,14 +924,9 @@ impl<'a> ObsClient<'a> {
             ));
         }
         validate_roles(&meta.persons, &meta.groups)?;
-        // A dry run performs no fetch, so it cannot tell a changed
-        // repository from a pre-existing one: it validates no
-        // repositories, and the live write remains the arbiter —
-        // validating the whole list here would let an unrelated
-        // repository block an unrelated change.
-        if !dry_run.allow(&format!("set project meta of {project}")) {
-            return Ok(());
-        }
+        // The read needs credentials, like the live write's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -943,7 +935,73 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
-        self.write_project_meta(project, &body, meta)
+        self.set_project_meta_from_body(project, meta, dry_run, &body)
+    }
+
+    /// Set the project meta of `project` from the fetched snapshot:
+    /// the same write as [`ObsClient::set_project_meta`], with the
+    /// read and the write sharing the snapshot the caller already
+    /// fetched — the body [`ObsClient::read_project_meta`] returned.
+    pub fn set_project_meta_from_snapshot(
+        &self,
+        project: &str,
+        meta: &ProjectMeta,
+        dry_run: &DryRun,
+        snapshot: &str,
+    ) -> Result<(), GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if meta.name != project {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("project meta is for {:?}, not {project:?}", meta.name),
+            ));
+        }
+        validate_roles(&meta.persons, &meta.groups)?;
+        // The read needs credentials, like the live write's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot set project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        self.set_project_meta_from_body(project, meta, dry_run, snapshot)
+    }
+
+    /// Detection, the plan, and the write from one fetched snapshot
+    /// body: the shared core of [`ObsClient::set_project_meta`] and
+    /// [`ObsClient::set_project_meta_from_snapshot`].
+    fn set_project_meta_from_body(
+        &self,
+        project: &str,
+        meta: &ProjectMeta,
+        dry_run: &DryRun,
+        body: &str,
+    ) -> Result<(), GeectlError> {
+        // Detection: a dry run plans the write only when the edit
+        // would change something — a write the live path would skip
+        // as a no-op plans as a skip instead. The comparison is the
+        // write's own, so a changed value is validated here exactly
+        // as the live path validates it.
+        if dry_run.enabled() {
+            let (_, changed) = Self::edit_project_meta_doc(body, meta)?;
+            if !changed {
+                dry_run.note(&format!(
+                    "would skip: project meta of {project} already matches"
+                ));
+                return Ok(());
+            }
+        }
+        if !dry_run.allow(&format!("set project meta of {project}")) {
+            return Ok(());
+        }
+        self.write_project_meta(project, body, meta)
     }
 
     /// Edit a fetched project meta document in place and PUT it back
@@ -956,11 +1014,35 @@ impl<'a> ObsClient<'a> {
         body: &str,
         meta: &ProjectMeta,
     ) -> Result<(), GeectlError> {
+        let (doc, changed) = Self::edit_project_meta_doc(body, meta)?;
+        // No change, no PUT: writing the meta that is already there
+        // writes nothing. The comparison is on the parsed documents,
+        // so a prolog in the fetched meta does not read as a change.
+        if !changed {
+            return Ok(());
+        }
+        let url = build_url(&self.base, &["source", project, "_meta"], &[]);
+        self.put_meta_doc(
+            &url,
+            &doc.render(),
+            &format!("project meta for project {project}"),
+        )
+    }
+
+    /// Apply the desired project meta to a fetched meta document
+    /// and say whether anything changed: the pure edit step the
+    /// live write and the dry-run detection share, so the plan's
+    /// would-change answer is the same comparison the write uses.
+    /// A changed value is validated as it is applied, like the
+    /// write: an unchanged value is never re-validated.
+    fn edit_project_meta_doc(
+        body: &str,
+        meta: &ProjectMeta,
+    ) -> Result<(XmlDoc, bool), GeectlError> {
         // Canonical form, defensively: every construction point
         // already canonicalizes, but the compare below must never see
         // an unnormalized kind from any caller.
         let meta = meta.clone().canonicalize();
-        let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let current = parse_project_meta(body)?;
         let mut doc = XmlDoc::parse(body)?;
         // The document as fetched, for the no-change check below:
@@ -1045,14 +1127,8 @@ impl<'a> ObsClient<'a> {
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
-        if doc == before {
-            return Ok(());
-        }
-        self.put_meta_doc(
-            &url,
-            &doc.render(),
-            &format!("project meta for project {project}"),
-        )
+        let changed = doc != before;
+        Ok((doc, changed))
     }
 
     /// Write the package meta of `package` in `project` (`PUT
@@ -1101,12 +1177,9 @@ impl<'a> ObsClient<'a> {
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
-        if !dry_run.allow(&format!(
-            "set package meta of {project}/{package}{}",
-            plan_bypass_suffix(bypass)
-        )) {
-            return Ok(());
-        }
+        // The read needs credentials, like the live write's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -1115,7 +1188,88 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
-        self.write_package_meta(project, package, &body, meta)
+        self.set_package_meta_from_body(project, package, meta, dry_run, bypass, &body)
+    }
+
+    /// Set the package meta of `package` in `project` from the fetched snapshot:
+    /// the same write as [`ObsClient::set_package_meta`], with the
+    /// read and the write sharing the snapshot the caller already
+    /// fetched — the body [`ObsClient::read_package_meta`] returned.
+    pub fn set_package_meta_from_snapshot(
+        &self,
+        project: &str,
+        package: &str,
+        meta: &PackageMeta,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+        snapshot: &str,
+    ) -> Result<(), GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        if meta.name != package || meta.project != project {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "package meta is for {:?}/{:?}, not {project:?}/{package:?}",
+                    meta.project, meta.name
+                ),
+            ));
+        }
+        validate_roles(&meta.persons, &meta.groups)?;
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a write the live path would refuse.
+        refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
+        // The read needs credentials, like the live write's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot set package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
+        self.set_package_meta_from_body(project, package, meta, dry_run, bypass, snapshot)
+    }
+
+    /// Detection, the plan, and the write from one fetched snapshot
+    /// body: the shared core of [`ObsClient::set_package_meta`] and
+    /// [`ObsClient::set_package_meta_from_snapshot`].
+    fn set_package_meta_from_body(
+        &self,
+        project: &str,
+        package: &str,
+        meta: &PackageMeta,
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+        body: &str,
+    ) -> Result<(), GeectlError> {
+        // Detection: a dry run plans the write only when the edit
+        // would change something — a write the live path would skip
+        // as a no-op plans as a skip instead. The comparison is the
+        // write's own, so a changed value is validated here exactly
+        // as the live path validates it.
+        if dry_run.enabled() {
+            let (_, changed) = Self::edit_package_meta_doc(body, project, package, meta)?;
+            if !changed {
+                dry_run.note(&format!(
+                    "would skip: package meta of {project}/{package} already matches"
+                ));
+                return Ok(());
+            }
+        }
+        if !dry_run.allow(&format!(
+            "set package meta of {project}/{package}{}",
+            plan_bypass_suffix(bypass)
+        )) {
+            return Ok(());
+        }
+        self.write_package_meta(project, package, body, meta)
     }
 
     /// Edit a fetched package meta document in place and PUT it back
@@ -1130,6 +1284,33 @@ impl<'a> ObsClient<'a> {
         body: &str,
         meta: &PackageMeta,
     ) -> Result<(), GeectlError> {
+        let (doc, changed) = Self::edit_package_meta_doc(body, project, package, meta)?;
+        // No change, no PUT: writing the meta that is already there
+        // writes nothing. The comparison is on the parsed documents,
+        // so a prolog in the fetched meta does not read as a change.
+        if !changed {
+            return Ok(());
+        }
+        let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
+        self.put_meta_doc(
+            &url,
+            &doc.render(),
+            &format!("package meta for package {project}/{package}"),
+        )
+    }
+
+    /// Apply the desired package meta to a fetched meta document
+    /// and say whether anything changed: the pure edit step the
+    /// live write and the dry-run detection share, so the plan's
+    /// would-change answer is the same comparison the write uses.
+    /// A changed value is validated as it is applied, like the
+    /// write: an unchanged value is never re-validated.
+    fn edit_package_meta_doc(
+        body: &str,
+        project: &str,
+        package: &str,
+        meta: &PackageMeta,
+    ) -> Result<(XmlDoc, bool), GeectlError> {
         let current = parse_package_meta(body)?;
         let mut doc = XmlDoc::parse(body)?;
         // The document as fetched, for the no-change check below:
@@ -1216,15 +1397,8 @@ impl<'a> ObsClient<'a> {
         // No change, no PUT: writing the meta that is already there
         // writes nothing. The comparison is on the parsed documents,
         // so a prolog in the fetched meta does not read as a change.
-        if doc == before {
-            return Ok(());
-        }
-        let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
-        self.put_meta_doc(
-            &url,
-            &doc.render(),
-            &format!("package meta for package {project}/{package}"),
-        )
+        let changed = doc != before;
+        Ok((doc, changed))
     }
 
     /// Disable the repository named `name` for the builds of package
@@ -1319,12 +1493,9 @@ impl<'a> ObsClient<'a> {
         };
         refuse_devel_project_target(self, project, package, operation, bypass)?;
         let verb = if enable { "enable" } else { "disable" };
-        if !dry_run.allow(&format!(
-            "{verb} repository {name} for package {project}/{package}{}",
-            plan_bypass_suffix(bypass)
-        )) {
-            return Ok(false);
-        }
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -1332,6 +1503,41 @@ impl<'a> ObsClient<'a> {
                     "cannot {verb} a repository for package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
                 ),
             ));
+        }
+        // Detection: a dry run reads the project and package meta
+        // and plans the flag only when it would change — a flag
+        // already in the desired state plans as a skip instead, so
+        // the plan says what the dry run in fact does.
+        if dry_run.enabled() {
+            let (_, project_meta) = self.read_project_meta(project)?;
+            validate_build_flags(
+                &[BuildFlag {
+                    enabled: enable,
+                    repository: Some(name.to_string()),
+                    arch: None,
+                }],
+                project,
+                Some(&project_meta.repositories),
+            )?;
+            let (_, meta) = self.read_package_meta(project, package)?;
+            let (_, changed) = if enable {
+                enable_build_flag_for(&meta.build, name)
+            } else {
+                disable_build_flag_for(&meta.build, name)
+            };
+            if !changed {
+                let state = if enable { "enabled" } else { "disabled" };
+                dry_run.note(&format!(
+                    "would skip: repository {name} already {state} for package {project}/{package}"
+                ));
+                return Ok(false);
+            }
+        }
+        if !dry_run.allow(&format!(
+            "{verb} repository {name} for package {project}/{package}{}",
+            plan_bypass_suffix(bypass)
+        )) {
+            return Ok(false);
         }
         let (_, project_meta) = self.read_project_meta(project)?;
         // The flag the operation adds is validated through the shared helper — shape and membership — before the package meta is read.
@@ -1416,17 +1622,47 @@ impl<'a> ObsClient<'a> {
             bypass,
         )?;
         let spec_part = spec.map(|spec| format!(" ({spec})")).unwrap_or_default();
-        if !dry_run.allow(&format!(
-            "update package meta of {project}/{package} from spec{spec_part}{}",
-            plan_bypass_suffix(bypass)
-        )) {
-            return Ok(());
-        }
+        // The reads need credentials, like the live path's reads:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 "cannot update package meta from spec without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
+        }
+        // Detection: a dry run discovers and reads the spec and the
+        // current meta, and plans the update only when the spec
+        // fields would change something — a meta that already
+        // matches the spec plans as a skip instead, so the plan
+        // says what the dry run in fact does. The comparison is
+        // the write's own.
+        if dry_run.enabled() {
+            let spec = match spec {
+                Some(spec) => spec.to_string(),
+                None => self.discover_spec_file(project, package)?,
+            };
+            let text = self.authed_cat(project, package, &spec)?;
+            let parsed = parse_spec_meta(&text);
+            let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
+            let body = self.http.get_with(&url, &self.credentials)?;
+            let mut meta = parse_package_meta(&body)?;
+            meta.title = parsed.title;
+            meta.url = parsed.url;
+            meta.description = parsed.description;
+            let (_, changed) = Self::edit_package_meta_doc(&body, project, package, &meta)?;
+            if !changed {
+                dry_run.note(&format!(
+                    "would skip: package meta of {project}/{package} already matches the spec"
+                ));
+                return Ok(());
+            }
+        }
+        if !dry_run.allow(&format!(
+            "update package meta of {project}/{package} from spec{spec_part}{}",
+            plan_bypass_suffix(bypass)
+        )) {
+            return Ok(());
         }
         let spec = match spec {
             Some(spec) => spec.to_string(),
@@ -1445,10 +1681,16 @@ impl<'a> ObsClient<'a> {
 
     /// Read the project meta through the authenticated source route
     /// (`GET /source/<project>/_meta`), returning the fetched body
-    /// with the parsed meta: the role operations write from the same
-    /// snapshot they read, so a change between the read and the write
-    /// cannot be overwritten.
-    fn read_project_meta(&self, project: &str) -> Result<(String, ProjectMeta), GeectlError> {
+    /// with the parsed meta: the role operations and the meta writes
+    /// write from the same snapshot they read, so a change between
+    /// the read and the write cannot be overwritten.
+    pub fn read_project_meta(&self, project: &str) -> Result<(String, ProjectMeta), GeectlError> {
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot read project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         let meta = parse_project_meta(&body)?;
@@ -1457,14 +1699,20 @@ impl<'a> ObsClient<'a> {
 
     /// Read the package meta through the authenticated source route
     /// (`GET /source/<project>/<package>/_meta`), returning the
-    /// fetched body with the parsed meta: the role operations write
-    /// from the same snapshot they read, so a change between the read
-    /// and the write cannot be overwritten.
-    fn read_package_meta(
+    /// fetched body with the parsed meta: the role operations and the
+    /// meta writes write from the same snapshot they read, so a
+    /// change between the read and the write cannot be overwritten.
+    pub fn read_package_meta(
         &self,
         project: &str,
         package: &str,
     ) -> Result<(String, PackageMeta), GeectlError> {
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "cannot read package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            ));
+        }
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         let meta = parse_package_meta(&body)?;
@@ -1477,10 +1725,14 @@ impl<'a> ObsClient<'a> {
     /// grants on projects and packages: maintainer, bugowner,
     /// reviewer, downloader, reader. A pair already present is left
     /// alone, so granting a role that is already held writes
-    /// nothing. Requires credentials; without them the call fails
-    /// loudly before any request. In dry-run the grant is recorded
-    /// in the plan and nothing is written — the guard runs before
-    /// the credentials check, like `create_package`.
+    /// nothing. `removed` names the (login, roles) pairs the caller
+    /// already removed — or planned to remove, in dry-run — before
+    /// this grant: the skip decision reads the post-removal state,
+    /// so a grant restoring a removed role plans a write instead of
+    /// a skip against the stale read. Requires credentials; without
+    /// them the call fails loudly before any request. In dry-run the
+    /// grant is recorded in the plan and nothing is written — the
+    /// guard runs before the credentials check, like `create_package`.
     ///
     /// An agent grants a role directly when the grant needs no
     /// review: the request-based `file_add_role` asks for a role
@@ -1489,6 +1741,7 @@ impl<'a> ObsClient<'a> {
         &self,
         project: &str,
         grant: &RoleGrant,
+        removed: &[(String, Vec<String>)],
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         if !valid_obs_name(project) {
@@ -1500,19 +1753,54 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("project {project}"))?;
         let grantees = grantee_phrase(grant)?;
-        if !dry_run.allow(&format!(
-            "add {role} role for {grantees} on project {project}"
-        )) {
-            return Ok(());
-        }
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!("cannot add a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
+        // Detection: the grant is computed from the meta just read,
+        // so a grant already held plans as a skip instead of a
+        // write — the plan says what the dry run in fact does. The
+        // read and the write share one snapshot, so a change
+        // between them cannot be overwritten.
         let (body, mut meta) = self.read_project_meta(project)?;
-        let (persons, groups) = add_role_to_lists(&meta.persons, &meta.groups, grant);
+        // The caller may have removed roles the read still shows —
+        // but only in a dry-run plan: the removals are planned, not
+        // written, so the read is stale and the skip decision must
+        // read the post-removal state. Live, the removals were
+        // already written before this grant and each grant re-reads,
+        // so the read already reflects them — filtering live would
+        // strip a role an earlier grant in the same call just
+        // re-added, and the write would silently drop it.
+        let base_persons: Vec<NamedRole> = if dry_run.enabled() {
+            meta.persons
+                .iter()
+                .filter(|entry| {
+                    !removed
+                        .iter()
+                        .any(|(login, roles)| entry.name == *login && roles.contains(&entry.role))
+                })
+                .cloned()
+                .collect()
+        } else {
+            meta.persons.clone()
+        };
+        let (persons, groups) = add_role_to_lists(&base_persons, &meta.groups, grant);
+        if dry_run.enabled() && persons == base_persons && groups == meta.groups {
+            dry_run.note(&format!(
+                "would skip: {role} role for {grantees} already present on project {project}"
+            ));
+            return Ok(());
+        }
+        if !dry_run.allow(&format!(
+            "add {role} role for {grantees} on project {project}"
+        )) {
+            return Ok(());
+        }
         meta.persons = persons;
         meta.groups = groups;
         self.write_project_meta(project, &body, &meta)
@@ -1531,6 +1819,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         grant: &RoleGrant,
+        removed: &[(String, Vec<String>)],
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
@@ -1544,19 +1833,54 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("package {project}/{package}"))?;
         let grantees = grantee_phrase(grant)?;
-        if !dry_run.allow(&format!(
-            "add {role} role for {grantees} on package {project}/{package}"
-        )) {
-            return Ok(());
-        }
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!("cannot add a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
+        // Detection: the grant is computed from the meta just read,
+        // so a grant already held plans as a skip instead of a
+        // write — the plan says what the dry run in fact does. The
+        // read and the write share one snapshot, so a change
+        // between them cannot be overwritten.
         let (body, mut meta) = self.read_package_meta(project, package)?;
-        let (persons, groups) = add_role_to_lists(&meta.persons, &meta.groups, grant);
+        // The caller may have removed roles the read still shows —
+        // but only in a dry-run plan: the removals are planned, not
+        // written, so the read is stale and the skip decision must
+        // read the post-removal state. Live, the removals were
+        // already written before this grant and each grant re-reads,
+        // so the read already reflects them — filtering live would
+        // strip a role an earlier grant in the same call just
+        // re-added, and the write would silently drop it.
+        let base_persons: Vec<NamedRole> = if dry_run.enabled() {
+            meta.persons
+                .iter()
+                .filter(|entry| {
+                    !removed
+                        .iter()
+                        .any(|(login, roles)| entry.name == *login && roles.contains(&entry.role))
+                })
+                .cloned()
+                .collect()
+        } else {
+            meta.persons.clone()
+        };
+        let (persons, groups) = add_role_to_lists(&base_persons, &meta.groups, grant);
+        if dry_run.enabled() && persons == base_persons && groups == meta.groups {
+            dry_run.note(&format!(
+                "would skip: {role} role for {grantees} already present on package {project}/{package}"
+            ));
+            return Ok(());
+        }
+        if !dry_run.allow(&format!(
+            "add {role} role for {grantees} on package {project}/{package}"
+        )) {
+            return Ok(());
+        }
         meta.persons = persons;
         meta.groups = groups;
         self.write_package_meta(project, package, &body, &meta)
@@ -1597,24 +1921,31 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("project {project}"))?;
         let grantees = grantee_phrase(grant)?;
-        // The dry-run plan needs no force: the plan is recorded before the confirmation refusal, like the Gitea leaves.
-        if !dry_run.allow(&format!(
-            "remove {role} role for {grantees} from project {project}"
-        )) {
-            return Ok(());
-        }
-        if !force {
+        // Live only: refuse without force before any credential
+        // check or server read — a no-force live call must report
+        // the confirmation refusal, not a credential error, and
+        // must not pay for reads it will not use. Dry-run still
+        // plans first (see below).
+        if !dry_run.enabled() && !force {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("refusing to remove {role} role for {grantees} from project {project} without force: removing access is destructive; pass force to confirm"),
             ));
         }
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a removal it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!("cannot remove a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
+        // Detection: the removal is computed from the meta just
+        // read — a pair that is not present fails here, like the
+        // live path, and removing the last maintainer is refused
+        // here too, so the plan refuses a removal the live path
+        // would refuse. The read and the write share one snapshot.
         let (body, mut meta) = self.read_project_meta(project)?;
         let (persons, groups) = remove_role_from_lists(
             &meta.persons,
@@ -1636,6 +1967,13 @@ impl<'a> ObsClient<'a> {
                 ErrorKind::InvalidInput,
                 format!("refusing to remove the last maintainer of project {project}: the project would have no maintainer left; grant a maintainer role to someone else first"),
             ));
+        }
+        // The dry-run plan needs no force: the plan is recorded and the call succeeds — the
+        // live-only force guard above already refused a live call without force.
+        if !dry_run.allow(&format!(
+            "remove {role} role for {grantees} from project {project}"
+        )) {
+            return Ok(());
         }
         meta.persons = persons;
         meta.groups = groups;
@@ -1670,24 +2008,30 @@ impl<'a> ObsClient<'a> {
         let role = grant.role.as_str();
         validate_role(role, &format!("package {project}/{package}"))?;
         let grantees = grantee_phrase(grant)?;
-        // The dry-run plan needs no force: the plan is recorded before the confirmation refusal, like the Gitea leaves.
-        if !dry_run.allow(&format!(
-            "remove {role} role for {grantees} from package {project}/{package}"
-        )) {
-            return Ok(());
-        }
-        if !force {
+        // Live only: refuse without force before any credential
+        // check or server read — a no-force live call must report
+        // the confirmation refusal, not a credential error, and
+        // must not pay for reads it will not use. Dry-run still
+        // plans first (see below).
+        if !dry_run.enabled() && !force {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("refusing to remove {role} role for {grantees} from package {project}/{package} without force: removing access is destructive; pass force to confirm"),
             ));
         }
+        // The read needs credentials, like the live path's read:
+        // without them the plan fails as a configuration error
+        // instead of printing a removal it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!("cannot remove a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
+        // Detection: the removal is computed from the meta just
+        // read — a pair that is not present fails here, like the
+        // live path, so the plan refuses a removal the live path
+        // would refuse. The read and the write share one snapshot.
         let (body, mut meta) = self.read_package_meta(project, package)?;
         let (persons, groups) = remove_role_from_lists(
             &meta.persons,
@@ -1695,6 +2039,13 @@ impl<'a> ObsClient<'a> {
             grant,
             &format!("package {project}/{package}"),
         )?;
+        // The dry-run plan needs no force: the plan is recorded and the call succeeds — the
+        // live-only force guard above already refused a live call without force.
+        if !dry_run.allow(&format!(
+            "remove {role} role for {grantees} from package {project}/{package}"
+        )) {
+            return Ok(());
+        }
         meta.persons = persons;
         meta.groups = groups;
         self.write_package_meta(project, package, &body, &meta)
@@ -1973,6 +2324,58 @@ mod tests {
         assert!(rendered.contains("<person userid=\"alice\" role=\"maintainer\"/>"));
         assert!(rendered.contains("<repository name=\"openSUSE_Tumbleweed\">"));
         assert!(rendered.contains("<build><disable/></build>"));
+    }
+
+    #[test]
+    fn set_project_meta_from_snapshot_reads_once_and_puts_the_merged_change() {
+        // The merge and the write share one snapshot: the caller
+        // reads once, merges onto it, and the write plans and PUTs
+        // from that same body — no second read, so a change
+        // between the reads cannot be overwritten by a stale merge.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let (body, mut meta) = client.read_project_meta("home:scarabeus_iv").unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &DryRun::new(false), &body)
+            .is_ok());
+        assert_eq!(http.get_calls().len(), 1);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        let rendered = &puts[0].1;
+        assert!(rendered.contains("<title>New title</title>"));
+        assert!(rendered.contains("<description>Old description</description>"));
+    }
+
+    #[test]
+    fn set_project_meta_from_snapshot_dry_run_plans_the_skip_from_the_same_snapshot() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let (body, meta) = client.read_project_meta("home:scarabeus_iv").unwrap();
+        let dry = DryRun::new(true);
+        assert!(client
+            .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &dry, &body)
+            .is_ok());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would skip: project meta of home:scarabeus_iv already matches"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -3319,7 +3722,10 @@ mod tests {
 
     #[test]
     fn set_project_meta_dry_run_records_the_write_and_sends_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.title = Some("New title".to_string());
@@ -3327,7 +3733,13 @@ mod tests {
         assert!(client
             .set_project_meta("home:scarabeus_iv", &meta, &dry)
             .is_ok());
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta".to_string(),
+                true
+            )]
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -3336,8 +3748,34 @@ mod tests {
     }
 
     #[test]
+    fn set_project_meta_dry_run_skips_an_unchanged_meta() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let meta = parse_project_meta(PROJECT_META).unwrap();
+        let dry = DryRun::new(true);
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &dry)
+            .is_ok());
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would skip: project meta of home:scarabeus_iv already matches"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn set_project_meta_dry_run_accepts_empty_repositories() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.repositories = vec![];
@@ -3345,7 +3783,13 @@ mod tests {
         assert!(client
             .set_project_meta("home:scarabeus_iv", &meta, &dry)
             .is_ok());
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta".to_string(),
+                true
+            )]
+        );
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -3354,45 +3798,48 @@ mod tests {
     }
 
     #[test]
-    fn set_project_meta_dry_run_accepts_a_duplicate_repository() {
-        let http = FakeHttp::new();
+    fn set_project_meta_dry_run_rejects_a_duplicate_repository() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.repositories.push(meta.repositories[0].clone());
         let dry = DryRun::new(true);
-        assert!(client
+        let err = client
             .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
-        assert!(http.get_calls().is_empty());
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
-        assert_eq!(
-            dry.plan(),
-            vec!["[dry-run] would: set project meta of home:scarabeus_iv".to_string()]
-        );
+        assert!(dry.plan().is_empty());
     }
 
     #[test]
-    fn set_project_meta_dry_run_accepts_a_repository_with_invalid_settings() {
-        let http = FakeHttp::new();
+    fn set_project_meta_dry_run_rejects_a_repository_with_invalid_settings() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.repositories[0].rebuild = Some("bogus".to_string());
         let dry = DryRun::new(true);
-        assert!(client
+        let err = client
             .set_project_meta("home:scarabeus_iv", &meta, &dry)
-            .is_ok());
-        assert!(http.get_calls().is_empty());
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.put_calls().is_empty());
-        assert_eq!(
-            dry.plan(),
-            vec!["[dry-run] would: set project meta of home:scarabeus_iv".to_string()]
-        );
+        assert!(dry.plan().is_empty());
     }
 
     #[test]
-    fn set_project_meta_dry_run_accepts_an_invalid_repository_name_and_arch() {
-        // A dry run validates no repositories: an invalid name or arch in a retained repository cannot block the planned write — the live write remains the arbiter.
-        let http = FakeHttp::new();
+    fn set_project_meta_dry_run_rejects_a_newly_invalid_repository_name_and_arch() {
+        // Changed values are validated like the live write; retained-invalid values are ignored.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         let mut invalid = replacement_repository();
@@ -3400,10 +3847,62 @@ mod tests {
         invalid.arch = vec!["not an arch".to_string()];
         meta.repositories = vec![invalid];
         let dry = DryRun::new(true);
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta".to_string(),
+                true
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_dry_run_rejects_a_title_change_with_a_newly_invalid_repository() {
+        // Changed values are validated like the live write; retained-invalid values are ignored.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.title = Some("New title".to_string());
+        meta.repositories[0].rebuild = Some("bogus".to_string());
+        let dry = DryRun::new(true);
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &dry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta".to_string(),
+                true
+            )]
+        );
+        assert!(http.put_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn set_project_meta_dry_run_title_change_ignores_an_invalid_pre_existing_rebuild_value() {
+        const META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><repository name=\"openSUSE_Tumbleweed\" rebuild=\"bogus\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            META,
+        );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(META).unwrap();
+        meta.title = Some("New title".to_string());
+        let dry = DryRun::new(true);
         assert!(client
             .set_project_meta("home:scarabeus_iv", &meta, &dry)
             .is_ok());
-        assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -3412,17 +3911,20 @@ mod tests {
     }
 
     #[test]
-    fn set_project_meta_dry_run_accepts_a_title_change_with_an_invalid_repository() {
-        let http = FakeHttp::new();
+    fn set_project_meta_dry_run_title_change_ignores_an_invalid_pre_existing_download_repotype() {
+        // Changed values are validated like the live write; retained-invalid values are ignored.
+        const META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><repository name=\"openSUSE_Tumbleweed\" rebuild=\"local\" block=\"never\" linkedbuild=\"all\"><arch>x86_64</arch><arch>aarch64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/><download arch=\"x86_64\" url=\"https://example.com\" repotype=\"banana\"><archfilter>x86_64</archfilter><master url=\"https://master.example.com\" sslfingerprint=\"AB:CD\"/><pubkey>key-material</pubkey></download><download arch=\"aarch64\" url=\"https://other.example.com\" repotype=\"rpmmd\"/><releasetarget project=\"openSUSE:Leap:15.6\" repository=\"standard\" trigger=\"manual\"/><releasetarget project=\"openSUSE:Leap:15.5\" repository=\"ports\"/><hostsystem project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            META,
+        );
         let client = project_client(&http);
-        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        let mut meta = parse_project_meta(META).unwrap();
         meta.title = Some("New title".to_string());
-        meta.repositories[0].rebuild = Some("bogus".to_string());
         let dry = DryRun::new(true);
         assert!(client
             .set_project_meta("home:scarabeus_iv", &meta, &dry)
             .is_ok());
-        assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -3485,6 +3987,76 @@ mod tests {
         assert!(rendered.contains("<scmsync>https://github.com/openSUSE/foo.git</scmsync>"));
         assert!(rendered.contains("<releasename>foo</releasename>"));
         assert!(rendered.contains("<lock><enable/></lock>"));
+    }
+
+    #[test]
+    fn set_package_meta_from_snapshot_reads_once_and_puts_the_merged_change() {
+        // The merge and the write share one snapshot: the caller
+        // reads once, merges onto it, and the write plans and PUTs
+        // from that same body — no second read, so a change
+        // between the reads cannot be overwritten by a stale merge.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                PACKAGE_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let (body, mut meta) = client
+            .read_package_meta("home:scarabeus_iv", "foo")
+            .unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_package_meta_from_snapshot(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+                &body,
+            )
+            .is_ok());
+        assert_eq!(http.get_calls().len(), 1);
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        let rendered = &puts[0].1;
+        assert!(rendered.contains("<title>New title</title>"));
+        assert!(rendered.contains("<description>Old description</description>"));
+    }
+
+    #[test]
+    fn set_package_meta_from_snapshot_dry_run_plans_the_skip_from_the_same_snapshot() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
+        let client = project_client(&http);
+        let (body, meta) = client
+            .read_package_meta("home:scarabeus_iv", "foo")
+            .unwrap();
+        let dry = DryRun::new(true);
+        assert!(client
+            .set_package_meta_from_snapshot(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &dry,
+                DevelGuardBypass::Enforce,
+                &body,
+            )
+            .is_ok());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would skip: package meta of home:scarabeus_iv/foo already matches"
+                    .to_string()
+            ]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
     }
 
     #[test]
@@ -4022,18 +4594,76 @@ mod tests {
 
     #[test]
     fn disable_package_repository_dry_run_writes_nothing() {
-        let http = FakeHttp::new();
+        let http = package_repo_http(PACKAGE_META);
         let client = project_client(&http);
+        let dry = DryRun::new(true);
         assert!(!client
             .disable_package_repository(
                 "home:scarabeus_iv",
                 "foo",
                 "openSUSE_Tumbleweed",
-                &DryRun::new(true),
+                &dry,
                 DevelGuardBypass::Enforce,
             )
             .expect("dry-run disable is not an error"));
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: disable repository openSUSE_Tumbleweed for package home:scarabeus_iv/foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn disable_package_repository_dry_run_skips_a_repository_already_disabled() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"/></build></package>",
+        );
+        let http = package_repo_http(&with_build);
+        let client = project_client(&http);
+        let dry = DryRun::new(true);
+        assert!(!client
+            .disable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
+            .expect("dry-run disable is not an error"));
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would skip: repository openSUSE_Tumbleweed already disabled for package home:scarabeus_iv/foo".to_string()]
+        );
+    }
+
+    #[test]
+    fn enable_package_repository_dry_run_records_the_write_and_sends_nothing() {
+        let with_build = PACKAGE_META.replace(
+            "</package>",
+            "<build><disable repository=\"openSUSE_Tumbleweed\"/></build></package>",
+        );
+        let http = package_repo_http(&with_build);
+        let client = project_client(&http);
+        let dry = DryRun::new(true);
+        assert!(client
+            .enable_package_repository(
+                "home:scarabeus_iv",
+                "foo",
+                "openSUSE_Tumbleweed",
+                &dry,
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec!["[dry-run] would: enable repository openSUSE_Tumbleweed for package home:scarabeus_iv/foo".to_string()]
+        );
     }
 
     #[test]
@@ -4664,7 +5294,7 @@ mod tests {
 
     #[test]
     fn update_package_meta_from_spec_dry_run_records_the_update_and_sends_nothing() {
-        let http = FakeHttp::new();
+        let http = update_stubs(FakeHttp::new(), SPEC);
         let client = update_client(&http);
         let dry = DryRun::new(true);
         assert!(client
@@ -4676,7 +5306,7 @@ mod tests {
                 DevelGuardBypass::Enforce
             )
             .is_ok());
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -4822,6 +5452,7 @@ mod tests {
             .role_add_project(
                 "home:scarabeus_iv",
                 &RoleGrant::group("editors", "reviewer"),
+                &[],
                 &DryRun::new(false)
             )
             .is_ok());
@@ -4854,6 +5485,7 @@ mod tests {
             .role_add_project(
                 "home:scarabeus_iv",
                 &RoleGrant::person("alice", "maintainer"),
+                &[],
                 &DryRun::new(false)
             )
             .is_ok());
@@ -4868,6 +5500,7 @@ mod tests {
             .role_add_project(
                 "home:scarabeus_iv",
                 &RoleGrant::person("alice", "admin"),
+                &[],
                 &DryRun::new(false),
             )
             .unwrap_err();
@@ -4893,6 +5526,7 @@ mod tests {
                     group: None,
                     role: "admin".to_string(),
                 },
+                &[],
                 &DryRun::new(false),
             )
             .unwrap_err();
@@ -4913,6 +5547,7 @@ mod tests {
                     group: None,
                     role: "maintainer".to_string(),
                 },
+                &[],
                 &DryRun::new(false),
             )
             .unwrap_err();
@@ -4927,22 +5562,81 @@ mod tests {
 
     #[test]
     fn role_add_project_dry_run_records_the_grant_and_sends_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let dry = DryRun::new(true);
         assert!(client
             .role_add_project(
                 "home:scarabeus_iv",
                 &RoleGrant::group("editors", "reviewer"),
+                &[],
                 &dry
             )
             .is_ok());
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
                 "[dry-run] would: add reviewer role for group editors on project home:scarabeus_iv"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn role_add_project_dry_run_skips_a_grant_already_held() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let dry = DryRun::new(true);
+        assert!(client
+            .role_add_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("alice", "maintainer"),
+                &[],
+                &dry
+            )
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would skip: maintainer role for person alice already present on project home:scarabeus_iv"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn role_add_project_grant_restoring_a_removed_role_plans_a_write() {
+        // The grant restores a role the caller removed: the skip
+        // decision reads the post-removal state, so the dry-run plan
+        // records a would-do instead of a skip against the stale read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
+        let client = project_client(&http);
+        let dry = DryRun::new(true);
+        assert!(client
+            .role_add_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("alice", "maintainer"),
+                &[("alice".to_string(), vec!["maintainer".to_string()])],
+                &dry
+            )
+            .is_ok());
+        assert!(http.put_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: add maintainer role for person alice on project home:scarabeus_iv"
                     .to_string()
             ]
         );
@@ -4965,6 +5659,7 @@ mod tests {
                 "home:scarabeus_iv",
                 "foo",
                 &RoleGrant::new(Some("bob"), Some("editors"), "reviewer"),
+                &[],
                 &DryRun::new(false)
             )
             .is_ok());
@@ -5020,8 +5715,36 @@ mod tests {
 
     #[test]
     fn role_remove_project_refuses_without_force() {
-        let http = FakeHttp::new();
+        const META: &str = "<project name=\"home:scarabeus_iv\"><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"maintainer\"/></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            META,
+        );
         let client = project_client(&http);
+        let err = client
+            .role_remove_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("alice", "maintainer"),
+                false,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("without force"), "{}", err.context);
+        // The live-only force guard refuses before any read.
+        assert_eq!(http.get_calls().len(), 0);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn role_remove_project_live_without_force_reports_the_force_refusal_without_credentials() {
+        // The live-only force guard runs before the credential
+        // check: a no-force live call without credentials reports
+        // the confirmation refusal, not a credential error, and
+        // pays for no reads.
+        let http = FakeHttp::new();
+        use crate::auth::Credentials;
+        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let err = client
             .role_remove_project(
                 "home:scarabeus_iv",
@@ -5037,7 +5760,11 @@ mod tests {
 
     #[test]
     fn role_remove_project_dry_run_without_force_plans() {
-        let http = FakeHttp::new();
+        const META: &str = "<project name=\"home:scarabeus_iv\"><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"maintainer\"/></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            META,
+        );
         let client = project_client(&http);
         let dry = DryRun::new(true);
         client
@@ -5053,7 +5780,7 @@ mod tests {
             vec!["[dry-run] would: remove maintainer role for person alice from project home:scarabeus_iv"
                 .to_string()]
         );
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
     }
 
     #[test]
@@ -5142,7 +5869,10 @@ mod tests {
 
     #[test]
     fn role_remove_package_dry_run_records_the_removal_and_sends_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
         let client = project_client(&http);
         let dry = DryRun::new(true);
         assert!(client
@@ -5154,7 +5884,7 @@ mod tests {
                 &dry
             )
             .is_ok());
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -5165,7 +5895,10 @@ mod tests {
 
     #[test]
     fn role_remove_package_dry_run_without_force_plans() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
         let client = project_client(&http);
         let dry = DryRun::new(true);
         client
@@ -5182,6 +5915,52 @@ mod tests {
             vec!["[dry-run] would: remove maintainer role for person alice from package home:scarabeus_iv/foo"
                 .to_string()]
         );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn role_remove_package_live_without_force_refuses_before_any_read() {
+        // The live-only force guard refuses before the meta read:
+        // a no-force live call pays for no GETs.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            PACKAGE_META,
+        );
+        let client = project_client(&http);
+        let err = client
+            .role_remove_package(
+                "home:scarabeus_iv",
+                "foo",
+                &RoleGrant::person("alice", "maintainer"),
+                false,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("without force"), "{}", err.context);
+        assert_eq!(http.get_calls().len(), 0);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn role_remove_package_live_without_force_reports_the_force_refusal_without_credentials() {
+        // The live-only force guard runs before the credential
+        // check: a no-force live call without credentials reports
+        // the confirmation refusal, not a credential error.
+        let http = FakeHttp::new();
+        use crate::auth::Credentials;
+        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let err = client
+            .role_remove_package(
+                "home:scarabeus_iv",
+                "foo",
+                &RoleGrant::person("alice", "maintainer"),
+                false,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("without force"), "{}", err.context);
         assert!(http.get_calls().is_empty());
     }
 
@@ -5194,6 +5973,7 @@ mod tests {
             .role_add_project(
                 "home:scarabeus_iv",
                 &RoleGrant::person("alice", "maintainer"),
+                &[],
                 &DryRun::new(false),
             )
             .unwrap_err();
@@ -5211,6 +5991,7 @@ mod tests {
                 "home:scarabeus_iv",
                 "foo",
                 &RoleGrant::person("alice", "maintainer"),
+                &[],
                 &DryRun::new(false),
             )
             .unwrap_err();
