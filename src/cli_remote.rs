@@ -1678,7 +1678,7 @@ pub fn run_remote(
             } else {
                 Vec::new()
             };
-            let mut merged = merge_project_meta(&current, &flags);
+            let mut merged = merge_project_meta(&current, &flags)?;
             if flags.has_fields() {
                 client.set_project_meta(&project, &merged, &dry_run)?;
             }
@@ -4189,7 +4189,26 @@ impl PackageMetaFlags {
 
 /// Merge the given project-meta flags onto the current meta: a flag
 /// replaces its field, an absent flag keeps the current value.
-fn merge_project_meta(current: &ProjectMeta, flags: &ProjectMetaFlags) -> ProjectMeta {
+fn merge_project_meta(
+    current: &ProjectMeta,
+    flags: &ProjectMetaFlags,
+) -> Result<ProjectMeta, GeectlError> {
+    // Only the flag values are validated, and only when they would change the field: a flag naming the held value is a no-op.
+    if let Some(url) = &flags.url {
+        if current.url.as_deref() != Some(url.as_str()) {
+            validate_meta_url(url)?;
+        }
+    }
+    if let Some(scmsync) = &flags.scmsync {
+        if current.scmsync.as_deref() != Some(scmsync.as_str()) {
+            validate_meta_scmsync(scmsync)?;
+        }
+    }
+    if let Some(devel) = &flags.devel_project {
+        if current.devel.as_deref() != Some(devel.as_str()) {
+            validate_meta_devel_project(devel)?;
+        }
+    }
     let mut merged = current.clone();
     if let Some(title) = &flags.title {
         merged.title = Some(title.clone());
@@ -4212,7 +4231,7 @@ fn merge_project_meta(current: &ProjectMeta, flags: &ProjectMetaFlags) -> Projec
     // Canonical form: a flag of --kind standard means "no kind" —
     // the server stores nothing — so the merge normalizes it away
     // and the result payload never echoes "standard".
-    merged.canonicalize()
+    Ok(merged.canonicalize())
 }
 
 /// Merge the given package-meta flags onto the current meta: a flag
@@ -4226,6 +4245,17 @@ fn merge_package_meta(
     current: &PackageMeta,
     flags: &PackageMetaFlags,
 ) -> Result<PackageMeta, GeectlError> {
+    // Only the flag values are validated, like the project merge, and only when they would change the field.
+    if let Some(url) = &flags.url {
+        if current.url.as_deref() != Some(url.as_str()) {
+            validate_meta_url(url)?;
+        }
+    }
+    if let Some(scmsync) = &flags.scmsync {
+        if current.scmsync.as_deref() != Some(scmsync.as_str()) {
+            validate_meta_scmsync(scmsync)?;
+        }
+    }
     let mut merged = current.clone();
     if let Some(title) = &flags.title {
         merged.title = Some(title.clone());
@@ -4264,6 +4294,13 @@ fn merge_package_meta(
             }
         }
         (None, None) => {}
+    }
+    // The write validates the whole devel pair when it differs, so the merge must too: judging the flagged halves independently lets a kept half the write would refuse slip through.
+    if merged.devel != current.devel {
+        if let Some((project, package)) = &merged.devel {
+            validate_meta_devel_project(project)?;
+            validate_meta_devel_package(package)?;
+        }
     }
     Ok(merged)
 }
@@ -9823,7 +9860,7 @@ mod tests {
             add_person: vec![],
             remove_person: vec![],
         };
-        let merged = merge_project_meta(&current, &flags);
+        let merged = merge_project_meta(&current, &flags).unwrap();
         assert_eq!(merged.title, Some("New title".to_string()));
         assert_eq!(
             merged.description,
@@ -9855,7 +9892,7 @@ mod tests {
             add_person: vec![],
             remove_person: vec![],
         };
-        let merged = merge_project_meta(&current, &flags);
+        let merged = merge_project_meta(&current, &flags).unwrap();
         assert_eq!(merged.kind, None);
     }
 
@@ -11832,6 +11869,37 @@ mod tests {
         let err = read_package_meta_file(&path).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(err.context.contains("must not be blank"), "{}", err.context);
+        // An NBSP scope is blank under the attribute rule too: it must fail the parse, not the live write.
+        let path = write_temp_meta_file(
+            r#"{"name": "vim", "project": "home:alice",
+            "persons": [], "groups": [],
+            "build": [{"enabled": false, "repository": "\u00a0", "arch": null}]}"#,
+        );
+        let err = read_package_meta_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.context.contains("must not be blank"), "{}", err.context);
+    }
+
+    #[test]
+    fn read_package_meta_file_rejects_an_invalid_json_build_flag_scope() {
+        // A non-blank scope that names no repository or architecture fails the parse, like a blank one.
+        for scope in [
+            r#"{"enabled": false, "repository": "foo bar", "arch": null}"#,
+            r#"{"enabled": false, "repository": null, "arch": "\u200b"}"#,
+        ] {
+            let path = write_temp_meta_file(&format!(
+                r#"{{"name": "vim", "project": "home:alice",
+                "persons": [], "groups": [],
+                "build": [{scope}]}}"#
+            ));
+            let err = read_package_meta_file(&path).unwrap_err();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                err.context.contains("is not a valid OBS name"),
+                "{}",
+                err.context
+            );
+        }
     }
 
     #[test]
