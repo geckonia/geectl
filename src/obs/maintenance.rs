@@ -600,8 +600,8 @@ impl<'a> ObsClient<'a> {
     /// `project` with `attribute` is an error: the attribute only
     /// resolves the project when none is named. A mutation: the
     /// project name and the attribute are validated first, then
-    /// the DryRun guard —
-    /// in dry-run nothing is created and None is returned. No
+    /// the DryRun guard — in dry-run nothing is created and None
+    /// is returned. No
     /// maintained-product refusal: the target IS the maintenance
     /// project — this is the server-mediated incident creation,
     /// not a direct source write (the #977 carve-out pattern).
