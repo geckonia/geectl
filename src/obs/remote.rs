@@ -16,6 +16,7 @@ use super::parse_status_ok;
 use super::quoted_attr_value;
 use super::single_element_text;
 use super::tag_attr;
+use super::valid_attribute_name;
 use super::valid_obs_filename;
 use super::valid_obs_filename_for_delete;
 use super::AddChannelsOptions;
@@ -5297,21 +5298,36 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The instance's maintenance project: the project carrying the
-    /// `OBS:MaintenanceProject` attribute, the incident target `osc
-    /// mr` files into when it names none. First match wins; none is
+    /// maintenance-project attribute (`attribute`, default
+    /// `OBS:MaintenanceProject`), the incident target `osc mr`
+    /// files into when it names none. First match wins; none is
     /// an error, never an empty answer. Requires credentials.
-    pub(crate) fn maintenance_project(&self) -> Result<String, GeectlError> {
+    pub(crate) fn maintenance_project(
+        &self,
+        attribute: Option<&str>,
+    ) -> Result<String, GeectlError> {
+        let attribute = attribute.unwrap_or("OBS:MaintenanceProject");
+        if !valid_attribute_name(attribute) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS attribute name: {attribute:?} (expected NAMESPACE:NAME)"),
+            ));
+        }
+        // The attribute is interpolated into a single-quoted XPath
+        // literal below (XPath has no string escape), so a quote or
+        // a backslash in it would break out of the literal.
+        validate_search_term(attribute)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
-        let match_expr = "attribute/@name='OBS:MaintenanceProject'";
+        let match_expr = format!("attribute/@name='{attribute}'");
         let url = build_url(
             &self.base,
             &["search", "project", "id"],
-            &[("match", match_expr)],
+            &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
         let projects = parse_project_search(&body).ok_or_else(|| {
@@ -5327,7 +5343,7 @@ impl<'a> ObsClient<'a> {
             .ok_or_else(|| {
                 GeectlError::new(
                     ErrorKind::ConfigError,
-                    "no project on this instance carries the OBS:MaintenanceProject attribute; check -A/the configured instance",
+                    format!("no project on this instance carries the {attribute} attribute; check -A/the configured instance"),
                 )
             })
     }
@@ -17456,9 +17472,46 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
-            client.maintenance_project().unwrap(),
+            client.maintenance_project(None).unwrap(),
             "openSUSE:Maintenance".to_string()
         );
+    }
+
+    #[test]
+    fn maintenance_project_uses_the_attribute_override() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3ACustomMaintenance%27",
+            "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .maintenance_project(Some("OBS:CustomMaintenance"))
+                .unwrap(),
+            "openSUSE:Maintenance".to_string()
+        );
+    }
+
+    #[test]
+    fn maintenance_project_rejects_an_invalid_attribute_without_http() {
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.maintenance_project(Some("no-colon")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn maintenance_project_rejects_a_quoted_attribute_without_http() {
+        // The attribute is interpolated into a single-quoted XPath
+        // literal, so a quote or a backslash would break out of it.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for attribute in ["OBS:Main'tenance", "OBS:Main\\tenance"] {
+            let err = client.maintenance_project(Some(attribute)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -17468,7 +17521,7 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client.maintenance_project().unwrap_err();
+        let err = client.maintenance_project(None).unwrap_err();
         // Not a server fault and never a retry-later: the instance
         // simply has no maintenance project (or the wrong instance
         // was selected).

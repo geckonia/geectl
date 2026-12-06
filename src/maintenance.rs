@@ -207,6 +207,12 @@ pub struct CreateIncidentArgs {
     /// dry-run does not search for it).
     #[arg(long)]
     project: Option<String>,
+    /// The attribute marking the maintenance project
+    /// (`NAMESPACE:NAME`, default `OBS:MaintenanceProject`).
+    /// Applies only when `--project` is absent; combining it
+    /// with `--project` is an error.
+    #[arg(long)]
+    attribute: Option<String>,
     /// Create a hidden incident project.
     #[arg(long)]
     noaccess: bool,
@@ -550,6 +556,7 @@ fn create_incident(
     let client = obs_client(&http, debug, !live, instance)?;
     match client.create_maintenance_incident(
         args.project.as_deref(),
+        args.attribute.as_deref(),
         args.message.as_deref(),
         args.noaccess,
         &dry_run,
@@ -1195,12 +1202,15 @@ mod tests {
             "create-incident",
             "--project",
             "openSUSE:Maintenance",
+            "--attribute",
+            "OBS:CustomMaintenance",
             "--noaccess",
             "--message",
             "maintenance update",
         ]) {
             MaintenanceCommand::CreateIncident(args) => {
                 assert_eq!(args.project.as_deref(), Some("openSUSE:Maintenance"));
+                assert_eq!(args.attribute.as_deref(), Some("OBS:CustomMaintenance"));
                 assert!(args.noaccess);
                 assert_eq!(args.message.as_deref(), Some("maintenance update"));
             }
@@ -1217,6 +1227,7 @@ mod tests {
         match maintenance_command(&["geectl", "maintenance", "create-incident"]) {
             MaintenanceCommand::CreateIncident(args) => {
                 assert_eq!(args.project, None);
+                assert_eq!(args.attribute, None);
                 assert!(!args.noaccess);
                 assert_eq!(args.message, None);
             }

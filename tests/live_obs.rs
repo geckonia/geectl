@@ -5891,6 +5891,7 @@ fn live_maintenance_create_incident_opens_incident_on_server() {
     let result = client
         .create_maintenance_incident(
             Some(&target_project),
+            None,
             Some("live test incident"),
             false,
             &dry,
