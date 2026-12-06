@@ -2750,7 +2750,7 @@ fn rpmcrab_missing_directives(config: &str) -> Vec<&'static str> {
 /// runs still counts as present. The comment is not part of the
 /// check: directives without it still count as present and are
 /// never duplicated.
-fn rpmcrab_stanza_present(config: &str) -> bool {
+pub(crate) fn rpmcrab_stanza_present(config: &str) -> bool {
     rpmcrab_missing_directives(config).is_empty()
 }
 

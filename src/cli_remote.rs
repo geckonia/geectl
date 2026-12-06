@@ -118,7 +118,9 @@ use crate::obs::{
     FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
-use crate::plan::{mutation_result, plan_bypass_suffix};
+use crate::plan::{
+    dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
+};
 use crate::url::normalize_authority;
 use crate::working_copy::{
     check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
@@ -285,13 +287,11 @@ pub enum RemoteCommand {
     /// is a single `set_project_meta` call instead — one
     /// read-modify-write, one GET and at most one PUT when live —
     /// so a failure leaves either the old meta or the file's meta,
-    /// never a half-written mix. Dry-run does not read the live
-    /// meta, so a removal is not validated there: a login holding
-    /// no role, and the last-maintainer refusal, only fail with
-    /// `--live`. A dry run
-    /// performs no fetch and cannot tell a changed repository from
-    /// a pre-existing one, so it validates no repositories, while
-    /// `--live` validates only the repositories it changes.
+    /// never a half-written mix. A dry run reads the live meta,
+    /// so a removal is validated there too: a login holding no
+    /// role, and the last-maintainer refusal, fail in dry-run as
+    /// they do with `--live`. A dry run validates only the
+    /// repositories it changes, exactly as `--live` does.
     SetProjectMeta {
         /// The project whose meta is written.
         project: String,
@@ -385,9 +385,9 @@ pub enum RemoteCommand {
     /// is a single `set_package_meta` call instead — one
     /// read-modify-write, one GET and at most one PUT when live —
     /// so a failure leaves either the old meta or the file's meta,
-    /// never a half-written mix. Dry-run does not read the live
-    /// meta, so a removal is not validated there: a login holding
-    /// no role only fails with `--live`.
+    /// never a half-written mix. A dry run reads the live meta,
+    /// so a removal is validated there too: a login holding no
+    /// role fails in dry-run as it does with `--live`.
     SetPackageMeta {
         /// The project the package lives in.
         project: String,
@@ -1326,6 +1326,16 @@ fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
         RemoteCommand::ProjectDiff {
             annotate_requests, ..
         } => !*annotate_requests,
+        // The meta mutations read the current meta in dry-run to
+        // say whether the write would happen, so their credentials
+        // are kept even in dry-run: without them the read fails as
+        // a configuration error, like the live path. The other
+        // mutations plan without reading, so theirs stay discarded.
+        RemoteCommand::RepoDisable { .. }
+        | RemoteCommand::RepoEnable { .. }
+        | RemoteCommand::SetProjectMeta { .. }
+        | RemoteCommand::SetPackageMeta { .. }
+        | RemoteCommand::UpdatePackageMetaFromSpec { .. } => false,
         _ if remote_is_mutation(command) => !live,
         _ => false,
     }
@@ -1375,8 +1385,9 @@ fn project_meta_for_read(client: &ObsClient, project: &str) -> Result<ProjectMet
 ///
 /// Credentials resolve once (see `auth::resolve_for_call`); the
 /// command decides only whether the resolved credentials are used
-/// — public reads and dry-run mutations plan without them (see
-/// `remote_credentials_discarded`).
+/// — public reads and dry-run mutations plan without them, except
+/// the meta mutations, whose dry runs read the current meta and
+/// keep their credentials (see `remote_credentials_discarded`).
 pub fn run_remote(
     command: RemoteCommand,
     debug: &Debug,
@@ -1646,11 +1657,15 @@ pub fn run_remote(
                 } else {
                     None
                 };
+                // The from-file write is the only sub-operation, so
+                // the meta slice is the whole plan.
+                let meta_plan = plan.clone();
                 return Ok(set_project_meta_result(
                     &meta,
                     &fields,
                     dry_run.enabled(),
                     plan,
+                    meta_plan,
                 ));
             }
             let flags = ProjectMetaFlags {
@@ -1669,28 +1684,59 @@ pub fn run_remote(
             let fields = project_meta_fields(&flags)?;
             validate_person_roles(&flags.add_person, &format!("project {project}"))?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            if live {
+            // The merge starts from the current meta, in dry-run
+            // too: a dry run that merges from an empty meta plans
+            // the wrong write, and the removals plan from the wrong
+            // list. The read needs credentials, like the live
+            // path's read — without them the plan fails as a
+            // configuration error, like the live path. A call with
+            // no fields and no person changes plans nothing and
+            // reads nothing.
+            let needs_current = flags.has_fields() || flags.has_person_changes();
+            if needs_current {
                 require_set_meta_credentials(&client, "project meta")?;
             }
-            let current = if live {
+            let current = if needs_current {
                 client.project_meta_authenticated(&project)?
             } else {
                 empty_project_meta(&project)
             };
-            let removals = if live {
+            let removals = if needs_current {
                 plan_project_removals(&project, &current, &flags.remove_person, &flags.add_person)?
             } else {
                 Vec::new()
             };
             let mut merged = merge_project_meta(&current, &flags)?;
+            // The meta write's own plan lines: the person changes
+            // record into the same shared plan after this call, so
+            // the slice the meta call recorded is what the result
+            // line's skip check reads — a would-do line about a
+            // person grant must not veto the meta skip.
+            let meta_plan_start = dry_run.plan().len();
             if flags.has_fields() {
                 client.set_project_meta(&project, &merged, &dry_run)?;
             }
+            let meta_plan = if dry_run.enabled() {
+                Some(dry_run.plan()[meta_plan_start..].to_vec())
+            } else {
+                None
+            };
             apply_project_person_changes(&client, &project, &removals, &flags, &dry_run)?;
             let result_meta = if flags.has_person_changes() {
                 if live {
                     client.project_meta_authenticated(&project)?
                 } else {
+                    // The dry-run result mirrors the live re-read:
+                    // the planned removals leave the displayed meta
+                    // and the planned grants join it, so the result
+                    // shows the meta as the dry run would leave it.
+                    for (login, roles) in &removals {
+                        for role in roles {
+                            merged
+                                .persons
+                                .retain(|entry| !(entry.name == *login && entry.role == *role));
+                        }
+                    }
                     apply_person_adds(&mut merged.persons, &flags.add_person);
                     merged
                 }
@@ -1707,6 +1753,7 @@ pub fn run_remote(
                 &fields,
                 dry_run.enabled(),
                 plan,
+                meta_plan,
             ))
         }
         RemoteCommand::SetPackageMeta {
@@ -1735,11 +1782,15 @@ pub fn run_remote(
                 } else {
                     None
                 };
+                // The from-file write is the only sub-operation, so
+                // the meta slice is the whole plan.
+                let meta_plan = plan.clone();
                 return Ok(set_package_meta_result(
                     &meta,
                     &fields,
                     dry_run.enabled(),
                     plan,
+                    meta_plan,
                 ));
             }
             let flags = PackageMetaFlags {
@@ -1759,23 +1810,43 @@ pub fn run_remote(
             let fields = package_meta_fields(&flags)?;
             validate_person_roles(&flags.add_person, &format!("package {project}/{package}"))?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            if live {
+            // The merge starts from the current meta, in dry-run
+            // too: a dry run that merges from an empty meta plans
+            // the wrong write, and the removals plan from the wrong
+            // list. The read needs credentials, like the live
+            // path's read — without them the plan fails as a
+            // configuration error, like the live path. A call with
+            // no fields and no person changes plans nothing and
+            // reads nothing.
+            let needs_current = flags.has_fields() || flags.has_person_changes();
+            if needs_current {
                 require_set_meta_credentials(&client, "package meta")?;
             }
-            let current = if live {
+            let current = if needs_current {
                 client.package_meta_authenticated(&project, &package)?
             } else {
                 empty_package_meta(&project, &package)
             };
-            let removals = if live {
+            let removals = if needs_current {
                 plan_package_removals(&project, &package, &current, &flags.remove_person)?
             } else {
                 Vec::new()
             };
             let mut merged = merge_package_meta(&current, &flags)?;
+            // The meta write's own plan lines: the person changes
+            // record into the same shared plan after this call, so
+            // the slice the meta call recorded is what the result
+            // line's skip check reads — a would-do line about a
+            // person grant must not veto the meta skip.
+            let meta_plan_start = dry_run.plan().len();
             if flags.has_fields() {
                 client.set_package_meta(&project, &package, &merged, &dry_run, bypass)?;
             }
+            let meta_plan = if dry_run.enabled() {
+                Some(dry_run.plan()[meta_plan_start..].to_vec())
+            } else {
+                None
+            };
             apply_package_person_changes(
                 &client, &project, &package, &removals, &flags, &dry_run, bypass,
             )?;
@@ -1783,6 +1854,17 @@ pub fn run_remote(
                 if live {
                     client.package_meta_authenticated(&project, &package)?
                 } else {
+                    // The dry-run result mirrors the live re-read:
+                    // the planned removals leave the displayed meta
+                    // and the planned grants join it, so the result
+                    // shows the meta as the dry run would leave it.
+                    for (login, roles) in &removals {
+                        for role in roles {
+                            merged
+                                .persons
+                                .retain(|entry| !(entry.name == *login && entry.role == *role));
+                        }
+                    }
                     apply_person_adds(&mut merged.persons, &flags.add_person);
                     merged
                 }
@@ -1799,6 +1881,7 @@ pub fn run_remote(
                 &fields,
                 dry_run.enabled(),
                 plan,
+                meta_plan,
             ))
         }
         RemoteCommand::UpdatePackageMetaFromSpec {
@@ -2223,6 +2306,21 @@ pub fn run_remote(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let changed =
                 client.disable_package_repository(&project, &package, &name, &dry_run, bypass)?;
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            // In dry-run the library reports no change both on a
+            // skip and on a would-change, so `changed` is derived
+            // from the plan the call already recorded: a would-do
+            // line means the flag would change. Live keeps the
+            // library's answer.
+            let changed = if dry_run.enabled() {
+                dry_run_would_change(&plan)
+            } else {
+                changed
+            };
             let payload = json!({
                 "project": project,
                 "package": package,
@@ -2230,16 +2328,17 @@ pub fn run_remote(
                 "changed": changed,
             });
             let result_line = if dry_run.enabled() {
-                format!("dry-run: would disable repository {name} for package {project}/{package}")
+                if let Some(skip) = dry_run_skip_result_line(&plan) {
+                    skip
+                } else {
+                    format!(
+                        "dry-run: would disable repository {name} for package {project}/{package}"
+                    )
+                }
             } else if changed {
                 format!("disabled repository {name} for package {project}/{package}")
             } else {
                 format!("repository {name} already disabled for package {project}/{package}")
-            };
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
             };
             Ok(mutation_result(
                 payload,
@@ -2259,6 +2358,21 @@ pub fn run_remote(
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let changed =
                 client.enable_package_repository(&project, &package, &name, &dry_run, bypass)?;
+            let plan = if dry_run.enabled() {
+                Some(dry_run.plan())
+            } else {
+                None
+            };
+            // In dry-run the library reports no change both on a
+            // skip and on a would-change, so `changed` is derived
+            // from the plan the call already recorded: a would-do
+            // line means the flag would change. Live keeps the
+            // library's answer.
+            let changed = if dry_run.enabled() {
+                dry_run_would_change(&plan)
+            } else {
+                changed
+            };
             let payload = json!({
                 "project": project,
                 "package": package,
@@ -2266,16 +2380,17 @@ pub fn run_remote(
                 "changed": changed,
             });
             let result_line = if dry_run.enabled() {
-                format!("dry-run: would enable repository {name} for package {project}/{package}")
+                if let Some(skip) = dry_run_skip_result_line(&plan) {
+                    skip
+                } else {
+                    format!(
+                        "dry-run: would enable repository {name} for package {project}/{package}"
+                    )
+                }
             } else if changed {
                 format!("enabled repository {name} for package {project}/{package}")
             } else {
                 format!("repository {name} already enabled for package {project}/{package}")
-            };
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
             };
             Ok(mutation_result(
                 payload,
@@ -4381,10 +4496,11 @@ fn package_meta_fields(flags: &PackageMetaFlags) -> Result<Vec<String>, GeectlEr
     Ok(fields)
 }
 
-/// Drop the null and empty-array keys from a meta payload: in dry-run
-/// the meta is flags-only, so a null or empty value means "not set by
-/// the flags", not "cleared" — the live meta keeps those fields.
-/// The dry-run payload carries only the fields the flags set.
+/// Drop the null and empty-array keys from a meta payload: the
+/// dry-run merge starts from the current meta, so the payload
+/// carries the current values the flags leave untouched as well as
+/// the flag-set fields — a dropped key is a field absent from the
+/// would-be meta, not a cleared one.
 fn dry_run_meta_payload(mut payload: Value) -> Value {
     if let Value::Object(map) = &mut payload {
         map.retain(|_, value| {
@@ -4407,25 +4523,47 @@ fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<()
 }
 
 /// The `set-project-meta` result: the payload carries the meta as
-/// written; the text states the write, or the dry-run plan. In
-/// dry-run the payload drops null and empty-array keys; the
-/// flags-only shape holds because the dry-run merge starts from
-/// the empty meta. An explicit `--kind` is the exception: the
-/// dry-run payload retains the kind key when the flag was passed,
-/// so it matches the live payload (`standard` reads as null in
-/// both).
+/// written; the text states the write, or in dry-run the skip when
+/// the plan is a pure skip, else the planned write. In dry-run the
+/// payload drops null and empty-array keys; the merge starts from
+/// the current meta, so the payload carries the current values too.
+/// An explicit `--kind` is the exception: the dry-run payload
+/// retains the kind key when the flag was passed, so it matches the
+/// live payload (`standard` reads as null in both). The `meta_plan`
+/// is the slice the meta write itself recorded: the person changes
+/// record into the same shared plan after it, so the full plan
+/// would veto the meta skip with a would-do line about a grant.
+/// The full plan still rides the payload and the text. A person-only
+/// call records no meta slice, so the empty slice falls back to the
+/// full plan: the headline reads the person operations' own outcome
+/// — a pure-skip person plan headlines a skip, not a would-set.
 fn set_project_meta_result(
     meta: &ProjectMeta,
     fields: &[String],
     dry_run: bool,
     plan: Option<Vec<String>>,
+    meta_plan: Option<Vec<String>>,
 ) -> (Value, String) {
     let result_line = if dry_run {
-        format!(
-            "dry-run: would set project meta of {} ({})",
-            meta.name,
-            fields.join("; ")
-        )
+        // A person-only call records no meta slice: the meta write
+        // never ran, so the empty slice never triggers the skip
+        // line. The headline reads the person operations' own
+        // outcome from the full plan instead.
+        let skip = dry_run_skip_result_line(&meta_plan).or_else(|| {
+            meta_plan
+                .as_ref()
+                .filter(|slice| slice.is_empty())
+                .and_then(|_| dry_run_skip_result_line(&plan))
+        });
+        if let Some(skip) = skip {
+            skip
+        } else {
+            format!(
+                "dry-run: would set project meta of {} ({})",
+                meta.name,
+                fields.join("; ")
+            )
+        }
     } else {
         format!("set project meta of {} ({})", meta.name, fields.join("; "))
     };
@@ -4454,23 +4592,46 @@ fn set_project_meta_result(
 }
 
 /// The `set-package-meta` result: the payload carries the meta as
-/// written; the text states the write, or the dry-run plan. In
-/// dry-run the payload drops null and empty-array keys; the
-/// flags-only shape holds because the dry-run merge starts from
-/// the empty meta.
+/// written; the text states the write, or in dry-run the skip when
+/// the plan is a pure skip, else the planned write. In dry-run the
+/// payload drops null and empty-array keys; the merge starts from
+/// the current meta, so the payload carries the current values too.
+/// The `meta_plan` is the slice the meta write itself recorded:
+/// the person changes record into the same shared plan after it,
+/// so the full plan would veto the meta skip with a would-do line
+/// about a grant. The full plan still rides the payload and the text.
+/// A person-only call records no meta slice, so the empty slice
+/// falls back to the full plan: the headline reads the person
+/// operations' own outcome — a pure-skip person plan headlines a
+/// skip, not a would-set.
 fn set_package_meta_result(
     meta: &PackageMeta,
     fields: &[String],
     dry_run: bool,
     plan: Option<Vec<String>>,
+    meta_plan: Option<Vec<String>>,
 ) -> (Value, String) {
     let result_line = if dry_run {
-        format!(
-            "dry-run: would set package meta of {}/{} ({})",
-            meta.project,
-            meta.name,
-            fields.join("; ")
-        )
+        // A person-only call records no meta slice: the meta write
+        // never ran, so the empty slice never triggers the skip
+        // line. The headline reads the person operations' own
+        // outcome from the full plan instead.
+        let skip = dry_run_skip_result_line(&meta_plan).or_else(|| {
+            meta_plan
+                .as_ref()
+                .filter(|slice| slice.is_empty())
+                .and_then(|_| dry_run_skip_result_line(&plan))
+        });
+        if let Some(skip) = skip {
+            skip
+        } else {
+            format!(
+                "dry-run: would set package meta of {}/{} ({})",
+                meta.project,
+                meta.name,
+                fields.join("; ")
+            )
+        }
     } else {
         format!(
             "set package meta of {}/{} ({})",
@@ -4495,7 +4656,8 @@ fn set_package_meta_result(
 
 /// The `update-package-meta-from-spec` result: the payload carries
 /// the coordinates and the spec file, when named; the text states
-/// the update, or the dry-run plan.
+/// the update, or in dry-run the skip when the plan is a pure skip,
+/// else the planned update.
 fn update_package_meta_from_spec_result(
     project: &str,
     package: &str,
@@ -4513,7 +4675,11 @@ fn update_package_meta_from_spec_result(
         None => "the spec file".to_string(),
     };
     let result_line = if dry_run {
-        format!("dry-run: would update package meta of {project}/{package} from {source}")
+        if let Some(skip) = dry_run_skip_result_line(&plan) {
+            skip
+        } else {
+            format!("dry-run: would update package meta of {project}/{package} from {source}")
+        }
     } else {
         format!("updated package meta of {project}/{package} from {source}")
     };
@@ -5174,9 +5340,10 @@ fn plan_package_removals(
 /// maintainer (the plan already counted it). Removals run from
 /// the pre-validated plan, one library removal per role
 /// (force-confirmed: the flag names the person to remove). In
-/// dry-run a removal records a whole-person plan entry — the roles
-/// are unread there, and the entry says so — while an addition
-/// records its own per-role entry through the library call.
+/// dry-run a removal records a per-role plan entry from the same
+/// pre-validated plan — the roles are read from the current meta,
+/// like the live path — while an addition records its own per-role
+/// entry through the library call.
 fn apply_project_person_changes(
     client: &ObsClient<'_>,
     project: &str,
@@ -5198,13 +5365,15 @@ fn apply_project_person_changes(
                 })
         });
     for grant in pre_grants {
-        client.role_add_project(project, grant, dry_run)?;
+        client.role_add_project(project, grant, &[], dry_run)?;
     }
     if dry_run.enabled() {
-        for login in &flags.remove_person {
-            dry_run.note(&format!(
-                "would: remove person {login} from project {project} (unverified: dry-run does not read the live meta)"
-            ));
+        for (login, roles) in removals {
+            for role in roles {
+                dry_run.note(&format!(
+                    "would: remove {role} role for person {login} from project {project}"
+                ));
+            }
         }
     } else {
         for (login, roles) in removals {
@@ -5219,7 +5388,7 @@ fn apply_project_person_changes(
         }
     }
     for grant in post_grants {
-        client.role_add_project(project, grant, dry_run)?;
+        client.role_add_project(project, grant, removals, dry_run)?;
     }
     Ok(())
 }
@@ -5247,10 +5416,12 @@ fn apply_package_person_changes(
         refuse_devel_project_target(client, project, package, "set-package-meta", bypass)?;
     }
     if dry_run.enabled() {
-        for login in &flags.remove_person {
-            dry_run.note(&format!(
-                "would: remove person {login} from package {project}/{package} (unverified: dry-run does not read the live meta)"
-            ));
+        for (login, roles) in removals {
+            for role in roles {
+                dry_run.note(&format!(
+                    "would: remove {role} role for person {login} from package {project}/{package}"
+                ));
+            }
         }
     } else {
         for (login, roles) in removals {
@@ -5266,7 +5437,7 @@ fn apply_package_person_changes(
         }
     }
     for grant in &flags.add_person {
-        client.role_add_package(project, package, grant, dry_run)?;
+        client.role_add_package(project, package, grant, removals, dry_run)?;
     }
     Ok(())
 }
@@ -11818,10 +11989,118 @@ mod tests {
     #[test]
     fn set_project_meta_result_names_the_file_in_the_result_line() {
         let meta = sample_project_meta();
-        let (_, text) =
-            set_project_meta_result(&meta, &["from-file: meta.xml".to_string()], true, None);
+        let (_, text) = set_project_meta_result(
+            &meta,
+            &["from-file: meta.xml".to_string()],
+            true,
+            None,
+            None,
+        );
         assert!(text
             .contains("dry-run: would set project meta of openSUSE:Factory (from-file: meta.xml)"));
+    }
+
+    #[test]
+    fn set_project_meta_result_names_the_skip_when_the_plan_is_a_pure_skip() {
+        let meta = sample_project_meta();
+        let plan = Some(vec![
+            "[dry-run] would skip: project meta of openSUSE:Factory already matches".to_string(),
+        ]);
+        let (_, text) = set_project_meta_result(
+            &meta,
+            &["title: Factory".to_string()],
+            true,
+            plan.clone(),
+            plan,
+        );
+        assert!(
+            text.contains("dry-run: would skip: project meta of openSUSE:Factory already matches"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set project meta"), "text: {text}");
+    }
+
+    #[test]
+    fn set_project_meta_result_names_the_meta_skip_when_a_person_grant_would_happen() {
+        // The mixed plan: the meta write is a skip, but a person
+        // grant would happen. The headline names the meta skip —
+        // the grant is the person change's line, not the meta
+        // write — while the payload still carries the full plan.
+        let meta = sample_project_meta();
+        let plan = Some(vec![
+            "[dry-run] would skip: project meta of openSUSE:Factory already matches".to_string(),
+            "[dry-run] would: add maintainer role for person bob on project openSUSE:Factory"
+                .to_string(),
+        ]);
+        let meta_plan = Some(vec![
+            "[dry-run] would skip: project meta of openSUSE:Factory already matches".to_string(),
+        ]);
+        let (payload, text) = set_project_meta_result(
+            &meta,
+            &["title: Factory".to_string()],
+            true,
+            plan,
+            meta_plan,
+        );
+        assert!(
+            text.contains("dry-run: would skip: project meta of openSUSE:Factory already matches"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set project meta"), "text: {text}");
+        assert_eq!(
+            payload["plan"][1],
+            "[dry-run] would: add maintainer role for person bob on project openSUSE:Factory"
+        );
+    }
+
+    #[test]
+    fn set_project_meta_result_names_the_skip_for_a_person_only_pure_skip() {
+        // Person-only: no meta write ran, so the meta slice is
+        // empty — the headline reads the person operations' own
+        // outcome from the full plan instead of a would-set.
+        let meta = sample_project_meta();
+        let plan = Some(vec![
+            "[dry-run] would skip: maintainer role for person alice already present on project openSUSE:Factory"
+                .to_string(),
+        ]);
+        let (_, text) = set_project_meta_result(
+            &meta,
+            &["add-person: alice:maintainer".to_string()],
+            true,
+            plan,
+            Some(vec![]),
+        );
+        assert!(
+            text.contains(
+                "dry-run: would skip: maintainer role for person alice already present on project openSUSE:Factory"
+            ),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set project meta"), "text: {text}");
+    }
+
+    #[test]
+    fn set_project_meta_result_names_the_set_for_a_person_only_grant_that_would_happen() {
+        // Person-only with a grant that would happen: the full plan
+        // carries a would-do line, so the headline stays a would-set.
+        let meta = sample_project_meta();
+        let plan = Some(vec![
+            "[dry-run] would: add maintainer role for person bob on project openSUSE:Factory"
+                .to_string(),
+        ]);
+        let (_, text) = set_project_meta_result(
+            &meta,
+            &["add-person: bob:maintainer".to_string()],
+            true,
+            plan,
+            Some(vec![]),
+        );
+        assert!(
+            text.contains(
+                "dry-run: would set project meta of openSUSE:Factory (add-person: bob:maintainer)"
+            ),
+            "text: {text}"
+        );
     }
 
     #[test]
@@ -11839,8 +12118,13 @@ mod tests {
             groups: vec![],
             build: vec![],
         };
-        let (_, text) =
-            set_package_meta_result(&meta, &["from-file: meta.xml".to_string()], false, None);
+        let (_, text) = set_package_meta_result(
+            &meta,
+            &["from-file: meta.xml".to_string()],
+            false,
+            None,
+            None,
+        );
         assert!(text.contains("set package meta of P/vim (from-file: meta.xml)"));
     }
 
@@ -12006,10 +12290,181 @@ mod tests {
     }
 
     #[test]
+    fn apply_project_person_changes_plans_a_re_add_after_a_removal_in_dry_run() {
+        // A grant restoring a role the same call removes plans a
+        // would-do: the add reads the post-removal state, not the
+        // stale read that still shows the role.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/P/_meta",
+            "<project name=\"P\"><person userid=\"alice\" role=\"maintainer\"/></project>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel_project: None,
+            kind: None,
+            add_person: vec![RoleGrant::person("alice", "maintainer")],
+            remove_person: vec!["alice".to_string()],
+        };
+        let removals = vec![("alice".to_string(), vec!["maintainer".to_string()])];
+        let dry_run = DryRun::new(true);
+        assert!(apply_project_person_changes(&client, "P", &removals, &flags, &dry_run).is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: remove maintainer role for person alice from project P"
+                    .to_string(),
+                "[dry-run] would: add maintainer role for person alice on project P".to_string(),
+            ]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn apply_package_person_changes_plans_a_re_add_after_a_removal_in_dry_run() {
+        // A grant restoring a role the same call removes plans a
+        // would-do: the add reads the post-removal state, not the
+        // stale read that still shows the role.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/P/vim/_meta",
+            "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"maintainer\"/></package>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: None,
+            devel_package: None,
+            add_person: vec![RoleGrant::person("alice", "maintainer")],
+            remove_person: vec!["alice".to_string()],
+        };
+        let removals = vec![("alice".to_string(), vec!["maintainer".to_string()])];
+        let dry_run = DryRun::new(true);
+        assert!(apply_package_person_changes(
+            &client,
+            "P",
+            "vim",
+            &removals,
+            &flags,
+            &dry_run,
+            DevelGuardBypass::Enforce,
+        )
+        .is_ok());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would: remove maintainer role for person alice from package P/vim"
+                    .to_string(),
+                "[dry-run] would: add maintainer role for person alice on package P/vim"
+                    .to_string(),
+            ]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn apply_project_person_changes_keeps_a_re_added_role_when_a_second_grant_follows() {
+        // Live, each grant re-reads after the removals were
+        // written, so the second grant must not strip a role the
+        // first grant just re-added: the removed filter runs in
+        // dry-run plans only.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/P/_meta",
+            &[
+                "<project name=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
+                "<project name=\"P\"><person userid=\"bob\" role=\"maintainer\"/></project>",
+                "<project name=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></project>",
+            ],
+        )
+        .with_put(
+            "https://api.opensuse.org/source/P/_meta",
+            "<status code=\"ok\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel_project: None,
+            kind: None,
+            add_person: vec![
+                RoleGrant::person("alice", "bugowner"),
+                RoleGrant::person("alice", "reviewer"),
+            ],
+            remove_person: vec!["alice".to_string()],
+        };
+        let removals = vec![("alice".to_string(), vec!["bugowner".to_string()])];
+        let dry_run = DryRun::new(false);
+        assert!(apply_project_person_changes(&client, "P", &removals, &flags, &dry_run).is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 3);
+        // The second grant's write still carries the re-added bugowner.
+        assert!(puts[2].1.contains("userid=\"alice\" role=\"bugowner\""));
+        assert!(puts[2].1.contains("userid=\"alice\" role=\"reviewer\""));
+    }
+
+    #[test]
+    fn apply_package_person_changes_keeps_a_re_added_role_when_a_second_grant_follows() {
+        // Same terms as the project twin: live, the second grant
+        // re-reads after the first grant's write, so the removed
+        // filter must not strip the re-added role.
+        let http = FakeHttp::new().with_get_sequence(
+            "https://api.opensuse.org/source/P/vim/_meta",
+            &[
+                "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
+                "<package name=\"vim\" project=\"P\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+                "<package name=\"vim\" project=\"P\"><person userid=\"alice\" role=\"bugowner\"/><person userid=\"bob\" role=\"maintainer\"/></package>",
+            ],
+        )
+        .with_put(
+            "https://api.opensuse.org/source/P/vim/_meta",
+            "<status code=\"ok\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: None,
+            devel_package: None,
+            add_person: vec![
+                RoleGrant::person("alice", "bugowner"),
+                RoleGrant::person("alice", "reviewer"),
+            ],
+            remove_person: vec!["alice".to_string()],
+        };
+        let removals = vec![("alice".to_string(), vec!["bugowner".to_string()])];
+        let dry_run = DryRun::new(false);
+        assert!(apply_package_person_changes(
+            &client,
+            "P",
+            "vim",
+            &removals,
+            &flags,
+            &dry_run,
+            DevelGuardBypass::Enforce,
+        )
+        .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 3);
+        assert!(puts[2].1.contains("userid=\"alice\" role=\"bugowner\""));
+        assert!(puts[2].1.contains("userid=\"alice\" role=\"reviewer\""));
+    }
+
+    #[test]
     fn set_project_meta_result_carries_meta_and_fields_in_both_formats() {
         let meta = sample_project_meta();
         let fields = vec!["title: Factory".to_string()];
-        let (payload, text) = set_project_meta_result(&meta, &fields, true, None);
+        let (payload, text) = set_project_meta_result(&meta, &fields, true, None, None);
         assert_eq!(payload["name"], "openSUSE:Factory");
         assert_eq!(payload["title"], "Factory");
         assert_eq!(payload["dry_run"], true);
@@ -12017,7 +12472,7 @@ mod tests {
         assert!(payload.get("scmsync").is_none());
         assert!(payload.get("devel").is_none());
         assert!(payload.get("groups").is_none());
-        let (payload, live_text) = set_project_meta_result(&meta, &fields, false, None);
+        let (payload, live_text) = set_project_meta_result(&meta, &fields, false, None, None);
         assert_eq!(payload["scmsync"], serde_json::Value::Null);
         assert_eq!(payload["groups"], json!([]));
         assert_eq!(
@@ -12038,13 +12493,13 @@ mod tests {
         let meta = sample_project_meta();
         assert_eq!(meta.kind, None);
         let fields = vec!["kind: standard".to_string()];
-        let (payload, _) = set_project_meta_result(&meta, &fields, true, None);
+        let (payload, _) = set_project_meta_result(&meta, &fields, true, None, None);
         assert_eq!(payload["kind"], serde_json::Value::Null);
-        let (payload, _) = set_project_meta_result(&meta, &fields, false, None);
+        let (payload, _) = set_project_meta_result(&meta, &fields, false, None, None);
         assert_eq!(payload["kind"], serde_json::Value::Null);
         // Without the flag, the dry-run payload still drops the key.
         let fields = vec!["title: Factory".to_string()];
-        let (payload, _) = set_project_meta_result(&meta, &fields, true, None);
+        let (payload, _) = set_project_meta_result(&meta, &fields, true, None, None);
         assert!(payload.get("kind").is_none());
     }
 
@@ -12064,7 +12519,7 @@ mod tests {
             build: vec![],
         };
         let fields = vec!["title: Vi Improved".to_string()];
-        let (payload, text) = set_package_meta_result(&meta, &fields, true, None);
+        let (payload, text) = set_package_meta_result(&meta, &fields, true, None, None);
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["name"], "vim");
         assert_eq!(payload["title"], "Vi Improved");
@@ -12077,7 +12532,7 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\ndry_run: true\ndry-run: would set package meta of openSUSE:Factory/vim (title: Vi Improved)"
         );
-        let (payload, live_text) = set_package_meta_result(&meta, &fields, false, None);
+        let (payload, live_text) = set_package_meta_result(&meta, &fields, false, None, None);
         assert_eq!(payload["dry_run"], false);
         assert_eq!(payload["scmsync"], serde_json::Value::Null);
         assert_eq!(payload["groups"], json!([]));
@@ -12085,6 +12540,109 @@ mod tests {
             live_text,
             "project: openSUSE:Factory package: vim\ndry_run: false\nset package meta of openSUSE:Factory/vim (title: Vi Improved)"
         );
+    }
+
+    #[test]
+    fn set_package_meta_result_names_the_skip_when_the_plan_is_a_pure_skip() {
+        let meta = PackageMeta {
+            name: "vim".to_string(),
+            project: "P".to_string(),
+            title: Some("Vim".to_string()),
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: None,
+            persons: vec![],
+            groups: vec![],
+            build: vec![],
+        };
+        let plan = Some(vec![
+            "[dry-run] would skip: package meta of P/vim already matches".to_string(),
+        ]);
+        let (_, text) =
+            set_package_meta_result(&meta, &["title: Vim".to_string()], true, plan.clone(), plan);
+        assert!(
+            text.contains("dry-run: would skip: package meta of P/vim already matches"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set package meta"), "text: {text}");
+    }
+
+    #[test]
+    fn set_package_meta_result_names_the_meta_skip_when_a_person_grant_would_happen() {
+        // The mixed plan on the package arm: the meta write is a
+        // skip, but a person grant would happen. The headline names
+        // the meta skip, while the payload still carries the full plan.
+        let meta = PackageMeta {
+            name: "vim".to_string(),
+            project: "P".to_string(),
+            title: Some("Vim".to_string()),
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: None,
+            persons: vec![],
+            groups: vec![],
+            build: vec![],
+        };
+        let plan = Some(vec![
+            "[dry-run] would skip: package meta of P/vim already matches".to_string(),
+            "[dry-run] would: add maintainer role for person bob on package P/vim".to_string(),
+        ]);
+        let meta_plan = Some(vec![
+            "[dry-run] would skip: package meta of P/vim already matches".to_string(),
+        ]);
+        let (payload, text) =
+            set_package_meta_result(&meta, &["title: Vim".to_string()], true, plan, meta_plan);
+        assert!(
+            text.contains("dry-run: would skip: package meta of P/vim already matches"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set package meta"), "text: {text}");
+        assert_eq!(
+            payload["plan"][1],
+            "[dry-run] would: add maintainer role for person bob on package P/vim"
+        );
+    }
+
+    #[test]
+    fn set_package_meta_result_names_the_skip_for_a_person_only_pure_skip() {
+        // Person-only: no meta write ran, so the meta slice is
+        // empty — the headline reads the person operations' own
+        // outcome from the full plan instead of a would-set.
+        let meta = PackageMeta {
+            name: "vim".to_string(),
+            project: "P".to_string(),
+            title: Some("Vim".to_string()),
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: None,
+            persons: vec![],
+            groups: vec![],
+            build: vec![],
+        };
+        let plan = Some(vec![
+            "[dry-run] would skip: maintainer role for person alice already present on package P/vim"
+                .to_string(),
+        ]);
+        let (_, text) = set_package_meta_result(
+            &meta,
+            &["add-person: alice:maintainer".to_string()],
+            true,
+            plan,
+            Some(vec![]),
+        );
+        assert!(
+            text.contains(
+                "dry-run: would skip: maintainer role for person alice already present on package P/vim"
+            ),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set package meta"), "text: {text}");
     }
 
     #[test]
@@ -12112,6 +12670,25 @@ mod tests {
             live_text,
             "project: P package: vim\ndry_run: false\nupdated package meta of P/vim from the spec file"
         );
+    }
+
+    #[test]
+    fn update_package_meta_from_spec_result_names_the_skip_when_the_plan_is_a_pure_skip() {
+        let plan = Some(vec![
+            "[dry-run] would skip: package meta of P/vim already matches the spec".to_string(),
+        ]);
+        let (_, text) = update_package_meta_from_spec_result(
+            "P",
+            "vim",
+            &Some("vim.spec".to_string()),
+            true,
+            plan,
+        );
+        assert!(
+            text.contains("dry-run: would skip: package meta of P/vim already matches the spec"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would update package meta"), "text: {text}");
     }
 
     #[test]

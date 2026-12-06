@@ -49,7 +49,7 @@ use crate::gitea::{parse_gitea_repo, GiteaClient};
 use crate::http::{Timeout, UreqClient};
 use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient};
-use crate::plan::mutation_result;
+use crate::plan::{dry_run_skip_result_line, mutation_result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -281,7 +281,8 @@ fn with_gitea<T>(
 
 /// The `meta set` result: the payload carries the backend, the
 /// target, and the resulting description and URL; the text states
-/// the write, or the dry-run plan.
+/// the write, or in dry-run the skip when the plan is a pure skip,
+/// else the planned write.
 fn meta_set_result(
     set: &SetMeta,
     fields: &[String],
@@ -289,11 +290,15 @@ fn meta_set_result(
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
     let result_line = if dry_run {
-        format!(
-            "dry-run: would set meta of {} ({})",
-            set.target.describe(),
-            fields.join("; ")
-        )
+        if let Some(skip) = dry_run_skip_result_line(&plan) {
+            skip
+        } else {
+            format!(
+                "dry-run: would set meta of {} ({})",
+                set.target.describe(),
+                fields.join("; ")
+            )
+        }
     } else {
         format!(
             "set meta of {} ({})",
@@ -594,6 +599,27 @@ mod tests {
         assert_eq!(payload["dry_run"], false);
         assert!(live_text
             .contains("set meta of project home:scarabeus_iv (description: New description)"));
+    }
+
+    #[test]
+    fn meta_set_result_names_the_skip_when_the_plan_is_a_pure_skip() {
+        let set = sample_set(
+            MetaTarget::ObsProject {
+                project: "home:scarabeus_iv".to_string(),
+            },
+            Some("New description"),
+            None,
+        );
+        let fields = vec!["description: New description".to_string()];
+        let plan = Some(vec![
+            "[dry-run] would skip: project meta of home:scarabeus_iv already matches".to_string(),
+        ]);
+        let (_, text) = meta_set_result(&set, &fields, true, plan);
+        assert!(
+            text.contains("dry-run: would skip: project meta of home:scarabeus_iv already matches"),
+            "text: {text}"
+        );
+        assert!(!text.contains("would set meta of"), "text: {text}");
     }
 
     #[test]

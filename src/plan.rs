@@ -55,6 +55,36 @@ pub(crate) fn add_plan_lines(payload: &mut Value, dry_run: &DryRun, plan: &[Stri
     }
 }
 
+/// The dry-run result line when the plan is a pure skip: the plan's
+/// skip line, reworded as the result line, so the headline never
+/// asserts a write the plan just said would be skipped. A plan that
+/// also carries a would-do line is a write that happens (in part),
+/// so it keeps the would-do result line — only a plan with no
+/// would-do line is a pure skip. The plan is the operation's own
+/// lines: a command that records two sub-operations into one
+/// shared plan passes only the slice the result line's operation
+/// recorded, so a would-do line about the other sub-operation
+/// does not veto this operation's skip.
+pub(crate) fn dry_run_skip_result_line(plan: &Option<Vec<String>>) -> Option<String> {
+    let plan = plan.as_ref()?;
+    if plan.iter().any(|line| line.contains("would: ")) {
+        return None;
+    }
+    let skipped = plan.iter().find(|line| line.contains("would skip: "))?;
+    let skipped = skipped.strip_prefix("[dry-run] ").unwrap_or(skipped);
+    Some(format!("dry-run: {skipped}"))
+}
+
+/// Whether a dry-run plan carries a would-do line: the operation
+/// would change something, as opposed to a pure skip. Only for
+/// single-operation plans, where the plan holds exactly one line
+/// — either the skip or the would-do — so the would-do line is
+/// the operation's own.
+pub(crate) fn dry_run_would_change(plan: &Option<Vec<String>>) -> bool {
+    plan.as_ref()
+        .is_some_and(|plan| plan.iter().any(|line| line.contains("would: ")))
+}
+
 /// The dry-run mode for a mutation: live only when `--live` was
 /// passed. Dry-run is the default for mutations; live mode must be
 /// asked for explicitly. The debug sink is attached so the DryRun-guard
