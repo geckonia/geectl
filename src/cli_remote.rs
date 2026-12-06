@@ -6467,12 +6467,13 @@ const CONVERT_SYNC_POLL: Duration = Duration::from_secs(10);
 /// backend that reaches Gitea by another name than the clone URL
 /// carries (a test instance: the backend container fetches the
 /// Gitea container by name, while the clone URL names loopback)
-/// syncs the pushed head. Pure, so it is unit-testable.
+/// syncs the pushed head. Pure, so it is unit-testable. The branch is validated here, in the one builder: a `#` in it would truncate the fragment the server stores verbatim.
 pub(crate) fn convert_scmsync_url(
     clone_url: &str,
     scmsync_base: Option<&str>,
     branch: &str,
 ) -> Result<String, GeectlError> {
+    validate_git_branch_name(branch)?;
     // The userinfo refusal lives ahead of the match, not in one
     // arm: the Some arm rebuilds the wire from the parsed
     // owner/repo, but the push wires the clone URL verbatim into
@@ -7882,12 +7883,11 @@ fn package_scmsync_payload(
     // body's `trackingbranch:` line, which the fallback path's
     // composed URL never carries. With neither, the package tracks
     // the repo's default branch, which this read does not resolve.
-    let branch = match &parsed.branch {
-        Some(fragment) if looks_like_commit_sha(fragment) => parsed
-            .tracking_branch
-            .clone()
-            .or_else(|| tracking_branch.map(str::to_string)),
-        branch => branch.clone(),
+    // The duality is `ScmsyncRef`: the obsinfo fallback applies only to a pin, never to an unnamed URL.
+    let branch = match scmsync_ref(&parsed) {
+        ScmsyncRef::Branch(fragment) => Some(fragment),
+        ScmsyncRef::ShaPin { tracking } => tracking.or_else(|| tracking_branch.map(str::to_string)),
+        ScmsyncRef::Unnamed => None,
     };
     let payload = json!({
         "project": project,
@@ -14950,6 +14950,21 @@ mod tests {
             "dry-run: would convert package foo in project home:alice to git-backed pool/foo (branch main), team foo-maintainers"
         ));
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn convert_scmsync_url_refuses_an_invalid_branch() {
+        for branch in ["bad branch", "a#b", ""] {
+            for base in [None, Some("http://geectl-gitea-live:3000")] {
+                let err = convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", base, branch)
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                assert!(
+                    err.to_string().contains("invalid git branch name"),
+                    "branch {branch:?} must be refused naming it; error: {err}"
+                );
+            }
+        }
     }
 
     #[test]

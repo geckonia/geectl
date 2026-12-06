@@ -10,10 +10,10 @@ use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    looks_like_commit_sha, parse_gitea_repo, parse_scmsync_url, validate_gitea_base,
-    validate_gitea_name, validate_scmsync_base, GiteaClient, GiteaComment, GiteaIssue,
-    GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState,
-    GiteaRepository, GiteaReview, GiteaReviewEvent, PrCreateOptions, ScmsyncUrl,
+    parse_gitea_repo, parse_scmsync_url, scmsync_ref, validate_gitea_base, validate_gitea_name,
+    validate_scmsync_base, GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod,
+    GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState, GiteaRepository, GiteaReview,
+    GiteaReviewEvent, PrCreateOptions, ScmsyncRef, ScmsyncUrl,
 };
 use crate::obs::request::{
     validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
@@ -3523,14 +3523,12 @@ fn resolve_forward_package(
 /// the sync follows the default branch when no branch is named
 /// anywhere, pinned or not. With neither a fragment nor a
 /// tracking branch, the package tracks the repo's default branch.
+/// The duality is [`ScmsyncRef`]: this match only applies the default-branch fallback.
 fn scmsync_branch_matches(parsed: &ScmsyncUrl, branch: &str, default_branch: &str) -> bool {
-    match &parsed.branch {
-        Some(fragment) if looks_like_commit_sha(fragment) => match &parsed.tracking_branch {
-            Some(tracked) => tracked.as_str() == branch,
-            None => branch == default_branch,
-        },
-        Some(fragment) => fragment.as_str() == branch,
-        None => branch == default_branch,
+    match scmsync_ref(parsed) {
+        ScmsyncRef::Branch(fragment) => fragment == branch,
+        ScmsyncRef::ShaPin { tracking } => tracking.as_deref().unwrap_or(default_branch) == branch,
+        ScmsyncRef::Unnamed => branch == default_branch,
     }
 }
 
