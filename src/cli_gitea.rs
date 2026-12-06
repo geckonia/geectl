@@ -65,7 +65,7 @@ use crate::obs_name::valid_obs_name;
 use crate::plan::add_plan;
 use crate::plan::mutation_result;
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
-use crate::url::{normalize_authority, sanitize_url_for_error};
+use crate::url::{normalize_authority, sanitize_url_for_display, sanitize_url_for_error};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -1497,8 +1497,8 @@ fn gitea_repository_json(repository: &GiteaRepository) -> Value {
         "private": repository.private,
         "description": repository.description,
         "website": repository.website,
-        "clone_url": repository.clone_url,
-        "ssh_url": repository.ssh_url,
+        "clone_url": sanitize_url_for_display(&repository.clone_url),
+        "ssh_url": sanitize_url_for_display(&repository.ssh_url),
         "permissions": repository.permissions.as_ref().map(|permissions| {
             json!({
                 "admin": permissions.admin,
@@ -1538,8 +1538,14 @@ fn render_repository(repository: &GiteaRepository) -> String {
             if permissions.push { "yes" } else { "no" }
         ));
     }
-    lines.push(format!("clone: {}", repository.clone_url));
-    lines.push(format!("ssh: {}", repository.ssh_url));
+    lines.push(format!(
+        "clone: {}",
+        sanitize_url_for_display(&repository.clone_url)
+    ));
+    lines.push(format!(
+        "ssh: {}",
+        sanitize_url_for_display(&repository.ssh_url)
+    ));
     lines.join("\n")
 }
 
@@ -4051,6 +4057,35 @@ mod tests {
         assert_eq!(payload["permissions"]["admin"], json!(true));
         assert_eq!(payload["permissions"]["push"], json!(false));
         assert_eq!(payload["permissions"]["pull"], json!(true));
+    }
+
+    #[test]
+    fn repository_renders_strip_password_from_clone_urls() {
+        let mut repo = sample_repository();
+        repo.clone_url = "https://user:secret@src.opensuse.org/pool/systemd.git".to_string();
+        repo.ssh_url = "ssh://git@src.opensuse.org/pool/systemd.git".to_string();
+        let payload = gitea_repository_json(&repo);
+        assert_eq!(
+            payload["clone_url"],
+            json!("https://user@src.opensuse.org/pool/systemd.git")
+        );
+        assert_eq!(
+            payload["ssh_url"],
+            json!("ssh://git@src.opensuse.org/pool/systemd.git")
+        );
+        let text = render_repository(&repo);
+        assert!(
+            !text.contains("user:secret"),
+            "text leaks the credential: {text}"
+        );
+        assert!(
+            text.contains("clone: https://user@src.opensuse.org/pool/systemd.git"),
+            "text misses the sanitized clone URL: {text}"
+        );
+        assert!(
+            text.contains("ssh: ssh://git@src.opensuse.org/pool/systemd.git"),
+            "text misses the ssh URL with its user: {text}"
+        );
     }
 
     #[test]
