@@ -727,8 +727,8 @@ fn fork_result_json(args: &BranchArgs, result: &ForkResult) -> Value {
         "scmsync": result.scmsync,
         "target_project": result.target_project,
         "target_package": result.target_package,
-        "clone_url": result.clone_url,
-        "ssh_url": result.ssh_url,
+        "clone_url": crate::url::sanitize_url_for_error(&result.clone_url),
+        "ssh_url": crate::url::sanitize_url_for_error(&result.ssh_url),
         "first_build": first_build_json(&result.first_build),
     })
 }
@@ -1383,6 +1383,38 @@ mod tests {
         assert!(err.to_string().contains(
             "a git SHA is not an OBS revision: a link revision is an OBS revision number or srcmd5"
         ));
+    }
+
+    #[test]
+    fn fork_result_json_redacts_userinfo_from_clone_urls() {
+        let args = BranchArgs {
+            project: "home:alice".to_string(),
+            package: "vim".to_string(),
+            new_repo_name: None,
+            organization: None,
+            git_branch: None,
+            no_devel_project: false,
+            target_project: None,
+            target_package: None,
+            first_build_deadline_secs: 0,
+        };
+        let result = ForkResult {
+            owner: "alice".to_string(),
+            repo: "vim".to_string(),
+            branch: "main".to_string(),
+            scmsync: "https://example.org/alice/vim.git".to_string(),
+            target_project: "home:alice:branches:home:alice".to_string(),
+            target_package: "vim".to_string(),
+            clone_url: "https://token:secret@example.org/alice/vim.git".to_string(),
+            ssh_url: "ssh://git@example.org/alice/vim.git".to_string(),
+            first_build: FirstBuild::NotWaited,
+        };
+        let payload = fork_result_json(&args, &result);
+        assert_eq!(
+            payload["clone_url"], "https://example.org/alice/vim.git",
+            "payload: {payload}"
+        );
+        assert_eq!(payload["ssh_url"], "ssh://example.org/alice/vim.git");
     }
 
     #[test]
