@@ -1431,6 +1431,18 @@ fn check_target_rules(
     // sequence failure, and re-filing is the fix.
     for (name, file) in &parsed.changes {
         let Some(local_newest) = newest_timestamp(file) else {
+            // No parseable newest timestamp: the check cannot run
+            // for this file — record the skip, like the no-target-pair
+            // case below, instead of dropping it silently (the
+            // empty-target case is covered by the rule-level skip above).
+            if !target_parsed.changes.is_empty() {
+                report.skipped.push(Skipped {
+                    rule: Rule::EntrySequence,
+                    reason: format!(
+                        "local .changes file {name} has no parseable newest timestamp — the newest-entry-vs-target check did not run"
+                    ),
+                });
+            }
             continue;
         };
         if let Some(target_file) = target_parsed.changes.get(name) {
@@ -4402,6 +4414,54 @@ mod tests {
             .any(|s| s.rule == Rule::ChangesFileFormat
                 && s.reason
                     .contains("target has no .changes file named foo.changes")));
+    }
+
+    #[test]
+    fn target_rules_skip_per_file_without_a_parseable_newest_timestamp() {
+        // A local .changes file whose newest entry's header does not
+        // parse has no newest timestamp to compare, and an empty
+        // .changes file has no entries at all: the
+        // newest-entry-vs-target check cannot run for either file —
+        // they skip naming the file, like the no-target-pair skip,
+        // instead of silently continuing.
+        let sep = "-".repeat(67);
+        let target = snapshot(&[
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            (
+                "bar.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &format!("{sep}\nnot a header line\n\n- Update to 2.0\n"),
+            ),
+            ("bar.changes", ""),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
+            && s.reason.contains("foo.changes")
+            && s.reason.contains("no parseable newest timestamp")));
+        assert!(report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
+            && s.reason.contains("bar.changes")
+            && s.reason.contains("no parseable newest timestamp")));
+
+        // An empty target is covered by the rule-level skip above:
+        // no per-file skip is recorded for the same non-run.
+        let empty_target = snapshot(&[]);
+        let report = validate(&local, Some(&empty_target), &ValidateOptions::default());
+        assert!(report.skipped.iter().any(|s| s.rule == Rule::EntrySequence
+            && s.reason.contains("target exists but has no .changes files")));
+        assert!(!report
+            .skipped
+            .iter()
+            .any(|s| s.rule == Rule::EntrySequence
+                && s.reason.contains("no parseable newest timestamp")));
     }
 
     #[test]
