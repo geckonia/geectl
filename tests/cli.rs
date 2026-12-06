@@ -16109,6 +16109,528 @@ fn prjconf_clean_fails_closed_without_credentials() {
     prjconf_fails_closed_without_credentials(&["prjconf", "clean", "openSUSE:Factory"]);
 }
 
+#[test]
+fn changelog_resolve_target_explicit_obs_target_prints_it() {
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "resolve-target",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["target_project"], "openSUSE:Factory");
+    assert_eq!(value["target_package"], "foo");
+    assert_eq!(value["target_git_ref"], serde_json::Value::Null);
+    assert_eq!(value["target_dir"], serde_json::Value::Null);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "changelog",
+            "resolve-target",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "target: openSUSE:Factory/foo"
+    );
+}
+
+#[test]
+fn changelog_resolve_target_explicit_git_ref_prints_it() {
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "resolve-target",
+            "--target-git-ref",
+            "origin/main",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["target_git_ref"], "origin/main");
+    assert_eq!(value["target_project"], serde_json::Value::Null);
+}
+
+#[test]
+fn changelog_resolve_target_git_ref_with_terminal_controls_is_stripped_in_text() {
+    // The JSON keeps the raw value (escaped); the text line strips
+    // the control sequence, like the Obs arm.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "resolve-target",
+            "--target-git-ref",
+            "origin/main\u{1b}[31m",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["target_git_ref"], "origin/main\u{1b}[31m");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "changelog",
+            "resolve-target",
+            "--target-git-ref",
+            "origin/main\u{1b}[31m",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.trim(), "target ref: origin/main");
+    assert!(!text.contains('\u{1b}'), "text: {text:?}");
+}
+
+#[test]
+fn changelog_resolve_target_osc_checkout_resolves_without_git() {
+    // A pure .osc checkout resolves before any git call, so the
+    // target resolves with no git binary on PATH at all.
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[(
+            "GET",
+            "/public/source/home:bob/foo",
+            &[(200, "<directory><entry name=\"foo.spec\"/></directory>")],
+        )],
+    );
+    let dir = TempDir::new();
+    let pkg = dir.0.join("pkg");
+    let osc = pkg.join(".osc");
+    std::fs::create_dir_all(osc.join("sources")).unwrap();
+    std::fs::write(osc.join("_osclib_version"), "2.0\n").unwrap();
+    std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
+    std::fs::write(osc.join("_package"), "foo\n").unwrap();
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    // A PATH with no git in it: the child cannot spawn git at all.
+    let empty_path = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .env("PATH", &empty_path.0)
+        .args(["--instance", "example", "changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(
+        value["target_dir"],
+        std::fs::canonicalize(osc.join("sources"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    let mut requested = vec![];
+    while let Ok((_method, target, _body)) = requests.try_recv() {
+        requested.push(target);
+    }
+    assert!(
+        requested.contains(&"/public/source/home:bob/foo".to_string()),
+        "requested: {requested:?}"
+    );
+}
+
+#[test]
+fn changelog_resolve_target_plain_git_checkout_uses_its_upstream() {
+    // A clone tracks its origin: the upstream ref is the target,
+    // with no OBS read at all.
+    let dir = TempDir::new();
+    let seed = seed_bare_repo(&dir);
+    let pkg = dir.0.join("pkg");
+    git_in(&dir.0, &["clone", "--quiet", seed.to_str().unwrap(), "pkg"]);
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["target_git_ref"], "origin/main");
+}
+
+#[test]
+fn changelog_resolve_target_plain_git_checkout_without_upstream_fails_closed() {
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    git_in(&pkg, &["init", "--quiet"]);
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("no target to compare"),
+        "context: {}",
+        value["error"]["context"]
+    );
+}
+
+#[test]
+fn changelog_resolve_target_explicit_target_ignores_unknown_instance() {
+    // An explicitly named target needs no OBS: a call that names one
+    // must not fail on an unknown --instance.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "no-such-instance",
+            "changelog",
+            "resolve-target",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["target_project"], "openSUSE:Factory");
+    assert_eq!(value["target_package"], "foo");
+}
+
+#[test]
+fn changelog_resolve_target_explicit_target_ignores_malformed_config_with_format_flag() {
+    // The format is resolved before dispatch and reads the config
+    // file only when no --format flag is given: with the format on
+    // the flag, a malformed config cannot fail a call whose explicit
+    // target never touches OBS or the config.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.toml"), "this is not toml [[[\n").unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "--format",
+            "text",
+            "changelog",
+            "resolve-target",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "target: openSUSE:Factory/foo"
+    );
+}
+
+#[test]
+fn changelog_resolve_target_malformed_config_fails_without_format_flag() {
+    // Without --format, the format is resolved from the config file
+    // before dispatch: a malformed config fails the call at startup,
+    // even when the explicit target would never touch OBS.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let config_dir = dir.0.join("geectl");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.toml"), "this is not toml [[[\n").unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "resolve-target",
+            "--target-project",
+            "openSUSE:Factory",
+            "--target-package",
+            "foo",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+}
+
+#[test]
+fn changelog_resolve_target_plain_directory_names_no_checkout() {
+    // A plain directory is no git checkout: the failure names that
+    // instead of claiming a checkout with no upstream.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("not a git checkout"),
+        "context: {}",
+        value["error"]["context"]
+    );
+}
+
+#[test]
+fn changelog_resolve_target_corrupt_checkout_names_unreadable() {
+    // A directory with a .git that git cannot read is a broken
+    // checkout, not a plain directory: the failure says so instead
+    // of claiming it is not a git checkout.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    fs::write(pkg.join(".git"), "not a gitfile\n").unwrap();
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read"),
+        "context: {}",
+        value["error"]["context"]
+    );
+}
+
+#[test]
+fn changelog_resolve_target_working_copy_uses_its_first_commit() {
+    // The OBS reads run against a fake instance: the package links
+    // nothing and Factory names no devel project, so the OBS target
+    // is the checkout's own project and the first commit wins.
+    let (addr, requests) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/public/source/home:bob/foo",
+                &[(200, "<directory><entry name=\"foo.spec\"/></directory>")],
+            ),
+            (
+                "GET",
+                "/public/source/openSUSE:Factory/foo/_meta",
+                &[(
+                    200,
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+                )],
+            ),
+        ],
+    );
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(&dir, "- Update to 2.0", false);
+    git_in(&pkg, &["init", "--quiet"]);
+    git_in(&pkg, &["config", "--local", "user.name", "Jane Packager"]);
+    git_in(
+        &pkg,
+        &["config", "--local", "user.email", "jane@example.com"],
+    );
+    git_in(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
+    git_in(&pkg, &["add", "-A"]);
+    git_in(
+        &pkg,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "geectl base 0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef",
+        ],
+    );
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    let head = git_out(&pkg, &["rev-parse", "HEAD"]);
+    assert_eq!(value["target_git_ref"], head);
+    // The OBS reads happened: the link and the Factory meta were
+    // both requested, not skipped.
+    let mut requested = vec![];
+    while let Ok((_method, target, _body)) = requests.try_recv() {
+        requested.push(target);
+    }
+    assert!(
+        requested.contains(&"/public/source/home:bob/foo".to_string()),
+        "requested: {requested:?}"
+    );
+    assert!(
+        requested.contains(&"/public/source/openSUSE:Factory/foo/_meta".to_string()),
+        "requested: {requested:?}"
+    );
+}
+
+#[test]
+fn changelog_resolve_target_git_backed_working_copy_uses_its_upstream() {
+    // A git-backed working copy compares against its upstream, not
+    // its first commit (which would count the package's whole
+    // history). The clone's seed commit is not a geectl base
+    // commit, so the root-commit leg would fail loudly instead.
+    let addr = serve_routes(&[
+        (
+            "/public/source/home:bob/foo",
+            "<directory><entry name=\"foo.spec\"/></directory>",
+        ),
+        (
+            "/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        ),
+    ]);
+    let dir = TempDir::new();
+    let seed = seed_bare_repo(&dir);
+    let pkg = dir.0.join("pkg");
+    git_in(&dir.0, &["clone", "--quiet", seed.to_str().unwrap(), "pkg"]);
+    git_in(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
+    git_in(&pkg, &["config", "--local", "geectl.backend", "git"]);
+    write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
+    let out = geectl_isolated(&dir)
+        .args(["--instance", "example", "changelog", "resolve-target"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["target_git_ref"], "origin/main");
+}
+
+/// A bare repo with one commit on `main`, for clone-based
+/// fixtures: returns the bare repo's path.
+fn seed_bare_repo(dir: &TempDir) -> PathBuf {
+    let remote = dir.0.join("remote.git");
+    git_in(&dir.0, &["init", "--bare", "--quiet", "remote.git"]);
+    let seed = dir.0.join("seed");
+    git_in(
+        &dir.0,
+        &["clone", "--quiet", remote.to_str().unwrap(), "seed"],
+    );
+    git_in(&seed, &["config", "--local", "user.name", "Jane Packager"]);
+    git_in(
+        &seed,
+        &["config", "--local", "user.email", "jane@example.com"],
+    );
+    fs::write(seed.join("foo.spec"), "Name:           foo\n").unwrap();
+    git_in(&seed, &["add", "-A"]);
+    git_in(
+        &seed,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "seed",
+        ],
+    );
+    git_in(&seed, &["push", "--quiet", "origin", "HEAD:main"]);
+    git_in(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    remote
+}
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 // --- local-build log integration tests ---
 
 /// Plant a build root's log under the isolated cache dir: the root
