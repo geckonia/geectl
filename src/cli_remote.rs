@@ -90,10 +90,10 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
 use crate::gitea::{
-    looks_like_commit_sha, looks_like_full_commit_sha, parse_scmsync_url, validate_git_branch_name,
+    looks_like_full_commit_sha, parse_scmsync_url, scmsync_ref, validate_git_branch_name,
     validate_gitea_name, validate_gitea_team_name, validate_scmsync_base, GiteaAccess,
-    GiteaAccessMode, GiteaClient, GiteaTeam, RepoCreateOptions, ScmsyncUrl, TeamCreateOptions,
-    GITEA_TEAM_DESCRIPTION_MAX_LEN,
+    GiteaAccessMode, GiteaClient, GiteaTeam, RepoCreateOptions, ScmsyncRef, ScmsyncUrl,
+    TeamCreateOptions, GITEA_TEAM_DESCRIPTION_MAX_LEN,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{
@@ -102,21 +102,25 @@ use crate::obs::common::{
 };
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::{
-    parse_package_meta, parse_project_meta, validate_meta_file_roles, validate_project_kind,
-    validate_role, AddChannelsOptions, AddContainersOptions, AddRepositoryOutcome,
-    AggregateOptions, BuildFlag, CreatePackageOptions, CreateTokenOptions, CreatedToken,
-    DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DownloadMaster, DryRun,
-    ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
-    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
-    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
-    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
-    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
+    parse_package_meta, parse_project_meta, validate_meta_devel_package,
+    validate_meta_devel_project, validate_meta_file_roles, validate_meta_scmsync,
+    validate_meta_url, validate_project_kind, validate_role, AddChannelsOptions,
+    AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag, CreatePackageOptions,
+    CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass,
+    DownloadMaster, DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
+    ObsClient, Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person,
+    ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository,
+    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
+    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
+    FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
 use crate::url::normalize_authority;
 use crate::working_copy::{
     check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
 };
+use crate::xml::xml_attr_blank;
+use crate::xml::xml_content_blank;
 use clap::Subcommand;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -3533,11 +3537,7 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
         })?;
         meta
     };
-    // Kind, maintenance and devel are not validated at read: the
-    // file is the desired state and the write judges only what
-    // changes against the fetched meta, so a kind the server gains
-    // later round-trips and a retained value never fails a
-    // byte-identical write.
+    // Kind, maintenance, devel, URL, and scmsync are not validated at read: the file is the desired state and the write judges only what changes.
     Ok(meta)
 }
 
@@ -3628,18 +3628,14 @@ fn json_check_keys(
     Ok(())
 }
 
-fn json_required_string(
+/// A required string field, read with the attribute blank rule (`xml_attr_blank`), matching `tag_attr` on the XML side: every required field here is attribute-mapped, so an NBSP value fails as blank instead of passing the parse and failing the write.
+fn json_required_attr_string(
     obj: &Map<String, Value>,
     field: &str,
     what: &str,
 ) -> Result<String, GeectlError> {
-    // A blank string is a misspelling of absent, not a value: the
-    // live write rejects it (names fail `valid_obs_name`, URLs fail
-    // the scheme check), so the parse refuses it — otherwise a dry
-    // run reports success for a file the live write refuses. The
-    // same fail-fast guard as the blank build-flag scopes.
     match obj.get(field) {
-        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.clone()),
+        Some(Value::String(value)) if !xml_attr_blank(value) => Ok(value.clone()),
         Some(Value::String(_)) => Err(json_meta_error(format!(
             "{what} JSON field {field:?} must not be blank"
         ))),
@@ -3652,6 +3648,7 @@ fn json_required_string(
     }
 }
 
+/// The optional string field: a blank value reads as absent by the element-content rule; attribute-mapped fields use [`json_optional_attr_string`] instead — one blank rule per field kind, on both sides.
 fn json_optional_string(
     obj: &Map<String, Value>,
     field: &str,
@@ -3659,6 +3656,7 @@ fn json_optional_string(
 ) -> Result<Option<String>, GeectlError> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if xml_content_blank(value) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(json_meta_error(format!(
             "{what} JSON field {field:?} must be a string or null"
@@ -3666,16 +3664,38 @@ fn json_optional_string(
     }
 }
 
-/// The optional string field, with a blank value read as
-/// absent: the XML side filters blank attributes
-/// (`xml_attr_blank`), so a whitespace-only JSON value reads as
-/// `None` there too, not as `Some(" ")`.
-fn json_optional_non_blank_string(
+/// The attribute-mapped twin of [`json_optional_string`]: a blank value reads as absent by the attribute rule (`xml_attr_blank`), matching `xml_attr_non_blank` on the XML side.
+fn json_optional_attr_string(
     obj: &Map<String, Value>,
     field: &str,
     what: &str,
 ) -> Result<Option<String>, GeectlError> {
-    Ok(json_optional_string(obj, field, what)?.filter(|value| !value.trim().is_empty()))
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if xml_attr_blank(value) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(json_meta_error(format!(
+            "{what} JSON field {field:?} must be a string or null"
+        ))),
+    }
+}
+
+/// Refuse a blank value for any of the named fields: a blank is a misspelling of absent, refused on the raw value — the attribute reader would read it as absent instead, so a scoped value would silently broaden. One rule for every attribute-mapped field, on both sides.
+fn json_reject_blank_fields(
+    obj: &Map<String, Value>,
+    fields: &[&str],
+    what: &str,
+) -> Result<(), GeectlError> {
+    for field in fields {
+        if let Some(Value::String(value)) = obj.get(*field) {
+            if xml_attr_blank(value) {
+                return Err(json_meta_error(format!(
+                    "{what} JSON field {field:?} must not be blank"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn json_array_field<'a>(
@@ -3692,6 +3712,7 @@ fn json_array_field<'a>(
     }
 }
 
+/// The element-mapped twin of [`json_attr_string_list`]: entries read with the element-content rule, matching the `<arch>` reads; a blank entry is refused, not dropped.
 fn json_string_list(
     obj: &Map<String, Value>,
     field: &str,
@@ -3703,7 +3724,35 @@ fn json_string_list(
     let mut out = Vec::new();
     for item in items {
         match item {
-            Value::String(value) if !value.trim().is_empty() => out.push(value.clone()),
+            Value::String(value) if !xml_content_blank(value) => out.push(value.clone()),
+            Value::String(_) => {
+                return Err(json_meta_error(format!(
+                    "{what} JSON field {field:?} must not be blank"
+                )));
+            }
+            _ => {
+                return Err(json_meta_error(format!(
+                    "{what} JSON field {field:?} must be an array of strings"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The attribute-mapped twin of [`json_string_list`]: entries read with the attribute rule, matching the `<maintains project="..."/>` reads; a blank entry is refused.
+fn json_attr_string_list(
+    obj: &Map<String, Value>,
+    field: &str,
+    what: &str,
+) -> Result<Vec<String>, GeectlError> {
+    let Some(items) = json_array_field(obj, field, what)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Value::String(value) if !xml_attr_blank(value) => out.push(value.clone()),
             Value::String(_) => {
                 return Err(json_meta_error(format!(
                     "{what} JSON field {field:?} must not be blank"
@@ -3722,8 +3771,8 @@ fn json_string_list(
 fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> {
     let obj = json_object(value, what)?;
     json_check_keys(obj, &["name", "role", "email"], what)?;
-    let name = json_required_string(obj, "name", what)?;
-    let role = json_required_string(obj, "role", what)?;
+    let name = json_required_attr_string(obj, "name", what)?;
+    let role = json_required_attr_string(obj, "role", what)?;
     // The XML file path validates names and roles before any write;
     // the JSON path must not let an invalid name or an ungrantable
     // role reach the PUT.
@@ -3736,7 +3785,8 @@ fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> 
     // OBS meta carries no email on a role: the XML writer never
     // persists one, so a JSON file carrying one is not a faithful
     // typed-meta document.
-    if json_optional_string(obj, "email", what)?.is_some() {
+    json_reject_blank_fields(obj, &["email"], what)?;
+    if json_optional_attr_string(obj, "email", what)?.is_some() {
         return Err(json_meta_error(format!(
             "{what} JSON field \"email\" is not part of OBS meta and is never persisted; remove it"
         )));
@@ -3775,8 +3825,8 @@ fn json_string_pair(
     let obj = json_object(value, what)?;
     json_check_keys(obj, &[first, second], what)?;
     Ok((
-        json_required_string(obj, first, what)?,
-        json_required_string(obj, second, what)?,
+        json_required_attr_string(obj, first, what)?,
+        json_required_attr_string(obj, second, what)?,
     ))
 }
 
@@ -3785,8 +3835,8 @@ fn json_download_master(value: &Value) -> Result<DownloadMaster, GeectlError> {
     let obj = json_object(value, what)?;
     json_check_keys(obj, &["url", "sslfingerprint"], what)?;
     Ok(DownloadMaster {
-        url: json_required_string(obj, "url", what)?,
-        sslfingerprint: json_optional_non_blank_string(obj, "sslfingerprint", what)?,
+        url: json_required_attr_string(obj, "url", what)?,
+        sslfingerprint: json_optional_attr_string(obj, "sslfingerprint", what)?,
     })
 }
 
@@ -3802,38 +3852,16 @@ fn json_download(value: &Value) -> Result<RepositoryDownload, GeectlError> {
         None | Some(Value::Null) => None,
         Some(value) => Some(json_download_master(value)?),
     };
-    let arch = json_optional_string(obj, "arch", what)?;
-    let repotype = json_optional_string(obj, "repotype", what)?;
-    // The arch and repotype are optional in the JSON shape but
-    // required by the live write: blank is a misspelling of absent
-    // there too, so the parse refuses it rather than reporting
-    // dry-run success for a file the live write refuses — the same
-    // fail-fast guard as the build-flag scopes.
-    for (field, value) in [("arch", &arch), ("repotype", &repotype)] {
-        if matches!(value, Some(value) if value.trim().is_empty()) {
-            return Err(json_meta_error(format!(
-                "{what} JSON field {field:?} must not be blank"
-            )));
-        }
-    }
-    // A repotype outside the server's enumeration fails the live
-    // write, so the parse refuses it too — otherwise a dry-run
-    // reports success for a file the live write refuses, the same
-    // fail-fast guard as the blank check above.
-    if let Some(repotype) = &repotype {
-        if !crate::obs::build::DOWNLOAD_REPOTYPES.contains(&repotype.as_str()) {
-            return Err(json_meta_error(format!(
-                "{what} JSON field \"repotype\" value {repotype:?} is not one of {}",
-                crate::obs::build::DOWNLOAD_REPOTYPES.join(", ")
-            )));
-        }
-    }
+    json_reject_blank_fields(obj, &["arch", "repotype"], what)?;
+    let arch = json_optional_attr_string(obj, "arch", what)?;
+    let repotype = json_optional_attr_string(obj, "repotype", what)?;
+    // A repotype outside the server's enumeration parses: the write judges only changed groups, so a held value round-trips instead of failing at parse.
     Ok(RepositoryDownload {
         arch,
-        url: json_required_string(obj, "url", what)?,
+        url: json_required_attr_string(obj, "url", what)?,
         repotype,
-        archfilter: json_optional_non_blank_string(obj, "archfilter", what)?,
-        pubkey: json_optional_non_blank_string(obj, "pubkey", what)?,
+        archfilter: json_optional_attr_string(obj, "archfilter", what)?,
+        pubkey: json_optional_attr_string(obj, "pubkey", what)?,
         master,
     })
 }
@@ -3843,9 +3871,9 @@ fn json_release_target(value: &Value) -> Result<ReleaseTarget, GeectlError> {
     let obj = json_object(value, what)?;
     json_check_keys(obj, &["project", "repository", "trigger"], what)?;
     Ok(ReleaseTarget {
-        project: json_required_string(obj, "project", what)?,
-        repository: json_required_string(obj, "repository", what)?,
-        trigger: json_optional_non_blank_string(obj, "trigger", what)?,
+        project: json_required_attr_string(obj, "project", what)?,
+        repository: json_required_attr_string(obj, "repository", what)?,
+        trigger: json_optional_attr_string(obj, "trigger", what)?,
     })
 }
 
@@ -3902,72 +3930,17 @@ fn json_repository(value: &Value) -> Result<Repository, GeectlError> {
         }
     }
     let repository = Repository {
-        name: json_required_string(obj, "name", what)?,
+        name: json_required_attr_string(obj, "name", what)?,
         arch: json_string_list(obj, "arch", what)?,
         paths,
-        rebuild: json_optional_non_blank_string(obj, "rebuild", what)?,
-        block: json_optional_non_blank_string(obj, "block", what)?,
-        linkedbuild: json_optional_non_blank_string(obj, "linkedbuild", what)?,
+        rebuild: json_optional_attr_string(obj, "rebuild", what)?,
+        block: json_optional_attr_string(obj, "block", what)?,
+        linkedbuild: json_optional_attr_string(obj, "linkedbuild", what)?,
         downloads,
         release_targets,
         hostsystem,
     };
-    validate_json_repository(&repository, what)?;
     Ok(repository)
-}
-
-/// The parse-time guards for one parsed repository: the rebuild,
-/// block, and linkedbuild flags carry the server's enumerations,
-/// and the name and every architecture must be valid OBS names
-/// with no architecture listed twice (case-insensitively) — the field checks the live
-/// write enforces (`validate_repository_entry` and
-/// `validate_repository_settings`), so a dry run fails fast on
-/// these fields instead of reporting success for a file the live
-/// write refuses over them. The sibling `json_download` arm
-/// applies the same fail-fast shape to its own fields. The rest of
-/// the live-write validation still runs at the live write, not at
-/// the parse.
-fn validate_json_repository(repository: &Repository, what: &str) -> Result<(), GeectlError> {
-    if !crate::obs_name::valid_obs_name(&repository.name) {
-        return Err(json_meta_error(format!(
-            "{what} JSON field \"name\" value {:?} is not a valid OBS name",
-            repository.name
-        )));
-    }
-    let mut seen_arches: Vec<String> = Vec::new();
-    for arch in &repository.arch {
-        if !crate::obs_name::valid_obs_name(arch) {
-            return Err(json_meta_error(format!(
-                "{what} JSON field \"arch\" value {arch:?} is not a valid OBS name"
-            )));
-        }
-        let lower = arch.to_lowercase();
-        if seen_arches.contains(&lower) {
-            return Err(json_meta_error(format!(
-                "{what} JSON field \"arch\" value {arch:?} is a duplicate architecture in repository {:?}",
-                repository.name
-            )));
-        }
-        seen_arches.push(lower);
-    }
-    for (field, value, allowed) in [
-        ("rebuild", &repository.rebuild, "transitive, direct, local"),
-        ("block", &repository.block, "all, local, never"),
-        (
-            "linkedbuild",
-            &repository.linkedbuild,
-            "off, localdep, all, alldirect, alldirect_or_localdep",
-        ),
-    ] {
-        if let Some(value) = value {
-            if !allowed.split(", ").any(|allowed| allowed == value.as_str()) {
-                return Err(json_meta_error(format!(
-                    "{what} JSON field \"{field}\" value {value:?} is not one of {allowed}"
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn json_repositories(obj: &Map<String, Value>) -> Result<Vec<Repository>, GeectlError> {
@@ -4002,18 +3975,22 @@ fn project_meta_from_json(text: &str) -> Result<ProjectMeta, GeectlError> {
         ],
         what,
     )?;
+    // URL and scmsync are not validated here: only a value the write would change is judged, so a legacy held value round-trips through a byte-identical file.
+    let url = json_optional_string(obj, "url", what)?;
+    let scmsync = json_optional_string(obj, "scmsync", what)?;
+    let devel = json_optional_attr_string(obj, "devel", what)?;
     let meta = ProjectMeta {
-        name: json_required_string(obj, "name", what)?,
-        kind: json_optional_non_blank_string(obj, "kind", what)?,
+        name: json_required_attr_string(obj, "name", what)?,
+        kind: json_optional_attr_string(obj, "kind", what)?,
         title: json_optional_string(obj, "title", what)?,
         description: json_optional_string(obj, "description", what)?,
-        url: json_optional_non_blank_string(obj, "url", what)?,
-        scmsync: json_optional_non_blank_string(obj, "scmsync", what)?,
-        devel: json_optional_non_blank_string(obj, "devel", what)?,
+        url,
+        scmsync,
+        devel,
         persons: json_named_roles(obj, "persons", "person")?,
         groups: json_named_roles(obj, "groups", "group")?,
         repositories: json_repositories(obj)?,
-        maintenance: json_string_list(obj, "maintenance", what)?,
+        maintenance: json_attr_string_list(obj, "maintenance", what)?,
     };
     // The kind is not validated here: only a kind the write would
     // change is judged, behind the comparison in the write path.
@@ -4032,19 +4009,10 @@ fn json_build_flag(value: &Value) -> Result<BuildFlag, GeectlError> {
             )));
         }
     };
-    let repository = json_optional_string(obj, "repository", what)?;
-    let arch = json_optional_string(obj, "arch", what)?;
-    // A blank scope is no scope: absent means all repositories or
-    // architectures, so a blank string is a misspelling of absent,
-    // not a scope — refuse it rather than emitting an empty
-    // attribute.
-    for (field, value) in [("repository", &repository), ("arch", &arch)] {
-        if matches!(value, Some(value) if value.trim().is_empty()) {
-            return Err(json_meta_error(format!(
-                "{what} JSON field {field:?} must not be blank"
-            )));
-        }
-    }
+    // The XML side rejects a blank repository/arch on a flag for the same reason, and without this a scoped flag would read as a global one. A non-blank scope is judged by the write, which validates only changed flags.
+    json_reject_blank_fields(obj, &["repository", "arch"], what)?;
+    let repository = json_optional_attr_string(obj, "repository", what)?;
+    let arch = json_optional_attr_string(obj, "arch", what)?;
     Ok(BuildFlag {
         enabled,
         repository,
@@ -4093,13 +4061,16 @@ fn package_meta_from_json(text: &str) -> Result<PackageMeta, GeectlError> {
             "package devel",
         )?),
     };
+    // URL, scmsync, and devel are not validated here: only a value the write would change is judged, so a legacy held value round-trips through a byte-identical file.
+    let url = json_optional_string(obj, "url", what)?;
+    let scmsync = json_optional_string(obj, "scmsync", what)?;
     Ok(PackageMeta {
-        name: json_required_string(obj, "name", what)?,
-        project: json_required_string(obj, "project", what)?,
+        name: json_required_attr_string(obj, "name", what)?,
+        project: json_required_attr_string(obj, "project", what)?,
         title: json_optional_string(obj, "title", what)?,
         description: json_optional_string(obj, "description", what)?,
-        url: json_optional_non_blank_string(obj, "url", what)?,
-        scmsync: json_optional_non_blank_string(obj, "scmsync", what)?,
+        url,
+        scmsync,
         releasename: json_optional_string(obj, "releasename", what)?,
         devel,
         persons: json_named_roles(obj, "persons", "person")?,
@@ -10248,7 +10219,7 @@ mod tests {
 
     #[test]
     fn read_project_meta_file_carries_an_invalid_devel() {
-        // Same rule as maintenance, for devel: a retained value is never the read's to judge.
+        // Same rule as maintenance, for devel: a retained value is never the read's to judge, in either format.
         for text in [
             r#"{"name": "home:alice", "devel": "foo/bar"}"#,
             "<project name=\"home:alice\"><title>Alice</title><devel project=\"foo/bar\"/></project>",
@@ -11254,16 +11225,18 @@ mod tests {
     }
 
     #[test]
-    fn project_meta_from_json_rejects_an_unknown_download_repotype() {
-        // A repotype outside the server's enumeration fails the
-        // live write, so the parse refuses it — otherwise a dry-run
-        // reports success for a file the live write refuses.
-        let err = project_meta_from_json(
+    fn project_meta_from_json_defers_an_unknown_download_repotype_to_the_write() {
+        // A repotype outside the server's enumeration parses: the write judges only changed groups, so a held value round-trips instead of failing at parse. The write refusal is pinned by `set_project_meta_rejects_an_unknown_download_repotype`.
+        let meta = project_meta_from_json(
             r#"{"name": "home:alice", "repositories": [{"name": "standard", "downloads": [{"arch": "x86_64", "url": "https://example.org/repo", "repotype": "banana"}]}]}"#,
         )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.context.contains("is not one of"), "{}", err.context);
+        .unwrap();
+        assert_eq!(meta.repositories.len(), 1);
+        assert_eq!(meta.repositories[0].downloads.len(), 1);
+        assert_eq!(
+            meta.repositories[0].downloads[0].repotype.as_deref(),
+            Some("banana")
+        );
     }
 
     #[test]
@@ -11291,8 +11264,9 @@ mod tests {
         // too — not as Some(" ").
         let meta = project_meta_from_json(
             r#"{"name": "home:alice", "url": " ", "scmsync": " ", "devel": " ",
-            "repositories": [{"name": "standard",
-            "downloads": [{"url": "https://example.com", "archfilter": " ", "pubkey": " ",
+            "repositories": [{"name": "standard", "arch": ["x86_64"],
+            "downloads": [{"arch": "x86_64", "url": "https://example.com", "repotype": "rpmmd",
+            "archfilter": " ", "pubkey": " ",
             "master": {"url": "https://master.example.com", "sslfingerprint": " "}}],
             "release_targets": [{"project": "openSUSE:Leap:15.6", "repository": "standard", "trigger": " "}]}]}"#,
         )
@@ -11309,6 +11283,283 @@ mod tests {
     }
 
     #[test]
+    fn project_meta_from_json_reads_nbsp_attribute_fields_as_absent() {
+        // Attribute-mapped fields use the attribute blank rule (Unicode whitespace), like `xml_attr_non_blank` on the XML side.
+        let meta = project_meta_from_json(
+            r#"{"name": "home:alice", "kind": "\u00a0",
+            "repositories": [{"name": "standard", "arch": ["x86_64"], "rebuild": "\u00a0",
+            "downloads": [{"arch": "x86_64", "url": "https://example.com", "repotype": "rpmmd",
+            "master": {"url": "https://master.example.com", "sslfingerprint": "\u00a0"}}],
+            "release_targets": [{"project": "openSUSE:Leap:15.6", "repository": "standard", "trigger": "\u00a0"}]}]}"#,
+        )
+        .unwrap();
+        assert!(meta.kind.is_none());
+        let repository = &meta.repositories[0];
+        assert!(repository.rebuild.is_none());
+        let download = &repository.downloads[0];
+        assert!(download.master.as_ref().unwrap().sslfingerprint.is_none());
+        assert!(repository.release_targets[0].trigger.is_none());
+        // The download arch and repotype are required, so an NBSP value fails the blank pre-check like any other blank.
+        for (field, value) in [("arch", "\u{a0}"), ("repotype", "\u{a0}")] {
+            let other = if field == "arch" { "repotype" } else { "arch" };
+            let other_value = if field == "arch" { "rpmmd" } else { "x86_64" };
+            let json = format!(
+                r#"{{"name": "home:alice",
+                "repositories": [{{"name": "standard", "arch": ["x86_64"],
+                "downloads": [{{"{field}": "{value}", "url": "https://example.com", "{other}": "{other_value}"}}]}}]}}"#
+            );
+            let err = project_meta_from_json(&json).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.context.contains("must not be blank"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn project_meta_from_json_defers_an_invalid_url_scmsync_or_devel_to_the_write() {
+        // Only a value the write would change is judged: a legacy held value parses, so a byte-identical file round-trips.
+        let meta = project_meta_from_json(
+            r#"{"name": "home:alice", "url": "example.com/no-scheme", "scmsync": "not a scmsync url", "devel": "bad project"}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.url.as_deref(), Some("example.com/no-scheme"));
+        assert_eq!(meta.scmsync.as_deref(), Some("not a scmsync url"));
+        assert_eq!(meta.devel.as_deref(), Some("bad project"));
+    }
+
+    #[test]
+    fn project_meta_from_json_reads_nbsp_attribute_mapped_fields_as_blank() {
+        // The remaining attribute-mapped fields use the attribute rule too, like the XML side.
+        for (json, needle) in [
+            (r#"{"name": "\u00a0"}"#, "must not be blank"),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "\u00a0"}]}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "paths": [{"project": "\u00a0", "repository": "standard"}]}]}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "release_targets": [{"project": "\u00a0", "repository": "standard"}]}]}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "home:alice", "repositories": [{"name": "standard", "downloads": [{"url": "\u00a0"}]}]}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "home:alice", "persons": [{"name": "\u00a0", "role": "maintainer"}]}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "home:alice", "maintenance": ["\u00a0"]}"#,
+                "must not be blank",
+            ),
+        ] {
+            let err = project_meta_from_json(json).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{json}");
+            assert!(err.context.contains(needle), "{}: {json}", err.context);
+        }
+        let meta = project_meta_from_json(
+            r#"{"name": "home:alice", "devel": "\u00a0", "repositories": [{"name": "standard", "arch": ["x86_64"], "downloads": [{"arch": "x86_64", "url": "https://example.com", "repotype": "rpmmd", "archfilter": "\u00a0", "pubkey": "\u00a0"}]}]}"#,
+        )
+        .unwrap();
+        assert!(meta.devel.is_none());
+        let download = &meta.repositories[0].downloads[0];
+        assert!(download.archfilter.is_none());
+        assert!(download.pubkey.is_none());
+    }
+
+    #[test]
+    fn package_meta_from_json_reads_nbsp_attribute_mapped_fields_as_blank() {
+        // The package side follows the same rule: a required name or devel half fails as blank.
+        for (json, needle) in [
+            (
+                r#"{"name": "\u00a0", "project": "home:alice"}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "foo", "project": "\u00a0"}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "foo", "project": "home:alice", "devel": {"project": "\u00a0", "package": "foo"}}"#,
+                "must not be blank",
+            ),
+            (
+                r#"{"name": "foo", "project": "home:alice", "devel": {"project": "devel:foo", "package": "\u00a0"}}"#,
+                "must not be blank",
+            ),
+        ] {
+            let err = package_meta_from_json(json).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{json}");
+            assert!(err.context.contains(needle), "{}: {json}", err.context);
+        }
+    }
+
+    #[test]
+    fn project_meta_from_json_reads_nbsp_as_character_data() {
+        // NBSP is character data, not blank: the XML side reads it as a value, so the JSON side must too.
+        let meta = project_meta_from_json(r#"{"name": "home:alice", "title": "\u00a0"}"#).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("\u{a0}"));
+    }
+
+    #[test]
+    fn package_meta_from_json_defers_an_invalid_devel_pair_to_the_write() {
+        // Only a pair the write would change is judged: a legacy held pair parses, so a byte-identical file round-trips.
+        let meta = package_meta_from_json(
+            r#"{"name": "foo", "project": "home:alice", "devel": {"project": "devel:foo", "package": "bad package"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            meta.devel,
+            Some(("devel:foo".to_string(), "bad package".to_string()))
+        );
+    }
+
+    #[test]
+    fn merge_project_meta_rejects_an_invalid_url_flag() {
+        let current = sample_project_meta();
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: Some("example.com/no-scheme".to_string()),
+            scmsync: None,
+            devel_project: None,
+            kind: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let err = merge_project_meta(&current, &flags).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("has no scheme"), "{}", err.context);
+    }
+
+    #[test]
+    fn merge_project_meta_keeps_a_retained_invalid_devel_flag() {
+        // A flag naming the value the server already holds is a no-op: the merge must not fail it as typed.
+        let mut current = sample_project_meta();
+        current.devel = Some("legacy/project".to_string());
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel_project: Some("legacy/project".to_string()),
+            kind: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let merged = merge_project_meta(&current, &flags).unwrap();
+        assert_eq!(merged.devel.as_deref(), Some("legacy/project"));
+    }
+
+    #[test]
+    fn merge_package_meta_rejects_an_invalid_devel_package_flag() {
+        let current = PackageMeta {
+            name: "vim".to_string(),
+            project: "P".to_string(),
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: Some(("devel:languages:vim".to_string(), "vim".to_string())),
+            persons: vec![],
+            groups: vec![],
+            build: vec![],
+        };
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: None,
+            devel_package: Some("bad package".to_string()),
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let err = merge_package_meta(&current, &flags).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("invalid OBS package name"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn merge_package_meta_keeps_a_retained_invalid_devel_flag() {
+        // A flag naming the value the server already holds is a no-op: the merge must not fail it as typed.
+        let current = PackageMeta {
+            name: "vim".to_string(),
+            project: "P".to_string(),
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: Some(("legacy/project".to_string(), "vim".to_string())),
+            persons: vec![],
+            groups: vec![],
+            build: vec![],
+        };
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: Some("legacy/project".to_string()),
+            devel_package: Some("vim".to_string()),
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let merged = merge_package_meta(&current, &flags).unwrap();
+        assert_eq!(
+            merged.devel,
+            Some(("legacy/project".to_string(), "vim".to_string()))
+        );
+    }
+
+    #[test]
+    fn merge_package_meta_rejects_a_kept_invalid_devel_half_when_the_pair_changes() {
+        // The write validates the whole devel pair when it differs: current (A, "bad package") + --devel-project C must fail the merge, not the live write.
+        let current = PackageMeta {
+            name: "vim".to_string(),
+            project: "P".to_string(),
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel: Some(("A".to_string(), "bad package".to_string())),
+            persons: vec![],
+            groups: vec![],
+            build: vec![],
+        };
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            releasename: None,
+            devel_project: Some("C".to_string()),
+            devel_package: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let err = merge_package_meta(&current, &flags).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("invalid OBS package name"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
     fn package_meta_from_json_reads_blank_url_and_scmsync_as_absent() {
         // The XML side filters blank attributes, so a
         // whitespace-only optional string reads as absent in JSON
@@ -11322,49 +11573,48 @@ mod tests {
     }
 
     #[test]
-    fn project_meta_from_json_rejects_a_repository_flag_outside_its_enumeration() {
-        // A flag outside the server's enumeration fails the live
-        // write, so the parse refuses it — otherwise a dry-run
-        // reports success for a file the live write refuses.
-        for (json, field) in [
+    fn project_meta_from_json_defers_a_repository_flag_outside_its_enumeration_to_the_write() {
+        // A flag outside the server's enumeration parses: the write judges only changed groups, so a byte-identical file carrying one round-trips instead of failing at parse. The write refusal is pinned by the shared validation's own tests.
+        for (json, field, value) in [
             (
                 r#"{"name": "home:alice", "repositories": [{"name": "standard", "rebuild": "banana"}]}"#,
                 "rebuild",
+                "banana",
             ),
             (
                 r#"{"name": "home:alice", "repositories": [{"name": "standard", "block": "sometimes"}]}"#,
                 "block",
+                "sometimes",
             ),
             (
                 r#"{"name": "home:alice", "repositories": [{"name": "standard", "linkedbuild": "everywhere"}]}"#,
                 "linkedbuild",
+                "everywhere",
             ),
         ] {
-            let err = project_meta_from_json(json).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{field}");
-            assert!(err.context.contains("is not one of"), "{}", err.context);
+            let meta = project_meta_from_json(json).unwrap();
+            assert_eq!(meta.repositories.len(), 1, "{field}");
+            let repository = &meta.repositories[0];
+            let actual = match field {
+                "rebuild" => repository.rebuild.as_deref(),
+                "block" => repository.block.as_deref(),
+                "linkedbuild" => repository.linkedbuild.as_deref(),
+                _ => unreachable!(),
+            };
+            assert_eq!(actual, Some(value), "{field}");
         }
     }
 
     #[test]
-    fn project_meta_from_json_rejects_an_invalid_repository_name_or_arch() {
-        for (json, needle) in [
-            (
-                r#"{"name": "home:alice", "repositories": [{"name": "bad name", "arch": ["x86_64"]}]}"#,
-                "is not a valid OBS name",
-            ),
-            (
-                r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["bad arch"]}]}"#,
-                "is not a valid OBS name",
-            ),
-            (
-                r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["x86_64", "X86_64"]}]}"#,
-                "duplicate architecture",
-            ),
+    fn project_meta_from_json_defers_an_invalid_repository_to_the_write() {
+        // A retained-invalid repository parses: the write judges only changed groups, so a byte-identical file carrying one round-trips instead of failing at parse. The write refusal is pinned by the shared validation's own tests.
+        for json in [
+            r#"{"name": "home:alice", "repositories": [{"name": "bad name", "arch": ["x86_64"]}]}"#,
+            r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["bad arch"]}]}"#,
+            r#"{"name": "home:alice", "repositories": [{"name": "standard", "arch": ["x86_64", "X86_64"]}]}"#,
         ] {
-            let err = project_meta_from_json(json).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{json}");
-            assert!(err.context.contains(needle), "{}", err.context);
+            let meta = project_meta_from_json(json).unwrap();
+            assert_eq!(meta.repositories.len(), 1, "{json}");
         }
     }
 
@@ -11501,23 +11751,73 @@ mod tests {
     }
 
     #[test]
+    fn read_package_meta_file_rejects_a_blank_json_role_email() {
+        // A blank email is a misspelling of absent: it takes the "must not be blank" path.
+        let path = write_temp_meta_file(
+            r#"{"name": "vim", "project": "home:alice",
+            "persons": [{"name": "alice", "role": "maintainer", "email": " "}],
+            "groups": [], "build": []}"#,
+        );
+        let err = read_package_meta_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.context.contains("must not be blank"), "{}", err.context);
+        // An NBSP-only email is blank under the attribute rule too.
+        let path = write_temp_meta_file(
+            r#"{"name": "vim", "project": "home:alice",
+            "persons": [{"name": "alice", "role": "maintainer", "email": "\u00a0"}],
+            "groups": [], "build": []}"#,
+        );
+        let err = read_package_meta_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.context.contains("must not be blank"), "{}", err.context);
+    }
+
+    #[test]
     fn read_package_meta_file_rejects_a_blank_json_build_flag_scope() {
-        let path = write_temp_meta_file(
-            r#"{"name": "vim", "project": "home:alice",
-            "persons": [], "groups": [],
-            "build": [{"enabled": false, "repository": "", "arch": null}]}"#,
-        );
-        let err = read_package_meta_file(&path).unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(err.context.contains("must not be blank"), "{}", err.context);
-        let path = write_temp_meta_file(
-            r#"{"name": "vim", "project": "home:alice",
-            "persons": [], "groups": [],
-            "build": [{"enabled": false, "repository": null, "arch": " "}]}"#,
-        );
-        let err = read_package_meta_file(&path).unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        assert!(err.context.contains("must not be blank"), "{}", err.context);
+        // A blank scope is a misspelling of absent, refused with the attribute rule like a blank XML attribute: without this a scoped flag would read as a global one.
+        for scope in [
+            r#"{"enabled": false, "repository": "", "arch": null}"#,
+            r#"{"enabled": false, "repository": null, "arch": " "}"#,
+            r#"{"enabled": false, "repository": "\u00a0", "arch": null}"#,
+        ] {
+            let path = write_temp_meta_file(&format!(
+                r#"{{"name": "vim", "project": "home:alice",
+                "persons": [], "groups": [],
+                "build": [{scope}]}}"#
+            ));
+            let err = read_package_meta_file(&path).unwrap_err();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.context.contains("must not be blank"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn read_package_meta_file_defers_an_invalid_json_build_flag_scope_to_the_write() {
+        // A non-blank scope that names no repository or architecture parses: the write validates only changed flags. The write refusal is pinned by `set_package_meta_refuses_an_invalid_changed_build_flag`.
+        for (scope, repository, arch) in [
+            (
+                r#"{"enabled": false, "repository": "foo bar", "arch": null}"#,
+                Some("foo bar"),
+                None,
+            ),
+            (
+                r#"{"enabled": false, "repository": null, "arch": "\u200b"}"#,
+                None,
+                Some("\u{200b}"),
+            ),
+        ] {
+            let path = write_temp_meta_file(&format!(
+                r#"{{"name": "vim", "project": "home:alice",
+                "persons": [], "groups": [],
+                "build": [{scope}]}}"#
+            ));
+            let meta = read_package_meta_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(meta.build.len(), 1);
+            assert_eq!(meta.build[0].repository.as_deref(), repository);
+            assert_eq!(meta.build[0].arch.as_deref(), arch);
+        }
     }
 
     #[test]
