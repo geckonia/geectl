@@ -3237,6 +3237,66 @@ mod tests {
     }
 
     #[test]
+    fn forward_check_link_target_read_names_the_pin() {
+        // A pinned target read names its pin: the error carries
+        // `at rev <md5>`, so a refactor dropping the pin from the
+        // message fails here instead of silently.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"),
+            )
+            .with_get_error(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                ErrorKind::ServerError,
+            );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("target listing"));
+        assert!(err.to_string().contains(&format!("at rev {OTHER_MD5}")));
+    }
+
+    #[test]
+    fn forward_check_branch_link_base_read_names_the_pin() {
+        // A pinned base read names its pin: the error carries
+        // `at baserev 1`, so a refactor dropping the pin from the
+        // message fails here instead of silently.
+        let branch_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = factory_meta_absent(base_http())
+            .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &directory_xml(OTHER_MD5, &[("python-foo.spec", TARGET_MD5)]),
+            )
+            .with_get_error(
+                &directory_rev_url("devel:languages:python", "python-foo-base", "1"),
+                ErrorKind::ServerError,
+            );
+        let client = obs_client(&http);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("base listing"));
+        assert!(err.to_string().contains("at baserev 1"));
+    }
+
+    #[test]
     fn forward_check_link_missing_target_is_unknown() {
         // The link resolves to a package that is gone — a deleted
         // package, a pruned pinned rev — the linking package reads
