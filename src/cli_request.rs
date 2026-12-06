@@ -82,6 +82,7 @@ use crate::obs::{
     RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo,
     ReviewState, ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
 };
+use crate::plan::{add_plan, add_plan_lines};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -2073,35 +2074,6 @@ fn file_release_text(id: Option<&str>, payload: &ReleasePayload) -> String {
     match id {
         Some(id) => format!("filed release request {id} for {coords}"),
         None => format!("dry-run: would file release request for {coords}"),
-    }
-}
-
-/// Add the dry-run `plan` to a mutation payload, like the other
-/// groups' `finish()`: the recorded plan lines, only when this run
-/// is a dry run. A live run's plan is empty by construction (the
-/// library records plan lines only when dry-run is enabled), so the
-/// field is omitted there.
-pub(crate) fn add_plan(payload: &mut Value, dry_run: &DryRun) {
-    add_plan_lines(payload, dry_run, &dry_run.plan());
-}
-
-/// Add the dry-run `plan` to a mutation payload from explicit
-/// lines, like [`add_plan`] but for a plan recorded on another
-/// dry-run mode — the library's merge-time cleanup records its
-/// lines on its own mode, and the CLI renders them into the
-/// cleanup payload from the outcome.
-pub(crate) fn add_plan_lines(payload: &mut Value, dry_run: &DryRun, plan: &[String]) {
-    if dry_run.enabled() {
-        if let Value::Object(map) = payload {
-            map.insert(
-                "plan".to_string(),
-                Value::Array(
-                    plan.iter()
-                        .map(|line| Value::String(line.clone()))
-                        .collect(),
-                ),
-            );
-        }
     }
 }
 
@@ -5102,24 +5074,6 @@ mod tests {
         // The acceptinfo hashes stay in the JSON payload
         // (see the module docs); only the revision renders.
         assert!(!text.contains("deadbeef"));
-    }
-
-    #[test]
-    fn add_plan_inserts_recorded_lines_in_dry_run_only() {
-        let dry_run = DryRun::new(true);
-        dry_run.allow("file delete request for test:delete-me");
-        let mut payload = json!({ "dry_run": true });
-        add_plan(&mut payload, &dry_run);
-        let plan = payload["plan"].as_array().expect("plan is present");
-        assert_eq!(plan.len(), 1);
-        assert!(plan[0].as_str().unwrap().contains("file delete request"));
-
-        // A live run's plan is empty by construction, so the field is
-        // omitted there.
-        let live = DryRun::new(false);
-        let mut payload = json!({ "dry_run": false });
-        add_plan(&mut payload, &live);
-        assert!(payload.get("plan").is_none());
     }
 
     #[test]

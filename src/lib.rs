@@ -102,5 +102,6 @@ pub mod url;
 pub mod working_copy;
 
 pub(crate) mod git_runner;
+pub(crate) mod plan;
 pub(crate) mod text;
 pub(crate) mod xml;
