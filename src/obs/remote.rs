@@ -703,7 +703,7 @@ pub(crate) fn expanded_files_uncertain(
 
 type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
 
-/// A `_link`'s coordinates; a plain link's baserev pins its target everywhere.
+/// A `_link`'s coordinates; the shared target_rev pin rules every target read.
 #[derive(Debug)]
 pub(crate) struct LinkRef {
     /// The project the link points at.
@@ -721,8 +721,7 @@ pub(crate) struct LinkRef {
 }
 
 impl LinkRef {
-    /// A plain link pins its target at its baserev when it carries one; a branch
-    /// link reads at its rev and merges three ways against the baserev.
+    /// The pin every target read uses: a plain link's baserev when it carries one, else its rev; a branch link reads at its rev and merges three ways against the baserev.
     pub(crate) fn target_rev(&self) -> (Option<&RevisionSpec>, &'static str) {
         if self.branch {
             (self.rev.as_ref(), "rev")
@@ -5832,22 +5831,73 @@ impl<'a> ObsClient<'a> {
         Ok(self.public_directory(&[project, package], &[])?.linkinfo)
     }
 
-    /// Expand a link three ways against its baserev: the merged
-    /// file listing OBS holds for the package. A branch link (a
-    /// `<branch/>` patch and a baserev) merges as OBS does: a file
-    /// the branch changed, added or removed against the target at
-    /// baserev is the branch's; any other is the target's as it is
-    /// now, or at the link's rev. A plain link overlays the
-    /// package's own files on the target's. A package that is not
-    /// a link lists its own files. Each level merges against the
-    /// target's expanded listing (and, for a branch link, the
-    /// baserev's expanded listing), so a chained link keeps files
-    /// that live only in a deeper target. The link chain is
-    /// followed at most five levels, like the skill's gate: deeper,
-    /// the links likely form a cycle. A public read: no
-    /// credentials. The `_link` is read at the same revision as the
-    /// listing, so the expansion is the link definition at the
-    /// revision asked for.
+    /// The listing and the `_link` must name the same target — a disagreement
+    /// means the server moved under the read.
+    pub(crate) fn resolve_link_target(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<Option<LinkRef>, GeectlError> {
+        self.resolve_link_target_with(project, package, rev, parse_link, |link| {
+            (link.project.clone(), link.package.clone())
+        })
+    }
+
+    /// The `_link` target's coordinates only, without pin validation: a
+    /// `_link` with a valid project/package but an unparsable pin still
+    /// resolves, for callers that only need the coordinates.
+    pub(crate) fn resolve_link_target_coords(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<(String, String)>, GeectlError> {
+        self.resolve_link_target_with(project, package, None, parse_link_coords, |coords| {
+            coords.clone()
+        })
+    }
+
+    /// The shared listing-plus-`_link` cross-check: `parse` reads the
+    /// `_link`, `coords_of` names the target it points at.
+    fn resolve_link_target_with<T>(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+        parse: impl Fn(&str, &str, &str) -> Result<T, GeectlError>,
+        coords_of: impl Fn(&T) -> (String, String),
+    ) -> Result<Option<T>, GeectlError> {
+        let (listing, _) = self.directory_listing_rev(project, package, rev)?;
+        let Some((target_project, target_package)) = listing.linkinfo else {
+            return Ok(None);
+        };
+        let link_text = match self.cat(project, package, "_link", rev.cloned()) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the _link of {project}/{package} is listed but cannot be read: the server moved under the read; retry the operation"
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let parsed = parse(&link_text, project, package)?;
+        let (parsed_project, parsed_package) = coords_of(&parsed);
+        if parsed_project != target_project || parsed_package != target_package {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the _link of {project}/{package} points at {parsed_project}/{parsed_package}, but its directory listing names {target_project}/{target_package}: the server moved under the read; retry the operation"
+                ),
+            ));
+        }
+        Ok(Some(parsed))
+    }
+
+    /// The `_link` file alone defines the link here: the listing's linkinfo is
+    /// not consulted — callers that need the two to agree use [`ObsClient::resolve_link_target`].
     pub fn expand_link(
         &self,
         project: &str,
@@ -5950,8 +6000,7 @@ impl<'a> ObsClient<'a> {
                 Ok(merged)
             }
         } else {
-            // A plain link overlays its own files on the target
-            // (pinned at its baserev above when it carries one).
+            // A plain link overlays its own files on the target (pinned at its target_rev above).
             let mut merged = target;
             merged.extend(own);
             Ok(merged)
@@ -20073,5 +20122,112 @@ mod tests {
         assert_eq!(merged.get("target-added.spec"), Some(&md5(8)));
         // Unchanged by the branch and gone from the target: absent.
         assert_eq!(merged.get("gone.spec"), None);
+    }
+
+    #[test]
+    fn resolve_link_target_returns_none_without_linkinfo() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "<directory><entry name=\"foo.spec\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert!(client
+            .resolve_link_target("openSUSE:Factory", "foo", None)
+            .unwrap()
+            .is_none());
+        // No linkinfo, so no _link read: only the listing.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn resolve_link_target_cross_checks_the_link_file() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                DIRECTORY_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "<link project=\"home:Admin\" package=\"foo\" baserev=\"7\"/>",
+            );
+        let client = ObsClient::new(&http);
+        let link = client
+            .resolve_link_target("openSUSE:Factory", "foo", None)
+            .unwrap()
+            .expect("a link");
+        assert_eq!(link.project, "home:Admin");
+        assert_eq!(link.package, "foo");
+        assert_eq!(link.baserev, Some(RevisionSpec::Rev(7)));
+        assert!(!link.branch);
+    }
+
+    #[test]
+    fn resolve_link_target_errors_on_disagreement() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                DIRECTORY_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "<link project=\"home:Other\" package=\"foo\"/>",
+            );
+        let client = ObsClient::new(&http);
+        let err = client
+            .resolve_link_target("openSUSE:Factory", "foo", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("moved under the read"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_link_target_coords_survives_an_unparsable_pin() {
+        // A `_link` with a valid target but an unparsable `rev`
+        // fails the full resolution, yet the coordinates-only read
+        // still returns the target: callers that only need the
+        // coordinates must not fail on a pin they never read.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                DIRECTORY_FIXTURE,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "<link project=\"home:Admin\" package=\"foo\" rev=\"bogus\"/>",
+            );
+        let client = ObsClient::new(&http);
+        assert!(client
+            .resolve_link_target("openSUSE:Factory", "foo", None)
+            .is_err());
+        let coords = client
+            .resolve_link_target_coords("openSUSE:Factory", "foo")
+            .unwrap()
+            .expect("coordinates");
+        assert_eq!(coords, ("home:Admin".to_string(), "foo".to_string()));
+    }
+
+    #[test]
+    fn resolve_link_target_errors_when_the_link_file_is_missing() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                DIRECTORY_FIXTURE,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let err = client
+            .resolve_link_target("openSUSE:Factory", "foo", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("moved under the read"),
+            "err: {err}"
+        );
     }
 }
