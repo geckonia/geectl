@@ -2450,7 +2450,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_open_forward_unparsable_rev_is_unknown() {
+    fn forward_check_open_forward_unparsable_rev_is_server_error() {
         // A request `rev` no revision parses from is an unreadable
         // source revision, same as an unreadable base: the library
         // reports it, and the CLI reads that as UNKNOWN — it never
