@@ -62,6 +62,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::expanded_files_match;
 use super::parse_link;
 use super::ObsClient;
 use super::RequestAction;
@@ -911,7 +912,7 @@ impl<'a> Checker<'a> {
         }
         let factory = self.expanded_tree(FACTORY_PROJECT, self.package, None)?;
         if let Some(factory) = &factory {
-            if factory.files == devel.files {
+            if expanded_files_match(&factory.files, &devel.files) {
                 return Ok(self.result(ForwardCheckVerdict::InFactory, String::new(), None));
             }
         }
@@ -1300,7 +1301,15 @@ impl<'a> Checker<'a> {
         // value the log read returned.
         Ok(Some(ExpandedTree {
             srcmd5: listing.srcmd5,
-            files: files.into_iter().collect(),
+            // The internal scmsync files are the server's
+            // bookkeeping beside a git-backed package's sources,
+            // not package content: they never count toward a
+            // match, the way the staleness comparison filters
+            // them.
+            files: files
+                .into_iter()
+                .filter(|(name, _)| !ObsClient::is_scmsync_internal_file(name))
+                .collect(),
         }))
     }
 
@@ -1316,7 +1325,9 @@ impl<'a> Checker<'a> {
             return Ok(true);
         }
         if let Some(tree) = self.rev_trees.get(rev) {
-            return Ok(tree.as_ref().is_some_and(|tree| tree.files == devel.files));
+            return Ok(tree
+                .as_ref()
+                .is_some_and(|tree| expanded_files_match(&tree.files, &devel.files)));
         }
         // An unparsable `rev` is an unreadable source revision,
         // same as an unreadable base: ServerError, so the CLI
@@ -1345,7 +1356,9 @@ impl<'a> Checker<'a> {
             ));
         }
         let tree = self.expanded_tree(self.project, self.package, Some(&spec))?;
-        let current = tree.as_ref().is_some_and(|tree| tree.files == devel.files);
+        let current = tree
+            .as_ref()
+            .is_some_and(|tree| expanded_files_match(&tree.files, &devel.files));
         self.rev_trees.insert(rev.to_string(), tree);
         Ok(current)
     }
@@ -2610,6 +2623,95 @@ mod tests {
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
         assert_eq!(result.detail, "1008 by bob review current");
+    }
+
+    #[test]
+    fn forward_check_link_expansion_with_a_missing_md5_is_not_carried() {
+        // The forward's revision is not the devel srcmd5, so
+        // `carries` reads the devel package at that revision and
+        // compares files — but a file both sides carry without an
+        // md5 proves nothing: the names match, the contents may
+        // not, so the forward is not carried.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let target_without_md5 = format!(
+            "<directory name=\"python-foo-base\" rev=\"9\" vrev=\"1\" srcmd5=\"{OTHER_MD5}\"><entry name=\"python-foo.spec\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &link_listing,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
+                &link_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                &format!(
+                    "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
+                ),
+            )
+            .with_get(
+                &directory_rev_url("devel:languages:python", "python-foo-base", OTHER_MD5),
+                &target_without_md5,
+            );
+        let client = obs_client(&http);
+        let mut checker = Checker {
+            obs: &client,
+            gitea: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+        };
+        let devel = checker
+            .expanded_tree(PROJECT, PACKAGE, None)
+            .expect("expansion succeeds")
+            .expect("package present");
+        assert!(!checker.carries(&devel, Some(OTHER_MD5)).unwrap());
+    }
+
+    #[test]
+    fn expanded_tree_reports_an_unreadable_link_once() {
+        // An unreadable starting `_link` fails the expansion as
+        // ServerError, naming itself once: the parse error is
+        // not re-wrapped, so the kind and the "unreadable _link"
+        // prefix appear a single time.
+        let link_listing = format!(
+            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
+            .with_get(
+                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                "<link/>",
+            );
+        let client = obs_client(&http);
+        let checker = Checker {
+            obs: &client,
+            gitea: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+        };
+        let err = match checker.expanded_tree(PROJECT, PACKAGE, None) {
+            Ok(_) => panic!("an unreadable _link must fail the expansion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let rendered = err.to_string();
+        assert_eq!(
+            rendered.matches("unreadable _link").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(!rendered.contains("server_error: unreadable"), "{rendered}");
     }
 
     #[test]

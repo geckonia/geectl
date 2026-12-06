@@ -18,7 +18,6 @@ use super::ActionTarget;
 use super::DeletePackageOptions;
 use super::DeleteProjectOptions;
 use super::DevelGuardBypass;
-use super::DirectoryListing;
 use super::DryRun;
 use super::MaintenanceIncidentPayload;
 use super::ObsClient;
@@ -27,6 +26,9 @@ use super::SourceUpdate;
 use super::SrFiling;
 use super::SrPayload;
 use super::FACTORY_PROJECT;
+use super::{
+    expanded_files, expanded_files_certainly_differ, expanded_files_match, expanded_files_uncertain,
+};
 use crate::branch_marker::parse_branch_marker;
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
@@ -37,7 +39,6 @@ use crate::text::has_visible_content;
 use crate::url::build_url;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Validate an OBS request id: a non-empty run of ASCII digits that
@@ -421,82 +422,6 @@ pub struct RequestStaleness {
     pub reason: Option<String>,
 }
 
-/// The expanded file set of a listing as (name, md5) pairs,
-/// without the internal scmsync files: their content changes (the
-/// tracking branch moves) while the sources stay the same commit.
-/// The filter is [`ObsClient::is_scmsync_internal_file`], the same
-/// predicate the scmsync diffs use: `_scmsync.obsinfo` records the
-/// synced commit and `build.specials.obscpio` is the synced tree —
-/// neither is package content.
-fn expanded_files(listing: &DirectoryListing) -> BTreeSet<(String, Option<String>)> {
-    listing
-        .entries
-        .iter()
-        .filter(|entry| !ObsClient::is_scmsync_internal_file(&entry.name))
-        .map(|entry| (entry.name.clone(), entry.md5.clone()))
-        .collect()
-}
-
-/// Whether two expanded file sets prove the sources unchanged:
-/// the same names, every md5 present, and every md5 equal. A
-/// missing md5 is not equality — two listings that only share
-/// names may still differ in content.
-fn expanded_files_match(
-    head: &BTreeSet<(String, Option<String>)>,
-    pinned: &BTreeSet<(String, Option<String>)>,
-) -> bool {
-    head == pinned && head.iter().all(|(_, md5)| md5.is_some())
-}
-
-/// Whether two expanded file sets prove the sources changed: a
-/// name added or removed, or a shared name with a present md5 on
-/// both sides that differs. A missing md5 proves nothing on its
-/// own.
-fn expanded_files_certainly_differ(
-    head: &BTreeSet<(String, Option<String>)>,
-    pinned: &BTreeSet<(String, Option<String>)>,
-) -> bool {
-    let head_by_name: BTreeMap<&str, &Option<String>> = head
-        .iter()
-        .map(|(name, md5)| (name.as_str(), md5))
-        .collect();
-    let pinned_by_name: BTreeMap<&str, &Option<String>> = pinned
-        .iter()
-        .map(|(name, md5)| (name.as_str(), md5))
-        .collect();
-    if head_by_name.keys().collect::<BTreeSet<_>>()
-        != pinned_by_name.keys().collect::<BTreeSet<_>>()
-    {
-        return true;
-    }
-    head_by_name.iter().any(|(name, md5)| {
-        md5.is_some()
-            && pinned_by_name
-                .get(name)
-                .is_some_and(|pinned_md5| pinned_md5.is_some() && pinned_md5 != md5)
-    })
-}
-
-/// Whether two expanded file sets cannot be compared: the same
-/// names, but a shared name carries no md5 on one side, so the
-/// contents may or may not match. A name added or removed is a
-/// certain change, not uncertainty.
-fn expanded_files_uncertain(
-    head: &BTreeSet<(String, Option<String>)>,
-    pinned: &BTreeSet<(String, Option<String>)>,
-) -> bool {
-    let head_names: BTreeSet<&str> = head.iter().map(|(name, _)| name.as_str()).collect();
-    let pinned_names: BTreeSet<&str> = pinned.iter().map(|(name, _)| name.as_str()).collect();
-    head_names == pinned_names
-        && head
-            .iter()
-            .chain(pinned.iter())
-            .any(|(_, md5)| md5.is_none())
-}
-
-/// The `geectl request refile ...` command that refiles a stale
-/// action's source over the request, when a refile path exists:
-/// the source is a home: branch and the target is not Factory.
 /// A refile over a devel project would also forward other
 /// people's commits there, and filing to openSUSE:Factory needs
 /// the source to be the recorded devel project and package. The
