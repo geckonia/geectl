@@ -28,6 +28,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
+use crate::plan::mutation_result;
 use crate::pull_request::PullRequestRef;
 use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
@@ -311,26 +312,6 @@ fn status_name(code: StatusCode) -> &'static str {
 
 fn with_header(header: &str, text: String) -> String {
     format!("{header}\n{text}")
-}
-
-/// Combine a mutation payload and its text lines: `dry_run` joins
-/// the payload and goes right after the header line; the plan, when
-/// present, joins the payload and follows the header and result
-/// lines verbatim.
-fn mutation_result(
-    mut payload: Value,
-    header: String,
-    result_line: String,
-    dry_run: bool,
-    plan: Option<Vec<String>>,
-) -> (Value, String) {
-    payload["dry_run"] = json!(dry_run);
-    let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
-    if let Some(plan) = plan {
-        payload["plan"] = json!(plan);
-        lines.extend(plan);
-    }
-    (payload, lines.join("\n"))
 }
 
 /// Adopt the osc working copy at `dir` (the current directory
@@ -2402,23 +2383,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn mutation_result_carries_dry_run_and_plan_in_order() {
-        let (payload, text) = mutation_result(
-            json!({"project": "home:alice", "package": "foo"}),
-            "project: home:alice package: foo".to_string(),
-            "staged foo.spec in home:alice/foo".to_string(),
-            true,
-            Some(vec!["stage foo.spec".to_string()]),
-        );
-        assert_eq!(payload["dry_run"], json!(true));
-        assert_eq!(payload["plan"], json!(["stage foo.spec"]));
-        assert_eq!(
-            text,
-            "project: home:alice package: foo\ndry_run: true\nstaged foo.spec in home:alice/foo\nstage foo.spec"
-        );
     }
 
     fn wc_pr() -> WorkingCopy {

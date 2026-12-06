@@ -2971,7 +2971,7 @@ fn validate_wipe_binaries_options(options: &WipeBinariesOptions) -> Result<(), G
 
 /// The scope suffix for a wipe-binaries plan line: the set scope
 /// selectors, so a dry-run plan reads what the wipe would do.
-fn wipe_binaries_scope_suffix(options: &WipeBinariesOptions) -> String {
+pub(crate) fn wipe_binaries_scope_suffix(options: &WipeBinariesOptions) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(arch) = &options.arch {
         parts.push(format!("arch {arch}"));

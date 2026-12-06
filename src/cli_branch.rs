@@ -37,9 +37,10 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{FirstBuild, ForkOptions, ForkResult};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{
-    BranchOptions, BranchResult, CopyOptions, CopyProjectOptions, DevelGuardBypass, DryRun,
-    LinkOptions, LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
+    BranchOptions, BranchResult, CopyOptions, CopyProjectOptions, DevelGuardBypass, LinkOptions,
+    LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
 };
+use crate::plan::dry_run_for;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -467,14 +468,6 @@ pub fn run_branch(
         BranchCommand::LinkToBranch(args) => link_to_branch(args, debug, live, instance),
         BranchCommand::DetachBranch(args) => detach_branch(args, debug, live, instance),
     }
-}
-
-/// The dry-run mode for a mutation: live only when `--live` was
-/// passed. Dry-run is the default for mutations; live mode must be
-/// asked for explicitly. The debug sink is attached so the DryRun-guard
-/// decision line reaches the `--debug` channel.
-fn dry_run_for(live: bool, debug: &Debug) -> DryRun {
-    DryRun::new(!live).with_debug(debug.clone())
 }
 
 /// An `ObsClient` for the call's OBS base (`--instance` when

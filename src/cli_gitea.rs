@@ -43,7 +43,6 @@
 use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth};
 use crate::cli_pull_request::payload_json;
 use crate::cli_remote::convert_scmsync_url;
-use crate::cli_request::add_plan;
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
@@ -63,6 +62,8 @@ use crate::obs::{
     FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
+use crate::plan::add_plan;
+use crate::plan::mutation_result;
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
 use crate::url::{normalize_authority, sanitize_url_for_error};
 use clap::{Args, Subcommand};
@@ -874,7 +875,7 @@ pub fn run_gitea(
                 client.cleanup_forks(obs, user.as_deref(), &dry_run)
             })?;
             let mut payload = cleanup_forks_json(&result, &dry_run);
-            crate::cli_request::add_plan(&mut payload, &dry_run);
+            add_plan(&mut payload, &dry_run);
             let mut text = cleanup_forks_text(&result, &dry_run);
             if dry_run.enabled() {
                 for line in dry_run.plan() {
@@ -1458,26 +1459,6 @@ fn repo_fork_result_line(forked: Option<&GiteaRepository>, owner: &str, repo: &s
 /// (design rule 1): `header` first, then the body unchanged.
 fn with_header(header: &str, text: String) -> String {
     format!("{header}\n{text}")
-}
-
-/// Combine a mutation payload and its text lines: `dry_run` joins the
-/// payload and goes right after the header line (the branch
-/// renderer's order); the plan, when present, joins the payload and
-/// follows the header and result lines verbatim.
-fn mutation_result(
-    mut payload: Value,
-    header: String,
-    result_line: String,
-    dry_run: bool,
-    plan: Option<Vec<String>>,
-) -> (Value, String) {
-    payload["dry_run"] = json!(dry_run);
-    let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
-    if let Some(plan) = plan {
-        payload["plan"] = json!(plan);
-        lines.extend(plan);
-    }
-    (payload, lines.join("\n"))
 }
 
 /// The `repo-list` coordinate header: the filters given, or the
@@ -5876,25 +5857,6 @@ mod tests {
         );
         assert_eq!(payload["protected"], true);
         assert_eq!(render_branches(&[]), "no branches");
-    }
-
-    #[test]
-    fn mutation_result_carries_dry_run_and_plan_in_order() {
-        let payload = json!({ "owner": "pool", "repo": "systemd" });
-        let (payload, text) = mutation_result(
-            payload,
-            "owner: pool repo: systemd".to_string(),
-            "dry-run: would delete repository pool/systemd".to_string(),
-            true,
-            Some(vec!["delete repository pool/systemd".to_string()]),
-        );
-        assert_eq!(payload["dry_run"], true);
-        assert_eq!(payload["plan"][0], "delete repository pool/systemd");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "owner: pool repo: systemd");
-        assert_eq!(lines[1], "dry_run: true");
-        assert!(lines[2].starts_with("dry-run: would delete"));
-        assert_eq!(lines[3], "delete repository pool/systemd");
     }
 
     #[test]

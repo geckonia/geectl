@@ -56,6 +56,7 @@ use crate::obs::{
     AcceptCleanupOutcome, DryRun, FreshnessOutcome, ObsClient, RequestAction, RequestState,
     ReviewTarget, VerdictScope,
 };
+use crate::plan::add_plan;
 use crate::pull_request::{
     ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome,
     PrBuildStatus, PrStaging, PullRequest, PullRequestBackend, PullRequestClient,
@@ -1849,7 +1850,7 @@ fn merge_gitea_cleanup_json(
             }))
             .collect::<Vec<_>>(),
     });
-    crate::cli_request::add_plan_lines(&mut payload, dry_run, plan);
+    crate::plan::add_plan_lines(&mut payload, dry_run, plan);
     payload
 }
 
@@ -2944,21 +2945,6 @@ fn request_review_text(
                 text
             }
             None => format!("asked reviewers to review {reference}"),
-        }
-    }
-}
-
-/// Insert the recorded dry-run plan into a payload, in dry-run
-/// only: a live run's plan is empty by construction, so the field
-/// is omitted there. Mirrors the request group's `add_plan`. The
-/// maintenance group reuses it for its own `submit_payload`.
-pub(crate) fn add_plan(payload: &mut Value, dry_run: &DryRun) {
-    if dry_run.enabled() {
-        if let Value::Object(map) = payload {
-            map.insert(
-                "plan".to_string(),
-                Value::Array(dry_run.plan().into_iter().map(Value::String).collect()),
-            );
         }
     }
 }

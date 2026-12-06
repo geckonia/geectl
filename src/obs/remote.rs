@@ -68,6 +68,7 @@ use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
+use crate::plan::truncate_plan_text;
 use crate::text::decode_legacy_text;
 use crate::url::build_url;
 use crate::xml::find_attr;
@@ -111,7 +112,7 @@ fn validate_release_options(options: &ReleaseOptions) -> Result<(), GeectlError>
 /// The option suffix for an aggregate plan line: the set options, in
 /// the order they appear in [`AggregateOptions`], so a dry-run plan
 /// reads what the aggregate would have done.
-fn aggregate_option_suffix(options: &AggregateOptions) -> String {
+pub(crate) fn aggregate_option_suffix(options: &AggregateOptions) -> String {
     let mut flags: Vec<String> = Vec::new();
     if options.no_sources {
         flags.push("no sources".to_string());
@@ -151,7 +152,7 @@ fn validate_add_channels_options(options: &AddChannelsOptions) -> Result<(), Gee
 
 /// The option suffix for an add-channels plan line: the set mode,
 /// so a dry-run plan reads what the addition would have done.
-fn add_channels_option_suffix(options: &AddChannelsOptions) -> String {
+pub(crate) fn add_channels_option_suffix(options: &AddChannelsOptions) -> String {
     if options.enable_all {
         " (enable all)".to_string()
     } else if options.skip_disabled {
@@ -163,7 +164,7 @@ fn add_channels_option_suffix(options: &AddChannelsOptions) -> String {
 
 /// The option suffix for a release plan line: the set options, so a
 /// dry-run plan reads what the release would have done.
-fn release_option_suffix(options: &ReleaseOptions) -> String {
+pub(crate) fn release_option_suffix(options: &ReleaseOptions) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(repository) = &options.repository {
         parts.push(format!("repository {repository}"));
@@ -233,21 +234,6 @@ fn validate_delete_message(message: &str) -> Result<(), GeectlError> {
         ));
     }
     Ok(())
-}
-
-/// Truncate `text` to its first 80 characters for a one-line plan
-/// suffix, marking the cut with `…`. The value is validated
-/// single-line before the plan is built, so truncation cuts length
-/// only, never a line. The full value rides the payload.
-fn truncate_plan_text(text: &str) -> String {
-    const PLAN_TEXT_LEN: usize = 80;
-    let shown: String = text.chars().take(PLAN_TEXT_LEN).collect();
-    let more = if text.chars().count() > PLAN_TEXT_LEN {
-        "…"
-    } else {
-        ""
-    };
-    format!("{shown}{more}")
 }
 
 /// The option suffix for a package-delete plan line: the set

@@ -101,6 +101,9 @@ use crate::obs::common::{
     parse_obsinfo_tracking_branch,
 };
 use crate::obs::maintenance::refuse_devel_project_target;
+use crate::obs::remote::{
+    add_channels_option_suffix, aggregate_option_suffix, release_option_suffix,
+};
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_devel_package,
     validate_meta_devel_project, validate_meta_file_roles, validate_meta_scmsync,
@@ -115,6 +118,7 @@ use crate::obs::{
     TokenEntry, TokenOperation, FACTORY_PROJECT,
 };
 use crate::obs_name::valid_obs_name;
+use crate::plan::mutation_result;
 use crate::url::normalize_authority;
 use crate::working_copy::{
     check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
@@ -4694,34 +4698,6 @@ fn parse_repository_map(mappings: &[String]) -> Result<Vec<(String, String)>, Ge
         .collect()
 }
 
-/// The option suffix for an aggregate result line: the set options
-/// (the dry-run plan carries the same suffix).
-fn aggregate_options_suffix(options: &AggregateOptions) -> String {
-    let mut flags: Vec<String> = Vec::new();
-    if options.no_sources {
-        flags.push("no sources".to_string());
-    }
-    if options.disable_publish {
-        flags.push("publish disabled".to_string());
-    }
-    if !options.repository_map.is_empty() {
-        flags.push(format!(
-            "{} repository mapping{}",
-            options.repository_map.len(),
-            if options.repository_map.len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        ));
-    }
-    if flags.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", flags.join(", "))
-    }
-}
-
 /// The `aggregate-package` result: the payload carries the source,
 /// the target, and the options; the text carries them too, in the
 /// header and the result line.
@@ -4750,7 +4726,7 @@ fn aggregate_package_result(
         "no_sources": options.no_sources,
         "disable_publish": options.disable_publish,
     });
-    let suffix = aggregate_options_suffix(options);
+    let suffix = aggregate_option_suffix(options);
     let result_line = if dry_run {
         format!(
             "dry-run: would aggregate package {source_project}/{source_package} into {target_project}/{target_package}{suffix}"
@@ -4769,37 +4745,6 @@ fn aggregate_package_result(
         dry_run,
         plan,
     )
-}
-
-/// The option suffix for a release result line: the set options
-/// (the dry-run plan carries the same suffix).
-fn release_options_suffix(options: &ReleaseOptions) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(repository) = &options.repository {
-        parts.push(format!("repository {repository}"));
-    }
-    if let Some(architecture) = &options.architecture {
-        parts.push(format!("architecture {architecture}"));
-    }
-    if let Some(target_project) = &options.target_project {
-        match &options.target_repository {
-            Some(target_repository) => {
-                parts.push(format!("to {target_project}/{target_repository}"));
-            }
-            None => parts.push(format!("to {target_project}")),
-        }
-    }
-    if let Some(set_release) = &options.set_release {
-        parts.push(format!("release tag {set_release}"));
-    }
-    if options.no_delay {
-        parts.push("no delay".to_string());
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", parts.join(", "))
-    }
 }
 
 /// The `release-package` result: the payload carries the options;
@@ -4821,7 +4766,7 @@ fn release_package_result(
         "set_release": options.set_release,
         "no_delay": options.no_delay,
     });
-    let suffix = release_options_suffix(options);
+    let suffix = release_option_suffix(options);
     let result_line = if dry_run {
         format!("dry-run: would release package {package} in project {project}{suffix}")
     } else {
@@ -4853,7 +4798,7 @@ fn release_project_result(
         "set_release": options.set_release,
         "no_delay": options.no_delay,
     });
-    let suffix = release_options_suffix(options);
+    let suffix = release_option_suffix(options);
     let result_line = if dry_run {
         format!("dry-run: would release project {project}{suffix}")
     } else {
@@ -4954,7 +4899,7 @@ fn add_channels_result(
         ),
         None => (format!("project: {project}"), format!("project {project}")),
     };
-    let suffix = add_channels_options_suffix(options);
+    let suffix = add_channels_option_suffix(options);
     let result_line = if dry_run {
         format!("dry-run: would add channels to {scope}{suffix}")
     } else {
@@ -4972,17 +4917,6 @@ fn add_channels_result(
         dry_run,
         plan,
     )
-}
-
-/// The option suffix for an add-channels result line: the set mode.
-fn add_channels_options_suffix(options: &AddChannelsOptions) -> String {
-    if options.enable_all {
-        " (enable all)".to_string()
-    } else if options.skip_disabled {
-        " (skip disabled)".to_string()
-    } else {
-        String::new()
-    }
 }
 
 /// The `add-containers` result: the payload carries the scope
@@ -5064,26 +4998,6 @@ fn render_project_names(projects: &[String]) -> String {
     }
     let rows: Vec<Vec<String>> = projects.iter().map(|name| vec![name.clone()]).collect();
     render_table(&["NAME"], &rows)
-}
-
-/// Combine a mutation payload and its text lines: `dry_run` joins
-/// the payload and goes right after the header line (the branch
-/// renderer's order); the plan, when present, joins the payload and
-/// follows the header and result lines verbatim.
-fn mutation_result(
-    mut payload: Value,
-    header: String,
-    result_line: String,
-    dry_run: bool,
-    plan: Option<Vec<String>>,
-) -> (Value, String) {
-    payload["dry_run"] = json!(dry_run);
-    let mut lines = vec![header, format!("dry_run: {dry_run}"), result_line];
-    if let Some(plan) = plan {
-        payload["plan"] = json!(plan);
-        lines.extend(plan);
-    }
-    (payload, lines.join("\n"))
 }
 
 /// Parse `--path PROJECT/REPOSITORY` values into
@@ -12946,28 +12860,6 @@ mod tests {
         assert!(text.contains("file: vim.spec (modified)"));
         assert!(text.contains("--- a/vim.spec"));
         assert_eq!(render_diff_packages(&[]), "no changes");
-    }
-
-    #[test]
-    fn mutation_result_carries_dry_run_and_plan_in_order() {
-        let payload = json!({ "project": "P", "repository": "standard" });
-        let (payload, text) = mutation_result(
-            payload,
-            "project: P repository: standard".to_string(),
-            "dry-run: would remove repository standard from project P".to_string(),
-            true,
-            Some(vec!["remove repository standard from project P".to_string()]),
-        );
-        assert_eq!(payload["dry_run"], true);
-        assert_eq!(
-            payload["plan"][0],
-            "remove repository standard from project P"
-        );
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "project: P repository: standard");
-        assert_eq!(lines[1], "dry_run: true");
-        assert!(lines[2].starts_with("dry-run: would remove"));
-        assert_eq!(lines[3], "remove repository standard from project P");
     }
 
     #[test]
