@@ -1,5 +1,4 @@
 use super::common::map_maintenance_permission_denied;
-use super::element_text;
 use super::maintenance::{
     devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
 };
@@ -10,6 +9,7 @@ use super::parse_package_names;
 use super::parse_revision;
 use super::parse_status_invoked;
 use super::parse_status_ok;
+use super::single_element_text;
 use super::status_data;
 use super::BranchOptions;
 use super::BranchResult;
@@ -1559,10 +1559,31 @@ impl<'a> ObsClient<'a> {
         // non-empty of the two shapes is reported.
         let source_doc = XmlDoc::parse(&source_meta)?;
         if let Some(scmsync) = source_doc.child("scmsync") {
-            let url = find_attr(&scmsync, "url")
+            // A duplicated <scmsync> is a malformed server response: first-wins would silently pick one URL.
+            if source_doc
+                .child_names()
+                .iter()
+                .filter(|name| **name == "scmsync")
+                .count()
+                > 1
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "unexpected OBS package meta response: duplicate <scmsync> in <package>",
+                ));
+            }
+            // A duplicate <scmsync> is a malformed server response, not an absent URL: the read error propagates instead of degrading the refusal to an empty URL.
+            let url = match find_attr(&scmsync, "url").filter(|url| !url.trim().is_empty()) {
+                Some(url) => url,
+                None => single_element_text(
+                    &scmsync,
+                    "scmsync",
+                    "package",
+                    "OBS package meta response",
+                )?
                 .filter(|url| !url.trim().is_empty())
-                .or_else(|| element_text(&scmsync, "scmsync").filter(|url| !url.trim().is_empty()))
-                .unwrap_or_default();
+                .unwrap_or_default(),
+            };
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -5363,6 +5384,30 @@ mod tests {
             assert_eq!(http.get_calls().len(), 1, "case {label}");
             assert!(http.put_calls().is_empty(), "case {label}");
         }
+    }
+
+    #[test]
+    fn link_package_reports_a_duplicate_scmsync() {
+        // A duplicated <scmsync> is a malformed server response: the read error propagates instead of degrading the refusal to an empty URL.
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync>https://example.com#main</scmsync><scmsync>https://example.com#other</scmsync></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            source_meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("duplicate <scmsync>"), "{err}");
     }
 
     #[test]
