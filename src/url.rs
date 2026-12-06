@@ -138,6 +138,8 @@ impl UrlBuilder {
 /// parameters (`scm_token`, `token`, ...). A URL with embedded
 /// credentials must never leak into an error message, a log, or
 /// stdout — the context names the resource, not the credential.
+/// Display paths must not use this helper — see
+/// `sanitize_url_for_display`, which keeps the username.
 ///
 /// Public so the live-test harness strips userinfo the same way before
 /// printing a URL.
@@ -163,6 +165,62 @@ pub fn sanitize_url_for_error(url: &str) -> String {
             out.push_str(&rest[at + 1..]);
             out
         }
+        None => url.to_string(),
+    };
+    redact_credential_query_values(&stripped)
+}
+
+/// Strip only the password from a URL for display (clone URLs in
+/// `repo-show` output and branch results): `user:pass@host` becomes
+/// `user@host`, and a bare username (`git@host`) is kept — an SSH user
+/// name is not a credential, and dropping it makes an `ssh://` clone
+/// URL unusable (a clone from it authenticates as the local OS user).
+/// Credential-named query values are redacted the same way as for
+/// error context. This is the display contract, separate from
+/// `sanitize_url_for_error`, which strips the whole userinfo: display
+/// paths use this helper, error paths use that one, so the two cannot
+/// drift into each other.
+pub fn sanitize_url_for_display(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let after_scheme = scheme_end + 3;
+    let rest = &url[after_scheme..];
+    // The authority ends at the first `/`, `?`, or `#`, as in
+    // `sanitize_url_for_error`; userinfo ends at the LAST `@` in the
+    // authority (RFC 3986), so a password containing `@` is fully
+    // stripped. Only the part after the first `:` in the userinfo is
+    // the password — a bare username has no `:` and is kept.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let stripped = match rest[..authority_end].rfind('@') {
+        Some(at) => match rest[..at].find(':') {
+            Some(colon) => {
+                let mut out = String::with_capacity(url.len());
+                out.push_str(&url[..after_scheme]);
+                if colon == 0 {
+                    // Degenerate userinfo (`:pass@host`): no username
+                    // to keep, so drop the whole userinfo rather than
+                    // leaving a dangling `@`.
+                    out.push_str(&rest[at + 1..]);
+                } else {
+                    out.push_str(&rest[..colon]);
+                    out.push_str(&rest[at..]);
+                }
+                out
+            }
+            None => {
+                if at == 0 {
+                    // Empty userinfo (`@host`): nothing to keep, drop
+                    // it rather than leaving a dangling `@`.
+                    let mut out = String::with_capacity(url.len());
+                    out.push_str(&url[..after_scheme]);
+                    out.push_str(&rest[at + 1..]);
+                    out
+                } else {
+                    url.to_string()
+                }
+            }
+        },
         None => url.to_string(),
     };
     redact_credential_query_values(&stripped)
@@ -627,6 +685,68 @@ mod tests {
         assert_eq!(
             sanitize_url_for_error("https://user@example.com/"),
             "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn display_keeps_user_strips_password() {
+        // Display keeps the username — an SSH user name is not a
+        // credential — and strips only the password.
+        assert_eq!(
+            sanitize_url_for_display("ssh://git@example.org/alice/vim.git"),
+            "ssh://git@example.org/alice/vim.git"
+        );
+        assert_eq!(
+            sanitize_url_for_display("ssh://git@host:2222/owner/repo.git"),
+            "ssh://git@host:2222/owner/repo.git"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://token:secret@example.org/alice/vim.git"),
+            "https://token@example.org/alice/vim.git"
+        );
+        // A password containing `@` is fully stripped (the last `@`
+        // ends the userinfo, as in the error helper).
+        assert_eq!(
+            sanitize_url_for_display("https://user:p@ss@example.com/path"),
+            "https://user@example.com/path"
+        );
+        // No scheme, no userinfo: the scp form and plain URLs pass
+        // through unchanged.
+        assert_eq!(
+            sanitize_url_for_display("gitea@example.com:pool/repo.git"),
+            "gitea@example.com:pool/repo.git"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://example.com/path"),
+            "https://example.com/path"
+        );
+        // An `@` outside the authority is data, not userinfo.
+        assert_eq!(
+            sanitize_url_for_display("https://example.com/path@x"),
+            "https://example.com/path@x"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://example.com/search?q=a@b"),
+            "https://example.com/search?q=a@b"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://example.com/path#frag@x"),
+            "https://example.com/path#frag@x"
+        );
+        // An empty username keeps nothing: the whole userinfo goes,
+        // so no dangling `@` is left.
+        assert_eq!(
+            sanitize_url_for_display("https://:secret@example.com/path"),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://@example.com/path"),
+            "https://example.com/path"
+        );
+        // Credential-named query values are redacted for display too.
+        assert_eq!(
+            sanitize_url_for_display("https://user:secret@example.com/path?token=abc"),
+            "https://user@example.com/path?token=[redacted]"
         );
     }
 
