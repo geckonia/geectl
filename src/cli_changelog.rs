@@ -769,7 +769,8 @@ fn fetch_target_with_client(
     // directory read per level, never a fresh expansion. Each
     // level is listed at the revision the link pointing at it
     // pins: the link package at latest, its target at the `_link`'s
-    // rev, and so on down the chain — the merged listing is the
+    // pin — a plain link pins at its baserev, a branch link at its
+    // rev — and so on down the chain — the merged listing is the
     // pin's files, so a level listed at latest would carry md5s
     // the merged listing never names and its `.spec`/`.changes`
     // would fall through to None. The `_link` is read at the same
@@ -820,9 +821,10 @@ fn fetch_target_with_client(
             current_rev.clone(),
         )?;
         let link = parse_link(&link_text, &current_project, &current_package)?;
+        let target_rev = link.target_rev().0.cloned();
         current_project = link.project;
         current_package = link.package;
-        current_rev = link.rev;
+        current_rev = target_rev;
     }
     let candidates: Vec<&ChainLevel> = levels.iter().rev().collect();
     let mut snapshot = PackageSnapshot::default();
@@ -3280,6 +3282,108 @@ mod tests {
         assert_eq!(names, ["foo.changes", "foo.patch", "foo.spec"]);
         assert_eq!(snapshot.files["foo.changes"], PINNED_CHANGES);
         assert_eq!(snapshot.files["foo.spec"], PINNED_SPEC);
+        assert_eq!(snapshot.files["foo.patch"], "");
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fetch_target_reads_a_baserev_pinned_plain_link_at_the_baserev() {
+        // A plain link carrying both a rev and a baserev: the
+        // expansion pins the target at the baserev, so the walk
+        // lists and reads the target at the baserev too — the
+        // target at the rev carries md5s the merged listing never
+        // names, so a walk at the rev would skip the .spec/.changes
+        // as on no level of the chain.
+        const BASEREV_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" rev=\"cccccccccccccccccccccccccccccccc\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_AT_REV: &str = "<directory name=\"foo\" rev=\"7\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"55555555555555555555555555555555\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"66666666666666666666666666666666\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_CURRENT: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"99999999999999999999999999999999\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"88888888888888888888888888888888\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const BASEREV_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const BASEREV_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                BASEREV_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                TARGET_AT_BASEREV,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=cccccccccccccccccccccccccccccccc",
+                TARGET_AT_REV,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_CURRENT,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                BASEREV_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                BASEREV_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a baserev-pinned target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["foo.changes", "foo.patch", "foo.spec"]);
+        assert_eq!(snapshot.files["foo.changes"], BASEREV_CHANGES);
+        assert_eq!(snapshot.files["foo.spec"], BASEREV_SPEC);
         assert_eq!(snapshot.files["foo.patch"], "");
         assert_eq!(
             http.get_calls(),

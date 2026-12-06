@@ -76,6 +76,7 @@ use crate::xml::find_attr;
 use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
 use crate::xml::skip_xml_prolog;
+use crate::xml::strip_xml_misc_around_root;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
 use crate::xml::xml_elements;
@@ -641,9 +642,8 @@ pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError
 /// carries one.
 type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
 
-/// A `_link`'s coordinates: the target, the revision it pins, the
-/// baserev when it is a branch link carrying one, and whether it
-/// carries a `<branch/>` patch.
+/// A `_link`'s coordinates; a plain link's baserev pins its target everywhere.
+#[derive(Debug)]
 pub(crate) struct LinkRef {
     /// The project the link points at.
     pub(crate) project: String,
@@ -651,46 +651,58 @@ pub(crate) struct LinkRef {
     pub(crate) package: String,
     /// The revision the link pins, when it names one.
     pub(crate) rev: Option<RevisionSpec>,
-    /// The baserev the branch was made at, when the link is a
-    /// branch link carrying one.
+    /// The baserev the link pins its target at, when it carries
+    /// one: the branch's base for a branch link, the plain link's
+    /// pin otherwise.
     pub(crate) baserev: Option<RevisionSpec>,
     /// Whether the link carries a `<branch/>` patch.
     pub(crate) branch: bool,
 }
 
-/// Parse a `_link` document: the target coordinates, the pinned
-/// revision, the baserev when it is a branch link carrying one, and
-/// whether it carries a `<branch/>` patch. A project or package the
-/// link does not name defaults to the linking package's own. The
-/// baserev is read only for a branch link: a plain link carrying
-/// one still overlays two ways, as the skill's gate does.
+impl LinkRef {
+    /// A plain link pins its target at its baserev when it carries one; a branch
+    /// link reads at its rev and merges three ways against the baserev.
+    pub(crate) fn target_rev(&self) -> (Option<&RevisionSpec>, &'static str) {
+        if self.branch {
+            (self.rev.as_ref(), "rev")
+        } else if let Some(baserev) = self.baserev.as_ref() {
+            (Some(baserev), "baserev")
+        } else {
+            (self.rev.as_ref(), "rev")
+        }
+    }
+}
+
+/// Only a `<link>` root is a link, and a link naming neither project nor
+/// package is unreadable — never a self-link that burns the chain depth.
 pub(crate) fn parse_link(
     text: &str,
     default_project: &str,
     default_package: &str,
 ) -> Result<LinkRef, GeectlError> {
-    let doc = XmlDoc::parse(text)?;
-    let project = doc
-        .root_attr("project")
-        .unwrap_or_else(|| default_project.to_string());
-    let package = doc
-        .root_attr("package")
-        .unwrap_or_else(|| default_package.to_string());
-    let rev = match doc.root_attr("rev") {
-        Some(rev) => Some(parse_link_rev(&rev, "rev")?),
+    let (project, package) = parse_link_coords(text, default_project, default_package)?;
+    let doc = XmlDoc::parse(strip_xml_misc_around_root(text))?;
+    let rev = match doc.root_attr("rev").filter(|value| !value.is_empty()) {
+        Some(rev) => Some(parse_link_rev(
+            &rev,
+            "rev",
+            default_project,
+            default_package,
+        )?),
         None => None,
     };
     let branch = match doc.child("patches") {
         Some(patches) => XmlDoc::parse(&patches)?.child_names().contains(&"branch"),
         None => false,
     };
-    let baserev = if branch {
-        match doc.root_attr("baserev") {
-            Some(baserev) => Some(parse_link_rev(&baserev, "baserev")?),
-            None => None,
-        }
-    } else {
-        None
+    let baserev = match doc.root_attr("baserev").filter(|value| !value.is_empty()) {
+        Some(baserev) => Some(parse_link_rev(
+            &baserev,
+            "baserev",
+            default_project,
+            default_package,
+        )?),
+        None => None,
     };
     Ok(LinkRef {
         project,
@@ -701,14 +713,62 @@ pub(crate) fn parse_link(
     })
 }
 
-/// Parse a `_link` revision attribute: an OBS revision number or
-/// srcmd5. A git SHA fails here, naming the link, instead of
-/// reaching the server read with a misleading error.
-fn parse_link_rev(value: &str, attr: &str) -> Result<RevisionSpec, GeectlError> {
-    match RevisionSpec::parse(value)? {
-        RevisionSpec::Sha(_) => Err(RevisionSpec::sha_not_obs_revision(&format!(
-            "the _link {attr} {value:?} must be an OBS revision number or srcmd5"
-        ))),
+/// Only a `_link`'s target coordinates: the project and package it
+/// points at. The pin is never parsed, so an unparsable `rev` or
+/// `baserev` cannot fail a caller that only needs the coordinates.
+pub(crate) fn parse_link_coords(
+    text: &str,
+    default_project: &str,
+    default_package: &str,
+) -> Result<(String, String), GeectlError> {
+    let doc = XmlDoc::parse(strip_xml_misc_around_root(text))?;
+    if doc.root_name() != "link" {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unreadable _link in {default_project}/{default_package}: the root element is <{}>, not <link>",
+                doc.root_name()
+            ),
+        ));
+    }
+    let project_attr = doc.root_attr("project").filter(|value| !value.is_empty());
+    let package_attr = doc.root_attr("package").filter(|value| !value.is_empty());
+    if project_attr.is_none() && package_attr.is_none() {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unreadable _link in {default_project}/{default_package}: the link names neither a project nor a package"
+            ),
+        ));
+    }
+    Ok((
+        project_attr.unwrap_or_else(|| default_project.to_string()),
+        package_attr.unwrap_or_else(|| default_package.to_string()),
+    ))
+}
+
+/// A bad revision is a server error: the `_link` comes from the server's packages, not the caller.
+fn parse_link_rev(
+    value: &str,
+    attr: &str,
+    project: &str,
+    package: &str,
+) -> Result<RevisionSpec, GeectlError> {
+    let spec = RevisionSpec::parse(value).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "the _link {attr} {value:?} of {project}/{package} is not an OBS revision number or srcmd5: {err}"
+            ),
+        )
+    })?;
+    match spec {
+        RevisionSpec::Sha(_) => Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "the _link {attr} {value:?} of {project}/{package} is not an OBS revision number or srcmd5: a git SHA is not an OBS revision"
+            ),
+        )),
         pin => Ok(pin),
     }
 }
@@ -5773,8 +5833,10 @@ impl<'a> ObsClient<'a> {
     /// `(listing, link)`: the package's own files, three-way merged
     /// against the link target's expanded listing (and the baserev's
     /// expanded listing for a branch link), or overlaid on it for a
-    /// plain link. `depth` counts the link levels followed to reach
-    /// this package; deeper than five, the links likely form a
+    /// plain link. A plain link pins its target at its baserev when
+    /// it carries one, else at its rev, else at the target's latest,
+    /// so a plain link with a baserev never three-way merges. `depth` counts the link levels followed to
+    /// reach this package; deeper than five, the links likely form a
     /// cycle.
     fn expand_link_merged(
         &self,
@@ -5802,47 +5864,52 @@ impl<'a> ObsClient<'a> {
             )
             .with_remediation("check the _link files for a cycle"));
         }
-        let target = self.expand_link_at(
-            &link_ref.project,
-            &link_ref.package,
-            link_ref.rev.as_ref(),
-            depth + 1,
-        )?;
+        let target_rev = link_ref.target_rev();
+        let target =
+            self.expand_link_at(&link_ref.project, &link_ref.package, target_rev, depth + 1)?;
         let own: BTreeMap<String, Option<String>> = listing
             .into_iter()
             .filter(|(name, _)| name.as_str() != "_link")
             .collect();
-        if let Some(baserev) = &link_ref.baserev {
-            let base = self.expand_link_at(
-                &link_ref.project,
-                &link_ref.package,
-                Some(baserev),
-                depth + 1,
-            )?;
-            // A file the branch changed, added or removed
-            // against the target at baserev is the branch's:
-            // drop it from the target's current listing first,
-            // then add the branch's version back. A removed
-            // file is not in `own`, so it stays dropped.
-            let mut merged = target;
-            let mut names: BTreeSet<&String> = BTreeSet::new();
-            names.extend(base.keys());
-            names.extend(own.keys());
-            for name in names {
-                if own.get(name) != base.get(name) {
-                    merged.remove(name);
+        if link_ref.branch {
+            if let Some(baserev) = &link_ref.baserev {
+                let base = self.expand_link_at(
+                    &link_ref.project,
+                    &link_ref.package,
+                    Some(baserev),
+                    depth + 1,
+                )?;
+                // A file the branch changed, added or removed
+                // against the target at baserev is the branch's:
+                // drop it from the target's current listing first,
+                // then add the branch's version back. A removed
+                // file is not in `own`, so it stays dropped.
+                let mut merged = target;
+                let mut names: BTreeSet<&String> = BTreeSet::new();
+                names.extend(base.keys());
+                names.extend(own.keys());
+                for name in names {
+                    if own.get(name) != base.get(name) {
+                        merged.remove(name);
+                    }
                 }
-            }
-            for (name, md5) in &own {
-                if Some(md5) != base.get(name) {
-                    merged.insert(name.clone(), md5.clone());
+                for (name, md5) in &own {
+                    if Some(md5) != base.get(name) {
+                        merged.insert(name.clone(), md5.clone());
+                    }
                 }
+                Ok(merged)
+            } else {
+                // A branch link without a baserev has no base to
+                // merge against: the package's own files overlay
+                // the target's.
+                let mut merged = target;
+                merged.extend(own);
+                Ok(merged)
             }
-            Ok(merged)
         } else {
-            // No baserev (a plain link, or a branch link
-            // without one): the package's own files overlay
-            // the target's.
+            // A plain link overlays its own files on the target
+            // (pinned at its baserev above when it carries one).
             let mut merged = target;
             merged.extend(own);
             Ok(merged)
@@ -18978,10 +19045,10 @@ mod tests {
     }
 
     #[test]
-    fn expand_link_ignores_a_baserev_on_a_plain_link() {
-        // A plain link carrying a baserev: baserev is read only
-        // for branch links, so the merge is a two-way overlay at
-        // the target's latest, and no baserev read happens.
+    fn expand_link_pins_a_plain_link_at_its_baserev() {
+        // A plain link carrying a baserev pins its target at
+        // the baserev: the merge is a two-way overlay at the
+        // pinned listing, never the target's latest.
         const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" baserev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><patches><apply name=\"foo.patch\"/></patches></link>";
         const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
         const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
@@ -18995,7 +19062,7 @@ mod tests {
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_LISTING,
             );
         let client = ObsClient::new(&http);
@@ -19004,7 +19071,10 @@ mod tests {
             expanded.target,
             Some(("openSUSE:Factory".to_string(), "foo".to_string()))
         );
-        assert_eq!(expanded.baserev, None);
+        assert_eq!(
+            expanded.baserev,
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string())
+        );
         assert!(!expanded.branch);
         assert_eq!(
             expanded
@@ -19018,8 +19088,8 @@ mod tests {
                 ("foo.spec", Some("11111111111111111111111111111111")),
             ]
         );
-        // No baserev read: only the listing, the _link, and the
-        // target's latest listing.
+        // The target is read once, at the pin: the listing, the
+        // _link, and the pinned target listing.
         assert_eq!(
             http.get_calls(),
             vec![
@@ -19032,7 +19102,7 @@ mod tests {
                     false
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
                     false
                 ),
             ]
@@ -19688,4 +19758,200 @@ mod tests {
         assert_eq!(meta.name, "p");
         assert!(meta.repositories.is_empty());
     }
+
+    #[test]
+    fn parse_link_reads_project_package_rev_and_baserev() {
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\" rev=\"123\" baserev=\"12\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(link.project, "a:b");
+        assert_eq!(link.package, "foo");
+        assert_eq!(link.rev, Some(RevisionSpec::Rev(123)));
+        assert_eq!(link.baserev, Some(RevisionSpec::Rev(12)));
+        assert!(!link.branch);
+        // A prolog before the link is fine.
+        let link = parse_link(
+            "<?xml version=\"1.0\"?>\n<link package=\"foo\" project=\"a:b\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(
+            (link.project, link.package),
+            ("a:b".to_string(), "foo".to_string())
+        );
+        // A missing or empty attribute reads as the linking
+        // package's own project/package, never a partial target.
+        let link = parse_link("<link package=\"foo\"/>", "own:proj", "own-pkg").unwrap();
+        assert_eq!(
+            (link.project, link.package),
+            ("own:proj".to_string(), "foo".to_string())
+        );
+        let link = parse_link("<link project=\"a:b\"/>", "own:proj", "own-pkg").unwrap();
+        assert_eq!(
+            (link.project, link.package),
+            ("a:b".to_string(), "own-pkg".to_string())
+        );
+        let link = parse_link(
+            "<link project=\"\" package=\"foo\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(
+            (link.project, link.package),
+            ("own:proj".to_string(), "foo".to_string())
+        );
+        // A link naming neither a project nor a package is
+        // unreadable, never a self-link.
+        let err = parse_link("<link/>", "own:proj", "own-pkg").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("unreadable _link"), "{}", err.context);
+        let err = parse_link("<link rev=\"123\"/>", "own:proj", "own-pkg").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // Spaces around `=` and single quotes are the same link.
+        let link = parse_link(
+            "<link project = 'a:b' package = 'foo'/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(
+            (link.project, link.package),
+            ("a:b".to_string(), "foo".to_string())
+        );
+        // A plain link pins its target at its baserev.
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\" baserev=\"7\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(link.baserev, Some(RevisionSpec::Rev(7)));
+        assert!(!link.branch);
+        // A git SHA rev is an unreadable link, not bad input.
+        let err = parse_link(
+            "<link project=\"a:b\" package=\"foo\" rev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // An unparsable rev is the same.
+        let err = parse_link(
+            "<link project=\"a:b\" package=\"foo\" rev=\"abc\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // A file that is not one XML document is unreadable: a
+        // `<linkage>` element before the real `<link>` no longer
+        // resolves.
+        let err = parse_link(
+            "<linkage foo=\"bar\"/><link project=\"a:b\" package=\"foo\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        // A single-root document that is not a `<link>` is
+        // unreadable too, even when it carries project/package
+        // attributes: a `<linkage/>` or a package `_meta` is not
+        // a link.
+        for text in [
+            "<linkage project=\"a:b\" package=\"foo\"/>",
+            "<package name=\"foo\" project=\"a:b\"/>",
+        ] {
+            let err = parse_link(text, "own:proj", "own-pkg").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError);
+            assert!(err.context.contains("not <link>"), "{}", err.context);
+        }
+    }
+
+    #[test]
+    fn target_rev_names_the_pin_it_returns() {
+        // The label travels with the pin: a plain link carrying
+        // a baserev pins at the baserev, so an error about the
+        // target read must say "baserev", never "rev".
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\" rev=\"9\" baserev=\"7\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(link.target_rev().0, Some(&RevisionSpec::Rev(7)));
+        assert_eq!(link.target_rev().1, "baserev");
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\" rev=\"9\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(link.target_rev().0, Some(&RevisionSpec::Rev(9)));
+        assert_eq!(link.target_rev().1, "rev");
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\"><patches><branch/></patches></link>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert_eq!(link.target_rev().0, None);
+        assert_eq!(link.target_rev().1, "rev");
+    }
+
+    #[test]
+    fn parse_link_reads_the_branch_patch() {
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\" baserev=\"1\"><patches><branch/></patches></link>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert!(link.branch);
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\"/>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert!(!link.branch);
+        let link = parse_link(
+            "<link project=\"a:b\" package=\"foo\"><patches><branching/></patches></link>",
+            "own:proj",
+            "own-pkg",
+        )
+        .unwrap();
+        assert!(!link.branch);
+    }
+    #[test]
+    fn parse_link_tolerates_comments_around_the_root() {
+        // A `_link` carrying a comment before or after its root is
+        // still a link: the old tolerant scanner found `<link>`
+        // anyway, and the strict parser only accepts a prolog
+        // before the root.
+        for text in [
+            "<!-- a note --><link project=\"a:b\" package=\"foo\"/>",
+            "<link project=\"a:b\" package=\"foo\"/><!-- a note -->",
+            "<?xml version=\"1.0\"?><!-- a note --><link project=\"a:b\" package=\"foo\"/><!-- trailing -->",
+        ] {
+            let link = parse_link(text, "own:proj", "own-pkg").unwrap();
+            assert_eq!(link.project, "a:b");
+            assert_eq!(link.package, "foo");
+        }
+        // Misc that is not around the root still fails: a comment
+        // around a wrong root, an unterminated comment, junk after
+        // the root.
+        for text in [
+            "<!-- a note --><package name=\"foo\" project=\"a:b\"/>",
+            "<!-- unterminated <link project=\"a:b\" package=\"foo\"/>",
+            "<link project=\"a:b\" package=\"foo\"/> junk",
+        ] {
+            assert!(parse_link(text, "own:proj", "own-pkg").is_err());
+        }
+    }
+
 }
