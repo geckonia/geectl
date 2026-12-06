@@ -67,11 +67,20 @@ pub(crate) fn validate_request_id(id: &str) -> Result<u64, GeectlError> {
     Ok(number)
 }
 
+/// Validate a comment's body before any read or post: an empty or blank body says nothing — the shared body check for the OBS and Gitea comment paths.
+pub(crate) fn validate_comment_body(body: &str) -> Result<(), GeectlError> {
+    if body.trim().is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "a comment with no text says nothing; refusing an empty comment",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a comment's body and parent before any read or post:
 /// the parent is a comment id, so the same positive-number shape
-/// as a request id applies, and an empty or blank body says
-/// nothing. Returns the parsed parent, for the re-read match to
-/// compare against.
+/// as a request id applies. The body check is [`validate_comment_body`]. Returns the parsed parent, for the re-read match to compare against.
 pub(crate) fn validate_comment_body_and_parent(
     body: &str,
     parent_id: Option<&str>,
@@ -80,12 +89,7 @@ pub(crate) fn validate_comment_body_and_parent(
         Some(parent) => Some(validate_request_id(parent)?),
         None => None,
     };
-    if body.trim().is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "a comment with no text says nothing; refusing an empty comment",
-        ));
-    }
+    validate_comment_body(body)?;
     Ok(parent)
 }
 
