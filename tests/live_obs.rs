@@ -7246,7 +7246,8 @@ fn live_add_repository_round_trips() {
     assert!(
         authed
             .add_repository(&source_project, &repository, false, &DryRun::new(false))
-            .expect("add a repository on the live instance"),
+            .expect("add a repository on the live instance")
+            .changed(),
         "adding a new repository reports a change"
     );
     let client = live_client(&base);
@@ -7308,7 +7309,8 @@ fn live_full_repository_shape_round_trips() {
     assert!(
         authed
             .add_repository(&source_project, &repository, false, &DryRun::new(false))
-            .expect("add a full-shape repository on the live instance"),
+            .expect("add a full-shape repository on the live instance")
+            .changed(),
         "adding a new repository reports a change"
     );
     let client = live_client(&base);
@@ -7349,7 +7351,8 @@ fn live_remove_repository_round_trips() {
     assert!(
         authed
             .add_repository(&source_project, &repository, false, &DryRun::new(false))
-            .expect("add a repository on the live instance"),
+            .expect("add a repository on the live instance")
+            .changed(),
         "adding a new repository reports a change"
     );
     let client = live_client(&base);
@@ -7429,7 +7432,8 @@ fn live_disable_repository_for_package_round_trips() {
     assert!(
         authed
             .add_repository(&source_project, &repository, false, &DryRun::new(false))
-            .expect("add a repository on the live instance"),
+            .expect("add a repository on the live instance")
+            .changed(),
         "adding a new repository reports a change"
     );
     let dry_run = DryRun::new(false);
