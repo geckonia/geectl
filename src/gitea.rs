@@ -4369,8 +4369,9 @@ impl<'a> GiteaClient<'a> {
     /// logins as themselves, team names with the `@` prefix the
     /// review flags accept. Both lists empty is refused
     /// client-side instead of sending a POST that asks nobody.
+    /// Team reviewers resolve against the organization first, like labels: a team the org does not carry is refused before the POST, since the server would answer 422 on a typo.
     /// DryRun-guarded like `fork_repo`: the guard runs before
-    /// the POST, and the result is `None` in dry-run.
+    /// the resolve read and the POST, and the result is `None` in dry-run.
     ///
     /// The POST records the request for any reviewer: asking a
     /// user other than the token owner is the normal case — the
@@ -4391,6 +4392,12 @@ impl<'a> GiteaClient<'a> {
         validate_gitea_name(owner, "owner")?;
         validate_gitea_name(repo, "repo")?;
         validate_pr_number(number)?;
+        for reviewer in reviewers {
+            validate_gitea_name(reviewer, "reviewer")?;
+        }
+        for team in team_reviewers {
+            validate_gitea_name(team, "team reviewer")?;
+        }
         if reviewers.is_empty() && team_reviewers.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4405,9 +4412,13 @@ impl<'a> GiteaClient<'a> {
         )) {
             return Ok(None);
         }
+        let (reviewers, team_reviewers) =
+            self.resolve_reviewer_names(owner, reviewers, team_reviewers)?;
+        let mut requested: Vec<String> = reviewers.clone();
+        requested.extend(team_reviewers.iter().map(|team| format!("@{team}")));
         let request = RequestReviewersRequest {
-            reviewers: reviewers.to_vec(),
-            team_reviewers: team_reviewers.to_vec(),
+            reviewers,
+            team_reviewers,
         };
         let body = serde_json::to_string(&request).map_err(|err| {
             GeectlError::new(
@@ -4477,6 +4488,44 @@ impl<'a> GiteaClient<'a> {
             }
         }
         Ok(resolved)
+    }
+
+    /// Resolve reviewer names, like [`resolve_label_names`]: users are asked as named (only deduped, never pre-checked) and teams must be teams of the repo's organization.
+    fn resolve_reviewer_names(
+        &self,
+        owner: &str,
+        reviewers: &[String],
+        team_reviewers: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), GeectlError> {
+        let mut resolved_reviewers = Vec::with_capacity(reviewers.len());
+        for user in reviewers {
+            if resolved_reviewers.iter().any(|name| name == user) {
+                continue;
+            }
+            resolved_reviewers.push(user.clone());
+        }
+        let mut resolved_teams = Vec::with_capacity(team_reviewers.len());
+        if !team_reviewers.is_empty() {
+            // A user-owned repo has no org team list: the list read 404s, so read it as empty and refuse the first team by name.
+            let known = match self.team_list(owner) {
+                Ok(known) => known,
+                Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+                Err(err) => return Err(err),
+            };
+            for team in team_reviewers {
+                if resolved_teams.iter().any(|name| name == team) {
+                    continue;
+                }
+                if !known.iter().any(|known| &known.name == team) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("unknown Gitea team {team:?} in organization {owner}"),
+                    ));
+                }
+                resolved_teams.push(team.clone());
+            }
+        }
+        Ok((resolved_reviewers, resolved_teams))
     }
 
     /// Add labels to a pull request (`POST
@@ -10547,6 +10596,127 @@ mod tests {
             )
             .unwrap();
         assert!(requested.is_none());
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_review_request_asks_a_user_who_is_not_a_collaborator() {
+        // The server records the request for any user, collaborator or not: no collaborator read runs, so a 404 there cannot fail it.
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+            "[]",
+        );
+        let requested = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &[],
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested, vec!["bob"]);
+        assert!(http.get_calls().is_empty());
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn pr_review_request_unknown_team_is_refused() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/orgs/openSUSE/teams?page=1&limit=50",
+            &team_list_json(&[team_json(
+                7,
+                "openSUSE",
+                "reviewers",
+                "none",
+                "read",
+                &["repo.code"],
+                false,
+                false,
+            )]),
+        );
+        let err = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &["probe-team".to_string()],
+                &DryRun::new(false),
+            )
+            .expect_err("an unknown team must fail before any POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("probe-team"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_review_request_team_on_a_user_owned_repo_is_refused() {
+        // A user-owned repo has no org team list: the list read 404s, and the team is refused by name instead of the raw NotFound propagating.
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/orgs/openSUSE/teams?page=1&limit=50",
+            ErrorKind::NotFound,
+        );
+        let err = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string()],
+                &["probe-team".to_string()],
+                &DryRun::new(false),
+            )
+            .expect_err("a team on a user-owned repo must fail before any POST");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("probe-team"));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn pr_review_request_dedupes_names() {
+        let http = FakeHttp::new().with_post(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/requested_reviewers",
+            "[]",
+        );
+        let requested = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bob".to_string(), "bob".to_string()],
+                &[],
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested, vec!["bob"]);
+        assert!(http.get_calls().is_empty());
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(
+            http.post_calls()[0].1,
+            r#"{"reviewers":["bob"],"team_reviewers":[]}"#
+        );
+    }
+
+    #[test]
+    fn pr_review_request_invalid_reviewer_name_is_refused() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .pr_review_request(
+                "openSUSE",
+                "geectl",
+                122,
+                &["bad name".to_string()],
+                &[],
+                &DryRun::new(false),
+            )
+            .expect_err("an invalid reviewer name must fail before any read");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("reviewer"));
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
 
