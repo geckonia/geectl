@@ -9703,9 +9703,13 @@ fn live_working_copy_pull_pulls_a_linked_package() {
     )
     .expect("checkout the link package")
     .expect("checkout is live, not a dry run");
-    assert!(
-        !wc.root.join(&spec).exists(),
-        "the link checkout holds no target files before pull"
+    // An unrevisioned checkout expands the link: the target's
+    // files at the pinned baserev land in the tree, and pull moves
+    // them to the target's latest.
+    assert_eq!(
+        std::fs::read_to_string(wc.root.join(&spec)).expect("read the expanded spec"),
+        v1,
+        "the link checkout expands to the target's pinned revision before pull"
     );
     client
         .upload_file(
@@ -9822,9 +9826,13 @@ fn live_working_copy_diff_shows_the_link_target_content_diff() {
     )
     .expect("checkout the link package")
     .expect("checkout is live, not a dry run");
-    assert!(
-        !wc.root.join(&spec).exists(),
-        "the link checkout holds no target files before pull"
+    // An unrevisioned checkout expands the link: the target's spec
+    // at the pinned baserev lands in the tree, and the diff below
+    // shows it as inherited, not as an addition.
+    assert_eq!(
+        std::fs::read_to_string(wc.root.join(&spec)).expect("read the expanded spec"),
+        v1,
+        "the link checkout expands to the target's pinned revision"
     );
     let (out, note) = working_copy::diff(&wc, Some(&client)).expect("diff the linked checkout");
     assert!(

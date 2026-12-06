@@ -49,7 +49,7 @@ use crate::obs::common::parse_obsinfo_commit;
 use crate::obs::{
     parse_directory, parse_directory_rev, parse_link, valid_obs_filename, CommitFileEntry,
     CommitFilelistOptions, DevelGuardBypass, DirectoryListing, DryRun, ObsClient, RevisionSpec,
-    ServiceCode,
+    ServiceCode, MAX_LINK_DEPTH,
 };
 use crate::path_encoding::encode_path_segment;
 use crate::plan::truncate_plan_text;
@@ -2358,11 +2358,6 @@ pub(crate) fn download_verified(
     Ok(())
 }
 
-/// How deep a revisioned checkout follows `_link` chains: a
-/// chain deeper than this is a cycle (or a pathological package),
-/// and the checkout refuses instead of fetching forever.
-const LINK_CHAIN_DEPTH: usize = 8;
-
 /// One file a revisioned checkout downloads: the project and
 /// package it belongs to (the link target, for resolved files),
 /// its name, the listing md5 when the listing carries one, and
@@ -2405,23 +2400,8 @@ fn resolve_echoed_rev(
     }
 }
 
-/// The files a checkout downloads, and the link package's own
-/// revision and srcmd5 (the recorded base). An unrevisioned
-/// checkout, or a package that is not a link at the pinned
-/// revision, resolves to its own listing unchanged: the link's
-/// own files, downloaded at the listing's revision. A revisioned
-/// checkout of a link resolves through the link history instead:
-/// each `_link` is read at its pin, and the target's listing at
-/// the link's baserev (or the target's latest srcmd5, for a
-/// baserev-less link) supplies the content. The target's files
-/// come first; each link level's own files overlay them, the
-/// outermost level last, so a link-local file wins over the
-/// target's version of the same name. The outermost `_link` is a
-/// checkout file; inner links' `_link` files are the mechanism,
-/// never content. The base stays the link package's own revision
-/// and srcmd5, as `pull` already records it for the expanded
-/// tree: the expanded srcmd5 would make every later commit
-/// refuse as outdated.
+/// The base stays the link package's own revision and srcmd5: the expanded
+/// srcmd5 would make every later commit refuse as outdated.
 fn checkout_file_plan(
     client: &ObsClient,
     project: &str,
@@ -2447,7 +2427,7 @@ fn checkout_file_plan(
     let mut levels: Vec<(String, String, DirectoryListing, RevisionSpec)> =
         vec![(project.to_string(), package.to_string(), listing, own_pin)];
     let mut depth = 0;
-    while rev.is_some() {
+    loop {
         let (cur_project, cur_package, cur_pin, linkinfo) = {
             let (project, package, listing, pin) = levels.last().unwrap();
             (
@@ -2461,11 +2441,11 @@ fn checkout_file_plan(
             break;
         };
         depth += 1;
-        if depth > LINK_CHAIN_DEPTH {
+        if depth > MAX_LINK_DEPTH {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "the link chain for {project}/{package} is deeper than {LINK_CHAIN_DEPTH} levels: the links likely form a cycle; check the _link files"
+                    "the link chain for {project}/{package} is deeper than {MAX_LINK_DEPTH} levels: the links likely form a cycle; check the _link files"
                 ),
             )
             .with_remediation("check the _link files for a cycle"));
@@ -12213,13 +12193,164 @@ mod tests {
     }
 
     #[test]
+    fn checkout_unrevisioned_expands_a_link_against_the_targets_latest() {
+        // An unrevisioned checkout expands the link the way a
+        // revisioned one does: the target's latest files land in
+        // the tree, and the base stays the link package's own
+        // revision and srcmd5.
+        let foo_latest = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+            <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+            <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
+            <linkinfo project=\"home:alice\" package=\"bar\"/>\
+            </directory>"
+        );
+        let bar_latest = format!(
+            "<directory name=\"bar\" rev=\"7\" srcmd5=\"{TARGET_SRCMD5}\" vrev=\"7\">\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
+            </directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                &foo_latest,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "<link project=\"home:alice\" package=\"bar\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                &bar_latest,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                b"<link project=\"home:alice\" package=\"bar\"/>",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                b"link notes\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
+                b"Name: bar\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDirGuard::new("checkout-unrevisioned-expands-link");
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_file(&wc.root, "bar.spec"), "Name: bar\n");
+        assert_eq!(read_file(&wc.root, "notes.txt"), "link notes\n");
+        assert_eq!(
+            wc.base,
+            Base::Obs {
+                rev: "1".to_string(),
+                srcmd5: SRCMD5_1.to_string()
+            }
+        );
+        assert!(http
+            .get_calls()
+            .iter()
+            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/bar"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_refuses_when_the_held_listing_and_the_link_disagree() {
+        // The walk's held listing names one target and the `_link`
+        // at the pin names another: the server moved under the
+        // read (or answers inconsistently), so the checkout fails
+        // closed instead of silently following the fresh target.
+        // The listing at the pin is served separately from the
+        // unrevisioned one, so the two reads disagree.
+        let foo_latest = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+            <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+            <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
+            <linkinfo project=\"home:alice\" package=\"bar\"/>\
+            </directory>"
+        );
+        let foo_at_rev1 = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+            <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
+            <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
+            <linkinfo project=\"home:alice\" package=\"baz\"/>\
+            </directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                &foo_latest,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                &foo_at_rev1,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "<link project=\"home:alice\" package=\"baz\"/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDirGuard::new("checkout-held-linkinfo-disagrees");
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("server moved under the checkout"),
+            "got {err}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
     fn checkout_fails_as_a_server_error_when_the_link_target_listing_carries_an_unparsable_srcmd5()
     {
         // The target listing's srcmd5 is server-supplied: an unparsable one fails the checkout as ServerError, not InvalidInput.
         let bad_bar = "<directory name=\"bar\" rev=\"7\" srcmd5=\"not-a-revision\" vrev=\"7\">\
             <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
             </directory>";
-        // A revisioned checkout walks the link chain, so the target listing is read; an unrevisioned checkout never enters the loop.
+        // A checkout walks the link chain, so the target listing is read; an unrevisioned one expands against the target's latest.
         // The listing names the link target: without the linkinfo the checkout walks no chain at all.
         let foo_rev1 = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\">\
             <entry md5=\"06fdfe4ae579612460946a90ebe748b2\" mtime=\"1282047302\" name=\"_link\" size=\"42\" />\
