@@ -2498,6 +2498,7 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("source listing"));
+        assert!(err.to_string().contains(&format!("at rev {sha}")));
     }
 
     #[test]
