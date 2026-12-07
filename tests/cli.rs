@@ -4891,7 +4891,7 @@ fn remote_set_project_meta_add_person_with_invalid_role_fails_in_dry_run() {
     assert_eq!(value["error"]["code"], "invalid_input");
     assert_eq!(
         value["error"]["context"],
-        "invalid OBS role \"admin\" for project home:alice; roles are maintainer, bugowner, reviewer, downloader, reader"
+        "invalid OBS role \"admin\" for project \"home:alice\"; roles are maintainer, bugowner, reviewer, downloader, reader"
     );
 }
 

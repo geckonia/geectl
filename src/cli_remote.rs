@@ -1688,7 +1688,7 @@ pub fn run_remote(
                 },
             };
             let fields = project_meta_fields(&flags)?;
-            validate_person_roles(&flags.add_person, &format!("project {project}"))?;
+            validate_person_roles(&flags.add_person, &format!("project {project:?}"))?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
@@ -1804,7 +1804,10 @@ pub fn run_remote(
                 },
             };
             let fields = package_meta_fields(&flags)?;
-            validate_person_roles(&flags.add_person, &format!("package {project}/{package}"))?;
+            validate_person_roles(
+                &flags.add_person,
+                &format!("package {project:?}/{package:?}"),
+            )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             // The merge starts from the current meta, even in dry-run: merging from empty meta plans the wrong write.
             let needs_current = flags.has_fields() || flags.has_person_changes();
@@ -3899,7 +3902,7 @@ fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> 
             "invalid OBS {what} name: {name:?}"
         )));
     }
-    validate_role(&role, &format!("{what} {name}"))?;
+    validate_role(&role, &format!("{what} {name:?}"))?;
     // OBS meta carries no email on a role: the XML writer never
     // persists one, so a JSON file carrying one is not a faithful
     // typed-meta document.
@@ -10198,15 +10201,17 @@ mod tests {
 
     #[test]
     fn validate_person_roles_rejects_an_unknown_role() {
-        assert!(
-            validate_person_roles(&[RoleGrant::person("alice", "maintainer")], "project P").is_ok()
-        );
-        let err =
-            validate_person_roles(&[RoleGrant::person("alice", "admin")], "project P").unwrap_err();
+        assert!(validate_person_roles(
+            &[RoleGrant::person("alice", "maintainer")],
+            "project \"P\""
+        )
+        .is_ok());
+        let err = validate_person_roles(&[RoleGrant::person("alice", "admin")], "project \"P\"")
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             err.context,
-            "invalid OBS role \"admin\" for project P; roles are maintainer, bugowner, reviewer, downloader, reader"
+            "invalid OBS role \"admin\" for project \"P\"; roles are maintainer, bugowner, reviewer, downloader, reader"
         );
     }
 
@@ -10499,6 +10504,25 @@ mod tests {
         let path = write_temp_meta_file(
             "<project name=\"home:alice\">\
              <person userid=\"alice\" role=\"wizard\"/></project>",
+        );
+        let err = read_project_meta_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            err.context,
+            format!(
+                "cannot parse meta file {}: invalid OBS role \"wizard\" for person \"alice\"; roles are maintainer, bugowner, reviewer, downloader, reader",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn read_project_meta_file_rejects_an_unknown_json_role() {
+        let path = write_temp_meta_file(
+            r#"{"name": "home:alice",
+            "persons": [{"name": "alice", "role": "wizard", "email": null}],
+            "groups": []}"#,
         );
         let err = read_project_meta_file(&path).unwrap_err();
         let _ = std::fs::remove_file(&path);
