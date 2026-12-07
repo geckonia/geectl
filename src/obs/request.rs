@@ -3462,9 +3462,13 @@ impl<'a> ObsClient<'a> {
     }
 
     /// File `payload` as a submit request: render it and POST it to
-    /// the OBS API (`POST /request?cmd=create`) and return the new
-    /// request id. Requires credentials; without them the filing
-    /// fails loudly before any request.
+    /// the OBS API (`POST /request?cmd=create&addrevision=1`) and
+    /// return the new request id and its creator. Requires
+    /// credentials; without them the filing fails loudly before any
+    /// request. The `addrevision=1` pins `source_rev` to the current
+    /// expanded srcmd5 at filing time and refuses to file when the
+    /// source is broken — a submit freezes the exact source it was
+    /// filed against, like an incident or a release.
     ///
     /// Private: [`SrFiling`] is the only caller. Filing goes through
     /// the guarded workflow there (payload validation, the cleanup
@@ -3488,7 +3492,7 @@ impl<'a> ObsClient<'a> {
         // [`create_request_with_add_revision`].
         self.create_request_with_query(
             &payload.to_xml_for_filer(self.credentials().username()),
-            &[("cmd", "create")],
+            &[("cmd", "create"), ("addrevision", "1")],
             "submit",
         )
     }
@@ -3501,8 +3505,8 @@ impl<'a> ObsClient<'a> {
     /// maintenance_release actions (`RequestController#create` sets it,
     /// `BsRequest#set_add_revision`, enforced in
     /// `BsRequestAction#check_for_expand_errors!`); this library sends
-    /// it only for maintenance incidents, where the pin is the point —
-    /// an incident must freeze the exact source it was filed against.
+    /// it for maintenance incidents, releases, and submits alike —
+    /// each must freeze the exact source it was filed against.
     /// Same convention as `create_request`: [`SrFiling`] is the single
     /// permitted caller in this crate. Returns the new request id and
     /// its creator: the creator is the authenticated filer, which the
@@ -5855,7 +5859,7 @@ mod tests {
     fn create_request_posts_payload_and_returns_id() {
         let payload = payload();
         let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5863,7 +5867,10 @@ mod tests {
         assert_eq!(id, "1400001");
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         // The posted body is the payload's own rendering for the
         // filing user: the typed path is the only path, and no XML
         // is ever handed in.
@@ -5894,7 +5901,7 @@ mod tests {
         .unwrap()
         .without_cleanup();
         let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5921,7 +5928,7 @@ mod tests {
     const FORWARD_DIR_URL: &str =
         "https://api.opensuse.org/source/devel:languages:python/foo?rev=latest";
     const FORWARD_FACTORY_SEARCH_URL: &str = "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3AFactory%27";
-    const FORWARD_CREATE_URL: &str = "https://api.opensuse.org/request?cmd=create";
+    const FORWARD_CREATE_URL: &str = "https://api.opensuse.org/request?cmd=create&addrevision=1";
     const FORWARD_DIR_FACTORY: &str =
         "<directory><linkinfo project=\"openSUSE:Factory\" package=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>";
     const FORWARD_DIR_HOME_URL: &str =
@@ -5995,6 +6002,26 @@ mod tests {
             "https://api.opensuse.org",
             &["search", "request"],
             &[("match", &search.match_expr().unwrap())],
+        )
+    }
+
+    /// The post-create sweep search URL for a submit hop, built
+    /// from the same action match the sweep sends: after filing,
+    /// the sweep re-reads the open submits for the hop, so the
+    /// forward tests register the empty answer for it.
+    fn sweep_url_for_target(
+        source_project: &str,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+    ) -> String {
+        let match_expr = format!(
+            "(state/@name='new' or state/@name='review') and action/@type='submit' and action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}']"
+        );
+        build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", &match_expr)],
         )
     }
 
@@ -6131,6 +6158,8 @@ mod tests {
             own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let guard_url =
             guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let sweep_url =
+            sweep_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -6164,7 +6193,8 @@ mod tests {
             .with_post(
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            );
+            )
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>");
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -7851,7 +7881,13 @@ mod tests {
         // files, bar's incident filing fails, baz has no link and
         // is skipped. The error names the filed forward and the
         // failed hop, but not the skipped hop: a skip was never
-        // going to be filed, so it is not "not filed".
+        // going to be filed, so it is not "not filed". The create
+        // POST is a one-body sequence: the submit and the incident
+        // filing POST to the same URL now, so a reusable canned
+        // response would file the incident too — foo's POST
+        // consumes the one body and bar's fails for lack of one.
+        let sweep_url =
+            sweep_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
         let dedup_url = build_url(
             "https://api.opensuse.org",
             &["search", "request"],
@@ -7882,10 +7918,11 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&guard_url, "<collection matches=\"0\"></collection>")
-            .with_post(
+            .with_post_sequence(
                 FORWARD_CREATE_URL,
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+                &["<request id=\"1400001\" creator=\"scarabeus_iv\"></request>"],
             )
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/bar?rev=latest",
                 "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"bar\" /></directory>",
@@ -7932,7 +7969,7 @@ mod tests {
     #[test]
     fn create_request_without_credentials_fails_closed() {
         let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\"></request>",
         );
         let client = ObsClient::new(&http);

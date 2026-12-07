@@ -998,7 +998,7 @@ fn request_file_live_stale_git_backed_source_refuses() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -1092,7 +1092,7 @@ fn request_file_live_current_git_backed_source_files() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -1165,7 +1165,7 @@ fn request_file_live_version_downgrade_refuses() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -1256,7 +1256,7 @@ fn request_file_live_new_dep_missing_from_factory_refuses() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -1338,7 +1338,7 @@ fn request_file_live_multi_dep_line_refuses() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -1409,7 +1409,7 @@ fn request_file_live_missing_dep_allowed_by_flag_files() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -1495,7 +1495,7 @@ fn request_file_live_without_gitea_token_files_with_skip_recorded() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -3340,7 +3340,7 @@ fn request_file_live_factory_target_without_recorded_devel_names_the_command() {
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);
@@ -3419,7 +3419,7 @@ fn request_file_live_factory_target_without_recorded_devel_from_home_names_a_quo
             "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
-            "/request?cmd=create".to_string(),
+            "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
     ]);

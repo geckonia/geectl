@@ -6295,7 +6295,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -6363,7 +6363,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -6422,7 +6422,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -6487,7 +6487,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -6610,7 +6610,7 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -8177,7 +8177,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -8236,7 +8236,7 @@ mod tests {
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         )
     }
@@ -8349,7 +8349,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -8635,7 +8635,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -8716,7 +8716,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -8780,7 +8780,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -8940,7 +8940,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9072,7 +9072,7 @@ mod tests {
             )
             .with_get(&factory_search_url(), "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9154,7 +9154,7 @@ mod tests {
             )
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9223,7 +9223,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9378,7 +9378,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9516,7 +9516,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9705,7 +9705,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9917,7 +9917,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10054,7 +10054,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10135,7 +10135,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10214,7 +10214,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10286,7 +10286,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10403,7 +10403,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10483,7 +10483,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10608,7 +10608,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -11101,7 +11101,7 @@ mod tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -11257,7 +11257,7 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -11870,7 +11870,7 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12088,7 +12088,7 @@ mod tests {
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12213,7 +12213,7 @@ mod tests {
             "<collection matches=\"0\"></collection>",
         )
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12275,7 +12275,7 @@ mod tests {
             )
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12633,7 +12633,7 @@ mod tests {
         )
         .with_get(&home_branch_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12830,7 +12830,7 @@ mod tests {
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12878,7 +12878,7 @@ mod tests {
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12917,7 +12917,7 @@ mod tests {
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12976,7 +12976,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13042,7 +13042,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13109,7 +13109,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13227,7 +13227,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13422,7 +13422,7 @@ mod tests {
         )
         .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13476,7 +13476,7 @@ mod tests {
         )
         .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13569,7 +13569,7 @@ mod tests {
         )
         .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13620,7 +13620,7 @@ mod tests {
         )
         .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13673,7 +13673,7 @@ mod tests {
         )
         .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13769,7 +13769,7 @@ mod tests {
         )
         .with_get(&gsl_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13987,7 +13987,7 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -14040,7 +14040,7 @@ mod tests {
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14073,7 +14073,10 @@ mod tests {
         assert_eq!(http.get_calls()[4].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14113,7 +14116,7 @@ mod tests {
                 "<collection matches=\"3\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:other\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14144,7 +14147,10 @@ mod tests {
         assert_eq!(http.get_calls()[4].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14185,7 +14191,7 @@ mod tests {
                 "<collection matches=\"3\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:alice\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:other\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:alice\" package=\"bar\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14217,7 +14223,10 @@ mod tests {
         assert_eq!(http.get_calls()[4].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14266,7 +14275,7 @@ mod tests {
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -14285,7 +14294,7 @@ mod tests {
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(
             http.post_calls()[0].0,
-            "https://api.opensuse.org/request?cmd=create"
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
         );
     }
 
@@ -14313,7 +14322,7 @@ mod tests {
                 "<collection matches=\"2\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14473,7 +14482,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14518,7 +14527,10 @@ mod tests {
         );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14555,7 +14567,7 @@ mod tests {
                 "<collection matches=\"1\"><request id=\"1397357\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14606,7 +14618,7 @@ mod tests {
                 "<collection matches=\"2\"><request id=\"1397357\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14634,7 +14646,10 @@ mod tests {
         // that exists.
         let posted = http.post_calls();
         assert_eq!(posted.len(), 3);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14675,7 +14690,7 @@ mod tests {
                 "<collection matches=\"2\"><request id=\"1397357\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1401488\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"hardware\" package=\"foo\" /><target project=\"openSUSE:Factory\" package=\"foo\" /></action><state name=\"review\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14698,7 +14713,10 @@ mod tests {
         // request stays open.
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14778,7 +14796,7 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -14799,7 +14817,10 @@ mod tests {
         );
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
-        assert_eq!(posted[0].0, "https://api.opensuse.org/request?cmd=create");
+        assert_eq!(
+            posted[0].0,
+            "https://api.opensuse.org/request?cmd=create&addrevision=1"
+        );
         assert_eq!(
             posted[1].0,
             "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
@@ -14933,7 +14954,7 @@ mod tests {
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -15196,7 +15217,7 @@ mod tests {
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_get(&sweep_url, concurrent)
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         )
         .with_post(
@@ -15267,7 +15288,7 @@ mod tests {
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_get(&sweep_url, concurrent)
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -15323,7 +15344,7 @@ mod tests {
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_get(&sweep_url, concurrent)
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -15441,7 +15462,7 @@ mod tests {
         )
         .with_get_error(&sweep_url, ErrorKind::NetworkError)
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         )
         .with_post(
@@ -17720,7 +17741,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17774,7 +17795,7 @@ mod tests {
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -17830,7 +17851,7 @@ mod tests {
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();

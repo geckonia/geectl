@@ -8890,7 +8890,7 @@ please fix this</comment></comments>"#,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
             .with_post(
-                "https://api.opensuse.org/request?cmd=create",
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_post(
@@ -10598,7 +10598,7 @@ please fix this</comment></comments>"#,
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = obs_client(&http);
@@ -10618,7 +10618,7 @@ please fix this</comment></comments>"#,
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -10670,7 +10670,7 @@ please fix this</comment></comments>"#,
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_post(
-            "https://api.opensuse.org/request?cmd=create",
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = obs_client(&http);
