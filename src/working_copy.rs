@@ -7028,31 +7028,44 @@ pub fn commit(
     // route is `maintenance maintenance-branch` plus a maintenance
     // incident request. The refusal runs before the dry-run plan,
     // so the plan refuses a commit the live path would refuse.
-    let route = if matches!(wc.backend, Backend::Git) {
-        crate::obs::maintenance::GuardRoute::GitBacked
-    } else {
-        crate::obs::maintenance::GuardRoute::ServerMediated
-    };
-    crate::obs::maintenance::refuse_maintained_product_target(
-        client,
-        &wc.project,
-        "commit",
-        dry_run,
-        route,
-    )?;
-    // The opt-in devel-project guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
-    // a direct write into the package's own devel project is refused
-    // unless `--force` bypasses it. Off by default, so the hotfix
-    // loop (committing straight to devel) is unaffected. The
-    // refusal runs before the dry-run plan, like the
-    // maintained-product refusal above.
-    crate::obs::maintenance::refuse_devel_project_target(
-        client,
-        &wc.project,
-        &wc.package,
-        "commit",
-        bypass,
-    )?;
+    // A pull-request checkout is out of scope for both guards:
+    // the checkout's project is the Gitea owner, not an OBS
+    // project, and the push goes to a fork with no OBS side to
+    // sync — guarding it would run an OBS maintenance lookup on
+    // a Gitea login. A git-backed commit that is not a
+    // pull-request checkout is `GitBacked`: the push goes to
+    // Gitea and OBS syncs it later, so the guard cannot fall back
+    // to the name when the lookup cannot run — the push would land
+    // while OBS is unreachable or credential-less. An OBS-backend
+    // commit writes through the queried server, so it keeps the
+    // server-mediated fallbacks.
+    if !is_pull_request_checkout(wc) {
+        let route = if matches!(wc.backend, Backend::Git) {
+            crate::obs::maintenance::GuardRoute::GitBacked
+        } else {
+            crate::obs::maintenance::GuardRoute::ServerMediated
+        };
+        crate::obs::maintenance::refuse_maintained_product_target(
+            client,
+            &wc.project,
+            "commit",
+            dry_run,
+            route,
+        )?;
+        // The opt-in devel-project guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
+        // a direct write into the package's own devel project is refused
+        // unless `--force` bypasses it. Off by default, so the hotfix
+        // loop (committing straight to devel) is unaffected. The
+        // refusal runs before the dry-run plan, like the
+        // maintained-product refusal above.
+        crate::obs::maintenance::refuse_devel_project_target(
+            client,
+            &wc.project,
+            &wc.package,
+            "commit",
+            bypass,
+        )?;
+    }
     // One parenthetical for the set options, like the delete
     // suffixes: each part opening its own "(; ...)" would render a
     // stray semicolon after a closed paren. The message is a
@@ -18832,6 +18845,14 @@ mod tests {
                 .any(|(url, _)| url == "https://api.opensuse.org/source/alice/foo"),
             "no meta-sync read on a pull-request checkout"
         );
+        // The guards never run on a pull-request checkout: the
+        // checkout's project is the Gitea owner, not an OBS
+        // project, so no maintenance-attribute lookup reads it.
+        assert!(
+            !http.get_calls().iter().any(|(url, _)| url
+                == &FakeHttp::maintenance_search_url("https://api.opensuse.org", "alice")),
+            "no guard lookup on a pull-request checkout"
+        );
         // The commit moves the base but keeps the pull-request
         // record: the checkout still names its pull request.
         let reopened = open(&wc.root).unwrap();
@@ -18846,6 +18867,56 @@ mod tests {
             .to_string();
         assert_eq!(origin_head, head);
         let _ = dir;
+    }
+
+    #[test]
+    fn checkout_pull_request_commit_is_not_refused_when_the_owner_name_is_maintained() {
+        // The checkout's project is the Gitea owner: had the guard
+        // run, it would look an OBS project named "alice" up — and
+        // an "alice" a maintenance project maintains would refuse
+        // the commit. The guards never run on a pull-request
+        // checkout, so the commit lands.
+        let dir = TempDirGuard::new("pr-checkout-maintained-owner");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new()
+            .with_get(&pr_url, &pr_checkout_json(&origin.head))
+            .with_get(
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "alice"),
+                "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+            );
+        let (client, gitea) = pr_clients(&http, &origin.base);
+        let auth = GiteaAuth {
+            token: Some("SECRET"),
+            url: origin.base.as_str(),
+            ssh_key: None,
+        };
+        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
+            .unwrap();
+        let mut wc = open(&wc.root).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            Some(&auth),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_git(), Some(head.as_str()));
     }
 
     #[test]
