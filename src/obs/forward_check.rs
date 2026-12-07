@@ -307,6 +307,9 @@ impl<'a> ObsClient<'a> {
     /// A request counts when its last state change is at or after
     /// the date; its actions count when they target a project that
     /// is neither `openSUSE:*` nor `home:*` and name a package.
+    /// An action without a target package counts under its source
+    /// package: on accept the server files it under the source
+    /// package name, like osc.
     /// Sorted, deduplicated.
     pub fn forward_check_mine(
         &self,
@@ -336,16 +339,24 @@ impl<'a> ObsClient<'a> {
             for action in &request.actions {
                 if let RequestAction::Submit {
                     target_project: Some(target_project),
-                    target_package: Some(target_package),
+                    target_package,
+                    source_package,
                     ..
                 } = action
                 {
+                    // An omitted target package defaults to the
+                    // source package on accept, like osc: the
+                    // landing is under the source package name.
+                    let target_package = target_package
+                        .as_deref()
+                        .filter(|package| !package.is_empty())
+                        .unwrap_or(source_package);
                     if !target_project.is_empty()
                         && !target_package.is_empty()
                         && !target_project.starts_with("openSUSE:")
                         && !target_project.starts_with("home:")
                     {
-                        found.insert((target_project.clone(), target_package.clone()));
+                        found.insert((target_project.clone(), target_package.to_string()));
                     }
                 }
             }
@@ -917,10 +928,16 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Your latest request to the devel package not accepted after
-    /// it was filed, and the ids of yours to it that were accepted.
-    /// A request counts as pending when it is new, review or
-    /// declined and was created after the latest accept landed.
+    /// Your latest pending request to the devel package, and the ids
+    /// of yours to it that were accepted. New and review are truly
+    /// open and block whatever their age: an open request filed
+    /// before the latest accept still blocks the forward. A
+    /// declined request is terminal: one declined before the latest
+    /// accept is superseded by it and no longer blocks — a stale
+    /// pre-accept decline would otherwise block the forward
+    /// forever, after the change already landed in the devel
+    /// project through a later accept. A decline stamped in the
+    /// same second as the latest accept reads as superseded.
     fn one(&self) -> Result<(Option<OwnRequest>, HashSet<u64>), GeectlError> {
         let search = RequestSearch::new()
             .creators(vec![self.user.to_string()])
@@ -944,11 +961,10 @@ impl<'a> Checker<'a> {
             .unwrap_or("");
         let mut pending: Vec<&super::Request> = requests
             .iter()
-            .filter(|request| {
-                matches!(
-                    request.state.name,
-                    RequestState::New | RequestState::Review | RequestState::Declined
-                ) && request.state.created.as_deref().unwrap_or("") > landed
+            .filter(|request| match request.state.name {
+                RequestState::New | RequestState::Review => true,
+                RequestState::Declined => request.state.when.as_str() > landed,
+                _ => false,
             })
             .collect();
         pending.sort_by_key(|request| request.id);
@@ -1794,6 +1810,33 @@ mod tests {
         )
     }
 
+    /// Like [`request_xml`] but without the `created` attribute:
+    /// an older document that does not carry a filing time.
+    #[allow(clippy::too_many_arguments)]
+    fn request_xml_no_created(
+        id: u64,
+        creator: &str,
+        state: &str,
+        when: &str,
+        who: &str,
+        comment: &str,
+        source_project: &str,
+        source_package: &str,
+        source_rev: Option<&str>,
+        target_project: &str,
+        target_package: &str,
+    ) -> String {
+        let rev = source_rev.map_or(String::new(), |rev| format!(" rev=\"{rev}\""));
+        let comment = if comment.is_empty() {
+            String::new()
+        } else {
+            format!("<comment>{comment}</comment>")
+        };
+        format!(
+            "<request creator=\"{creator}\" id=\"{id}\"><action type=\"submit\"><source package=\"{source_package}\" project=\"{source_project}\"{rev}/><target package=\"{target_package}\" project=\"{target_project}\"/></action><state name=\"{state}\" when=\"{when}\" who=\"{who}\">{comment}</state></request>"
+        )
+    }
+
     fn collection(requests: &[String]) -> String {
         format!(
             "<collection matches=\"{}\">{}</collection>",
@@ -2023,6 +2066,186 @@ mod tests {
         assert_eq!(result.verdict, ForwardCheckVerdict::NotLanded);
         assert_eq!(result.detail, "123 new");
         assert_eq!(result.request_id, Some(123));
+    }
+
+    #[test]
+    fn forward_check_not_landed_for_open_own_request_older_than_latest_accept() {
+        // Filed Friday, still open; another of your requests was
+        // accepted Wednesday. The open one counts whatever its age.
+        let http = base_http().with_get(
+            &one_search_url(),
+            &collection(&[
+                request_xml(
+                    120,
+                    USER,
+                    "accepted",
+                    "2026-11-25T10:00:00",
+                    "2026-11-24T10:00:00",
+                    USER,
+                    "",
+                    PROJECT,
+                    PACKAGE,
+                    None,
+                    PROJECT,
+                    PACKAGE,
+                ),
+                request_xml(
+                    123,
+                    USER,
+                    "new",
+                    "2026-11-20T10:00:00",
+                    "2026-11-20T10:00:00",
+                    USER,
+                    "",
+                    PROJECT,
+                    PACKAGE,
+                    None,
+                    PROJECT,
+                    PACKAGE,
+                ),
+            ]),
+        );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::NotLanded);
+        assert_eq!(result.detail, "123 new");
+        assert_eq!(result.request_id, Some(123));
+    }
+
+    #[test]
+    fn forward_check_devel_declined_for_own_request_declined_after_latest_accept() {
+        // Filed Friday, declined Thursday, after another of your
+        // requests was accepted Wednesday. The decline counts: it
+        // is the newest word from the devel, after the latest
+        // accept — the gate compares the decline time, not the
+        // filing time.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &one_search_url(),
+                &collection(&[
+                    request_xml(
+                        120,
+                        USER,
+                        "accepted",
+                        "2026-11-25T10:00:00",
+                        "2026-11-24T10:00:00",
+                        USER,
+                        "",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                    request_xml(
+                        124,
+                        USER,
+                        "declined",
+                        "2026-11-26T10:00:00",
+                        "2026-11-20T10:00:00",
+                        "bob",
+                        "needs a changelog entry",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                ]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::DevelDeclined);
+        assert_eq!(result.detail, "124 by bob: needs a changelog entry");
+        assert_eq!(result.request_id, Some(124));
+    }
+
+    #[test]
+    fn forward_check_devel_declined_counts_without_filing_time() {
+        // No `created` attribute at all: the decline still counts,
+        // because the gate compares the decline time, which the
+        // server always sends — never the filing time.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &one_search_url(),
+                &collection(&[
+                    request_xml(
+                        120,
+                        USER,
+                        "accepted",
+                        "2026-11-25T10:00:00",
+                        "2026-11-24T10:00:00",
+                        USER,
+                        "",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                    request_xml_no_created(
+                        124,
+                        USER,
+                        "declined",
+                        "2026-11-26T10:00:00",
+                        "bob",
+                        "needs a changelog entry",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                ]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::DevelDeclined);
+        assert_eq!(result.detail, "124 by bob: needs a changelog entry");
+        assert_eq!(result.request_id, Some(124));
+    }
+
+    #[test]
+    fn forward_check_superseded_decline_does_not_block_after_accept() {
+        // v1 declined Monday; v2 accepted Wednesday. The decline
+        // is terminal and superseded by the accept, so it no longer
+        // blocks — without the gate, one() would keep reporting
+        // DevelDeclined(v1) after the change already landed in
+        // the devel project through v2.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &one_search_url(),
+                &collection(&[
+                    request_xml(
+                        120,
+                        USER,
+                        "accepted",
+                        "2026-11-25T10:00:00",
+                        "2026-11-24T10:00:00",
+                        USER,
+                        "",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                    request_xml(
+                        124,
+                        USER,
+                        "declined",
+                        "2026-11-23T10:00:00",
+                        "2026-11-20T10:00:00",
+                        "bob",
+                        "needs a changelog entry",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                ]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+        assert_eq!(result.detail, "");
     }
 
     #[test]
@@ -4075,6 +4298,11 @@ mod tests {
                     "home:alice",
                     "python-foo",
                 ),
+                // A project-level submit names no package: it counts
+                // under its source package.
+                format!(
+                    "<request creator=\"{USER}\" id=\"2006\"><action type=\"submit\"><source package=\"python-baz\" project=\"devel:languages:python\"/><target project=\"devel:languages:python\"/></action><state name=\"accepted\" when=\"2026-11-20T10:00:00\" who=\"{USER}\" created=\"2026-11-20T10:00:00\"></state></request>"
+                ),
             ]),
         );
         let client = obs_client(&http);
@@ -4087,6 +4315,10 @@ mod tests {
                 (
                     "devel:languages:python".to_string(),
                     "python-bar".to_string()
+                ),
+                (
+                    "devel:languages:python".to_string(),
+                    "python-baz".to_string()
                 ),
                 (
                     "devel:languages:python".to_string(),
