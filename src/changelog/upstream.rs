@@ -17,6 +17,7 @@
 //! never a clean pass — and the commit gate never fetches at all, so
 //! an offline commit stays possible.
 
+use super::version::is_prerelease;
 use crate::error::ErrorKind;
 use crate::http::HttpClient;
 
@@ -149,58 +150,6 @@ fn norm(version: &str) -> &str {
     } else {
         stripped
     }
-}
-
-/// True when the version reads as a pre-release: `rc`, `alpha`,
-/// `beta`, `dev`, `pre` at a segment boundary, or a trailing
-/// `a<n>` / `b<n>`. PEP 440 spells pre-releases without a separator
-/// (`1.2rc1`, `2.0a1`).
-fn is_prerelease(version: &str) -> bool {
-    let lower = version.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let is_boundary = |i: usize| i == 0 || matches!(bytes[i - 1], b'.' | b'-' | b'_' | b'~');
-    let mut i = 0;
-    while i < bytes.len() {
-        if is_boundary(i) {
-            for marker in ["rc", "alpha", "beta", "dev", "pre"] {
-                if lower[i..].starts_with(marker) {
-                    return true;
-                }
-            }
-            if matches!(bytes[i], b'a' | b'b') {
-                let rest = &lower[i + 1..];
-                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// PEP 440 pre-releases without a separator: a digit followed by a
-/// pre-release marker and optional digits to the end (`1.2rc1`,
-/// `2.0a1`).
-fn is_pep440_pre(version: &str) -> bool {
-    let lower = version.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if !b.is_ascii_digit() {
-            continue;
-        }
-        let rest = &lower[i + 1..];
-        for marker in [
-            "rc", "alpha", "beta", "pre", "preview", "dev", "a", "b", "c",
-        ] {
-            if let Some(after) = rest.strip_prefix(marker) {
-                if after.bytes().all(|b| b.is_ascii_digit()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Normalize an ISO-8601 timestamp to `YYYY-MM-DDTHH:MM:SS+00:00`
@@ -952,7 +901,7 @@ fn parse_pypi(doc: &serde_json::Value) -> Vec<Release> {
                 .iter()
                 .filter(|f| !f.get("yanked").and_then(|v| v.as_bool()).unwrap_or(false))
                 .collect();
-            if live.is_empty() || is_prerelease(version) || is_pep440_pre(version) {
+            if live.is_empty() || is_prerelease(version) {
                 continue;
             }
             let date = live
@@ -1191,28 +1140,25 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_markers_match_the_script() {
-        // The script's PRERELEASE needs a segment boundary before
-        // the marker: `1.2rc1` and `2.0a1` are NOT hits here — the
-        // PEP 440 spelling is the `is_pep440_pre` half, PyPI-only.
+    fn prerelease_markers_are_one_predicate() {
+        // One predicate for the script's boundary rule and the PEP
+        // 440 no-separator spelling: `1.2rc1` and `2.0a1` are hits
+        // here now, not a separate PyPI-only half.
         for version in [
             "1.0.0-beta.2",
             "3.0~dev1",
             "1.0-pre",
             "1.0.rc1",
             "2.0.0-alpha.1",
+            "1.2rc1",
+            "2.0a1",
+            "4.0b2",
         ] {
             assert!(is_prerelease(version), "{version}");
         }
-        for version in [
-            "1.2.3", "1.0", "2.0.0", "1.2.3-1", "1.2rc1", "2.0a1", "4.0b2",
-        ] {
+        for version in ["1.2.3", "1.0", "2.0.0", "1.2.3-1", "1.2-3"] {
             assert!(!is_prerelease(version), "{version}");
         }
-        assert!(is_pep440_pre("1.2rc1"));
-        assert!(is_pep440_pre("2.0a1"));
-        assert!(!is_pep440_pre("1.2.3"));
-        assert!(!is_pep440_pre("1.2-3"));
     }
 
     #[test]
