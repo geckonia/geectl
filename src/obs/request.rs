@@ -2558,7 +2558,7 @@ impl XpathQuery {
 /// double-quoted literal, never a break out of the string. A value
 /// is never refused for carrying a quote; the literal builder owns
 /// quoting, so no caller can interpolate a value raw.
-fn xpath_string_literal(value: &str) -> String {
+pub(crate) fn xpath_string_literal(value: &str) -> String {
     if !value.contains('\'') {
         return format!("'{value}'");
     }

@@ -63,7 +63,7 @@
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaAccessMode, GiteaClient, GiteaRepository, GiteaTeam};
-use crate::obs::{validate_search_term, ObsClient, PackageMatch, ProjectMatch};
+use crate::obs::{validate_equality_search_term, ObsClient, PackageMatch, ProjectMatch};
 use crate::person::PersonBackend;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -318,11 +318,12 @@ impl<'a> MembershipClient<'a> {
         rows: &mut Vec<Membership>,
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
-        // The login is validated as a search term before any
-        // group discovery: a login the searches cannot match
-        // fails here, instead of burning the group-directory
-        // reads and letting their failure mask the invalid input.
-        validate_search_term(&query.login)?;
+        // The login is checked non-empty before any group
+        // discovery: an empty login fails here, instead of burning
+        // the group-directory reads and letting their failure mask
+        // the invalid input. A quote in the login is fine: the
+        // person searches render it through xpath_string_literal.
+        validate_equality_search_term(&query.login)?;
         let member_groups = groups_for_user(obs, &query.login)?;
         if query.kind.is_none() || query.kind == Some(MembershipKind::Project) {
             for match_ in obs.search_projects_by_person_or_groups(&query.login, &member_groups)? {
@@ -813,17 +814,18 @@ mod tests {
     }
 
     #[test]
-    fn list_rejects_an_invalid_login_before_any_group_discovery() {
-        // A login the searches cannot match fails as invalid
-        // input before the group-directory reads: no I/O is spent
-        // on a list that cannot run, and a group failure cannot
-        // mask the invalid input.
+    fn list_rejects_an_empty_login_before_any_group_discovery() {
+        // An empty login fails as invalid input before the
+        // group-directory reads: no I/O is spent on a list that
+        // cannot run, and a group failure cannot mask the invalid
+        // input. A quoted login is fine: the person searches render
+        // it through xpath_string_literal.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let client = MembershipClient::new(Some(&obs), None);
         let err = client
-            .list(&query("x' or '1'='1"))
-            .expect_err("a quoted login fails before any read");
+            .list(&query(""))
+            .expect_err("an empty login fails before any read");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
     }

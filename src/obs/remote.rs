@@ -15,6 +15,7 @@ use super::parse_search_matches;
 use super::parse_status_invoked;
 use super::parse_status_ok;
 use super::quoted_attr_value;
+use super::request::xpath_string_literal;
 use super::single_element_text;
 use super::tag_attr;
 use super::valid_attribute_name;
@@ -2452,15 +2453,36 @@ pub(crate) fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
     Ok(term)
 }
 
+/// Validate an equality-match term: only non-empty is required.
+/// The value goes into the match through
+/// `xpath_string_literal`, which owns quoting, so a quote in the
+/// value cannot break out of the literal. The quote and backslash
+/// bans in `validate_search_term` guard LIKE prefix searches, not
+/// equality matches: a person search matches a login by equality,
+/// and a server-valid login carrying a quote (`o'brien`) is
+/// checked, not refused.
+pub(crate) fn validate_equality_search_term(term: &str) -> Result<&str, GeectlError> {
+    if term.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "search term must not be empty",
+        ));
+    }
+    Ok(term)
+}
+
 /// The match for a person-or-groups search: the direct-person term
 /// plus one `group/@groupid` term per group. With no groups it is
 /// exactly the direct-person term.
 fn person_or_groups_match(userid: &str, groups: &[String]) -> Result<String, GeectlError> {
-    let userid = validate_search_term(userid)?;
-    let mut match_expr = format!("person/@userid='{userid}'");
+    let userid = validate_equality_search_term(userid)?;
+    let mut match_expr = format!("person/@userid={}", xpath_string_literal(userid));
     for group in groups {
-        let group = validate_search_term(group)?;
-        match_expr.push_str(&format!(" or group/@groupid='{group}'"));
+        let group = validate_equality_search_term(group)?;
+        match_expr.push_str(&format!(
+            " or group/@groupid={}",
+            xpath_string_literal(group)
+        ));
     }
     Ok(match_expr)
 }
@@ -4902,9 +4924,9 @@ impl<'a> ObsClient<'a> {
     /// /search/project?match=person/@userid='...'`): every project
     /// whose meta names `userid` in a role. Requires credentials;
     /// an unexpected response is an error, never an empty list. The
-    /// user id is validated like a search term — it goes into a
-    /// single-quoted XPath string literal, where a quote would break
-    /// out of the literal (XPath has no string escape).
+    /// user id goes into the match through `xpath_string_literal`,
+    /// which owns quoting, so a server-valid login carrying a quote
+    /// is checked, not refused.
     ///
     /// An agent searches by person to find the projects a maintainer
     /// owns or watches, for example when routing a submission to the
@@ -4913,7 +4935,7 @@ impl<'a> ObsClient<'a> {
         &self,
         userid: &str,
     ) -> Result<Vec<ProjectMatch>, GeectlError> {
-        let userid = validate_search_term(userid)?;
+        let userid = validate_equality_search_term(userid)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -4922,7 +4944,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let match_expr = format!("person/@userid='{userid}'");
+        let match_expr = format!("person/@userid={}", xpath_string_literal(userid));
         let url = build_url(
             &self.base,
             &["search", "project"],
@@ -4941,9 +4963,9 @@ impl<'a> ObsClient<'a> {
     /// /search/package?match=person/@userid='...'`): every package
     /// whose meta names `userid` in a role. Requires credentials;
     /// an unexpected response is an error, never an empty list. The
-    /// user id is validated like a search term — it goes into a
-    /// single-quoted XPath string literal, where a quote would break
-    /// out of the literal (XPath has no string escape).
+    /// user id goes into the match through `xpath_string_literal`,
+    /// which owns quoting, so a server-valid login carrying a quote
+    /// is checked, not refused.
     ///
     /// An agent searches by person to find the packages a maintainer
     /// owns or watches, for example when routing a submission to the
@@ -4952,7 +4974,7 @@ impl<'a> ObsClient<'a> {
         &self,
         userid: &str,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
-        let userid = validate_search_term(userid)?;
+        let userid = validate_equality_search_term(userid)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -4961,7 +4983,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let match_expr = format!("person/@userid='{userid}'");
+        let match_expr = format!("person/@userid={}", xpath_string_literal(userid));
         let url = build_url(
             &self.base,
             &["search", "package"],
@@ -4982,10 +5004,10 @@ impl<'a> ObsClient<'a> {
     /// matches and the matches of each group — a login who holds a
     /// role only through a group matches through the group term.
     /// Requires credentials; an unexpected response is an error,
-    /// never an empty list. The user id and every group are
-    /// validated like search terms — they go into single-quoted
-    /// XPath string literals, where a quote would break out of the
-    /// literal (XPath has no string escape).
+    /// never an empty list. The user id and every group go
+    /// into the match through `xpath_string_literal`, which owns
+    /// quoting, so a server-valid login carrying a quote is
+    /// checked, not refused.
     ///
     /// The search paginates (`limit=1000` pages): a group like
     /// `factory-maintainers` matches over a thousand projects, and
@@ -5014,7 +5036,9 @@ impl<'a> ObsClient<'a> {
     /// or `group/@groupid='...'`): the union of the direct-person
     /// matches and the matches of each group. Requires credentials;
     /// an unexpected response is an error, never an empty list. The
-    /// user id and every group are validated like search terms.
+    /// user id and every group go into the match through
+    /// `xpath_string_literal`, which owns quoting, so a server-valid
+    /// login carrying a quote is checked, not refused.
     ///
     /// The search paginates (`limit=1000` pages) like the project
     /// form: a group matching over a thousand packages reads in
@@ -17514,12 +17538,41 @@ mod tests {
     }
 
     #[test]
-    fn search_projects_by_person_rejects_a_quoted_userid_without_http() {
-        let http = FakeHttp::new();
+    fn person_or_groups_match_renders_a_quoted_userid_as_concat() {
+        // A server-valid login carrying a quote is checked, not
+        // refused: the literal builder owns quoting, so the quote
+        // renders as concat() and cannot break out of the string.
+        // The injection-shaped string renders the same way: it is
+        // a literal login, never a break out.
+        assert_eq!(
+            person_or_groups_match("o'brien", &[]).unwrap(),
+            "person/@userid=concat('o', \"'\", 'brien')"
+        );
+        assert_eq!(
+            person_or_groups_match("x' or '1'='1", &[]).unwrap(),
+            "person/@userid=concat('x', \"'\", ' or ', \"'\", '1', \"'\", '=', \"'\", '1')"
+        );
+        assert_eq!(
+            person_or_groups_match("o'brien", &["editors".to_string()]).unwrap(),
+            "person/@userid=concat('o', \"'\", 'brien') or group/@groupid='editors'"
+        );
+        assert!(person_or_groups_match("", &[]).is_err());
+    }
+
+    #[test]
+    fn search_projects_by_person_accepts_a_quoted_userid() {
+        // A server-valid login carrying a quote is checked, not
+        // refused: the quote renders as concat(), so the search
+        // runs. An empty login still fails before any read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project?match=person%2F%40userid%3Dconcat%28%27o%27%2C%20%22%27%22%2C%20%27brien%27%29",
+            PROJECT_SEARCH_FIXTURE,
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.search_projects_by_person("").is_err());
-        assert!(client.search_projects_by_person("x' or '1'='1").is_err());
-        assert!(http.get_calls().is_empty());
+        let matches = client.search_projects_by_person("o'brien").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "devel:languages:python");
     }
 
     #[test]
@@ -17552,12 +17605,19 @@ mod tests {
     }
 
     #[test]
-    fn search_packages_by_person_rejects_a_quoted_userid_without_http() {
-        let http = FakeHttp::new();
+    fn search_packages_by_person_accepts_a_quoted_userid() {
+        // A server-valid login carrying a quote is checked, not
+        // refused: the quote renders as concat(), so the search
+        // runs. An empty login still fails before any read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=person%2F%40userid%3Dconcat%28%27o%27%2C%20%22%27%22%2C%20%27brien%27%29",
+            PACKAGE_SEARCH_FIXTURE,
+        );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.search_packages_by_person("").is_err());
-        assert!(client.search_packages_by_person("x' or '1'='1").is_err());
-        assert!(http.get_calls().is_empty());
+        let matches = client.search_packages_by_person("o'brien").unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].name, "foo");
     }
 
     #[test]

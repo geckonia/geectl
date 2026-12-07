@@ -69,10 +69,9 @@ pub struct PersonSearch {
 impl PersonSearch {
     /// Check the query before any arm runs: an empty query fails
     /// as invalid input whether or not credentials are
-    /// configured. A quote in the query is not refused here — the
-    /// OBS arm refuses it (its XPath literal cannot hold one)
-    /// while the Gitea arm answers it — so a Gitea-scoped search
-    /// for a quoted keyword still runs.
+    /// configured. A quote in the query is not refused here — both
+    /// arms answer it: the OBS arm renders it through
+    /// xpath_string_literal, the Gitea arm URL-encodes it.
     pub fn validate(&self) -> Result<(), GeectlError> {
         if self.query.is_empty() {
             return Err(GeectlError::new(
@@ -365,16 +364,26 @@ mod tests {
     }
 
     #[test]
-    fn search_obs_arm_refuses_a_quoted_query_without_http() {
-        let http = both_arms_http();
+    fn search_obs_arm_accepts_a_quoted_query() {
+        // A server-valid login carrying a quote is checked, not
+        // refused: the OBS arm renders it as concat(), so the
+        // search runs. An empty query still fails before any read.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project?match=person%2F%40userid%3Dconcat%28%27o%27%2C%20%22%27%22%2C%20%27brien%27%29",
+            PROJECT_SEARCH_FIXTURE,
+        );
         let obs = obs_client(&http);
         let gitea = gitea_client(&http);
         let client = PersonClient::new(Some(&obs), Some(&gitea));
         let err = client
-            .search(&search("o'brien", None))
-            .expect_err("the OBS arm must refuse a quoted query");
+            .search(&search("", None))
+            .expect_err("an empty query fails before any read");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(http.get_calls().is_empty());
+        let result = client
+            .search(&search("o'brien", Some(PersonBackend::Obs)))
+            .unwrap();
+        assert_eq!(result.projects.len(), 1);
+        assert_eq!(result.projects[0].name, "devel:languages:python");
     }
 
     #[test]
