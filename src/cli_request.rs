@@ -196,7 +196,9 @@ pub enum RequestCommand {
         /// or `--mine`.
         packages: Vec<String>,
         /// Check every package your accepted requests landed in
-        /// since `--since` (default 14 days ago).
+        /// since `--since` (default 14 days ago). An action
+        /// without a target package counts under its source
+        /// package.
         #[arg(long)]
         mine: bool,
         /// One `<project> <package>` (or `project/package`) per
