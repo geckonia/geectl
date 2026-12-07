@@ -1121,6 +1121,69 @@ fn live_file_supersedes_only_the_same_hop_open_sr() {
     wait_until_gone(&base, &format!("{source_b}/{package}"));
 }
 
+/// The server files duplicate plain submits happily: a second
+/// create for the same hop succeeds and leaves two open submits
+/// standing — the server runs no cross-request duplicate check.
+/// This pins the premise the post-create sweep is built on (the
+/// sweep exists because both filings would otherwise stay open),
+/// so a server that starts refusing duplicates fails here instead
+/// of silently changing what the sweep must close.
+///
+/// The two creates POST the same XML to the same URL (with
+/// `addrevision=1`, V7): the first must succeed, which validates
+/// the XML shape against the server; the second is the pinned
+/// outcome.
+#[test]
+fn live_duplicate_submit_create_leaves_two_open_submits() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let (source_project, target_project, package) = setup_branch(&client);
+    let xml = format!(
+        "<request>\n  <action type=\"submit\">\n    <source project=\"{source_project}\" package=\"{package}\" />\n    <target project=\"{target_project}\" package=\"{package}\" />\n  </action>\n  <description>live duplicate-submit probe</description>\n</request>"
+    );
+    let http = Box::leak(Box::new(
+        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
+    ));
+    let url = format!("{base}/request?cmd=create&addrevision=1");
+    let first = http
+        .post(&url, &xml, &live_credentials())
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("first submit create on the live instance");
+    let first_id = xml_attr(&first, "id").expect("create response names the request id");
+    // The second create must succeed: a server refusal here fails
+    // the test, so the sweep's premise is gated, not characterized.
+    let second = http
+        .post(&url, &xml, &live_credentials())
+        .map_err(|err| redact_live_username(&format!("{err}")))
+        .expect("second submit create on the live instance: the server files duplicates happily");
+    let second_id = xml_attr(&second, "id").expect("second create response names the request id");
+    assert_ne!(
+        first_id, second_id,
+        "two creates must not return the same id"
+    );
+    // Both requests must still be open: the server left
+    // two submits standing for one hop.
+    for id in [&first_id, &second_id] {
+        let state = request_state(&request_xml(&base, id)).expect("request XML names its state");
+        assert!(
+            state == "new" || state == "review",
+            "request {id} must still be open, state is {state}"
+        );
+    }
+    // Decline both, like the sibling live tests: the
+    // instance is ephemeral, but an open request left
+    // standing is still state another test could trip on.
+    let dry = DryRun::new(false);
+    client
+        .decline_request(&first_id, "declined by the geectl live test", &dry)
+        .expect("decline the first duplicate submit");
+    client
+        .decline_request(&second_id, "declined by the geectl live test", &dry)
+        .expect("decline the second duplicate submit");
+}
+
 /// Accept lands the target package: a request filed without cleanup
 /// keeps its source branch, so the test deletes the branch itself
 /// once the target package has landed. The accept goes through
