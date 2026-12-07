@@ -134,6 +134,17 @@ const WAITING_BUILD_CODES: [&str; 7] = [
     "finished",
 ];
 
+/// Whether a build status row is about this package: the package
+/// itself or one of its multibuild flavors (`pkg:test`). One
+/// predicate for the verdict, the wait, and the event feed, so a
+/// flavor-only package is judged and waited on alike.
+fn matches_package(status_package: &str, package: &str) -> bool {
+    status_package == package
+        || status_package
+            .strip_prefix(package)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// True when no cell is dirty and no cell or package sits in a
 /// waiting state: the build has settled. With `package`, the package
 /// must also appear in the matrix: a package-filtered read drops a
@@ -159,7 +170,7 @@ fn results_settled(
             .results
             .iter()
             .flat_map(|result| result.statuses.iter())
-            .any(|status| status.package == package)
+            .any(|status| matches_package(&status.package, package))
         {
             return false;
         }
@@ -169,7 +180,7 @@ fn results_settled(
                     && result
                         .statuses
                         .iter()
-                        .any(|status| status.package == package)
+                        .any(|status| matches_package(&status.package, package))
             })
         }) {
             return false;
@@ -5698,16 +5709,13 @@ fn verdict_cells(
     let mut cells = Vec::new();
     let mut not_judged = Vec::new();
     let mut dirty_repo = false;
-    // One prefix for the multibuild match, not one allocation per
-    // status row.
-    let flavor_prefix = format!("{package}:");
     for result in &results.results {
         let inside = scope.judged(project, &result.repository, &result.arch);
         if result.dirty && inside {
             dirty_repo = true;
         }
         for status in &result.statuses {
-            if status.package != package && !status.package.starts_with(&flavor_prefix) {
+            if !matches_package(&status.package, package) {
                 continue;
             }
             let flavor = status.package[package.len()..].to_string();
@@ -5747,12 +5755,9 @@ fn origin_result_cells(
     package: &str,
 ) -> HashMap<(String, String, String), OriginCell> {
     let mut cells = HashMap::new();
-    // One prefix for the multibuild match, not one allocation per
-    // status row.
-    let flavor_prefix = format!("{package}:");
     for result in &results.results {
         for status in &result.statuses {
-            if status.package != package && !status.package.starts_with(&flavor_prefix) {
+            if !matches_package(&status.package, package) {
                 continue;
             }
             let flavor = status.package[package.len()..].to_string();
@@ -6459,8 +6464,7 @@ fn event_matches(event: &FeedEvent, project: &str, package: &str, scope: &Verdic
         let Some(event_package) = &event.package else {
             return false;
         };
-        let flavor_prefix = format!("{package}:");
-        if event_package != package && !event_package.starts_with(&flavor_prefix) {
+        if !matches_package(event_package, package) {
             return false;
         }
     }
@@ -6878,6 +6882,55 @@ mod tests {
         };
         assert!(results_settled(&empty, None, None, &[]));
         assert!(!results_settled(&empty, Some("pkg"), None, &[]));
+    }
+
+    #[test]
+    fn matches_package_matches_plain_and_flavor_only() {
+        assert!(matches_package("pkg", "pkg"));
+        assert!(matches_package("pkg:test", "pkg"));
+        assert!(!matches_package("other", "pkg"));
+        // A longer name sharing the prefix is not a flavor.
+        assert!(!matches_package("pkg2", "pkg"));
+        assert!(!matches_package("otherpkg", "pkg"));
+    }
+
+    #[test]
+    fn results_settled_matches_a_flavor_only_package() {
+        // A multibuild-only package whose matrix carries only
+        // `pkg:test` statuses is settled for `pkg`: the verdict
+        // judges it, so the wait must see it too.
+        let flavor_only = BuildResults {
+            state: None,
+            results: vec![BuildResult {
+                project: "p".to_string(),
+                repository: "r".to_string(),
+                arch: "x86_64".to_string(),
+                code: "published".to_string(),
+                state: "published".to_string(),
+                dirty: false,
+                details: None,
+                statuses: vec![PackageBuildStatus {
+                    package: "pkg:test".to_string(),
+                    code: "succeeded".to_string(),
+                    details: None,
+                }],
+            }],
+        };
+        assert!(results_settled(&flavor_only, Some("pkg"), None, &[]));
+        assert!(!results_settled(&flavor_only, Some("other"), None, &[]));
+        // The expected-repository check sees the flavor too.
+        assert!(results_settled(
+            &flavor_only,
+            Some("pkg"),
+            None,
+            &["r".to_string()]
+        ));
+        assert!(!results_settled(
+            &flavor_only,
+            Some("pkg"),
+            None,
+            &["r".to_string(), "other".to_string()]
+        ));
     }
 
     #[test]
