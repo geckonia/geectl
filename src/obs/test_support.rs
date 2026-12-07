@@ -4,6 +4,7 @@ use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::{follow_mirror_redirects, HttpClient, MirrorHop, MAX_BODY_BYTES};
+use crate::url::build_url;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -242,6 +243,33 @@ impl FakeHttp {
             .unwrap()
             .insert(url.to_string(), body.to_string());
         self
+    }
+
+    /// The maintenance search URL for `project` on the instance
+    /// at `base`: the key the maintained-product guard's
+    /// attribute lookup reads. Built through the production URL
+    /// builder, never hand-rolled: the canned URL is whatever
+    /// production builds, so a builder change cannot silently
+    /// unmatch the tests.
+    pub(crate) fn maintenance_search_url(base: &str, project: &str) -> String {
+        build_url(
+            base,
+            &["search", "project", "id"],
+            &[(
+                "match",
+                &format!("maintenance/maintains/@project='{project}'"),
+            )],
+        )
+    }
+
+    /// Can an empty maintenance search for `project` on the
+    /// default instance: the guard's attribute lookup finds no
+    /// maintainer, so the target is allowed. One canned GET per
+    /// guarded target; cross-instance tests can the target
+    /// instance's URL with `maintenance_search_url` instead.
+    pub(crate) fn with_maintenance_search_empty(self, project: &str) -> Self {
+        let url = Self::maintenance_search_url("https://api.opensuse.org", project);
+        self.with_get(&url, "<collection matches=\"0\"></collection>")
     }
 
     /// Answer successive GETs of `url` with `bodies` in order;

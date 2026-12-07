@@ -14411,8 +14411,8 @@ fn copy_package_to_apiurl_with_alias_defined_but_unset_names_the_alias_vars() {
 #[test]
 fn copy_package_to_apiurl_with_alias_credentials_dry_runs() {
     // Alias credentials for the target let the dry run proceed;
-    // the source needs none in dry-run (the guard runs before any
-    // server read).
+    // the source needs none in dry-run (the guard falls back to
+    // the name when its lookup cannot run).
     let dir = TempDir::new();
     let config_dir = dir.0.join("geectl");
     fs::create_dir_all(&config_dir).unwrap();

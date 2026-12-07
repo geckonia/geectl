@@ -7028,7 +7028,18 @@ pub fn commit(
     // route is `maintenance maintenance-branch` plus a maintenance
     // incident request. The refusal runs before the dry-run plan,
     // so the plan refuses a commit the live path would refuse.
-    crate::obs::maintenance::refuse_maintained_product_target(&wc.project, "commit")?;
+    let route = if matches!(wc.backend, Backend::Git) {
+        crate::obs::maintenance::GuardRoute::GitBacked
+    } else {
+        crate::obs::maintenance::GuardRoute::ServerMediated
+    };
+    crate::obs::maintenance::refuse_maintained_product_target(
+        client,
+        &wc.project,
+        "commit",
+        dry_run,
+        route,
+    )?;
     // The opt-in devel-project guard (`GEECTL_GUARD_DEVEL_WRITES=1`):
     // a direct write into the package's own devel project is refused
     // unless `--force` bypasses it. Off by default, so the hotfix

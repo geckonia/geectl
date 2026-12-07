@@ -1,6 +1,7 @@
 use super::common::map_maintenance_permission_denied;
 use super::maintenance::{
     devel_write_guard_enabled, refuse_devel_project_target, refuse_maintained_product_target,
+    GuardRoute,
 };
 use super::parse_directory;
 use super::parse_directory_rev;
@@ -398,9 +399,10 @@ impl<'a> ObsClient<'a> {
     /// (`POST /source/<project>/<package>?cmd=branch`) and return
     /// where the branch landed. Requires credentials; without them the
     /// call fails loudly before any request. In dry-run the branch is
-    /// recorded in the plan and nothing is branched — the guard runs
-    /// before the credentials check, like `create_package` — and the
-    /// result is `None`, like `upload_file` in dry-run.
+    /// recorded in the plan and nothing is branched — the guard
+    /// refuses up front, before the plan (see
+    /// [`refuse_maintained_product_target`]) — and the result is
+    /// `None`, like `upload_file` in dry-run.
     ///
     /// An agent branches the package it is about to change, so that
     /// the change is a package like any other: the branch is where the
@@ -512,7 +514,13 @@ impl<'a> ObsClient<'a> {
         // and no explicit target the server default is a `home:`
         // branch project, which is never a maintained product.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(target, "branch-package")?;
+            refuse_maintained_product_target(
+                self,
+                target,
+                "branch-package",
+                dry_run,
+                GuardRoute::ServerMediated,
+            )?;
             // The opt-in devel-project guard, like the refusal
             // above: off by default, `--bypass-devel-guard`
             // bypasses it. Only an explicit target can be a devel
@@ -719,10 +727,10 @@ impl<'a> ObsClient<'a> {
     /// copy — the sync backend clones the URL. Requires OBS
     /// credentials; without them the call fails loudly before any
     /// request. This is the OBS half of the `branch` composite
-    /// (`GiteaClient::branch`); it is not a standalone operation,
-    /// so it carries no DryRun of its own — the composite never calls
-    /// this in dry-run. A target naming a maintained product is
-    /// refused here, before any request.
+    /// (`GiteaClient::branch`); it is not a standalone operation:
+    /// the composite calls this only live. The composite guards the target
+    /// once before calling this (see [`refuse_maintained_product_target`]), so this
+    /// function guards nothing itself.
     /// `target_project` / `target_package` are omitted when `None`,
     /// so the server applies its defaults (`home:<user>:branches:<project>`
     /// and the package name); the answer names the actual targets.
@@ -758,11 +766,6 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // A maintained product is never forked into directly: the
-        // branch composite's target is a write like any other.
-        if let Some(target) = target_project {
-            refuse_maintained_product_target(target, "branch create")?;
-        }
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -792,9 +795,10 @@ impl<'a> ObsClient<'a> {
     /// (`POST /source/<target>/<target package>?cmd=copy`) and return
     /// the new revision number. Requires credentials; without them the
     /// call fails loudly before any request. In dry-run the copy is
-    /// recorded in the plan and nothing is copied — the guard runs
-    /// before the credentials check, like `create_package` — and the
-    /// result is `None`, like `upload_file` in dry-run.
+    /// recorded in the plan and nothing is copied — the guard
+    /// refuses up front, before the plan (see
+    /// [`refuse_maintained_product_target`]) — and the result is
+    /// `None`, like `upload_file` in dry-run.
     ///
     /// An agent copies a package to fork its content into another
     /// project (or under another name) without the link a branch
@@ -835,7 +839,13 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly:
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request.
-        refuse_maintained_product_target(target_project, "copy-package")?;
+        refuse_maintained_product_target(
+            self,
+            target_project,
+            "copy-package",
+            dry_run,
+            GuardRoute::ServerMediated,
+        )?;
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it. It runs before the dry-run plan
@@ -979,7 +989,13 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly:
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request.
-        refuse_maintained_product_target(target_project, "copy-package")?;
+        refuse_maintained_product_target(
+            target,
+            target_project,
+            "copy-package",
+            dry_run,
+            GuardRoute::ServerMediated,
+        )?;
         // The opt-in devel-project guard, like the refusal above:
         // it runs before the target package is created, so a
         // refused copy leaves nothing behind. The mapping is
@@ -2552,9 +2568,9 @@ impl<'a> ObsClient<'a> {
     /// (`POST /source/<project>/<package>?cmd=copy&...&expand=1`).
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the detach is recorded in the
-    /// plan and nothing is detached — the guard runs before the
-    /// credentials check, like `create_package`. A project naming a
-    /// maintained product is refused up front. Returns the new
+    /// plan and nothing is detached — the guard refuses up front,
+    /// before the plan (see [`refuse_maintained_product_target`]).
+    /// A project naming a maintained product is refused up front. Returns the new
     /// revision, or None in dry-run — and None when the link is
     /// dropped instead of copied, because the file delete reports
     /// only status-ok and no revision.
@@ -2591,7 +2607,13 @@ impl<'a> ObsClient<'a> {
         // copies the package inside the project, and the
         // copy-failure triage must never run for it — one of its
         // arms deletes a file.
-        refuse_maintained_product_target(project, "detach-branch")?;
+        refuse_maintained_product_target(
+            self,
+            project,
+            "detach-branch",
+            dry_run,
+            GuardRoute::ServerMediated,
+        )?;
         // The opt-in devel-project guard, like the refusal above:
         // the detach copies the package inside its own project,
         // so a devel-project branch detaches into its devel
@@ -3841,13 +3863,16 @@ mod tests {
     }
 
     #[test]
-    fn fork_package_refuses_a_maintained_product_target_without_http() {
-        // The branch composite's target is a write like any other:
-        // forking into a maintained product is refused before any
-        // request.
-        let http = FakeHttp::new();
+    fn fork_package_does_not_guard_the_target() {
+        // The branch composite guards the target once before calling this: a maintained
+        // target reaches the fork POST here, with no lookup — a second guard would read
+        // the maintenance attribute twice and, on the Gitea-fork route, override the
+        // composite's transport-failure fallback with a fail-closed refusal.
+        let body = "<status code=\"ok\">\n  <summary>Ok</summary>\n  <data name=\"targetproject\">openSUSE:Leap:15.6:Update</data>\n  <data name=\"targetpackage\">kvm-client-container</data>\n  <data name=\"sourceproject\">Virtualization</data>\n  <data name=\"sourcepackage\">kvm-client-container</data>\n</status>\n";
+        let url = "https://api.opensuse.org/source/Virtualization/kvm-client-container?cmd=fork&scmsync=https%3A%2F%2Fgithub.com%2FopenSUSE%2Fkvm-client-container%23main&target_project=openSUSE%3ALeap%3A15.6%3AUpdate";
+        let http = FakeHttp::new().with_post(url, body);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
+        let result = client
             .fork_package(
                 "Virtualization",
                 "kvm-client-container",
@@ -3855,9 +3880,10 @@ mod tests {
                 Some("openSUSE:Leap:15.6:Update"),
                 None,
             )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
-        assert!(http.post_calls().is_empty());
+            .unwrap();
+        assert_eq!(result.target_project, "openSUSE:Leap:15.6:Update");
+        assert_eq!(http.post_calls().len(), 1);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -3895,7 +3921,7 @@ mod tests {
     fn copy_package_posts_copy_command_and_returns_revision() {
         // The copy response is the backend's revision document, not
         // a status: the revision number is the result.
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target").with_post(
             "https://api.opensuse.org/source/test:target/test-pkgA?cmd=copy&oproject=test%3Afactory&opackage=test-pkgA",
             "<revision rev=\"3\" vrev=\"1\" srcmd5=\"abc\" />",
         );
@@ -3919,7 +3945,7 @@ mod tests {
 
     #[test]
     fn copy_package_with_rename_and_options() {
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target").with_post(
             "https://api.opensuse.org/source/test:target/renamed?cmd=copy&oproject=test%3Afactory&opackage=test-pkgA&orev=42&keeplink=1&expand=1&comment=copy-for-test&noservice=1&dontupdatesource=1&withvrev=1",
             "<revision rev=\"5\" vrev=\"2\" srcmd5=\"def\" />",
         );
@@ -4192,7 +4218,7 @@ mod tests {
             <data name=\"target_package\">test-pkgA</data>
             <data name=\"project\">test:factory</data>
             <data name=\"package\">test-pkgA</data></status>";
-        let http = FakeHttp::new()
+        let http = FakeHttp::new().with_maintenance_search_empty("devel:tools")
             .with_get(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
@@ -4221,9 +4247,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.target_project, "devel:tools");
-        // Source meta and obsinfo: the bypass skips the guard
-        // lookup, and the branch POST is the only write.
-        assert_eq!(http.get_calls().len(), 2);
+        // Source meta and obsinfo, plus the maintained-product
+        // lookup: the bypass skips the devel guard lookup, and
+        // the branch POST is the only write.
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
     #[test]
@@ -4364,7 +4391,7 @@ mod tests {
 
     #[test]
     fn copy_package_self_copy_with_expand_is_allowed() {
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new().with_maintenance_search_empty("test:factory").with_post(
             "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=copy&oproject=test%3Afactory&opackage=test-pkgA&expand=1",
             "<revision rev=\"2\" vrev=\"1\" srcmd5=\"abc\" />",
         );
@@ -4387,7 +4414,7 @@ mod tests {
 
     #[test]
     fn copy_package_self_copy_with_revision_is_allowed() {
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new().with_maintenance_search_empty("test:factory").with_post(
             "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=copy&oproject=test%3Afactory&opackage=test-pkgA&orev=1",
             "<revision rev=\"2\" vrev=\"1\" srcmd5=\"abc\" />",
         );
@@ -4508,7 +4535,10 @@ mod tests {
 
     #[test]
     fn copy_package_to_instance_copies_text_and_binary_files() {
-        let http = cross_instance_target_missing(cross_instance_source_http());
+        let http = cross_instance_target_missing(cross_instance_source_http()).with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
         let (source, target) = cross_instance_clients(&http);
         let result = source
             .copy_package_to_instance(
@@ -4580,7 +4610,7 @@ mod tests {
         ).with_put_bytes(
             "https://api.example.org/source/test:target/test-pkgA/foo.tar.gz",
             "<revision rev=\"5\" vrev=\"1\" srcmd5=\"bbbb\" />",
-        );
+        ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
         let result = source
             .copy_package_to_instance(
@@ -4616,8 +4646,11 @@ mod tests {
     }
 
     #[test]
-    fn copy_package_to_instance_dry_run_records_plan_and_reads_nothing() {
-        let http = FakeHttp::new();
+    fn copy_package_to_instance_dry_run_records_plan_and_reads_only_the_guard() {
+        let http = FakeHttp::new().with_get(
+            &FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+            "<collection matches=\"0\"></collection>",
+        );
         let (source, target) = cross_instance_clients(&http);
         let dry_run = DryRun::new(true);
         let result = source
@@ -4643,7 +4676,15 @@ mod tests {
             dry_run.plan(),
             vec!["[dry-run] would: copy package test:factory/test-pkgA to test:target/test-pkgA on https://api.example.org".to_string()]
         );
-        assert!(http.get_calls().is_empty());
+        // The guard's attribute lookup is the only read: the
+        // copy itself reads nothing in dry-run.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                true
+            )]
+        );
         assert!(http.get_bytes_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
@@ -4700,7 +4741,7 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/public/source/test:factory/test-pkgA?expand=1",
                 "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"123\" mtime=\"1700000000\"/></directory>",
-            );
+            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
         let err = source
             .copy_package_to_instance(
@@ -4790,7 +4831,7 @@ mod tests {
     fn copy_package_to_instance_copies_scmsync_source() {
         let http = cross_instance_target_missing(cross_instance_source_http_with_meta(
             "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><scmsync>https://example.com#main</scmsync></package>",
-        ));
+        )).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
         let result = source
             .copy_package_to_instance(
@@ -4844,7 +4885,7 @@ mod tests {
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec",
                 b"Name: foo\n",
-            );
+            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let http = cross_instance_target_missing(http);
         let (source, target) = cross_instance_clients(&http);
         let result = source
@@ -4893,7 +4934,7 @@ mod tests {
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec?rev=2",
                 b"Name: foo\n",
-            );
+            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let http = cross_instance_target_missing(http);
         let (source, target) = cross_instance_clients(&http);
         let options = CopyOptions {
@@ -4943,7 +4984,7 @@ mod tests {
             .with_get(
                 "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:target\" package=\"test-pkgA\"/></package>",
-            );
+            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
         let err = source
             .copy_package_to_instance(
@@ -4958,16 +4999,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("copy-package"));
-        // The guard's target lookup is the only request: the
-        // refusal runs before the dry-run plan, so no file is
-        // read or written past it.
+        // The maintained-product lookup runs first, then the
+        // devel guard's target lookup: the refusal runs before
+        // the dry-run plan, so no file is read or written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
-            )]
+            vec![
+                (
+                    FakeHttp::maintenance_search_url("https://api.example.org", "test:target"),
+                    true
+                ),
+                (
+                    "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta"
+                        .to_string(),
+                    false
+                )
+            ]
         );
         assert!(http.put_calls().is_empty());
         assert!(http.put_bytes_calls().is_empty());
@@ -5004,7 +5051,7 @@ mod tests {
             .with_get(
                 "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
-            );
+            ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
         let result = source
             .copy_package_to_instance(
@@ -5069,7 +5116,7 @@ mod tests {
 
     #[test]
     fn copy_package_dry_run_records_plan_and_copies_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         let result = client
@@ -5095,7 +5142,7 @@ mod tests {
 
     #[test]
     fn copy_package_dry_run_names_revision_and_comment() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         let options = CopyOptions {
@@ -5128,7 +5175,7 @@ mod tests {
     fn copy_package_non_revision_body_is_error_not_success() {
         // A status-ok body is not a copy result: the copy response
         // must be a revision document.
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new().with_maintenance_search_empty("test:target").with_post(
             "https://api.opensuse.org/source/test:target/test-pkgA?cmd=copy&oproject=test%3Afactory&opackage=test-pkgA",
             "<status code=\"ok\" />",
         );
@@ -7937,7 +7984,7 @@ mod tests {
 
     #[test]
     fn detach_branch_self_copy_with_expand_succeeds() {
-        let http = FakeHttp::new().with_post(
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest").with_post(
             "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
             "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
         );
@@ -7966,7 +8013,7 @@ mod tests {
     fn detach_branch_copy_failure_on_plain_package_is_refused() {
         let directory =
             "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"foo.spec\"/></directory>";
-        let http = FakeHttp::new()
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
             .with_post(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
                 "<status code=\"ok\"/>",
@@ -7991,7 +8038,7 @@ mod tests {
     #[test]
     fn detach_branch_copy_failure_on_unbroken_link_propagates() {
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\"/></directory>";
-        let http = FakeHttp::new()
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
             .with_post(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
                 "<status code=\"ok\"/>",
@@ -8019,7 +8066,7 @@ mod tests {
     fn detach_branch_copy_failure_broken_link_target_exists_propagates() {
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
         let target_meta = "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title><description>Source package</description></package>";
-        let http = FakeHttp::new()
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
             .with_post(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
                 "<status code=\"ok\"/>",
@@ -8050,7 +8097,7 @@ mod tests {
     #[test]
     fn detach_branch_copy_failure_broken_link_target_gone_drops_the_link() {
         let directory = "<directory name=\"osctest/simple\" rev=\"2\"><entry name=\"_link\"/><linkinfo project=\"srcprj\" package=\"srcpkg\" srcmd5=\"dddddddddddddddddddddddddddddddd\" error=\"404 package 'srcprj/srcpkg' does not exist\"/></directory>";
-        let http = FakeHttp::new()
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
             .with_post(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
                 "<status code=\"ok\"/>",
@@ -8092,7 +8139,7 @@ mod tests {
 
     #[test]
     fn detach_branch_copy_failure_directory_read_failure_propagates() {
-        let http = FakeHttp::new()
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest")
             .with_post(
                 "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
                 "<status code=\"ok\"/>",
@@ -8116,7 +8163,7 @@ mod tests {
 
     #[test]
     fn detach_branch_dry_run_records_plan_and_detaches_nothing() {
-        let http = FakeHttp::new();
+        let http = FakeHttp::new().with_maintenance_search_empty("osctest");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert_eq!(
@@ -8130,7 +8177,15 @@ mod tests {
             vec!["[dry-run] would: detach branch osctest/simple (replace the link with its expanded sources)".to_string()]
         );
         assert!(http.post_calls().is_empty());
-        assert!(http.get_calls().is_empty());
+        // The guard's attribute lookup is the only read: the
+        // detach itself reads nothing in dry-run.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                FakeHttp::maintenance_search_url("https://api.opensuse.org", "osctest"),
+                true
+            )]
+        );
         assert!(http.delete_calls().is_empty());
     }
 

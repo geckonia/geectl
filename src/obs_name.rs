@@ -9,16 +9,18 @@ pub fn is_home_project(project: &str) -> bool {
     project.starts_with("home:")
 }
 
-/// True when `project` is a maintained product: a released
+/// True when `project` is a maintained product by name: a released
 /// product (`*:Update`, e.g. `openSUSE:Leap:15.6:Update`) or a
 /// maintenance project (`openSUSE:Maintenance`, or an incident
-/// project `openSUSE:Maintenance:<id>`). A write into such a
-/// project would land in a released product, or bypass the
-/// maintenance incident process, so the write leaves refuse
-/// it — the route is `maintenance maintenance-branch` plus a
-/// maintenance incident request. A `home:` branch project is
-/// never a maintained product, even when its name carries the
-/// maintenance branch infix.
+/// project `openSUSE:Maintenance:<id>`). This is only the name
+/// pre-filter for the maintained-product guard
+/// (`refuse_maintained_product_target`): a name it matches is
+/// refused without a server read, but a maintained product whose
+/// name matches none of these shapes is still refused — the
+/// guard consults the server's maintenance attribute for any
+/// other name. A `home:` branch project is never a maintained
+/// product, even when its name carries the maintenance branch
+/// infix.
 pub fn is_maintained_product(project: &str) -> bool {
     // A `home:` project is a user's own namespace, never a released
     // product — including a `home:` branch of an `:Update` project
