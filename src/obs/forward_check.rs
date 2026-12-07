@@ -72,7 +72,7 @@ use super::RevisionSpec;
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_maintainership, percent_decode, validate_git_branch_name, GiteaClient};
-use crate::obs_name::{valid_obs_login, valid_obs_name};
+use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
 
 /// The Factory project: every forward targets it.
 const FACTORY_PROJECT: &str = "openSUSE:Factory";
@@ -1495,11 +1495,12 @@ impl<'a> Checker<'a> {
             // A `@`-prefixed name is a group, which keeps the OBS
             // name shape; a bare name is a login, against the
             // server's format.
-            let valid = if name.starts_with('@') {
-                valid_obs_name(bare)
+            let kind = if name.starts_with('@') {
+                RoleKind::Group
             } else {
-                valid_obs_login(bare)
+                RoleKind::Person
             };
+            let valid = valid_role_name(kind, bare);
             if !valid {
                 return Ok(unreadable(format!(
                     "{owner}/{repo}'s _maintainership.json{at} did not parse"

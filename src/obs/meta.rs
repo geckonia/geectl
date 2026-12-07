@@ -20,7 +20,7 @@ use super::Repository;
 use super::RoleGrant;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::{valid_obs_login, valid_obs_name};
+use crate::obs_name::{valid_obs_name, valid_role_name, RoleKind};
 use crate::plan::plan_bypass_suffix;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
@@ -84,11 +84,12 @@ fn set_roles(
 fn validate_roles(persons: &[NamedRole], groups: &[NamedRole]) -> Result<(), GeectlError> {
     for (label, roles) in [("person", persons), ("group", groups)] {
         for role in roles {
-            let valid = if label == "person" {
-                valid_obs_login(&role.name)
+            let kind = if label == "person" {
+                RoleKind::Person
             } else {
-                valid_obs_name(&role.name)
+                RoleKind::Group
             };
+            let valid = valid_role_name(kind, &role.name);
             if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
@@ -150,11 +151,12 @@ pub fn validate_meta_file_roles(text: &str) -> Result<(), GeectlError> {
             let role = tag_attr(&element, "role").ok_or_else(|| {
                 GeectlError::new(ErrorKind::InvalidInput, format!("<{tag}> without role"))
             })?;
-            let valid = if tag == "person" {
-                valid_obs_login(&name)
+            let kind = if tag == "person" {
+                RoleKind::Person
             } else {
-                valid_obs_name(&name)
+                RoleKind::Group
             };
+            let valid = valid_role_name(kind, &name);
             if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
@@ -186,11 +188,12 @@ fn grantee_phrase(grant: &RoleGrant) -> Result<String, GeectlError> {
         ("group", grant.group.as_deref()),
     ] {
         if let Some(name) = name {
-            let valid = if label == "person" {
-                valid_obs_login(name)
+            let kind = if label == "person" {
+                RoleKind::Person
             } else {
-                valid_obs_name(name)
+                RoleKind::Group
             };
+            let valid = valid_role_name(kind, name);
             if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
