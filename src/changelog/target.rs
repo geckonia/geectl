@@ -152,7 +152,7 @@ pub fn resolve_changelog_target(
     }
     Err(no_target(if in_repo {
         "no target to compare the .changes against - pass --target-git-ref <target-remote>/<branch> for a git checkout with no upstream"
-    } else if dir.join(".git").exists() {
+    } else if dir.join(".git").symlink_metadata().is_ok() {
         "no target to compare the .changes against - the directory's git checkout could not be read: pass --target-project <project> --target-package <package>, --target-git-ref <target-remote>/<branch>, or --target-dir <path>"
     } else {
         "no target to compare the .changes against - the directory is not a git checkout: pass --target-project <project> --target-package <package>, --target-git-ref <target-remote>/<branch>, or --target-dir <path>"
@@ -688,6 +688,28 @@ mod tests {
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn dangling_git_symlink_reads_as_unreadable_checkout() {
+        // A dangling `.git` symlink is a checkout git cannot read,
+        // not a non-checkout: `symlink_metadata` succeeds on the
+        // link itself where `exists` follows it to nothing.
+        let (dir, _home, _lock) = sandbox("target-dangling-git");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("does-not-exist", dir.0.join(".git")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("does-not-exist", dir.0.join(".git")).unwrap();
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let err = resolve(&client, &dir.0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context
+                .contains("the directory's git checkout could not be read"),
+            "dangling .git symlink must read as unreadable, not as no checkout: {}",
+            err.context
+        );
     }
 
     #[test]
