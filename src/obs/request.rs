@@ -3473,19 +3473,24 @@ impl<'a> ObsClient<'a> {
     /// bypass them with. The
     /// request XML is rendered here from the typed payload; no caller
     /// passes XML.
-    pub(crate) fn create_request(&self, payload: &SrPayload) -> Result<String, GeectlError> {
+    pub(crate) fn create_request(
+        &self,
+        payload: &SrPayload,
+    ) -> Result<(String, String), GeectlError> {
         // The rendering carries the filer's login: `update` renders
         // explicitly only from the filer's own branch project for
         // the target, where the server would otherwise backfill
-        // `cleanup` — see [`SrPayload::to_xml_for_filer`]. The
-        // creator the response names is the filer already known
-        // here, so only the id is kept.
-        let (id, _) = self.create_request_with_query(
+        // `cleanup` — see [`SrPayload::to_xml_for_filer`]. The id
+        // and the creator both come back: the submit sweep
+        // classifies a concurrent filing's owner against the creator
+        // the create response named when the credentials carry no
+        // username of their own, like
+        // [`create_request_with_add_revision`].
+        self.create_request_with_query(
             &payload.to_xml_for_filer(self.credentials().username()),
             &[("cmd", "create")],
             "submit",
-        )?;
-        Ok(id)
+        )
     }
 
     /// File a maintenance incident request: the same filing POST as
@@ -5854,7 +5859,7 @@ mod tests {
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let id = client.create_request(&payload).unwrap();
+        let (id, _) = client.create_request(&payload).unwrap();
         assert_eq!(id, "1400001");
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
@@ -5893,7 +5898,7 @@ mod tests {
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let id = client.create_request(&payload).unwrap();
+        let (id, _) = client.create_request(&payload).unwrap();
         assert_eq!(id, "1400001");
         let posted = http.post_calls();
         assert_eq!(posted.len(), 1);
