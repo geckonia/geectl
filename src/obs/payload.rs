@@ -3073,6 +3073,34 @@ fn dedup_policy_for(action: DedupAction) -> DedupPolicy {
         },
     }
 }
+/// The sweep-failure advice for a maintenance incident: with token
+/// credentials a re-run cannot converge, so the advice names the
+/// search that lists the open incidents for the source instead of
+/// naming an id the read never saw.
+fn incident_sweep_advice(target: &ActionTarget<'_>, token: bool) -> String {
+    if token {
+        format!(
+            "supersede the older open incident manually with the new id — its id is unknown because the re-read failed; list the open incidents for this source with `geectl request search --type maintenance_incident --state new --state review --target-project {} --source-package {}` and supersede the older one: the pre-create check refuses while an open incident stands",
+            target.target_project,
+            target.source_package.unwrap_or_default(),
+        )
+    } else {
+        "re-run the filing and the pre-create check supersedes the older open incident".to_string()
+    }
+}
+
+/// The wording of a sweep-read-failure report: `kind` names the
+/// request ("submit request", "maintenance incident request"),
+/// `open_noun` the open requests the sweep re-reads ("submit
+/// requests", "incidents"), `advice` how to converge, and
+/// `action_type` the foreign requests' type in the report line.
+/// One value per filing leaf.
+struct SweepReport<'a> {
+    kind: &'a str,
+    open_noun: &'a str,
+    advice: &'a str,
+    action_type: &'a str,
+}
 
 impl<'a> SrFiling<'a> {
     pub fn new(obs: &'a ObsClient<'a>, dry_run: &'a DryRun) -> Self {
@@ -3783,8 +3811,111 @@ impl<'a> SrFiling<'a> {
         // branch, so a dry-run plan refuses instead of printing
         // "would file" - this live call stays the last gate.
         self.check_new_factory_dependencies(payload)?;
-        let id = self.obs.create_request(payload)?;
+        let (id, filer) = self.obs.create_request(payload)?;
+        // The post-create sweep, the Submit/Forward row of the dedup
+        // policy table ([`dedup_policy_for`]): the pre-create read
+        // and the create are not atomic — a concurrent filing for
+        // the same hop can land between them, and the server runs no
+        // cross-request duplicate check for submits, so both filings
+        // would stay open. Re-read the open submit requests for the
+        // hop once, with their creators, and supersede any own one
+        // the pre-create read did not see — only an older one, so
+        // the newer filing wins. A foreign one found here is
+        // reported, not silently left standing next to the new
+        // filing. A sweep read failure does not strand the queued
+        // supersedes: they still run, and the error names the new
+        // request and says how to converge.
+        let mut foreign: Vec<String> = Vec::new();
+        if policy.sweep {
+            let target = Self::submit_hop_target(payload);
+            let pairs = match self.obs.open_action_request_ids_with_creators(&target) {
+                Ok(pairs) => pairs,
+                Err(err) => {
+                    return Err(self.sweep_read_failed(
+                        err,
+                        &supersede,
+                        &id,
+                        &foreign,
+                        &SweepReport {
+                            kind: "submit request",
+                            open_noun: "submit requests",
+                            advice: "re-run the filing and the pre-create check supersedes the older open submit request",
+                            action_type: "submit",
+                        },
+                    ));
+                }
+            };
+            // The new filing's numeric id, for the ordering rule
+            // below. Server-assigned ids increase, so a request
+            // created before this filing has a lower id; one that
+            // does not parse cannot be ordered and is never
+            // superseded here. The filer is the creator the create
+            // response named: the identity the sweep classifies
+            // against when the credentials carry no username of
+            // their own. (A submit filing under token credentials
+            // fails closed before any write — the pre-create
+            // own-read needs a username — so a username always
+            // exists here in practice; the fallback mirrors the
+            // incident sweep.)
+            let new_id = id.parse::<u64>().ok();
+            let username = self.obs.credentials().username().unwrap_or(filer.as_str());
+            for (oid, creator) in pairs {
+                // The new filing matches its own hop: never
+                // supersede it with itself, and never re-queue an
+                // id the pre-create read already queued — the
+                // refile old id rides there.
+                if oid == id || supersede.contains(&oid) {
+                    continue;
+                }
+                if creator.as_deref() == Some(username) {
+                    // Only an older own request is superseded: a
+                    // newer own request belongs to a concurrent
+                    // filing that is converging on it, and
+                    // superseding it here while that filing
+                    // supersedes this one would leave zero open
+                    // requests instead of one.
+                    if new_id.is_some_and(|n| oid.parse::<u64>().is_ok_and(|o| o < n)) {
+                        self.debug.emit(&format!(
+                            "decision: open submit request {oid} already targets {}/{}; superseding it with the new request",
+                            payload.target_project, payload.target_package
+                        ));
+                        supersede.push(oid);
+                    }
+                } else if !foreign.contains(&oid) {
+                    foreign.push(oid);
+                }
+            }
+        }
         let superseded = self.supersede_all(&supersede, &id, "submit request")?;
+        // A foreign request is re-verified still open at report
+        // time: one that closed between the sweep's read and now is
+        // not reported as a duplicate standing next to the new filing.
+        let foreign = self.foreign_still_open(&foreign);
+        if !foreign.is_empty() {
+            // The report reads the row's foreign arm
+            // ([`dedup_policy_for`]): Name files over the duplicate
+            // and names it after filing; Refuse refused it before
+            // filing, so one found here landed between the
+            // pre-create check and the create. Either way the filing
+            // stands, so the error names the filed id first, in the
+            // stable `filed <kind> <id>:` form — and it is not
+            // InvalidInput: the filing did not fail, so a retrying
+            // caller must not file again.
+            let detail = match policy.foreign {
+                ForeignDedup::Name => format!(
+                    "duplicates foreign open submit request(s) {} for the same hop; the duplicate stands — decline the new request or coordinate with the other filer",
+                    foreign.join(", ")
+                ),
+                ForeignDedup::Refuse => format!(
+                    "foreign open submit request(s) {} for the same hop landed after the pre-create check; the duplicate stands — decline the new request or coordinate with the other filer",
+                    foreign.join(", ")
+                ),
+            };
+            return Err(GeectlError::new(
+                ErrorKind::FiledForeignDuplicate,
+                format!("filed submit request {id}: {detail}"),
+            ));
+        }
         Ok(Some(FiledRequest {
             id,
             superseded,
@@ -4660,43 +4791,29 @@ impl<'a> SrFiling<'a> {
     /// The sweep's read failed after the create: the queued
     /// supersedes still run — a failed read must not silently drop
     /// the ids the pre-create check (or an earlier package's sweep)
-    /// already queued — and the error names the new incident and
+    /// already queued — and the error names the new request and
     /// says how to converge. When the queued supersede itself
     /// fails, its error stands: it names the new id and the ids
-    /// still open, which is what the caller must act on. A re-run
-    /// converges via the pre-create check with a username; with
-    /// token credentials the pre-create check refuses while any
-    /// open incident stands, so the advice is the manual supersede —
-    /// and the older incident's id is unknown because the read
-    /// failed, so the advice names the search that lists the open
-    /// incidents for this source instead of naming an id.
+    /// still open, which is what the caller must act on. The
+    /// report wording is built by the caller: with token
+    /// credentials a re-run cannot converge, so the incident's
+    /// token branch names the search that lists the open incidents
+    /// for the source instead of naming an id the read never saw.
     fn sweep_read_failed(
         &self,
         err: GeectlError,
         to_supersede: &[String],
         new_id: &str,
         foreign: &[String],
-        target: &ActionTarget<'_>,
-        token: bool,
+        report: &SweepReport<'_>,
     ) -> GeectlError {
-        let superseded =
-            match self.supersede_all(to_supersede, new_id, "maintenance incident request") {
-                Ok(superseded) => superseded,
-                Err(supersede_err) => return supersede_err,
-            };
-        let advice = if token {
-            format!(
-                "supersede the older open incident manually with the new id — its id is unknown because the re-read failed; list the open incidents for this source with `geectl request search --type maintenance_incident --state new --state review --target-project {} --source-package {}` and supersede the older one: the pre-create check refuses while an open incident stands",
-                target.target_project,
-                target.source_package.unwrap_or_default(),
-            )
-        } else {
-            "re-run the filing and the pre-create check supersedes the older open incident"
-                .to_string()
+        let superseded = match self.supersede_all(to_supersede, new_id, report.kind) {
+            Ok(superseded) => superseded,
+            Err(supersede_err) => return supersede_err,
         };
         let mut message = format!(
-            "filed maintenance incident request {new_id} but the post-create sweep could not re-read the open incidents: {}; the filed request stands — {advice}",
-            err.context,
+            "filed {} {new_id}: the post-create sweep could not re-read the open {}: {}; the filed request stands — {}",
+            report.kind, report.open_noun, err.context, report.advice,
         );
         if !superseded.is_empty() {
             message.push_str(&format!(
@@ -4706,7 +4823,8 @@ impl<'a> SrFiling<'a> {
         }
         if !foreign.is_empty() {
             message.push_str(&format!(
-                "; foreign open maintenance_incident request(s) {} for the same identity were already seen",
+                "; foreign open {} request(s) {} for the same identity were already seen",
+                report.action_type,
                 foreign.join(", ")
             ));
         }
@@ -4782,6 +4900,27 @@ impl<'a> SrFiling<'a> {
             target_package: None,
             target_repository: None,
             shape: ActionShape::ReleaseProject(payload.target_releaseproject.as_deref()),
+        }
+    }
+
+    /// The search target for one submit hop: the source and target
+    /// in one submit action — the forward supersede identity. The
+    /// search narrows server-side on source/target/type/state; the
+    /// shape narrows client-side to one action naming the whole hop.
+    fn submit_hop_target<'p>(payload: &'p SrPayload) -> ActionTarget<'p> {
+        ActionTarget {
+            action_type: "submit",
+            source_project: Some(&payload.source_project),
+            source_package: Some(&payload.source_package),
+            target_project: &payload.target_project,
+            target_package: Some(&payload.target_package),
+            target_repository: None,
+            shape: ActionShape::SubmitHop {
+                source_project: &payload.source_project,
+                source_package: &payload.source_package,
+                target_project: &payload.target_project,
+                target_package: &payload.target_package,
+            },
         }
     }
 
@@ -5005,13 +5144,18 @@ impl<'a> SrFiling<'a> {
             let open = match self.open_maintenance_incident_ids(&target, except) {
                 Ok(open) => open,
                 Err(err) => {
+                    let advice = incident_sweep_advice(&target, token);
                     return Err(self.sweep_read_failed(
                         err,
                         &to_supersede,
                         &id,
                         &foreign,
-                        &target,
-                        token,
+                        &SweepReport {
+                            kind: "maintenance incident request",
+                            open_noun: "incidents",
+                            advice: &advice,
+                            action_type: "maintenance_incident",
+                        },
                     ));
                 }
             };
@@ -5032,13 +5176,18 @@ impl<'a> SrFiling<'a> {
             let own = match self.own_maintenance_incident_ids(&target, except, username) {
                 Ok(own) => own,
                 Err(err) => {
+                    let advice = incident_sweep_advice(&target, token);
                     return Err(self.sweep_read_failed(
                         err,
                         &to_supersede,
                         &id,
                         &foreign,
-                        &target,
-                        token,
+                        &SweepReport {
+                            kind: "maintenance incident request",
+                            open_noun: "incidents",
+                            advice: &advice,
+                            action_type: "maintenance_incident",
+                        },
                     ));
                 }
             };
@@ -5080,10 +5229,14 @@ impl<'a> SrFiling<'a> {
         // reported as a duplicate standing next to the new filing.
         let foreign = self.foreign_still_open(&foreign);
         if !foreign.is_empty() {
+            // The filing stands: the error names the filed id
+            // first, in the stable `filed <kind> <id>:` form, and
+            // is not InvalidInput — a retrying caller must not
+            // file again.
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::FiledForeignDuplicate,
                 format!(
-                    "filed maintenance incident request {id} but it duplicates foreign open maintenance_incident request(s) {} for the same identity; the duplicate stands — decline the new request or coordinate with the other filer{}",
+                    "filed maintenance incident request {id}: duplicates foreign open maintenance_incident request(s) {} for the same identity; the duplicate stands — decline the new request or coordinate with the other filer{}",
                     foreign.join(", "),
                     if token {
                         "; this token cannot supersede a foreign request"
@@ -6162,7 +6315,7 @@ mod tests {
         // guard read the target project meta, then the
         // version-guard spec reads, then the open-request search,
         // then the filing POST.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -8042,7 +8195,7 @@ mod tests {
         // The guard read the target project meta first, then the
         // version guard read both specs, then the open-request
         // search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8056,6 +8209,17 @@ mod tests {
         let search_url = probe_obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
+        // The post-create sweep re-reads the hop after the create:
+        // the canned filing answers it with an empty collection.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         with_filing_spec_versions(
             FakeHttp::new(),
             "home:scarabeus_iv",
@@ -8070,6 +8234,7 @@ mod tests {
             "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8146,6 +8311,16 @@ mod tests {
         // expanded listing 404s too, so there is no version to
         // compare against and the first submission proceeds.
         let probe = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
         let search_url = probe_obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
@@ -8172,6 +8347,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8191,7 +8367,7 @@ mod tests {
         // The guard read the target project meta first, then the
         // version-guard spec reads ran, then the open-request
         // search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8425,6 +8601,16 @@ mod tests {
         // skipped — the filing proceeds, the same "no version yet"
         // the target side already treats as proceeding.
         let probe = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
         let search_url = probe_obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
@@ -8447,6 +8633,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8463,7 +8650,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8495,6 +8682,16 @@ mod tests {
         // all: there is no filed Version to compare, so the guard
         // is skipped and the filing proceeds.
         let probe = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
         let search_url = probe_obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
@@ -8517,6 +8714,7 @@ mod tests {
                 "<directory name=\"home:scarabeus_iv/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8533,7 +8731,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8544,6 +8742,16 @@ mod tests {
         // the guard is skipped and the filing proceeds, the same
         // as a spec-less source.
         let probe = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
         let search_url = probe_obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
@@ -8570,6 +8778,7 @@ mod tests {
                 "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8586,7 +8795,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8693,6 +8902,16 @@ mod tests {
         // direct read 404s, and the expanded listing names the one
         // spec the package carries.
         let probe = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
         let search_url = probe_obs
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
@@ -8719,6 +8938,7 @@ mod tests {
                 "Name: foo\nVersion: 1.0\nRelease: 1\n",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8872,7 +9092,7 @@ mod tests {
         // guard read both specs, then the open-request search
         // ran, then the new-dependency check read both specs and
         // listed both packages again, then the filing POST.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -8889,6 +9109,16 @@ mod tests {
         // proceeds — the 404 probes the Factory project first, and
         // the version guard finds no target package either, so there
         // is no version to compare against.
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let http = FakeHttp::new()
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
@@ -8922,6 +9152,7 @@ mod tests {
                 &factory_search_url(),
                 "<collection matches=\"0\"></collection>",
             )
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8946,6 +9177,16 @@ mod tests {
         // The source adds `Requires: baz` over the target: baz
         // exists in Factory, so the filing proceeds.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -8980,6 +9221,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9002,7 +9244,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -9094,6 +9336,16 @@ mod tests {
         // proceeds. No Factory meta read for it is ever attempted:
         // the URL has no stub, and a probe would fail the filing.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9124,6 +9376,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9146,7 +9399,7 @@ mod tests {
         // specs, the open-request search ran, and the
         // new-dependency check read both specs and listed both
         // packages — and no Factory meta read for `foo*` ran.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -9217,6 +9470,16 @@ mod tests {
         // package this submission provides, so a `Requires:`
         // on it is not refused.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9251,6 +9514,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9268,7 +9532,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The doc dep costs no Factory read: it is provided by
         // the submission itself, so no meta read for it runs.
         assert!(
@@ -9399,6 +9663,16 @@ mod tests {
         // The same missing dep as the refusal, but named on the
         // filing: the check passes it and the filing proceeds.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9429,6 +9703,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9447,7 +9722,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The allowed dep costs no Factory read: it is filtered
         // before probing, so no meta read for it ever runs.
         assert!(
@@ -9600,6 +9875,16 @@ mod tests {
         // other capability, so the filing proceeds with no Factory
         // read for it.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9630,6 +9915,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9647,7 +9933,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert!(
             !http
                 .get_calls()
@@ -9726,6 +10012,16 @@ mod tests {
         // Source and target carry the same hard dep: the check
         // finds nothing new and reads no Factory meta.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9756,6 +10052,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9773,7 +10070,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -9796,6 +10093,16 @@ mod tests {
         // submitted package provides it itself, so no Factory read
         // runs.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9826,6 +10133,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9843,7 +10151,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for the own subpackage.
@@ -9864,6 +10172,16 @@ mod tests {
         // New capability, file and boolean deps name no package:
         // the check skips them and reads no Factory meta.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9894,6 +10212,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9911,7 +10230,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -9932,6 +10251,16 @@ mod tests {
         // The source carries no spec file: there is nothing to
         // diff, so the check is off and the filing proceeds.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -9955,6 +10284,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -9978,7 +10308,7 @@ mod tests {
         // search ran, then the new-dependency check read the missing
         // source spec and the source listing: the skip returns
         // before the target spec is read.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
     }
 
     #[test]
@@ -10094,7 +10424,7 @@ mod tests {
         // version guard read both specs, then the open-request
         // search ran: the new-dependency check itself reads
         // nothing.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
     }
 
     #[test]
@@ -10103,6 +10433,16 @@ mod tests {
         // Factory error on it cannot fail the filing — and the probe
         // never runs at all, error stub or not.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -10141,6 +10481,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -10225,6 +10566,16 @@ mod tests {
         // subpackage: the file list is `-f`'s value, never a name —
         // so `Requires: foo-devel` is self-provided, not refused.
         let http = FakeHttp::new();
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='openSUSE:Factory'",
+                "target/@package='foo'",
+            ],
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let search_url = obs
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
@@ -10255,6 +10606,7 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -11780,6 +12132,10 @@ mod tests {
                     true
                 ),
                 (devel_search_url(), true),
+                (
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Aother%27%20and%20target%2F%40package%3D%27foo%27%5D".to_string(),
+                    true
+                ),
             ]
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -11872,7 +12228,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -11882,6 +12238,16 @@ mod tests {
         // which exists, so the first submission proceeds. The
         // version guard finds no target package either, so there is
         // no version to compare against.
+        // The post-create sweep re-reads the hop after the create.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='devel:languages:python'",
+                "source/@package='foo'",
+                "target/@project='devel:other'",
+                "target/@package='foo'",
+            ],
+        );
         let http = with_factory_meta_recording_target(FakeHttp::new(), "devel:other", "foo")
             .with_get_error(
                 "https://api.opensuse.org/source/devel:other/foo/_meta",
@@ -11907,6 +12273,7 @@ mod tests {
                 &devel_search_url(),
                 "<collection matches=\"0\"></collection>",
             )
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -11959,6 +12326,7 @@ mod tests {
                     true
                 ),
                 (devel_search_url(), true),
+                (sweep_url, true),
             ]
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -12306,6 +12674,10 @@ mod tests {
                     true
                 ),
                 (home_branch_search_url(), true),
+                (
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Adevel%3Aother%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Aother%27%20and%20target%2F%40package%3D%27foo%27%5D".to_string(),
+                    true
+                ),
             ]
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -12478,7 +12850,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -12521,7 +12893,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -12560,7 +12932,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -12619,7 +12991,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(
             !http
                 .get_calls()
@@ -12685,7 +13057,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(
             !http
                 .get_calls()
@@ -12752,7 +13124,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(
             !http
                 .get_calls()
@@ -12870,7 +13242,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(
             !http
                 .get_calls()
@@ -13066,7 +13438,7 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13153,6 +13525,10 @@ mod tests {
                     true
                 ),
                 (gsl_search_url(), true),
+                (
+                    "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27science%27%20and%20source%2F%40package%3D%27gsl%27%20and%20target%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27gsl%27%5D".to_string(),
+                    true
+                ),
             ]
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -13209,7 +13585,7 @@ mod tests {
                 freshness: FreshnessOutcome::NotGitBacked,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13259,7 +13635,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13318,7 +13694,7 @@ mod tests {
             })
         );
         assert!(!resolved.get());
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13409,7 +13785,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13630,7 +14006,7 @@ mod tests {
         // Target package meta, target project meta, source meta,
         // obsinfo, version-guard spec reads, open-request search —
         // no branch read: the pin is the expected head.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13689,7 +14065,7 @@ mod tests {
         // POST — file before supersede, so superseded_by always
         // names a request that exists. The search ran against the
         // hop-scoped URL.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
@@ -13760,7 +14136,7 @@ mod tests {
         // version guard read both specs, then the search ran
         // against the hop-scoped URL, then the filing POST, then
         // the one supersede POST.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
@@ -13832,7 +14208,7 @@ mod tests {
         // then the version guard read both specs, then the
         // supersede search against the hop-scoped URL, then the
         // filing POST, then the one supersede POST.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert_eq!(http.get_calls()[0].0, forward_guard_search_url());
         assert_eq!(
             http.get_calls()[1].0,
@@ -14066,6 +14442,17 @@ mod tests {
         let search_url = obs_probe
             .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
             .unwrap();
+        // The post-create sweep re-reads the hop after the create:
+        // the canned refile answers it with an empty collection.
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
         with_filing_spec_versions(
             FakeHttp::new(),
             "home:scarabeus_iv",
@@ -14084,6 +14471,7 @@ mod tests {
                 OLD_SAME_HOP_XML,
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
+            .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -14115,7 +14503,7 @@ mod tests {
         // search, then the filing POST,
         // then the supersede POST — file before supersede, so
         // superseded_by always names a request that exists.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
@@ -14770,6 +15158,318 @@ mod tests {
     }
 
     #[test]
+    fn file_live_sweeps_a_concurrent_filing() {
+        // The race the submit post-create sweep closes: the
+        // pre-create check saw nothing, but a concurrent filing for
+        // the same hop landed before the create POST. The sweep
+        // re-reads the open submit requests after the create and
+        // supersedes the concurrent one, so exactly one submit stays
+        // open — and the new filing is never superseded with itself.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>";
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&sweep_url, concurrent)
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec!["1398492".to_string()],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The guard reads, the version-guard spec reads, the
+        // pre-create search, the filing POST, the sweep search, then
+        // the supersede POST — file before supersede, so
+        // superseded_by always names a request that exists.
+        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls()[5].0, sweep_url);
+        let posted = http.post_calls();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(
+            posted[1].0,
+            "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001"
+        );
+    }
+
+    #[test]
+    fn file_live_sweep_leaves_a_newer_concurrent_filing() {
+        // The sweep supersedes only older submit requests: a
+        // concurrent filing with a higher id is converging on its
+        // own request, and superseding it here while that filing
+        // supersedes this one would leave zero open requests
+        // instead of one.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1400002\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>";
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&sweep_url, concurrent)
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The create ran; no supersede ran.
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_sweep_reports_a_foreign_concurrent_filing() {
+        // A concurrent filing from another user landed between the
+        // check and the create: the sweep cannot supersede it, so
+        // the filing reports the duplicate instead of leaving two
+        // open submit requests standing silently.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"alice\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>";
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&sweep_url, concurrent)
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
+        assert!(
+            err.context.contains(
+                "filed submit request 1400001: duplicates foreign open submit request(s) 1399002 for the same hop; the duplicate stands"
+            ),
+            "error names the filed request and the foreign duplicate: {err}"
+        );
+        // The create ran; no supersede ran.
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_forward_live_sweep_reports_a_foreign_concurrent_filing() {
+        // The Forward row's foreign arm is Refuse, so a foreign
+        // forward that lands between the pre-create check and the
+        // create is a race the check missed: the filing stands, and
+        // the error names the filed request first and says the
+        // duplicate landed after the check — it is not InvalidInput,
+        // so a retrying caller does not file again.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
+        let concurrent = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"alice\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>";
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(
+            &forward_guard_search_url(),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&sweep_url, concurrent)
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file_forward(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
+        assert!(
+            err.context.contains(
+                "filed submit request 1400001: foreign open submit request(s) 1399002 for the same hop landed after the pre-create check; the duplicate stands"
+            ),
+            "error names the filed request and the race: {err}"
+        );
+        // The create ran; no supersede ran.
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_sweep_read_failure_still_supersedes_the_queued_sr() {
+        // The sweep's re-read fails after the create: the submit
+        // request the pre-create check queued is still superseded,
+        // and the error names the new request and says a re-run
+        // converges via the pre-create check.
+        let probe_http = FakeHttp::new();
+        let obs_probe = ObsClient::with_credentials(&probe_http, basic_credentials()).unwrap();
+        let search_url = obs_probe
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let sweep_url = action_match_url(
+            "submit",
+            &[
+                "source/@project='home:scarabeus_iv'",
+                "source/@package='foo'",
+                "target/@project='devel:languages:python'",
+                "target/@package='foo'",
+            ],
+        );
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+        )
+        .with_get_error(&sweep_url, ErrorKind::NetworkError)
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001",
+            "<status code=\"ok\" />",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(
+            err.context.contains("1400001"),
+            "error names the new request: {err}"
+        );
+        assert!(
+            err.context.contains("1398492"),
+            "error names the request superseded despite the failed read: {err}"
+        );
+        assert!(
+            err.context.contains("re-run"),
+            "error says a re-run converges: {err}"
+        );
+        // The create ran and the queued supersede ran.
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
+    #[test]
     fn file_maintenance_incident_live_sweeps_a_concurrent_filing() {
         // The race the post-create sweep closes: the pre-create
         // check saw nothing, but a concurrent filing for the same
@@ -14897,7 +15597,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
         assert!(
             err.to_string().contains("1400001"),
             "the error must name the filed request: {err}",
@@ -15305,7 +16005,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
         assert!(
             err.context.contains("1400001"),
             "error names the filed request: {err}"

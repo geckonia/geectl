@@ -57,6 +57,14 @@ pub enum ErrorKind {
     /// pick another name — not an invalid input and not a server
     /// error.
     AlreadyExists,
+    /// A filing succeeded but a foreign duplicate stands next to
+    /// the filed request: the post-create sweep found an open
+    /// request for the same hop filed by someone else. Distinct
+    /// from [`ErrorKind::InvalidInput`]: the filing did not fail,
+    /// so a retrying caller must not file again — the request
+    /// already filed. The context names the filed id first, in the
+    /// stable `filed <kind> <id>:` form.
+    FiledForeignDuplicate,
     /// A request exceeded its bounded timeout.
     Timeout,
     /// A network error that is not a timeout (DNS, connection refused).
@@ -180,6 +188,7 @@ impl ErrorKind {
             ErrorKind::InvalidInput => "invalid_input",
             ErrorKind::UnsupportedFlagForBackend => "unsupported_flag_for_backend",
             ErrorKind::AlreadyExists => "already_exists",
+            ErrorKind::FiledForeignDuplicate => "filed_foreign_duplicate",
             ErrorKind::Timeout => "timeout",
             ErrorKind::NetworkError => "network_error",
             ErrorKind::TlsError => "tls_error",
@@ -234,6 +243,9 @@ impl ErrorKind {
             ErrorKind::InvalidInput => "the input is invalid",
             ErrorKind::UnsupportedFlagForBackend => "the flag is not supported on this backend",
             ErrorKind::AlreadyExists => "the resource already exists",
+            ErrorKind::FiledForeignDuplicate => {
+                "the request filed but a foreign duplicate stands next to it"
+            }
             ErrorKind::Timeout => "the request timed out",
             ErrorKind::NetworkError => "a network error occurred",
             ErrorKind::TlsError => "TLS verification failed",
@@ -303,6 +315,9 @@ impl ErrorKind {
             }
             ErrorKind::AlreadyExists => {
                 "reuse the existing resource, or pick another name and retry"
+            }
+            ErrorKind::FiledForeignDuplicate => {
+                "decline the new request or coordinate with the other filer; do not retry the filing, it already filed"
             }
             ErrorKind::Timeout => "retry; if it persists, the server may be slow or unreachable",
             ErrorKind::NetworkError => "check the network and the server address, then retry",
@@ -418,6 +433,7 @@ impl ErrorKind {
             ErrorKind::TlsError => 8,
             ErrorKind::ConfigError => 9,
             ErrorKind::AlreadyExists => 10,
+            ErrorKind::FiledForeignDuplicate => 47,
             ErrorKind::BuildFailed => 11,
             ErrorKind::BuildTimeout => 12,
             ErrorKind::BuildInProgress => 13,
@@ -467,6 +483,7 @@ impl ErrorKind {
             ErrorKind::InvalidInput,
             ErrorKind::UnsupportedFlagForBackend,
             ErrorKind::AlreadyExists,
+            ErrorKind::FiledForeignDuplicate,
             ErrorKind::Timeout,
             ErrorKind::NetworkError,
             ErrorKind::TlsError,
@@ -907,7 +924,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 44);
+        assert_eq!(ErrorKind::all().len(), 45);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

@@ -1536,7 +1536,21 @@ pub(crate) fn with_filing_spec_versions(
     target_package: &str,
     target_version: &str,
 ) -> FakeHttp {
-    with_factory_meta_recording_target(http, target_project, target_package).with_get(
+    // The post-create sweep re-reads the hop after the create, so
+    // the canned filing answers that search with an empty
+    // collection too: a test that files and asserts on the sweep
+    // overrides this URL with its own canned response.
+    let sweep_match = format!(
+        "(state/@name='new' or state/@name='review') and action/@type='submit' and action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}']"
+    );
+    let sweep_url = build_url(
+        "https://api.opensuse.org",
+        &["search", "request"],
+        &[("match", &sweep_match)],
+    );
+    with_factory_meta_recording_target(http, target_project, target_package)
+        .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
+        .with_get(
         &format!(
             "https://api.opensuse.org/source/{source_project}/{source_package}/{source_package}.spec"
         ),
